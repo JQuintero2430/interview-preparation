@@ -825,7 +825,21 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html
+- https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.28.2
+- https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.9
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.3
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.21
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.2
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.8
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.9
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/MatchException.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
 - https://openjdk.org/jeps/11
 - https://openjdk.org/jeps/110
@@ -841,6 +855,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/322
 - https://openjdk.org/jeps/323
 - https://openjdk.org/jeps/325
+- https://openjdk.org/jeps/354
 - https://openjdk.org/jeps/361
 - https://openjdk.org/jeps/378
 - https://openjdk.org/jeps/394
@@ -862,6 +877,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/511
 - https://openjdk.org/jeps/512
 - https://openjdk.org/jeps/513
+- https://openjdk.org/projects/amber/guides/lvti-style-guide
 - https://www.oracle.com/java/technologies/java-se-support-roadmap.html
 
 ## 17 spring-transactions

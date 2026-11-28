@@ -195,15 +195,165 @@ Load has no part in this topic: the release model decides what runs, not how fas
 Questions that drill this section: [Q07.01](#q07-01), [Q07.02](#q07-02), [Q07.03](#q07-03).
 
 ## 2. `var` and `switch` expressions
-<!-- TASK: SEC-M07-02 -->
 ### The problem it solves
+
+A shipping service prices parcels with a Java 8 `switch` statement over a `ParcelSize` enum. Two bugs reach production in one year. First, a developer deletes a `break` while editing the `LARGE` case, so large parcels fall through into the `OVERSIZED` code and are charged the oversized price; nothing in the compiler or the tests that existed at the time flagged it, because fall-through is what a colon-form `switch` does [Doc: JLS 25 §14.11.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.3). Second, the product team adds a `PALLET` size. The compiler is silent again: a `switch` statement over an enum does not have to cover every constant [Doc: JLS 25 §14.11.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2), so one pricing method throws from its `default` at checkout and another returns its initial value of zero. Around those methods, declarations such as `Map<ParcelSize, List<Map.Entry<String, Integer>>> rates = new HashMap<ParcelSize, List<Map.Entry<String, Integer>>>();` repeat the type on both sides and bury the logic. Java 10's `var` removes the repetition, and Java 14's switch expressions turn both pricing bugs into compile errors.
+
 ### Mental model
+
+`var` is a label you let the compiler print. The box still has exactly one static type, fixed when the code compiles; you only stopped writing it on the left because the compiler already computed it from the right [Doc: JEP 286](https://openjdk.org/jeps/286). Nothing becomes dynamic. A **switch expression** is a lookup table that must have an entry for every possible key, and that hands back a value. A classic `switch` statement is a list of jump targets: the code jumps to the first matching label and keeps running until something stops it, and keys with no label are simply skipped.
+
+```mermaid
+flowchart TD
+    A[Evaluate the selector] --> B{null?}
+    B -- "yes, no case null" --> N[NullPointerException]
+    B -- no --> C{A label applies?}
+    C -- "yes, arrow rule" --> D[Expression value, or a block that yields or throws]
+    C -- "yes, colon group" --> E[Run statements, falling through, until yield]
+    C -- "no: impossible if it compiled, unless a class changed later" --> M[MatchException]
+    D --> R[Value of the switch expression]
+    E --> R
+```
+
+What to notice: the compiler refuses a switch expression that is not exhaustive, so the `MatchException` branch is reachable only when a class the switch depends on was recompiled after it, for example an enum that gained a constant. The compile-time check has a runtime backstop.
+
 ### How it actually works
+
+**Where `var` is allowed.** `var` replaces the type in a local variable declaration with an initializer, and the JLS lists where local variable declarations occur: a declaration statement in a block, the header of a basic `for`, the header of an enhanced `for`, the resource specification of a try-with-resources statement, and a pattern [Doc: JLS 25 §14.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4). Since Java 11 it can also declare the parameters of an implicitly typed lambda, so that annotations fit without writing the type: `(@NonNull var x, @NonNull var y) -> x + y`. A lambda must then use `var` for all its parameters or for none [Doc: JEP 323](https://openjdk.org/jeps/323). JEP 286 rules out "method formals, constructor formals, method return types, fields, catch formals, or any other kind of variable declaration" [Doc: JEP 286](https://openjdk.org/jeps/286), because those types are part of a contract other code compiles against, not a detail of one method body. The lab compiles each rejected form and records the key `javac` reports [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java):
+
+| Declaration | Why it is rejected | `javac` key |
+|---|---|---|
+| `var x;` | no initializer to infer from | `compiler.err.cant.infer.local.var.type` |
+| `var x = null;` | the null type is not a usable variable type | `compiler.err.cant.infer.local.var.type` |
+| `var x = {1, 2};` | an array initializer has no type of its own | `compiler.err.cant.infer.local.var.type` |
+| `var f = () -> "hi";`, `var f = String::length;` | a lambda or method reference needs a target type | `compiler.err.cant.infer.local.var.type` |
+| `var g = (g = 7);` | the initializer refers to the variable | `compiler.err.cant.infer.local.var.type` |
+| a field, a method parameter, a return type, a `catch` parameter | not a local variable declaration | `compiler.err.restricted.type.not.allowed.here` |
+| `var a = 1, b = 2;` | more than one declarator | `compiler.err.restricted.type.not.allowed.compound` |
+| `var a[] = new int[1];` | bracket pairs on the name | `compiler.err.restricted.type.not.allowed.array` |
+| `(var x, y) -> x + y` | `var` on some lambda parameters only | `compiler.err.invalid.lambda.parameter.declaration` |
+
+The first five share one key and differ only in the reason `javac` appends, which the lab checks is different for each [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java). The JLS states the same rules: one declarator, no bracket pairs, an initializer that is not an array initializer and does not refer to the variable [Doc: JLS 25 §14.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4).
+
+**What `var` infers.** The compiler types the initializer "as if it did not appear in an assignment context", as a standalone expression, and the variable gets the upward projection of that type (a supertype with no capture variables, so a wildcard capture never leaks into later statements). The null type is an error, and so are a lambda and a method reference, because both need a target type and a standalone expression has none [Doc: JLS 25 §14.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4.1). Three consequences come up in interviews:
+- The inferred type can be one you cannot write. The JLS examples include the type of an anonymous class and an intersection type from a cast such as `(CharSequence & Comparable<String>) "x"` [Doc: JLS 25 §14.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4.1). In the lab, a `var` holding `new Object() { int count; }` can use `count`, while the same initializer assigned to `Object` fails with `compiler.err.cant.resolve.location`, and the intersection variable can call both `length()` and `compareTo` [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java).
+- An integer literal infers `int`. `byte flags = 0;` compiles because the constant is narrowed in the assignment, but `var flags = 0;` is an `int`, so a later `byte b = flags;` fails with `compiler.err.prob.found.req` [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java). The OpenJDK style guide warns about exactly this case [Doc: LVTI style guidelines](https://openjdk.org/projects/amber/guides/lvti-style-guide).
+- With no target type, the diamond and generic methods fall back to their broadest inference, so `var list = new ArrayList<>();` is an `ArrayList<Object>` [Doc: LVTI style guidelines](https://openjdk.org/projects/amber/guides/lvti-style-guide). [Q03.05](03-java-generics.md#q03-05) drills that interaction.
+
+**`var` and `yield` are contextual keywords.** `var` is not a reserved keyword: it means "inferred type" only where the grammar expects a local variable type or a lambda parameter type, and elsewhere it is an identifier [Doc: JLS 25 §3.9](https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.9). The one thing it cannot name is a type, because a `TypeIdentifier` is any identifier "but not `permits`, `record`, `sealed`, `var`, or `yield`" [Doc: JLS 25 §3.8](https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.8). In the lab `var var = 1;` compiles, and `class var {}` fails with `compiler.err.restricted.type.not.allowed` [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java). This kept old code that used `var` as a variable, method or package name compiling; JEP 286 called it a "reserved type name" [Doc: JEP 286](https://openjdk.org/jeps/286), and the JLS has listed it among the contextual keywords since Java 17 [Doc: JLS 17 §3.9](https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.9). `yield` works the same way: a class named `yield` is rejected, and an unqualified call `yield(1)` to a method named `yield` is read as a `yield` statement, so it must be written `A.yield(1)` or `this.yield(1)` [Doc: JEP 361](https://openjdk.org/jeps/361). In the lab the unqualified call fails with `compiler.err.no.switch.expression.qualify` [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java).
+
+**Two independent choices: label form and statement or expression.** JEP 361 lets "either a statement or an expression" use "either traditional `case ... :` labels (with fall through) or new `case ... ->` labels (with no fall through)" [Doc: JEP 361](https://openjdk.org/jeps/361), so there are four combinations, and fall-through belongs to the label form, not to the statement. An arrow rule runs exactly one expression, block or `throw`, and one label can list several constants (`case SMALL, MEDIUM ->`) [Doc: JLS 25 §15.28](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28). In the lab, a switch expression with colon labels still falls through from `case 1` into `case 2` until a `yield` [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). The two forms cannot be mixed in one `switch` (`compiler.err.switch.mixing.case.types`).
+
+**How a switch expression produces its value.** An arrow rule's expression is a result expression; inside a block, or in colon groups, the value comes from `yield`. A rule block that can complete normally, or a last statement group that can, is a compile error, and `break`, `continue` and `return` cannot jump out of a switch expression [Doc: JLS 25 §15.28.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.1) [Doc: JLS 25 §14.21](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.21). The lab records the keys: `compiler.err.break.outside.switch.expression`, `compiler.err.continue.outside.switch.expression`, `compiler.err.return.outside.switch.expression`, `compiler.err.rule.completes.normally`, `compiler.err.switch.expression.completes.normally`, and `compiler.err.no.switch.expression` for a `yield` inside a `switch` statement [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). The `yield` statement exists because JDK 12's first preview overloaded `break` with a value, and feedback found that confusing; JEP 354 introduced `yield` in JDK 13's second preview "and restored the original meaning of `break`" [Doc: JEP 361](https://openjdk.org/jeps/361) [Doc: JEP 325](https://openjdk.org/jeps/325) [Doc: JEP 354](https://openjdk.org/jeps/354). In an assignment or invocation context a switch expression is a poly expression and takes the target type; standalone, its type comes from its result expressions: their common type if they share one, otherwise `boolean`, a numeric promotion, or the least upper bound of the boxed types [Doc: JLS 25 §15.28.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.1).
+
+**Exhaustiveness: who has to cover every case.** A switch expression must be exhaustive [Doc: JLS 25 §15.28.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.1). It is when it has a `default`, or when its unguarded case elements cover the selector type, and for an enum that means naming every constant; "a `default` label is permitted, but not required" then [Doc: JLS 25 §14.11.1.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1). An `int` selector can only be covered by a `default`. A `switch` statement must be exhaustive only if it is **enhanced**: its selector type is not `char`, `byte`, `short`, `int`, their wrappers, `String` or an enum, or it has a pattern or `case null` label. The JLS keeps old statements unchecked "for compatibility reasons" and notes that the silent miss "is often the cause of difficult-to-detect bugs" [Doc: JLS 25 §14.11.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2). The lab shows all four outcomes: a switch expression missing an enum constant and an `int` switch expression without `default` fail with `compiler.err.not.exhaustive`; an arrow-form statement missing a constant compiles; the same statement with a `case null` label, and a pattern statement over `Object`, fail with `compiler.err.not.exhaustive.statement` [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). Patterns, guards and sealed types in `switch` are [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)'s topic.
+
+**The runtime backstop.** If the selector is `null` and no `case null` applies, the switch throws `NullPointerException`; if no label applies to a non-null value, it throws `MatchException` [Doc: JLS 25 §15.28.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.2), a class added in Java 21 [Src: JDK 25, java.lang.MatchException](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/MatchException.java). For an exhaustive enum switch this "fails to match only if the enum class is changed after the switch has been compiled" [Doc: JEP 441](https://openjdk.org/jeps/441). The lab builds exactly that: it compiles a `Shipping` class against `enum Size { S, M, L }`, recompiles only the enum with an `XL` constant, and loads both through a fresh class loader. `cost(L)` still returns 3, `cost(XL)` throws `MatchException`, `cost(null)` throws `NullPointerException`, and an arrow-form statement over the same enum silently keeps its initial value for `XL` [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java).
+
+**How `javac` compiles an enum switch.** It does not switch on the constants' ordinals directly, because they can change when the enum is recompiled. `javac` 25 generates a synthetic class (`Shipping$1`) whose static `int[]` field `$SwitchMap$Size` maps each constant's current `ordinal()` to the case number it knew at compile time; the switch indexes that array and runs a `tableswitch` on the result. In the lab the array read against the new enum is `[1, 2, 3, 0]`: `XL` gets 0, which no case uses, so the code reaches the compiler-generated default that throws [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). This layout is a `javac` implementation choice, not part of the JLS; only the exception is specified. Compiled with `--release 17`, the same switch throws `IncompatibleClassChangeError` instead, which is what the Java 17 JLS specified [Doc: JLS 17 §15.28.2](https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.28.2) [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java); JEP 441 changed it "to align with pattern switch semantics" [Doc: JEP 441](https://openjdk.org/jeps/441).
+
 ### Code
+
+The approach: price each parcel size with a switch expression and no `default`, so that the compiler, not a reviewer, notices when a size is added.
+
+1. Return the `switch` directly, so every size must produce a value.
+2. Group sizes with the same price in one label (`case SMALL, MEDIUM`).
+3. Put the one size that needs a computation in a block that ends with `yield`.
+4. Leave out `default`: with every constant named, the switch is exhaustive, and a new constant becomes a compile error here.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s02/ShippingQuote.java
+    public static int priceCents(ParcelSize size, int weightGrams) {
+        return switch (size) {
+            case SMALL, MEDIUM -> 450;
+            case LARGE -> 900;
+            case OVERSIZED -> {
+                int extraKilos = Math.ceilDiv(Math.max(0, weightGrams - INCLUDED_GRAMS), 1_000);
+                yield OVERSIZED_BASE_CENTS + extraKilos * CENTS_PER_EXTRA_KILO;
+            }
+        };
+    }
+```
+
+In the lab an oversized parcel of 12,500 g costs 2,450 cents (three started kilos over the included 10 kg) [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java).
+
+`var` earns its place where the type is obvious or cannot be written. Here it holds an ad hoc accumulator: an anonymous class with two fields, a type no declaration could name.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s02/RunningTotals.java
+    public static String summarize(List<Integer> amountsCents) {
+        var totals = new Object() {
+            int count;
+            long sumCents;
+        };
+        for (var amount : amountsCents) {
+            totals.count++;
+            totals.sumCents += amount;
+        }
+        return totals.count + " payments, " + totals.sumCents + " cents";
+    }
+```
+
+`summarize(List.of(1_250, 999, 4_000))` returns `"3 payments, 6249 cents"` [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java). A record would be the better choice once the accumulator leaves the method.
+
+#### Legacy
+
+The Java 8 form of the same method is a statement that assigns a variable. Every group needs its `break`, and the `default` is not optional: without it `return cents` fails with `compiler.err.var.might.not.have.been.initialized`, because an enum `switch` statement is not checked for exhaustiveness, so `cents` may be unassigned [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). That `default` is also what turns a forgotten size into a runtime exception instead of a compile error.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s02/LegacyShippingQuote.java
+    public static int priceCents(ParcelSize size, int weightGrams) {
+        int cents;
+        switch (size) {
+            case SMALL:
+            case MEDIUM:
+                cents = 450;
+                break;
+            case LARGE:
+                cents = 900;
+                break;
+            case OVERSIZED:
+                int extraKilos = Math.ceilDiv(Math.max(0, weightGrams - ShippingQuote.INCLUDED_GRAMS), 1_000);
+                cents = ShippingQuote.OVERSIZED_BASE_CENTS + extraKilos * ShippingQuote.CENTS_PER_EXTRA_KILO;
+                break;
+            default:
+                throw new IllegalArgumentException("unpriced size " + size);
+        }
+        return cents;
+    }
+```
+
+The lab checks that both methods agree for every size at six weights [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). Migrating is mechanical: each group becomes an arrow rule, each `break` disappears, the assignment becomes the result, and the `default` goes once every constant is named.
+
 ### Failure modes and operations
+
+Both features are compile-time constructs, so load, timeouts and contention play no part in how they behave. One failure does reach production:
+- **An enum changed after the switch was compiled.** A library or another module adds a constant and is redeployed without recompiling its clients. Switch expressions over that enum then throw `MatchException`, with no message, for the new constant, and enum `switch` statements silently skip it [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). The stack trace points at the `switch`, and recompiling the client turns the problem into a `compiler.err.not.exhaustive` that names the gap. On a Java 17 build the same failure is an `IncompatibleClassChangeError`, which is easy to misread as a classpath conflict. [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness) covers the sealed-type version of this failure and [Q07.13](#q07-13) works the incident.
+
+> [!NOTE]
+> **Version notes.** Java 10: `var` for local variables [Final since Java 10, JEP 286] [Doc: JEP 286](https://openjdk.org/jeps/286). Java 11: `var` in implicitly typed lambda parameters [Final since Java 11, JEP 323] [Doc: JEP 323](https://openjdk.org/jeps/323). Java 12: switch expressions as a preview, with `break value` [Doc: JEP 325](https://openjdk.org/jeps/325). Java 13: second preview, `yield` replaces `break value` [Doc: JEP 354](https://openjdk.org/jeps/354). Java 14: switch expressions final [Final since Java 14, JEP 361] [Doc: JEP 361](https://openjdk.org/jeps/361). Java 17: the JLS lists `var` and `yield` as contextual keywords [Doc: JLS 17 §3.9](https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.9). Java 21: any reference type as a selector, `case null`, enhanced `switch` statements must be exhaustive [Doc: JLS 25 §14.11.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2), and an unmatched enum switch throws `MatchException` instead of `IncompatibleClassChangeError` [Changed in Java 21: MatchException] [Doc: JEP 441](https://openjdk.org/jeps/441).
+
 ### Best practices and anti-patterns
+
+- Prefer a switch expression without `default` over an enum you own, because the compiler then reports every switch that misses a new constant [Doc: JLS 25 §14.11.1.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1), and JEP 361 calls relying on the implicit default "more robust code" for that reason [Doc: JEP 361](https://openjdk.org/jeps/361).
+- Use arrow labels in `switch` statements too, because they remove fall-through and its `break` bookkeeping; keep colon labels only where falling through is the point, and comment it.
+- Remember that an arrow-form `switch` statement over an enum is still not checked for exhaustiveness, because it is not an enhanced statement [Doc: JLS 25 §14.11.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2); when every case must be handled, write it as an expression that returns a value.
+- Use `var` when the initializer already tells the reader the type (`var orders = new ArrayList<Order>()`, `var path = Path.of("orders.csv")`), and keep the type when it does not (`var result = service.process(input)`), because, in the style guide's words, code is "read much more often than it is written" [Doc: LVTI style guidelines](https://openjdk.org/projects/amber/guides/lvti-style-guide).
+- Give `var` variables descriptive names, because the name now carries the information the type used to [Doc: LVTI style guidelines](https://openjdk.org/projects/amber/guides/lvti-style-guide).
+- Avoid `var` with numeric literals that should be `byte`, `short`, `long` or `float`, because the literal infers `int` or `double` [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java), and with the diamond, because it infers `Object` type arguments ([Q03.05](03-java-generics.md#q03-05)).
+- Recompile the clients of an enum when you add a constant, and treat a `MatchException` in production as a deployment that skipped a build, because the bytecode of every client still holds the old switch map [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M07-02 -->
+
+- *"`var` makes Java dynamically typed."* The type is inferred once, at compile time, and never changes; assigning a value of another type later is a compile error [Doc: JEP 286](https://openjdk.org/jeps/286) [Doc: JLS 25 §14.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4.1). The myth comes from JavaScript's `var`, which really is untyped.
+- *"`var` is a keyword."* It is a contextual keyword: `var var = 1;` compiles, only a type named `var` is rejected [Doc: JLS 25 §3.9](https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.9) [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java). It reads like one because it sits where a type keyword such as `int` would.
+- *"`var` infers the interface type."* `var list = new ArrayList<String>()` is an `ArrayList<String>`, not a `List<String>`; the style guide says not to worry about it for locals, because when the variable's scope is small the risk that code depends on the concrete type is limited [Doc: LVTI style guidelines](https://openjdk.org/projects/amber/guides/lvti-style-guide). The belief carries over the "program to the interface" habit from fields and parameters.
+- *"A switch expression over an enum needs a `default`."* Naming every constant is enough, and adding `default` throws away the compile error you get when a constant is added [Doc: JLS 25 §14.11.1.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1). The habit comes from `switch` statements, where definite assignment forces a `default` [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java).
+- *"Arrow labels are only for switch expressions"* and its mirror, *"switch expressions never fall through."* Label form and statement-or-expression are independent: a statement can use arrows, and an expression with colon labels falls through until `yield` [Doc: JEP 361](https://openjdk.org/jeps/361) [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). Most examples show the two new things together, so they are learned as one.
+- *"An arrow-form `switch` statement is checked for exhaustiveness."* Only enhanced statements are; an enum statement becomes enhanced only with a pattern or `case null` label [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). Before Java 21 no `switch` statement was checked; since Java 21 the enhanced ones are [Doc: JLS 25 §14.11.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2).
+- *"An exhaustive enum switch can never fail at run time."* It can, with `MatchException`, after the enum is recompiled with a new constant; before Java 21 the error was `IncompatibleClassChangeError` [Changed in Java 21: MatchException] [Doc: JEP 441](https://openjdk.org/jeps/441) [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java). The compiler's check covers only the enum it saw.
+
+Questions that drill this section: [Q07.04](#q07-04), [Q07.05](#q07-05), and [Q03.05](03-java-generics.md#q03-05) for `var` with the diamond.
 
 ## 3. Sealed classes and interfaces
 <!-- TASK: SEC-M07-03 -->
