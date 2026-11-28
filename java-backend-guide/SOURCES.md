@@ -823,10 +823,13 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 
 ## 07 java-modern-language-features
 
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getPermittedSubclasses()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#isSealed()
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.28.2
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.9
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.3
@@ -838,9 +841,19 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.8
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.9
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.9
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.1.1.4
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.1.4
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.31
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/MatchException.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Proxy.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/framework/AopProxyUtils.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/cglib/core/ReflectUtils.java
 - https://openjdk.org/jeps/11
 - https://openjdk.org/jeps/110
 - https://openjdk.org/jeps/12
@@ -856,10 +869,12 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/323
 - https://openjdk.org/jeps/325
 - https://openjdk.org/jeps/354
+- https://openjdk.org/jeps/360
 - https://openjdk.org/jeps/361
 - https://openjdk.org/jeps/378
 - https://openjdk.org/jeps/394
 - https://openjdk.org/jeps/395
+- https://openjdk.org/jeps/397
 - https://openjdk.org/jeps/409
 - https://openjdk.org/jeps/430
 - https://openjdk.org/jeps/431

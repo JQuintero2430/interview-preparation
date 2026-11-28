@@ -356,15 +356,186 @@ Both features are compile-time constructs, so load, timeouts and contention play
 Questions that drill this section: [Q07.04](#q07-04), [Q07.05](#q07-05), and [Q03.05](03-java-generics.md#q03-05) for `var` with the diamond.
 
 ## 3. Sealed classes and interfaces
-<!-- TASK: SEC-M07-03 -->
 ### The problem it solves
+
+A payments team publishes a `Payment` interface with three implementations: `Card`, `BankTransfer` and `Wallet`. The fee service and the fraud-scoring service both dispatch on the concrete type with an `instanceof` chain that ends in `throw new IllegalArgumentException("unknown payment type")`. A second team, which depends on the library, adds `Voucher implements Payment` in its own JAR to run a promotion. Everything compiles, because any class may implement a public interface and `javac` cannot tell whether an `instanceof` chain covers every subtype [Doc: JEP 409](https://openjdk.org/jeps/409). The first voucher checkout fails in production at the `throw`. The library authors never meant `Payment` to be extended: it lists the kinds of payment the business accepts. Before Java 17 they could make a class `final` (no subclasses at all) or package-private (no access at all), but not "public to use, closed to extend" [Doc: JEP 409](https://openjdk.org/jeps/409). Sealed classes and interfaces put the list of subtypes into the type itself, so the compiler and the JVM reject the voucher, and a `switch` over `Payment` that misses a kind fails to compile.
+
 ### Mental model
+
+A sealed type is a door with a guest list written on it. Every class that claims to extend the type is checked against the list twice: by `javac` when the code compiles and by the JVM when the class is loaded. Each guest on the list must also say whether it brings guests of its own: `final` (nobody), `sealed` (its own list) or `non-sealed` (an open door from then on). Because the list is complete, code that handles each name on it has handled every case, and the compiler can check that it did.
+
+```mermaid
+classDiagram
+    class Payment {
+        <<sealed interface>>
+        amountCents() long
+    }
+    class Card {
+        <<record>>
+        last4 String
+        amountCents long
+    }
+    class BankTransfer {
+        <<record>>
+        iban String
+        amountCents long
+    }
+    class Wallet {
+        <<non-sealed interface>>
+        provider() String
+    }
+    class PartnerWallet {
+        <<record in another file>>
+    }
+    Payment <|.. Card
+    Payment <|.. BankTransfer
+    Payment <|-- Wallet
+    Wallet <|.. PartnerWallet
+```
+
+What to notice: `Payment` names exactly three direct subtypes, and two of them are records, which are final. `Wallet` is `non-sealed`, so partners can add wallets anywhere, but every one of them is still a `Wallet`. A `switch` over `Payment` therefore stays exhaustive with three cases; the compiler's knowledge stops at `Wallet`, and below it the hierarchy is open again.
+
 ### How it actually works
+
+**Declaring a sealed type.** The `sealed` modifier goes on a class or an interface, and the `permits` clause after its `extends` and `implements` clauses names the permitted direct subclasses (and, for an interface, its permitted direct subinterfaces) [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6) [Doc: JLS 25 §9.1.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.1.4). Every class named there must really extend the sealed type directly, and every class that has a sealed direct supertype must be declared `final`, `sealed` or `non-sealed`, "either explicitly or implicitly"; the JLS says the point is to avoid "accidentally exposing a sealed class hierarchy to unwanted subclassing" [Doc: JLS 25 §8.1.1.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2). An interface cannot be `final`, so a subinterface of a sealed interface is either `sealed` or `non-sealed` [Doc: JLS 25 §9.1.1.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.1.1.4). The lab compiles each broken hierarchy and records the key `javac` reports [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java):
+
+| Hierarchy | Rule it breaks | `javac` key |
+|---|---|---|
+| `sealed interface Shape permits Circle {}` and `class Circle implements Shape {}` | a permitted subclass must say `final`, `sealed` or `non-sealed` | `compiler.err.non.sealed.sealed.or.final.expected` |
+| a `Square` that implements `Shape` but is not in `permits` | only listed classes may extend | `compiler.err.cant.inherit.from.sealed` |
+| `interface Shape permits Circle {}` | `permits` needs `sealed` | `compiler.err.invalid.permits.clause` |
+| `sealed class Shape permits Circle {}` with a `Circle` that does not extend it | each listed class must be a direct subclass | `compiler.err.invalid.permits.clause` |
+| `permits Circle, Circle` | a class may be listed once | `compiler.err.invalid.permits.clause` |
+| `sealed interface Shape {}` alone in its file | a sealed type needs at least one permitted subclass | `compiler.err.sealed.class.must.have.subclasses` |
+| `non-sealed class Shape {}` | `non-sealed` needs a sealed direct supertype | `compiler.err.non.sealed.with.no.sealed.supertype` |
+| `non-sealed class Splat extends Blob`, where `Blob` is already `non-sealed` | the same rule: `Blob` is not sealed | `compiler.err.non.sealed.with.no.sealed.supertype` |
+| `final sealed class Circle` | the three modifiers exclude each other | `compiler.err.illegal.combination.of.modifiers` |
+| a local or an anonymous class implementing `Shape` | it has no canonical name, so it can never be permitted | `compiler.err.local.classes.cant.extend.sealed` |
+
+**Implicit modifiers: records and enums.** A record class is implicitly final, and an enum class is implicitly final or implicitly sealed, "so it can implement a sealed interface" [Doc: JLS 25 §8.1.1.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2). An enum is sealed exactly when at least one constant has a class body, and its permitted subclasses are the anonymous classes those bodies declare [Doc: JLS 25 §8.9](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.9) ([01 §12](01-java-oop-fundamentals.md#12-enums) shows the bodies). In the lab, `enum Op { PLUS { }, MINUS }` reports `isSealed()` true with the single permitted subclass `Op$1`, and an enum without bodies reports false; a record and an enum implement a sealed interface with no modifier at all [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java) [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java).
+
+**Where permitted subclasses may live.** A **compilation unit** is one source file, the **unnamed module** is where all code on the class path lives, and a **named module** is one declared by a `module-info.java` ([§7](#7-the-module-system-jpms)). If the sealed class is in a named module, every permitted subclass must be in the same module; if it is in the unnamed module, every permitted subclass must be in the same package [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6). The reason is that the sealed class and its subclasses refer to each other in a cycle, `permits` one way and `extends` the other, and classes in different modules cannot; the JLS adds that "a sealed class hierarchy should always be declared within a single maintenance domain" [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6). In the lab, a `Shape` in package `a` that permits `b.Circle` fails on the class path with `compiler.err.class.in.unnamed.module.cant.extend.sealed.in.diff.package`, and the same pair in one package compiles [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java). Permitted subclasses do not need the sealed type's accessibility: a public sealed interface may permit only a package-private class, which leaves the type usable everywhere and implementable nowhere else [Doc: JEP 409](https://openjdk.org/jeps/409).
+
+**Leaving out `permits`.** When every subclass is in the same compilation unit, the clause may be omitted, and the permitted subclasses are then the classes in that file that have a **canonical name** (a fully qualified name, which local and anonymous classes lack) and directly extend the sealed type. A sealed class with no `permits` and no such subclass is an error [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6). In the lab, `sealed interface Shape {}` followed by two records in the same source compiles, and the class file lists both records [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java) [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java).
+
+**`non-sealed` reopens one branch.** A class with a sealed direct supertype "is freely extensible if and only if it is declared `non-sealed`" [Doc: JLS 25 §8.1.1.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2), and "a sealed class cannot prevent its permitted subclasses from doing this" [Doc: JEP 409](https://openjdk.org/jeps/409). Below that class nothing is sealed any more, which is why a subclass of a `non-sealed` class cannot itself be declared `non-sealed` (the table above). The guarantee that survives is the one that matters for exhaustiveness: every instance of an unknown subclass is still an instance of the `non-sealed` class, so code that tests for each permitted type "remains exhaustive" [Doc: JEP 409](https://openjdk.org/jeps/409). In the lab, a `PartnerWallet` record declared in a test file, and an anonymous `Wallet`, both reach the `case Wallet` branch of the fee switch, and neither appears in `Payment.class.getPermittedSubclasses()` [Lab: PaymentFeesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/PaymentFeesTest.java).
+
+**Where the compiler uses the list.** Two places. First, `switch` exhaustiveness: a set of cases covers an abstract sealed class or a sealed interface when it covers every permitted direct subtype, and then "a `default` label is permitted, but not required" [Doc: JLS 25 §14.11.1.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1). The rule says *abstract*: a concrete sealed class can have instances of its own, so cases for its subclasses do not cover it. In the lab, a switch with cases for `Circle` and `Square` compiles over `abstract sealed class Shape` and fails with `compiler.err.not.exhaustive` over the same class without `abstract` [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java). Second, casts and `instanceof`: Java normally allows a cast from a non-final class to any interface, because some future subclass might implement it, but a sealed class whose permitted subclasses are all final and do not implement the interface can never be one, so JEP 409 changed narrowing reference conversion to reject it [Doc: JEP 409](https://openjdk.org/jeps/409). In the lab, `shape instanceof Audited` and `(Audited) shape` both fail with `compiler.err.prob.found.req` (inconvertible types), and compile again as soon as one permitted subclass is `non-sealed` [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java). Patterns themselves are [§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)'s topic, and the full exhaustiveness rules with record patterns are [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)'s.
+
+**What the class file records.** There is no `ACC_SEALED` flag. A sealed class or interface is marked by a `PermittedSubclasses` attribute that lists its permitted direct subtypes, and a class file may have that attribute or the `ACC_FINAL` flag, never both [Doc: JVMS 25 §4.7.31](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.31). The list is written out even when `javac` inferred it, and "the class file of a permitted subclass carries no new attributes" [Doc: JEP 409](https://openjdk.org/jeps/409). The lab reads the bytes with the Class-File API: the inferred `Shape` carries `PermittedSubclasses` with `Circle` and `Square` and no `ACC_FINAL`, and the record `Circle` has `ACC_FINAL` and no such attribute [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java).
+
+**What the JVM enforces.** When the JVM derives a class from its class file, it resolves the direct superclass and the direct superinterfaces. If one of them has a `PermittedSubclasses` attribute, derivation throws `IncompatibleClassChangeError` when the new class is in a different run-time module, when it is not public and in a different run-time package, or when no entry of the list names it [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5). The check is by name, and it runs when the subclass is defined: the JVM "is not required to perform exhaustiveness checks" on the switches that use the hierarchy [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1). The lab compiles `Rogue extends Base` against an open `Base`, then loads that binary next to a `Base` recompiled as `sealed … permits Known`; HotSpot refuses it with `IncompatibleClassChangeError: Failed listed permitted subclass check: class Rogue is not a permitted subclass of Base`. Loading the old binary of `Known` next to a `Base` that no longer permits it fails the same way [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java). This is what makes sealing a guarantee and not a compiler convention: bytecode that `javac` never saw is checked too.
+
+**Reflection.** Java 17 added `Class.isSealed()` and `Class.getPermittedSubclasses()`. For a type that is not sealed the second returns `null`; for a sealed one it returns the permitted subtypes in an unspecified order, and silently leaves out any it cannot load [Doc: Java 25 API, Class.getPermittedSubclasses](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getPermittedSubclasses()) [Doc: Java 25 API, Class.isSealed](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#isSealed()). In the lab, `Payment` lists `Card`, `BankTransfer` and `Wallet`, while `Wallet` and `String` return `null` [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java).
+
+**Algebraic data types.** JEP 409 calls the combination of records and sealed types **algebraic data types**: "record classes allow us to express product types, and sealed classes allow us to express sum types" [Doc: JEP 409](https://openjdk.org/jeps/409). A product type is "this field and that field" (a `Card` has a number and an amount); a sum type is "this kind or that kind" (a `Payment` is a card or a transfer or a wallet). An enum is the special case of a sum whose alternatives are single fixed values. Before sealed types, the way to get "handle every kind, checked by the compiler" was the **Visitor** pattern: an `accept(visitor)` method on each class and a visitor interface with one `visit` method per class, so adding a class forces a new `visit` method that every visitor must implement (double dispatch: the call is resolved on the payment's type, then on the visitor's). With a sealed hierarchy, each operation is a plain method with an exhaustive `switch`, and the hierarchy needs no `accept` methods. The trade-off does not disappear, it moves. Adding an operation is now one new method; adding a kind breaks every switch over the type until it handles the kind, which is the point when the set of kinds is the domain's, and a burden when outside code should add kinds. A visitor still fits when the hierarchy predates sealing or lives in a library that cannot change, and a polymorphic method on each class still fits when the behavior belongs to the data and the set of kinds should stay open. [Q07.08](#q07-08) works the design.
+
 ### Code
+
+The approach: close `Payment` to the three kinds the business accepts, keep one deliberate extension point for partner wallets, and price each kind in a `switch` with no `default`, so that a new kind is a compile error at every place that has to handle it.
+
+1. Declare `Payment` as a `sealed` interface and list its three direct subtypes.
+2. Make the two kinds the library owns records, which are implicitly final.
+3. Declare `Wallet` as a `non-sealed` interface, the one branch partners may implement.
+4. Return a `switch` over `Payment` with one case per permitted subtype and no `default`.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s03/Payment.java
+public sealed interface Payment permits Card, BankTransfer, Wallet {
+
+    long amountCents();
+}
+```
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s03/Card.java
+public record Card(String last4, long amountCents) implements Payment {}
+```
+
+`BankTransfer` is the same one-line record with an `iban` component.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s03/Wallet.java
+public non-sealed interface Wallet extends Payment {
+
+    String provider();
+}
+```
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s03/PaymentFees.java
+    public static long feeCents(Payment payment) {
+        return switch (payment) {
+            case Card card -> CARD_FIXED_CENTS + card.amountCents() * CARD_BASIS_POINTS / 10_000;
+            case BankTransfer _ -> BANK_TRANSFER_CENTS;
+            case Wallet wallet -> wallet.amountCents() * WALLET_BASIS_POINTS / 10_000;
+        };
+    }
+```
+
+`case Card card` is a type pattern that tests the type and binds the variable in one step, and `_` is an unnamed pattern for a case that does not need the value; [§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns) teaches both. In the lab a 100.00 card payment costs 320 cents (30 fixed plus 2.9 %), a transfer 50, and a partner wallet 150 [Lab: PaymentFeesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/PaymentFeesTest.java). If a fourth record is added to the `permits` list, this method stops compiling with `compiler.err.not.exhaustive`; the same change to an `instanceof` chain compiles [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java).
+
+#### Legacy
+
+Before Java 17 the same dispatch was a chain of type tests and casts. `javac` cannot tell whether the chain covers every subtype, so the final `throw` is the only place a forgotten type shows up, and it shows up at run time:
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s03/LegacyPaymentFees.java
+    public static long feeCents(Payment payment) {
+        if (payment instanceof Card) {
+            Card card = (Card) payment;
+            return PaymentFees.CARD_FIXED_CENTS + card.amountCents() * PaymentFees.CARD_BASIS_POINTS / 10_000;
+        }
+        if (payment instanceof BankTransfer) {
+            return PaymentFees.BANK_TRANSFER_CENTS;
+        }
+        if (payment instanceof Wallet) {
+            return payment.amountCents() * PaymentFees.WALLET_BASIS_POINTS / 10_000;
+        }
+        throw new IllegalArgumentException(
+                "unknown payment type " + payment.getClass().getName());
+    }
+```
+
+The lab checks that both methods agree on four payments [Lab: PaymentFeesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/PaymentFeesTest.java). Migrating means sealing the root type first, then replacing each chain with a `switch` and deleting its `throw`.
+
 ### Failure modes and operations
+
+Sealing is checked when code compiles and when classes are loaded, so load, timeouts and contention play no part. The failures are about changing a hierarchy that other code was compiled against, and about code that generates subclasses at run time:
+- **A library seals a type its users extended.** Their existing binaries fail with `IncompatibleClassChangeError` when the JVM loads the old subclass, not when the new library JAR is deployed; the JLS calls the change "not recommended for widely distributed classes" [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1). The message names the class and the sealed type ("class Rogue is not a permitted subclass of Base"), so the stack trace is enough to diagnose it [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java). Changing a `final` class to `sealed` is safe; turning an open one sealed is a major-version change.
+- **A permitted subclass is removed.** Its old binary, if any is still on the class path, now fails to load with the same error [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1) [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java).
+- **A permitted subclass is added.** This is binary compatible, so every client still links, but a `switch` compiled against the old list throws `MatchException` when it meets the new type; the JLS calls this a "migration incompatible change" [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1). It is the sealed version of [§2](#2-var-and-switch-expressions)'s enum failure; [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness) covers it and [Q07.13](#q07-13) works the incident.
+- **A proxy needs to implement or extend a sealed type.** `java.lang.reflect.Proxy` rejects a sealed interface with `IllegalArgumentException` ("… is a sealed interface") [Src: JDK 25, java.lang.reflect.Proxy](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Proxy.java), and any library that generates a subclass of a sealed class at run time is stopped by the JVM check above [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5): in the lab, a final subclass built with the Class-File API and defined through `MethodHandles.Lookup.defineClass` fails with `IncompatibleClassChangeError` [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java). The Framework vs language callout below shows what Spring does with each case; the observable symptom is a proxy that no longer has the type the code expects, or a proxy that cannot be built.
+- **`non-sealed` added to silence the compiler.** A developer who gets `compiler.err.non.sealed.sealed.or.final.expected` and writes `non-sealed` to make it go away has reopened that branch for good: the compiler's exhaustiveness check now ends at that type, so a new kind under it is invisible to every `switch` [Doc: JEP 409](https://openjdk.org/jeps/409). Choose `final` unless the branch is meant to be an extension point.
+
+> [!NOTE]
+> **Framework vs language.** *The language and the JVM:* `javac` checks the `permits` list and the modifiers, and the JVM checks every class it defines against the `PermittedSubclasses` attribute of its direct supertypes, whoever generated the bytes [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5). *The JDK library:* `Proxy.newProxyInstance` refuses a sealed interface [Src: JDK 25, java.lang.reflect.Proxy](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Proxy.java). *Spring AOP 7.0.10* builds its proxies on top of both and reacts in two different ways. For an interface-based (JDK) proxy it silently leaves sealed interfaces out ("Only non-sealed interfaces are actually eligible for JDK proxying") [Src: spring-aop 7.0.10, AopProxyUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/framework/AopProxyUtils.java): in the lab, a `ProxyFactory` told to proxy `Payment` for a `Card` target returns a proxy that is a `SpringProxy` but not a `Payment`, and the public helper `AopProxyUtils.completeJdkProxyInterfaces(Payment.class)` throws "… must be a non-sealed interface" [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java). For a class-based (CGLIB) proxy of a concrete sealed class, the JVM rejects the generated subclass, as it rejects any subclass defined at run time through `MethodHandles.Lookup.defineClass` (the lab defines one and gets `IncompatibleClassChangeError`), which is the API Spring tries first; Spring's class-definition code catches that `LinkageError`, falls back to `ClassLoader.defineClass`, and reports the fallback's failure instead [Src: spring-core 7.0.10, ReflectUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/cglib/core/ReflectUtils.java). In the lab the result is an `AopConfigException` ("Could not generate CGLIB subclass … Common causes of this problem include using a final class or a non-visible class") whose root cause is an `InaccessibleObjectException` suggesting `--add-opens`, with no `IncompatibleClassChangeError` anywhere in the chain, while the same proxy over a non-sealed class works [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java). So `--add-opens` is the wrong fix; check `isSealed()` on the target class. How Spring decides between the two proxy kinds is [16](16-spring-aop-and-proxies.md)'s topic, and Hibernate's lazy-loading proxies, which also subclass entities, are [23](23-jpa-hibernate-fundamentals.md)'s.
+
+> [!NOTE]
+> **Version notes.** Java 15: sealed classes as a preview [Doc: JEP 360](https://openjdk.org/jeps/360). Java 16: second preview [Doc: JEP 397](https://openjdk.org/jeps/397). Java 17: sealed classes and interfaces final, with `Class.isSealed` and `Class.getPermittedSubclasses` [Final since Java 17, JEP 409] [Doc: JEP 409](https://openjdk.org/jeps/409) [Doc: Java 25 API, Class.isSealed](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#isSealed()). Java 21: pattern matching for `switch` final, so exhaustive switches over sealed types without `default` are available in an LTS release [Doc: JEP 441](https://openjdk.org/jeps/441). On Java 8 and 11, the closest substitutes are a `final` class or a package-private constructor [Doc: JEP 409](https://openjdk.org/jeps/409).
+
 ### Best practices and anti-patterns
+
+- Seal a type when its subtypes are a fixed list that belongs to the domain (payment kinds, command results, AST nodes), because the compiler then checks every `switch` over it, and the JVM keeps the list closed at run time [Doc: JLS 25 §14.11.1.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1) [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5).
+- Make the root an interface or an `abstract` sealed class, because only those are covered by their permitted subtypes; a concrete sealed class needs a case for itself in every exhaustive `switch` [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java).
+- Use records for the leaves, because they are final with no extra keyword and give each kind its data, `equals` and `hashCode` ([02 §6](02-java-equality-immutability-records.md#6-records)).
+- Write `permits` explicitly once the subtypes live in separate files, because the list then documents the hierarchy at its root, and omit it only for small hierarchies kept in one file [Doc: JEP 409](https://openjdk.org/jeps/409).
+- Default to `final` for permitted subclasses and use `non-sealed` only for a deliberate extension point, because `non-sealed` cannot be taken back without breaking the binaries of whoever extended it [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1), and it ends the compiler's exhaustiveness knowledge at that type [Doc: JEP 409](https://openjdk.org/jeps/409).
+- Do not seal a type that users of a published library already extend, except in a major version with a migration note, because their binaries fail to load [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1).
+- Do not put a sealed interface or a concrete sealed class behind a proxy-based framework feature (Spring AOP, or `@Transactional` on its methods, [17](17-spring-transactions.md)), because the proxy either loses the type or cannot be built (the Framework vs language callout above); put the advice on a service that takes the sealed type as a parameter.
+- **Security:** Seal or finalize a type whose instances other code trusts (a validated amount, a permission, a token), because an open type lets any class on the class path subclass it and override its accessors, and sealing is enforced by the JVM for every class it defines, not only by `javac` [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5). A `non-sealed` branch gives that protection up below it.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M07-03 -->
+
+- *"`sealed` is the same as `final`."* A `final` class has no subclasses; a sealed class has exactly the listed ones. JEP 409 describes `final` as "conceptually equivalent to `sealed` plus a `permits` clause which specifies nothing", and the class file shows the difference: `ACC_FINAL` or a `PermittedSubclasses` attribute, never both [Doc: JEP 409](https://openjdk.org/jeps/409) [Doc: JVMS 25 §4.7.31](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.31). The confusion comes from both being "you cannot extend this" to an outsider.
+- *"Sealed types must be in one file."* Only an omitted `permits` requires that. With `permits`, the subtypes may be in other files and, in a named module, other packages; on the class path they must share the package [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6) [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java). Most examples put everything in one file, which is where the belief comes from.
+- *"`permits` is optional."* Only when every permitted subclass is in the same compilation unit; otherwise there is nothing to infer from, and `sealed interface Shape {}` alone fails with `compiler.err.sealed.class.must.have.subclasses` [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6) [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java).
+- *"Enums cannot implement sealed interfaces."* They can, with no modifier, because an enum is implicitly final or implicitly sealed [Doc: JLS 25 §8.1.1.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2) [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java). The myth mixes up two facts: an enum cannot be extended, and a permitted subclass must declare how it continues the sealing; enums satisfy the second implicitly.
+- *"`non-sealed` opens the whole hierarchy."* It opens only its own branch; the sealed root still has exactly its listed subtypes, and a `switch` with one case per subtype stays exhaustive [Doc: JEP 409](https://openjdk.org/jeps/409) [Lab: PaymentFeesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/PaymentFeesTest.java).
+- *"`getPermittedSubclasses()` returns an empty array for a class that is not sealed."* It returns `null`; an empty array means a sealed type none of whose permitted subclasses could be loaded [Doc: Java 25 API, Class.getPermittedSubclasses](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getPermittedSubclasses()) [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java). The JEP 409 text still says "an empty array if the class is not sealed", so readers of the JEP learn the wrong contract [Doc: JEP 409](https://openjdk.org/jeps/409).
+- *"Sealing is a compiler check, so bytecode tools can get around it."* The JVM checks every class it defines against the permitted list, which is why the lab's stale `Rogue` binary and Spring's CGLIB subclass both fail [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5) [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java). It is half true for exhaustiveness: the JVM does not check switches, so a newly added subtype reaches old code as a `MatchException` [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1).
+
+Questions that drill this section: [Q07.06](#q07-06), [Q07.07](#q07-07), [Q07.08](#q07-08), and [Ex07.2](#ex07-2) for a sealed hierarchy built end to end.
 
 ## 4. Pattern matching: `instanceof`, record patterns and unnamed patterns
 <!-- TASK: SEC-M07-04 -->
