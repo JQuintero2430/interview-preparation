@@ -1820,11 +1820,11 @@ Appended by PLAN-M07 (S20261128-0001-claudecode-cloud). Plan: [M07](modules/M07.
 - Done by: S20261128-2216-claudecode-cloud (main session; tests first, red run on the missing main classes)
 
 ### SEC-M07-05 · M · §5 Pattern matching for `switch`: guards, dominance, `null` and exhaustiveness
-- Status: `todo` · Deps: SEC-M07-04 · needs: none
+- Status: `done` · Deps: SEC-M07-04 · needs: none
 - Files touched: `modules/07-java-modern-language-features.md` (region `SEC-M07-05`), lab `m07/s05/**` (main and test), `SOURCES.md`; `VERSIONS.md` only per the shared rules
 - Inputs: [M07](modules/M07.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §5) and §4 entry §5; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); src.zip for JDK sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M07 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify in the task" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M07 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `java-language`.
-- Done by: —
+- Done by: S20261129-0001-claudecode-cloud (main session; tests first, red run on the missing main classes)
 
 ### SEC-M07-06 · M · §6 Java 25 language additions: module import declarations (retitled by HOUSE-11, SYLLABUS §9 decision 22)
 - Status: `todo` · Deps: SEC-M07-05 · needs: none

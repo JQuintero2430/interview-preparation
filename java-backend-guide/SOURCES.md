@@ -830,9 +830,12 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.20.2
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.28.2
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.9
+- https://docs.oracle.com/javase/specs/jls/se21/html/jls-14.html#jls-14.11.1
 - https://docs.oracle.com/javase/specs/jls/se21/html/jls-15.html#jls-15.20.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.3
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.21
@@ -860,6 +863,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/MatchException.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Proxy.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/runtime/SwitchBootstraps.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Objects.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/framework/AopProxyUtils.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/cglib/core/ReflectUtils.java
 - https://openjdk.org/jeps/11
@@ -878,6 +883,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/323
 - https://openjdk.org/jeps/325
 - https://openjdk.org/jeps/354
+- https://openjdk.org/jeps/358
 - https://openjdk.org/jeps/360
 - https://openjdk.org/jeps/361
 - https://openjdk.org/jeps/375
@@ -886,10 +892,14 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/395
 - https://openjdk.org/jeps/397
 - https://openjdk.org/jeps/405
+- https://openjdk.org/jeps/406
 - https://openjdk.org/jeps/409
+- https://openjdk.org/jeps/420
+- https://openjdk.org/jeps/427
 - https://openjdk.org/jeps/430
 - https://openjdk.org/jeps/431
 - https://openjdk.org/jeps/432
+- https://openjdk.org/jeps/433
 - https://openjdk.org/jeps/440
 - https://openjdk.org/jeps/441
 - https://openjdk.org/jeps/443
