@@ -1233,15 +1233,277 @@ Questions that drill this section: [Q07.16](#q07-16) for the directives, [Q07.17
 <!-- /TASK: SEC-M07-07 -->
 
 ## 8. `HttpClient` and the library changes worth knowing
-<!-- TASK: SEC-M07-08 -->
 ### The problem it solves
+
+A Java 8 service checks the health of forty partner systems every minute with `HttpURLConnection`. One partner's load balancer starts accepting TCP connections and never sending a response. The poller does not fail: it stops. Each worker thread sits in `getResponseCode()`, and the thread pool fills one thread at a time until no partner is checked at all. Nobody set a timeout, and `HttpURLConnection` does not have one unless you set it: a connect or read timeout of zero "is interpreted as an infinite timeout", and zero is what a new connection starts with [Doc: Java 25 API, URLConnection](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/URLConnection.html). In the lab, a fresh connection reports 0 for both [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java).
+
+Missing timeouts are only one of the old API's problems. The JEP that introduced its replacement lists the rest: `URLConnection` was designed for many protocols, "nearly all of which are now defunct (ftp, gopher, etc.)"; the API "predates HTTP/1.1 and is too abstract"; it is "hard to use, with many undocumented behaviors"; and "it works in blocking mode only (i.e., one thread per request/response)" [Doc: JEP 110](https://openjdk.org/jeps/110). There is also no HTTP/2. Each `HttpURLConnection` object is good for a single request [Doc: Java 25 API, HttpURLConnection](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/HttpURLConnection.html), so configuration such as timeouts has to be repeated on every request, and a forgotten setter is a silent default.
+
+The second half of this section covers a different problem: the library grew a lot between Java 8 and 25, and interviewers expect you to know the additions and where they belong. Most of them already have a home in this guide; the map at the end of "How it actually works" points to each one and teaches only the few no other module owns.
+
 ### Mental model
+
+Think of `HttpClient` as a **courier company**, not a courier. You set the company up once: which roads it prefers (HTTP/2 or HTTP/1.1), whether drivers follow a "moved to" sign (the redirect policy), how long a driver waits for a door to open (the connect timeout), and which drivers it employs (the executor). An `HttpRequest` is one **delivery order**, and it carries its own deadline: "if nobody answers within two seconds, come back" (the request timeout). `send` is the customer standing at the counter until the parcel comes back; `sendAsync` is the customer taking a ticket (a `CompletableFuture`) and leaving. The company keeps its vans (connections) and its dispatcher (a selector thread) between orders, which is why you run one company per town, not one per order.
+
+`HttpURLConnection`, in the same picture, is hiring a new courier for each parcel and telling each one, every time, how long to wait. Forget to tell one, and they wait forever.
+
+```mermaid
+sequenceDiagram
+    participant Caller as Caller thread
+    participant Client as HttpClient
+    participant Exec as Client executor
+    participant Pool as Connection pool + selector thread
+    participant Server as Partner server
+    Caller->>Client: sendAsync(request, BodyHandlers.ofString())
+    Client-->>Caller: CompletableFuture (returns at once)
+    Note over Caller: caller is free to do other work
+    Client->>Pool: reuse an open connection or open one (connectTimeout applies here only)
+    Pool->>Server: GET /status
+    Note over Client,Server: request timeout runs until the response arrives
+    Server-->>Pool: 200 OK + body
+    Pool->>Exec: deliver response, run dependent tasks
+    Exec-->>Caller: future completes (thenApply stages run)
+```
+
+What to notice: the calling thread leaves at the second arrow and never blocks; the connect timeout covers only the step where a new connection is opened; and the wait for the answer is bounded only by the request's own `timeout`, which nothing inherits from the client.
+
 ### How it actually works
+
+**The client, the request and the response.** `java.net.http.HttpClient` is the JDK's HTTP client [Final since Java 11, JEP 321](https://openjdk.org/jeps/321), in the module `java.net.http`. A builder configures "per-client state, like: the preferred protocol version ( HTTP/1.1 or HTTP/2 ), whether to follow redirects, a proxy, an authenticator, etc.", and "once built, an `HttpClient` is immutable, and can be used to send multiple requests" [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html). An `HttpRequest` (URI, method, headers, body publisher, timeout) is built separately and is also immutable. Each call takes a `BodyHandler`, which decides what the body becomes: `BodyHandlers.ofString()`, `ofByteArray()`, `ofFile(path)`, `ofInputStream()`, `discarding()` [Doc: Java 25 API, HttpResponse](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpResponse.html). A 404 or 500 is a normal response, not an exception: in the lab, `/missing` returns a response with status 404 and its body [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). In a class-path application nothing has to be declared to use it: in the lab's test JVM, `java.net.http` and `jdk.httpserver` are both in the boot layer, because class-path code gets every system module with an unqualified export as a root ([§7](#7-the-module-system-jpms)) [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java).
+
+**`send` and `sendAsync`.** `send` "blocks until the request has been sent and the response has been received"; `sendAsync` "returns immediately with a `CompletableFuture<HttpResponse>`", which "completes when the response becomes available" [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html). Failures follow the same split: `send` throws `IOException` (or a subclass), and the future of `sendAsync` "completes exceptionally with" it. In the lab, a request to a port with nobody listening throws `ConnectException` from `send`, and `sendAsync(...).join()` throws `CompletionException` whose cause is the `ConnectException` [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). How futures compose (`thenApply`, `thenCompose`, `allOf`, `exceptionally`) is [13](13-concurrency-executors-and-completablefuture.md)'s topic; here it is enough that the client returns one. The asynchronous work runs on the client's **executor**: `Builder.executor` "sets the executor to be used for asynchronous and dependent tasks", and without it "a default executor is created for each newly built `HttpClient`", which "uses a thread pool, with a custom thread factory" [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html). In JDK 25 that default is `Executors.newCachedThreadPool` over daemon threads named `HttpClient-<id>-Worker-<n>` [Src: JDK 25, HttpClientImpl](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/jdk/internal/net/http/HttpClientImpl.java). In the lab, a counting executor passed to the builder received tasks during one `sendAsync`, and `client.executor()` is empty for a default client and present for this one [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java).
+
+**HTTP/2 by default, with fallback.** A client built without `version(...)` will "prefer HTTP/2"; "each request will attempt to upgrade to HTTP/2. If the upgrade succeeds, then the response to this request will use HTTP/2 and all subsequent requests and responses to the same origin server will use HTTP/2. If the upgrade fails, then the response will be handled using HTTP/1.1" [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html). In the lab, against the JDK's `HttpServer` (HTTP/1.1 only) over plain `http://`, a default client sends `Upgrade: h2c` and an `HTTP2-Settings` header, the server ignores them, and the response's `version()` is `HTTP_1_1`; with `version(HTTP_1_1)` on the builder no `Upgrade` header is sent [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). The client also identifies itself with a `User-Agent` of `Java-http-client/` followed by the JDK version [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java).
+
+**Two timeouts, two exceptions.** The **connect timeout** is client state: "if the connection cannot be established within the given duration", `send` throws `HttpConnectTimeoutException`; "if a new connection does not need to be established, for example if a connection can be reused from a previous request, then this timeout duration has no effect" [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html). The **request timeout** is per request: "if the response is not received within the specified timeout then an `HttpTimeoutException` is thrown", and "the effect of not setting a timeout is the same as setting an infinite Duration, i.e. block forever" [Doc: Java 25 API, HttpRequest.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html). There is no client-wide request timeout: in the lab, `HttpClient.Builder` has a `connectTimeout` method and no `timeout`, while `HttpRequest.Builder` has `timeout` [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java), so the request timeout must be set on every request. `HttpConnectTimeoutException` extends `HttpTimeoutException`, which extends `IOException` [Doc: Java 25 API, HttpConnectTimeoutException](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpConnectTimeoutException.html) [Doc: Java 25 API, HttpTimeoutException](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpTimeoutException.html), so a `catch (HttpTimeoutException e)` catches both, and the more specific one must come first if you want to tell them apart (the other order is a compile error, `compiler.err.except.already.caught`, checked in the same test class). In the lab, a handler that waits on a latch makes a 300 ms request timeout fail with exactly `HttpTimeoutException` ("request timed out"), from `send` and as the cause of the failed `sendAsync` future; and a client with a 200 ms connect timeout and no request timeout is still waiting after one second (`future.get(1, SECONDS)` times out and the future is not done), then completes normally once the test releases the latch [Lab: HttpClientTimeoutTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientTimeoutTest.java). The test asserts only the outcome, never how long anything took (STYLE-GUIDE §7.5).
+
+**Redirects are not followed by default.** The default policy is `NEVER`; `NORMAL` means "always redirect, except from HTTPS URLs to HTTP URLs", and `ALWAYS` follows every redirect [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html). When redirection does not happen, "the response, containing the `3XX` response code, is returned, where it can be handled manually"; when it does, "the `301` and `302` status codes cause a `POST` request to be converted to a `GET` in the redirected request" [Src: JDK 25, HttpClient.Redirect](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/java/net/http/HttpClient.java). This is the opposite of the old API, whose redirect following is "true by default" [Src: JDK 25, HttpURLConnection](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/HttpURLConnection.java). In the lab, the same `/moved` endpoint returns 302 with `Location: /status` to a default `HttpClient`, 200 to a client with `Redirect.NORMAL` (with the 302 kept in `previousResponse()`), and 200 to a plain `HttpURLConnection` [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). Code migrated from `HttpURLConnection` that relied on redirects starts returning 3xx responses.
+
+**One client, its pool and its threads.** "An `HttpClient` instance typically manages its own pools of connections, which it may then reuse as and when necessary. Connection pools are typically not shared between `HttpClient` instances. Creating a new client for each operation, though possible, will usually prevent reusing such connections" [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html). In JDK 25 each client also starts its own `SelectorManager` thread, named `HttpClient-<id>-SelectorManager`, which drives the non-blocking I/O of all its connections [Src: JDK 25, HttpClientImpl](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/jdk/internal/net/http/HttpClientImpl.java). In the lab, building one client adds exactly one thread with that name pattern, and `close()` ends it [Lab: HttpClientLifecycleTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientLifecycleTest.java). Since Java 21 the client is `AutoCloseable`, with `shutdown()`, `shutdownNow()`, `awaitTermination(Duration)`, `isTerminated()` and `close()` (all `@since 21`); `close()` "initiates an orderly shutdown in which requests previously submitted ... are run to completion, but no new request will be accepted", and waits for that [Src: JDK 25, HttpClient](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/java/net/http/HttpClient.java). If never closed, the client "releases its resources when an `HttpClient` instance is no longer strongly reachable, and all operations started on that instance have eventually completed", which "relies both on the garbage collector" and on every request finishing [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html). In the lab, a closed client is terminated and rejects the next `send` with `IOException("closed")` [Lab: HttpClientLifecycleTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientLifecycleTest.java). The same client also builds WebSocket connections (`newWebSocketBuilder()`) [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html); WebSockets themselves are [36](36-realtime-websockets-sse.md)'s.
+
+**The library map, Java 9 to 25.** Each row is the `@since` tag in the JDK 25 source and the module of this guide that teaches it; this section teaches only the rows marked "here" [Src: JDK 25, java.lang.Math](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Math.java) [Src: JDK 25, java.util.HexFormat](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HexFormat.java) [Src: JDK 25, java.util.random.RandomGenerator](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/random/RandomGenerator.java) [Src: JDK 25, java.lang.ProcessHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ProcessHandle.java) [Src: JDK 25, java.util.List](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/List.java) [Src: JDK 25, java.util.stream.Stream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/stream/Stream.java) [Src: JDK 25, java.lang.String](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/String.java) [Src: JDK 25, java.nio.file.Files](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/file/Files.java) [Src: JDK 25, java.util.SequencedCollection](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/SequencedCollection.java) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java).
+
+| First LTS | Addition (`@since`) | What it gives you | Taught in |
+|---|---|---|---|
+| 11 | `List.of`, `Set.of`, `Map.of` (9), `List.copyOf` (10) | unmodifiable collections that reject `null` | [04 §8](04-java-collections-internals.md#8-immutable-unmodifiable-and-fixed-size-lists) |
+| 11 | `Optional.stream`, `or`, `ifPresentOrElse` (9), `orElseThrow()` (10), `isEmpty` (11) | fewer `isPresent`/`get` pairs | [05 §10](05-java-lambdas-streams-optional.md#10-optional-a-return-type-for-maybe-absent-results) |
+| 11 | `Stream.takeWhile`, `dropWhile`, three-argument `iterate` (9) | short-circuiting on a condition | [05 §4](05-java-lambdas-streams-optional.md#4-stream-pipelines-laziness-short-circuiting-and-encounter-order) |
+| 11 | `String.isBlank`, `strip`, `lines`, `repeat` (11) | Unicode-aware trimming and splitting | [06 §6](06-java-exceptions-strings-io.md#6-strings-the-pool-compact-strings-concatenation-and-the-string-api) |
+| 11 | `Files.readString`, `writeString` (11) | a file as one `String`, UTF-8 by default | [06 §7](06-java-exceptions-strings-io.md#7-unicode-and-charsets-char-code-points-and-encodings) |
+| 11 | `ProcessHandle` (9, JEP 102) | the JVM's own pid, process trees, `onExit` | here |
+| 11 | `Math.multiplyHigh`, `fma` (9) | the high 64 bits of a product; fused multiply-add | here (table only) |
+| 11 | `HttpClient` (11, JEP 321) | the client above | here |
+| 17 | `String.indent` (12), `formatted` (15) | text-block helpers | [06 §6](06-java-exceptions-strings-io.md#6-strings-the-pool-compact-strings-concatenation-and-the-string-api) |
+| 17 | `Math.absExact` (15) | `abs` that throws instead of returning `MIN_VALUE` | here |
+| 17 | `Stream.toList()`, `mapMulti` (16) | an unmodifiable list; one-to-many without a stream per element | [04 §8](04-java-collections-internals.md#8-immutable-unmodifiable-and-fixed-size-lists), [05 §6](05-java-lambdas-streams-optional.md#6-primitive-streams-flatmap-mapmulti-and-reduce-vs-collect) |
+| 17 | `HexFormat` (17) | hex encoding and decoding | here |
+| 17 | `java.util.random.RandomGenerator` (17, JEP 356) | one interface for all generators, algorithms by name | here |
+| 21 | `Math.ceilDiv`, `divideExact` (18) | rounding-up division; `MIN_VALUE / -1` that throws | here |
+| 21 | `SequencedCollection` and friends (21) | `getFirst`, `getLast`, `reversed` on ordered collections | [04 §1](04-java-collections-internals.md#1-the-collections-framework-interfaces-contracts-and-sequenced-collections) |
+| 21 | `Math.clamp` (21) | saturate a value into `[min, max]` | here |
+| 21 | `HttpClient` `close()` and `shutdown` (21) | the client as a resource | here |
+| 21 | `Thread.ofVirtual`, `Executors.newVirtualThreadPerTaskExecutor` (21) | virtual threads | [14](14-concurrency-virtual-threads.md) |
+| 25 | `Stream.gather` (24, JEP 485) | custom intermediate operations | [05 §7](05-java-lambdas-streams-optional.md#7-stream-gatherers) |
+
+The "here" rows, each run in the lab [Lab: LibraryAdditionsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/LibraryAdditionsTest.java):
+- `Math.abs(Integer.MIN_VALUE)` returns `Integer.MIN_VALUE` (why is [Q01.04](01-java-oop-fundamentals.md#q01-04)); `Math.absExact(Integer.MIN_VALUE)` throws `ArithmeticException` with "Overflow to represent absolute value of Integer.MIN_VALUE". It joins `addExact`, `multiplyExact` and `toIntExact` from Java 8 ([01 §2](01-java-oop-fundamentals.md#2-primitive-types-conversions-and-overflow)); `divideExact` (18, below) adds the one overflowing division [Doc: Java 25 API, Math](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Math.html).
+- `Math.clamp(150L, 0, 100)` is 100 and `clamp(-5L, 0, 100)` is 0; the `(long, int, int)` overload returns an `int`, so "the result always fits the int type", which makes it a safe saturating cast; `min > max` throws `IllegalArgumentException` [Doc: Java 25 API, Math](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Math.html).
+- `HexFormat.of().formatHex(new byte[] {(byte) 0xCA, (byte) 0xFE, 1})` is `cafe01`, `HexFormat.ofDelimiter(":").withUpperCase()` gives `CA:FE:01`, `parseHex` reverses it and rejects an odd number of digits with `IllegalArgumentException` [Doc: Java 25 API, HexFormat](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/HexFormat.html). It replaces hand-written loops and the `javax.xml.bind.DatatypeConverter` calls that went away when Java 11 removed the `java.xml.bind` module [Doc: JEP 320](https://openjdk.org/jeps/320) ([§10](#10-migration-paths-from-java-8-to-25)).
+- `RandomGenerator.of("L64X128MixRandom")` returns a generator by algorithm name, an unknown name throws `IllegalArgumentException`, and `RandomGenerator.getDefault()` is an `L32X64MixRandom` ("the default implementation selects L32X64MixRandom") [Src: JDK 25, java.util.random.RandomGenerator](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/random/RandomGenerator.java) [Doc: JEP 356](https://openjdk.org/jeps/356). Two generators made by `RandomGeneratorFactory.of("L64X128MixRandom").create(42L)` produce the same sequence, which is what a reproducible simulation or test needs. `Random`, `ThreadLocalRandom`, `SplittableRandom` and, through `Random`, `SecureRandom` implement the interface too [Doc: JEP 356](https://openjdk.org/jeps/356) (all four checked in the lab), so code typed against `RandomGenerator` can take any of them. The package documentation keeps one rule: an application that "requires a random number generator algorithm that is cryptographically secure ... should continue to use an instance of the class `java.security.SecureRandom`" [Doc: Java 25 API, java.util.random](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/random/package-summary.html).
+- `ProcessHandle.current().pid()` is "the native process ID" of the JVM itself, with `info()` (command, arguments, start time) and `onExit()` for child processes [Doc: Java 25 API, ProcessHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ProcessHandle.html); in the lab the pid is positive, the process is alive and `info().command()` is present. JEP 102 added it because "the limitations of the current API often force developers to resort to native code" [Doc: JEP 102](https://openjdk.org/jeps/102).
+- `Math.divideExact(Integer.MIN_VALUE, -1)` throws `ArithmeticException` where `/` silently returns `MIN_VALUE`, and `Math.ceilDiv(7, 2)` is 4 (`ceilDiv(-7, 2)` is -3) [Doc: Java 25 API, Math](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Math.html). `multiplyHigh` and `fma` (9) appear in the table only: they matter in numeric code and rarely come up in interviews.
+
 ### Code
+
+The approach: build one `HttpClient` for the application, give every request its own timeout, and turn every outcome into a value so that one silent partner cannot stop the others.
+1. `newSharedClient` builds the client once, with a connect timeout and `Redirect.NORMAL` (redirects are opt-in).
+2. `request` puts the per-request `timeout` on every `HttpRequest`, because the client's connect timeout does not bound the wait for an answer.
+3. `fetch` uses `send` and maps an `IOException` (refused, timed out) to `Failed`.
+4. `fetchAll` starts every call with `sendAsync`, recovers each future with `exceptionally`, and joins them with `allOf`, so the result keeps the input order and a failure becomes a `Failed` entry instead of failing the whole batch.
+
+```java
+package dev.interview.javalanguage.m07.s08;
+
+import java.net.URI;
+
+// The outcome of one status call: the partner answered (any status code), or the call failed.
+public sealed interface StatusProbe {
+
+    URI uri();
+
+    record Answered(URI uri, int statusCode, String body) implements StatusProbe {}
+
+    record Failed(URI uri, String reason) implements StatusProbe {}
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/s08/StatusProbe.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/s08/StatusProbe.java)</sub>
+
+```java
+package dev.interview.javalanguage.m07.s08;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpResponse.BodyHandlers;
+import java.time.Duration;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+
+// Polls partner status endpoints. The HttpClient is shared (one per application) and every request
+// carries its own timeout, because the client's connectTimeout does not bound the wait for a response.
+public final class PartnerStatusClient {
+
+    private final HttpClient client;
+    private final Duration requestTimeout;
+
+    public PartnerStatusClient(HttpClient client, Duration requestTimeout) {
+        this.client = Objects.requireNonNull(client);
+        this.requestTimeout = Objects.requireNonNull(requestTimeout);
+    }
+
+    public static HttpClient newSharedClient(Duration connectTimeout) {
+        return HttpClient.newBuilder()
+                .connectTimeout(connectTimeout)
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+    }
+
+    public StatusProbe fetch(URI uri) throws InterruptedException {
+        try {
+            return answered(uri, client.send(request(uri), BodyHandlers.ofString()));
+        } catch (IOException e) {
+            return failed(uri, e);
+        }
+    }
+
+    public CompletableFuture<List<StatusProbe>> fetchAll(List<URI> uris) {
+        List<CompletableFuture<StatusProbe>> calls =
+                uris.stream().map(this::fetchAsync).toList();
+        return CompletableFuture.allOf(calls.toArray(new CompletableFuture<?>[0]))
+                .thenApply(done -> calls.stream().map(CompletableFuture::join).toList());
+    }
+
+    private CompletableFuture<StatusProbe> fetchAsync(URI uri) {
+        return client.sendAsync(request(uri), BodyHandlers.ofString())
+                .thenApply(response -> answered(uri, response))
+                .exceptionally(error -> failed(uri, error));
+    }
+
+    private HttpRequest request(URI uri) {
+        return HttpRequest.newBuilder(uri).timeout(requestTimeout).GET().build();
+    }
+
+    private static StatusProbe answered(URI uri, HttpResponse<String> response) {
+        return new StatusProbe.Answered(uri, response.statusCode(), response.body());
+    }
+
+    private static StatusProbe failed(URI uri, Throwable error) {
+        Throwable cause =
+                error instanceof CompletionException wrapped && wrapped.getCause() != null ? wrapped.getCause() : error;
+        return new StatusProbe.Failed(uri, cause.getClass().getSimpleName());
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/s08/PartnerStatusClient.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/s08/PartnerStatusClient.java)</sub>
+
+In the lab, against one loopback server, `fetchAll` of `/status`, `/slow` (never answers), `/missing` and a closed port returns, in that order, `Answered(…, 200, "OK")`, `Failed(…, "HttpTimeoutException")`, `Answered(…, 404, "no such partner")` and `Failed(…, "ConnectException")`, and `/moved` is answered with the 200 of its target [Lab: PartnerStatusClientTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/PartnerStatusClientTest.java). `StatusProbe` is a sealed interface of records ([§3](#3-sealed-classes-and-interfaces)), so a caller can `switch` over it without a `default`.
+
+#### Legacy
+
+The Java 8 version opens one `HttpURLConnection` per request and must set both timeouts on each one, because both default to 0, which waits forever. For a status of 400 or more, `getInputStream()` throws, so the body has to be read from the error stream instead [Doc: Java 25 API, HttpURLConnection](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/HttpURLConnection.html).
+
+```java
+package dev.interview.javalanguage.m07.s08;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+
+// Java 8 style: one HttpURLConnection per request, blocking only. Both timeouts default to 0 (wait
+// forever), so they must be set on every connection.
+public final class LegacyStatusClient {
+
+    private final int connectTimeoutMillis;
+    private final int readTimeoutMillis;
+
+    public LegacyStatusClient(int connectTimeoutMillis, int readTimeoutMillis) {
+        this.connectTimeoutMillis = connectTimeoutMillis;
+        this.readTimeoutMillis = readTimeoutMillis;
+    }
+
+    public StatusProbe fetch(URI uri) {
+        try {
+            HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
+            connection.setConnectTimeout(connectTimeoutMillis);
+            connection.setReadTimeout(readTimeoutMillis);
+            int status = connection.getResponseCode();
+            return new StatusProbe.Answered(uri, status, body(connection, status));
+        } catch (IOException e) {
+            return new StatusProbe.Failed(uri, e.getClass().getSimpleName());
+        }
+    }
+
+    // For a status of 400 or more, getInputStream() throws; the body is on the error stream instead.
+    private static String body(HttpURLConnection connection, int status) throws IOException {
+        InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+        if (stream == null) {
+            return "";
+        }
+        try (stream) {
+            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/s08/LegacyStatusClient.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/s08/LegacyStatusClient.java)</sub>
+
+In the lab, it gives the same `StatusProbe` as `PartnerStatusClient` for `/status` and `/missing`, and its read timeout turns `/slow` into `Failed(…, "SocketTimeoutException")` [Lab: PartnerStatusClientTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/PartnerStatusClientTest.java). It has no asynchronous form: to check forty partners at once you need forty threads.
+
 ### Failure modes and operations
+
+- **No request timeout.** The most common `HttpClient` failure, and the poller story above in a new form: without `HttpRequest.Builder.timeout`, a server that accepts the connection and never answers holds the call "forever" [Doc: Java 25 API, HttpRequest.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html) [Lab: HttpClientTimeoutTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientTimeoutTest.java). Under load, every thread that calls `send` blocks; with `sendAsync`, threads stay free but pending futures and open connections pile up instead. Nothing is logged, because nothing failed. The full incident, with its diagnosis, is [Q07.20](#q07-20). What bounds it: a request timeout on every call, and a cap on concurrent calls per partner (a `Semaphore` or a bulkhead, [42](42-resilience-patterns.md)).
+- **A client per request.** It works, which is why it survives review: each new client gets its own connection pool and its own selector thread, so no connection is reused (a new connection, and for HTTPS a new TLS handshake, per call) and threads accumulate until the garbage collector notices the unreachable clients and their requests finish [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html) [Lab: HttpClientLifecycleTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientLifecycleTest.java). Under load it shows as a thread count that grows with traffic (count threads named `HttpClient-*-SelectorManager` in a thread dump) and as high connection churn. The fix is one shared client, or `try (var client = …)` where a short-lived client is really needed.
+- **A `sendAsync` future nobody looks at.** If no stage handles the failure, the exception stays inside the future and nothing reports it: no uncaught-exception handler runs, because no thread died ([06 §5](06-java-exceptions-strings-io.md#5-exceptions-at-boundaries-and-uncaught-exceptions)). In the lab, the refused connection exists only as the future's cause until someone calls `join` [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). Always end an async chain with `exceptionally`, `handle` or `whenComplete` that logs or maps the error ([13](13-concurrency-executors-and-completablefuture.md)).
+- **HTTP/2 negotiation surprises.** A default client tries HTTP/2 first: over `http://` it sends an `Upgrade: h2c` request header [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java), and an intermediary or server that mishandles the upgrade, or the headers, can break a request that works with `curl --http1.1`. `version(HttpClient.Version.HTTP_1_1)` on the builder removes the attempt; it is a per-client setting, so a partner that needs it gets its own client.
+- **Migrated code that relied on redirects.** Moving from `HttpURLConnection` (follows redirects) to a default `HttpClient` (`NEVER`) turns 301 and 302 into responses the caller did not expect [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java).
+
+Configuration: the connect timeout and redirect policy live on the builder (no defaults to rely on: no connect timeout, `NEVER`), the request timeout on each request (none by default) [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html) [Doc: Java 25 API, HttpRequest.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html). Observability: the `java.net.http` API has no metrics methods [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html), so count requests in flight and completed per partner yourself, or through the framework's client instrumentation ([44](44-observability-logging-metrics-slos.md)): a missing timeout shows as in-flight calls rising while completed calls fall, and with `send`, a thread dump shows the workers waiting inside `HttpClient.send`. Deployment: proxies come from the default `ProxySelector` at build time, and "changing the system-wide values after an `HttpClient` instance has been built ... has no effect on already built instances" [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html), so proxy settings must be in place before the shared client is built.
+
+> [!NOTE]
+> **Framework vs language.** `HttpClient` is the JDK's: its timeouts, redirect policy, executor and pool are what Java gives you. Spring's `RestClient` and its HTTP interface clients ([18](18-spring-mvc-and-rest-controllers.md), [33](33-rest-api-design.md)) are an API on top of a pluggable `ClientHttpRequestFactory`, and one of the factories is `JdkClientHttpRequestFactory`, "based on the Java `HttpClient`" [Src: spring-web 7.0.10, JdkClientHttpRequestFactory](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/http/client/JdkClientHttpRequestFactory.java). When no factory is given, `RestClient.builder()` picks Apache HttpClient 5, then Jetty, then Reactor Netty if one is on the class path, otherwise the JDK `HttpClient`, and only as a last resort the `HttpURLConnection`-based `SimpleClientHttpRequestFactory` [Src: spring-web 7.0.10, DefaultRestClientBuilder](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/web/client/DefaultRestClientBuilder.java). So a Spring service with none of those libraries already sends its `RestClient` calls through the JDK client, and inherits its defaults: the no-argument `JdkClientHttpRequestFactory` uses `HttpClient.newHttpClient()` and applies no timeout to the response until `setReadTimeout` is called [Src: spring-web 7.0.10, JdkClientHttpRequestFactory](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/http/client/JdkClientHttpRequestFactory.java). What Spring adds is message conversion, error status handling (`retrieve()` installs a default status handler that throws a `RestClientResponseException` for any error status, which `HttpClient` never does [Src: spring-web 7.0.10, StatusHandler](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/web/client/StatusHandler.java)) and interceptors; how Spring Boot configures the factory is [18](18-spring-mvc-and-rest-controllers.md)'s.
+
+> [!NOTE]
+> **Version notes.** Java 8: only `HttpURLConnection` (blocking, HTTP/1.1, timeouts 0 by default, redirects followed by default). Java 9 and 10: an HTTP/2 client in the incubator module `jdk.incubator.http` [Incubator in Java 9, JEP 110](https://openjdk.org/jeps/110). Java 11: standardized as `java.net.http.HttpClient`, and the incubated API removed [Final since Java 11, JEP 321](https://openjdk.org/jeps/321). Java 21: `HttpClient` implements `AutoCloseable`, with `shutdown`, `shutdownNow`, `awaitTermination`, `isTerminated` and `close` [Src: JDK 25, HttpClient](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/java/net/http/HttpClient.java). Java 25 (default): same API. After 25: HTTP/3 support was delivered in JDK 26 [Doc: JEP 517](https://openjdk.org/jeps/517), a non-LTS release, so it is outside this guide's scope (SYLLABUS §9 decision 22). For the library map: `RandomGenerator` [Final since Java 17, JEP 356](https://openjdk.org/jeps/356), `ProcessHandle` [Final since Java 9, JEP 102](https://openjdk.org/jeps/102), and the other rows' `@since` values in the table above.
+
 ### Best practices and anti-patterns
+
+- Build one `HttpClient` per application (or per partner with different settings) and share it, because the client owns the connection pool and the selector thread, and a client per request reuses neither [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html).
+- Set a `timeout` on every `HttpRequest`, because nothing else bounds the wait for a response: not the connect timeout, not the client [Lab: HttpClientTimeoutTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientTimeoutTest.java). Build requests in one helper method, as `PartnerStatusClient.request` does, so no call site can forget it.
+- Set a `connectTimeout` on the client too, because without one `connectTimeout()` is empty [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java) and Java sets no limit of its own on opening a connection to a host that drops connection attempts (a firewall, a dead node behind a stale DNS entry).
+- Choose the redirect policy on purpose, and prefer `NORMAL` to `ALWAYS`, because `NORMAL` refuses to follow an HTTPS URL to an HTTP one [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html).
+- Check the status code of every response, because `HttpClient` returns 4xx and 5xx as normal responses and throws only for I/O failures [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java).
+- End every `sendAsync` chain with a stage that handles the failure, because an unobserved exceptional future reports nothing.
+- Cap concurrent `sendAsync` calls to one partner (a `Semaphore`, a bulkhead), because `sendAsync` makes it cheap to start thousands of calls and the partner, not your threads, becomes the limit ([42](42-resilience-patterns.md)).
+- Use `Math.absExact`, `clamp` and the `*Exact` family where a wrapped value would be accepted downstream, and `HexFormat` instead of hand-written hex loops, because each replaces code that was easy to get subtly wrong [Lab: LibraryAdditionsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/LibraryAdditionsTest.java).
+- **Security:** Keep certificate validation on: pass a configured `SSLContext` to `sslContext(...)` for a private CA instead of a trust-all `TrustManager`, because the default context is "normally adequate for client applications" [Src: JDK 25, HttpClient](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/java/net/http/HttpClient.java), and a trust-all manager copied from a test into production accepts any server, including an attacker's. Validate URIs built from user input against an allow-list of hosts before sending, because a client that fetches any URL a caller supplies is a server-side request forgery hole, and `Redirect.ALWAYS` makes it worse by following wherever the target points. Never log request headers wholesale, because they carry `Authorization` tokens.
+- **Security:** Use `SecureRandom`, not `RandomGenerator.of(...)` or `RandomGenerator.getDefault()`, for tokens, keys and anything an attacker must not predict, because the package documentation reserves cryptographic use for `SecureRandom` [Doc: Java 25 API, java.util.random](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/random/package-summary.html), and in the lab two seeded `L64X128MixRandom` generators produce the same sequence [Lab: LibraryAdditionsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/LibraryAdditionsTest.java).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M07-08 -->
+
+- *"`connectTimeout` bounds the whole request."* It bounds only the opening of a new connection, and has "no effect" when a pooled connection is reused [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html); the wait for the response is bounded only by the request `timeout` [Lab: HttpClientTimeoutTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientTimeoutTest.java). The myth comes from clients where one "timeout" setting covers everything, and from the word "timeout" in the builder.
+- *"`HttpClient` follows redirects by default."* The default is `Redirect.NEVER` [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). The belief comes from `HttpURLConnection`, browsers and `curl -L` habits; the old JDK client did follow them by default.
+- *"`sendAsync` needs virtual threads to scale."* `sendAsync` does not block a thread per request: the client multiplexes its connections on one selector thread and runs dependent tasks on its executor [Src: JDK 25, HttpClientImpl](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/jdk/internal/net/http/HttpClientImpl.java). Virtual threads ([14](14-concurrency-virtual-threads.md)) make the *blocking* `send` cheap; they are an alternative to `sendAsync`, not a requirement for it. The myth comes from Java 21's launch, when virtual threads were presented as the answer to every I/O scaling question.
+- *"A `HttpTimeoutException` handler and an `HttpConnectTimeoutException` handler are separate cases."* `HttpConnectTimeoutException` is a subclass of `HttpTimeoutException`, so `catch (HttpTimeoutException e)` also catches connect timeouts, and a `catch` of the subclass placed after it does not compile: `javac` reports `compiler.err.except.already.caught` [Lab: HttpClientTimeoutTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientTimeoutTest.java) (the catch-order rule is [06 §2](06-java-exceptions-strings-io.md#2-try-catch-and-finally-control-flow-and-compile-time-rules)'s). The two names suggest two siblings.
+- *"`HttpClient` throws on a 404 or a 500."* Only I/O failures throw; every status code is a response [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). The belief comes from Spring's `RestClient` and `RestTemplate`, which do turn error statuses into exceptions by default [Src: spring-web 7.0.10, StatusHandler](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/web/client/StatusHandler.java).
+- *"Default HTTP/2 means every call uses HTTP/2."* It means each request *attempts* HTTP/2 and falls back to HTTP/1.1 if the upgrade fails [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html); in the lab every response from the HTTP/1.1 server reports `HTTP_1_1` [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). Check `response.version()` before attributing a performance result to HTTP/2.
+
+Questions that drill this section: [Q07.19](#q07-19) for the client's mechanics, [Q07.20](#q07-20) for the stuck-poller incident, and [Q07.21](#q07-21) for the library additions and the exact `Math` methods.
 
 ## 9. Date and time: from `Date` and `Calendar` to `java.time`
 <!-- TASK: SEC-M07-09 -->
