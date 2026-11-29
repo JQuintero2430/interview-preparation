@@ -896,15 +896,156 @@ The `switch` is resolved when the class is compiled and its call site is linked 
 Questions that drill this section: [Q07.11](#q07-11), [Q07.12](#q07-12), [Q07.13](#q07-13), [Q07.08](#q07-08) for the design trade-off, and [Ex07.2](#ex07-2) for an exhaustive `switch` over a sealed hierarchy.
 
 ## 6. Java 25 language additions: module import declarations
-<!-- TASK: SEC-M07-06 -->
 ### The problem it solves
+
+A one-file utility that reads a directory, groups the files and prints a summary uses `Path` and `Files` (`java.nio.file`), `List`, `Map` and `TreeMap` (`java.util`), `Function` (`java.util.function`), `Collectors` (`java.util.stream`) and maybe `Duration` (`java.time`). Written with one import per type, the file opens with about eight import lines before any code, which is the case JEP 511 starts from: "the imports take almost as many lines as the code" [Doc: JEP 511](https://openjdk.org/jeps/511). The usual shortcut, one `import java.util.*;` per package, still needs a line per package and has its own trap: two on-demand imports that both offer a `List` (`java.util.*` and `java.awt.*`) make every use of `List` a compile error (`compiler.err.ref.ambiguous`) [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). The error shows up in a file nobody edited when a JDK or library upgrade adds a type whose simple name the file already uses.
+
+Java 25 adds one more import form, `import module java.base;`, which imports every exported package of a module in one line [Final since Java 25, JEP 511](https://openjdk.org/jeps/511). It shortens scripts, tests, teaching examples and compact source files. It does not make the ambiguity problem go away: one module import brings in far more names than any package import, so knowing how a clash is reported and resolved is part of using it.
+
 ### Mental model
+
+Think of finding a colleague by first name. A **single-type import** (`import java.util.List;`) is a name tag you pinned on one person. A **type-import-on-demand** (`import java.util.*;`, also called a wildcard import) is one department's phone list. A **module import** (`import module java.base;`) is the whole company directory, including the partner companies the company has promised to bring along (the modules it `requires transitive`, [§7](#7-the-module-system-jpms)). When you call a name, the most specific source answers: a name tag beats a phone list, a phone list beats the company directory. When two entries on the same level answer to the same name, the call fails, and you settle it with a name tag. Nothing is looked up until you call a name, and nobody is hired because you opened the directory: imports are only a naming aid for the compiler.
+
+| Import form | What it brings in | What wins on a clash |
+|---|---|---|
+| `import java.util.List;` (single-type) | one type | shadows the other three forms for that name |
+| `import java.util.*;` (type-import-on-demand), and the implicit `import java.lang.*;` | every accessible type of one package, on demand | shadows module imports; two of them with the same name are ambiguous where it is used |
+| `import static java.util.Map.*;` (static-import-on-demand) | the static members (and member types) of one type | shadows module imports |
+| `import module java.base;` (single-module-import) | every public top-level type of every package the module exports to this code, plus the exports of the modules it `requires transitive` | shadows nothing; two of them (or one) with the same name are ambiguous where it is used |
+
+The ranking comes from JLS 25 §6.4.1 [Doc: JLS 25 §6.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.4.1), and the lab checks each row [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java).
+
 ### How it actually works
+
+**What a module import imports.** The declaration is `import module ModuleName;`, a fifth kind of import declaration next to the four that existed before Java 25 [Doc: JLS 25 §7.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5). The JLS calls it a *single-module-import declaration*: it imports, on demand, "all the public top level classes and interfaces" of the packages the module exports to the current module, and of the packages exported by the modules the current module reads because it reads the named module, which in practice means the modules the named module `requires transitive` [Doc: JLS 25 §7.5.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5.5). Three consequences follow, each checked in the lab [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java):
+- `import module java.base;` makes `List` and `Path` usable by their simple names, and the same class without the import fails with `compiler.err.cant.resolve.location`.
+- Only top-level types come in. `Entry` is not imported by `import module java.base;` (`compiler.err.cant.resolve.location`), while `Map.Entry` works because `Map` is.
+- Only `requires transitive` edges are followed. `java.sql` declares `requires transitive java.xml` (and `java.logging`, `java.transaction.xa`) and no transitive dependence on `java.base` [Src: JDK 25, java.sql module-info.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.sql/share/classes/module-info.java). So `import module java.sql;` alone brings in `java.sql.Date` and `javax.xml.transform.Source`, but not `List`.
+
+"Exports to the current module" matters for qualified exports (`exports p to m`, [§7](#7-the-module-system-jpms)): a package exported only to named friends is imported only by code in those friends, and `import module M` gives code inside `M` no more than it gives code outside [Doc: JEP 511](https://openjdk.org/jeps/511). Code on the class path is in the **unnamed module** (the module that holds every class loaded from the class path, [§7](#7-the-module-system-jpms)), so it only ever sees unqualified exports. On the lab's JDK 25.0.5.1, `java.base` has 58 unqualified exports [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java), while the JEP's text says 54 [Doc: JEP 511](https://openjdk.org/jeps/511). The set of names a module import brings in is not fixed: it is whatever the module exports in the JDK or library version you compile against.
+
+**Which modules you may import.** The named module must be read by the current module, or the import is a compile error [Doc: JLS 25 §7.5.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5.5). Module imports work in any compilation unit, inside a named module or not [Doc: JLS 25 §7.5.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5.5); the lab compiles its module-import sources as class-path code and the loaded classes report `getModule().isNamed()` as `false` [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java). From the class path, `import module java.desktop;` works, but `import module java.se;` fails with `compiler.err.import.module.does.not.read.unnamed`, and an unknown name fails with `compiler.err.import.module.not.found` [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). The reason for `java.se` is that it is an aggregator module that exports no package of its own and is not among the root modules resolved for the unnamed module, so `import module java.se;` works only in an explicit module that `requires java.se` [Doc: JEP 511](https://openjdk.org/jeps/511). Since JDK 24 `java.se` declares `requires transitive java.base` [Doc: JEP 494](https://openjdk.org/jeps/494) [Src: JDK 25, java.se module-info.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.se/share/classes/module-info.java), so in such a module that one import covers the whole Java SE API. Importing the same module twice is allowed; the extra declarations are redundant [Doc: JLS 25 §7.5.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5.5) [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java).
+
+**Ambiguity and shadowing.** Because a module import is an on-demand import, two imported types with the same simple name are not an error by themselves: the error, `compiler.err.ref.ambiguous`, is reported where the name is used [Doc: JEP 511](https://openjdk.org/jeps/511). In the lab, `import module java.base;` plus `import module java.desktop;` compiles while the class uses only `Path`, and fails as soon as it declares a `List`, with a message that names `java.awt.List` and `java.util.List` [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). One module can clash with itself: `import module java.desktop;` alone makes `Element` ambiguous, and `javac` 25 names `org.w3c.dom.Element` (from `java.xml`, which `java.desktop` requires transitively) and `javax.swing.text.html.parser.Element` [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java) [Src: JDK 25, java.desktop module-info.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.desktop/share/classes/module-info.java). The clash is settled by a more specific import, following JLS 25 §6.4.1 [Doc: JLS 25 §6.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.4.1):
+- a single-type import shadows types of the same name from type-import-on-demand, static-import-on-demand and module imports (and top-level types in other files of the same package);
+- a type-import-on-demand or a static-import-on-demand shadows types from module imports;
+- a module import never shadows anything.
+
+The implicit `import java.lang.*;` that every compilation unit carries [Doc: JLS 25 §7.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.3) is a type-import-on-demand, so a `java.lang` type always wins over a module-imported type of the same name [Doc: JLS 25 §6.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.4.1). A top-level type declared in the same package wins too: in the lab, a class named `List` in the same compilation unit takes precedence over `java.util.List` from `import module java.base;`. The lab also checks that the kind of declaration decides, not its position: `import java.util.*;` written before the two module imports still settles `List` as `java.util.List` [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java).
+
+**Compile time only.** An import declaration only tells the compiler how to expand simple names; the class file records fully qualified names. In the lab, a class compiled with `import module java.base;` is byte-for-byte identical to the same class compiled with `import java.util.List; import java.nio.file.Path;` on the same line [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java). Nothing is loaded, linked or checked at run time because of a module import, and the program's module graph is the same as without it.
+
+**Compact source files.** A *compact compilation unit* (a source file with methods and fields but no class declaration, such as `void main() { … }`, JLS 25 §7.3) implicitly imports `java.base`, "as if the declaration `import module java.base;` appeared at the beginning" [Doc: JLS 25 §7.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.3) [Final since Java 25, JEP 512](https://openjdk.org/jeps/512). The console class `IO` is in `java.lang` [Src: JDK 25, java.lang.IO](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/IO.java), so it is available in every source file. In the lab, `void main() { List<String> names = List.of("a"); IO.println(names); }` compiles as a compact source file, and the same method inside `class Main { … }` fails on `List` [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java). How the launcher finds and runs such a `main` is in [Q01.02](01-java-oop-fundamentals.md#q01-02).
+
+**The rest of Java 25's final language changes** are taught where they belong: flexible constructor bodies (statements before `super(…)`, JEP 513) in [01 §5](01-java-oop-fundamentals.md#5-constructors-and-initialization-order) and [Q01.13](01-java-oop-fundamentals.md#q01-13); compact source files and instance `main` methods (JEP 512) in [Q01.02](01-java-oop-fundamentals.md#q01-02). The map in [§1](#1-the-release-model-cadence-lts-and-preview-features) lists them by release.
+
 ### Code
+
+**Approach.** Write the extension report from the problem statement with one module import instead of six single-type imports, and show how a real clash (`Date`) is settled. Steps:
+1. Put `import module java.base;` at the top; every type the method uses (`Path`, `List`, `Map`, `TreeMap`, `Function`, `Collectors`) now resolves by its simple name.
+2. In a second class that needs both `java.time.LocalDate` and `java.sql.Date`, import both modules and add `import java.sql.Date;`, because `Date` is exported by both `java.base` (`java.util.Date`) and `java.sql`.
+3. Keep the two files outside the formatted source tree. The lab's formatter, palantir-java-format 2.102.0, stops with "Expected ; after import" on `import module` (observed in the lab build on 2026-11-29), so these files live in `src/test/resources/m07/s06/` and the tests compile and run them in memory with `javac` 25.
+
+```java
+package dev.interview.javalanguage.m07.s06;
+
+import module java.base;
+
+// One module import brings in Path (java.nio.file), List, Map and TreeMap (java.util),
+// Function (java.util.function) and Collectors (java.util.stream).
+public final class ExtensionReport {
+
+    private ExtensionReport() {}
+
+    public static Map<String, Long> countByExtension(List<Path> files) {
+        return files.stream()
+                .map(ExtensionReport::extension)
+                .collect(Collectors.groupingBy(Function.identity(), TreeMap::new, Collectors.counting()));
+    }
+
+    private static String extension(Path file) {
+        String name = file.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        return dot < 0 ? "" : name.substring(dot + 1);
+    }
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/s06/ExtensionReport.java](../labs/java-language/src/test/resources/m07/s06/ExtensionReport.java)</sub>
+
+In the lab, `countByExtension` over `notes.txt`, `docs/a.md`, `b.txt` and `Makefile` returns `{=1, md=1, txt=2}`, and the class is in the unnamed module [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java).
+
+```java
+package dev.interview.javalanguage.m07.s06;
+
+import module java.base;
+import module java.sql;
+import java.sql.Date;
+
+// java.base exports java.util.Date and java.sql exports java.sql.Date, so the simple name Date is ambiguous
+// wherever it is used. The single-type import shadows both module imports and settles it.
+public final class SqlDates {
+
+    private SqlDates() {}
+
+    public static Date toSqlDate(LocalDate day) {
+        return Date.valueOf(day);
+    }
+
+    public static List<Date> toSqlDates(List<LocalDate> days) {
+        return days.stream().map(SqlDates::toSqlDate).toList();
+    }
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/s06/SqlDates.java](../labs/java-language/src/test/resources/m07/s06/SqlDates.java)</sub>
+
+In the lab, `toSqlDate` is declared to return `java.sql.Date` and turns 2025-09-16 into `2025-09-16`; without the last import line the same two module imports make `Date` a `compiler.err.ref.ambiguous` error [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java) [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). The imports are grouped from least to most specific (module, on-demand, single-type), the order JEP 511 suggests because it mirrors shadowing [Doc: JEP 511](https://openjdk.org/jeps/511); the compiler itself ignores the order.
+
+#### Legacy
+
+Before Java 25, and in production code that prefers one visible origin per name, the same report lists each type:
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s06/LegacyExtensionReport.java
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+```
+
+The method bodies are identical, and the lab checks that both reports return the same map [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java). Which import style a team picks changes nothing in the compiled code (see "Compile time only" above), only what a reader sees and what a later upgrade can break.
+
 ### Failure modes and operations
+
+A module import has no run-time behavior, so load, memory and timeouts play no part. It fails at build time, in three ways:
+- **A new ambiguity after an upgrade.** A module import brings in whatever the module exports in the version you compile against. If a JDK or library upgrade adds an exported type whose simple name your file uses from another import of the same or a lower rank, the file stops compiling with `compiler.err.ref.ambiguous`, although nobody edited it [Doc: JEP 511](https://openjdk.org/jeps/511) [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). The fix is one single-type import; the prevention is to keep module imports out of code with a long life and many dependencies. JEP 511 names this risk itself: resolving such clashes "could be burdensome and lead to code that is brittle and difficult to read and maintain".
+- **A build that targets an older release.** With `--release 24` or lower, `javac` 25 rejects `import module` with `compiler.err.feature.not.supported.in.source.plural` [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). A library that must still run on Java 21 cannot use it.
+- **Tooling that lags the language.** Formatters, linters and code generators parse Java with their own parsers. The lab's formatter rejects `import module` that `javac` 25 accepts, and the build fails in the formatting step (observed with palantir-java-format 2.102.0 on 2026-11-29; the same tool rejects the bare `_` pattern, [§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)). Upgrade the build plugins in the change that adopts the syntax, or keep the syntax out of the formatted tree.
+
+> [!NOTE]
+> **Version notes.** Java 23: module import declarations as a preview [Doc: JEP 476](https://openjdk.org/jeps/476). Java 24: second preview, which allowed a module to declare `requires transitive java.base` (so `java.se` now brings in `java.base`) and let type-import-on-demand declarations shadow module imports [Doc: JEP 494](https://openjdk.org/jeps/494). Java 25: final, unchanged from the second preview [Final since Java 25, JEP 511](https://openjdk.org/jeps/511); in the lab, `javac` 25 rejects them with `--release 23` and `--release 24` and accepts them with `--release 25` [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). The implicit `java.base` import of compact source files arrived with the same series: unnamed classes and instance `main` methods previewed in Java 21 [Doc: JEP 445](https://openjdk.org/jeps/445), renamed implicitly declared classes in Java 22 and 23 [Doc: JEP 463](https://openjdk.org/jeps/463) [Doc: JEP 477](https://openjdk.org/jeps/477), simple source files in Java 24 [Doc: JEP 495](https://openjdk.org/jeps/495), and compact source files, final, in Java 25, where `IO` moved to `java.lang` and its methods are no longer imported implicitly [Final since Java 25, JEP 512](https://openjdk.org/jeps/512). On Java 8 to 21, write single-type or on-demand imports.
+
 ### Best practices and anti-patterns
+
+- Use module imports in compact source files, scripts, JShell sessions, tests and prototypes, because there convenience matters more than knowing where each name comes from, which is the use JEP 511 was designed for [Doc: JEP 511](https://openjdk.org/jeps/511).
+- Prefer single-type imports in long-lived production code, because each name's origin is then visible in review, and no type added by a later JDK or library version can make the file ambiguous [Doc: JLS 25 §6.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.4.1).
+- Settle a clash with a single-type import of the type you mean, not by moving import lines, because the kind of declaration decides which one wins and the order does not [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java).
+- Import the module that owns the API you use (`java.sql`, `java.net.http`) rather than an aggregator, because a smaller set of names means fewer clashes, and `java.se` cannot be imported from class-path code at all [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java).
+- Group imports as module imports, then on-demand imports, then single-type imports, because that order mirrors shadowing and tells the reader which line overrides which [Doc: JEP 511](https://openjdk.org/jeps/511).
+- Upgrade formatters, linters and code generators before adopting `import module`, because a tool whose parser predates the syntax fails the build even though `javac` accepts the file (observed in the lab build, see Failure modes).
+
+No **Security:** item: an import changes how the compiler spells names and leaves nothing in the class file, so it handles no input, secret or permission.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M07-06 -->
+
+- *"`import module` slows the program down or loads the whole module."* The class file is byte-for-byte the same as with single-type imports [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java), and the module graph does not change. The myth comes from languages where an import runs code or pulls in a file (a Python `import`, a C `#include`), and from the word "module", which sounds like a run-time unit.
+- *"Module imports only work in code that is itself a module."* They work in any compilation unit, and class-path code in the unnamed module uses them [Doc: JLS 25 §7.5.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5.5) [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java). The belief comes from the module system's reputation as an all-or-nothing migration ([§7](#7-the-module-system-jpms)); the only class-path limit is that the module must be readable, which rules out `java.se`.
+- *"`import module java.base;` is just a longer `import java.util.*;`."* It imports every package `java.base` exports (58 on JDK 25.0.5.1), and it ranks below an on-demand import: `import java.util.*;` overrides it [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java) [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). Both are on-demand forms, which is where the confusion starts. In the Java 23 preview an on-demand import could not even override a module import [Changed in Java 24: on-demand imports shadow module imports] [Doc: JEP 494](https://openjdk.org/jeps/494).
+- *"A module import brings in everything the module depends on."* Only the modules it `requires transitive`: `import module java.sql;` gives `javax.xml.transform.Source` but not `List` [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). The myth mixes up `requires` (a dependence the module needs) with `requires transitive` (a dependence it passes on to its readers).
+- *"Two modules exporting the same name is a compile error."* Only using the name is; the import lines themselves compile [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java). This is the same rule as for two wildcard imports, and the reason a clash can stay hidden until someone types the name, or until an upgrade adds it.
+
+Questions that drill this section: [Q07.15](#q07-15) for module imports against wildcard imports, and [Q07.14](#q07-14) for where Java 25's additions sit in the LTS map.
 
 ## 7. The module system (JPMS)
 <!-- TASK: SEC-M07-07 -->
