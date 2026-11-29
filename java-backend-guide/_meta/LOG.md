@@ -1615,3 +1615,6 @@ Each session entry (RUN.md §11): Session, Harness, Model, capabilities, U at st
 - Open questions for Jorge: none new. The two from S20261128-0602 (VERSIONS.md next-LTS line; the `[Removed in Java 23]` wording for string templates) are still unanswered in the repository.
 - Session end: S20261128-1801-claudecode-cloud. E ≈ 0 + 6.23 ≈ 6% (estimate, CLI Opus row as in earlier cloud runs). Open UNVERIFIED = 0. G1, G2 and T1 ticked.
 - Next session should: read STATE.
+- Follow-up (S20261129-interactive-claudecode-cloud, after Jorge's reply "Haz lo que consideres mas coherente" to the two open questions of S20261128-0602): HOUSE-12 (S) done. (1) VERSIONS.md "Support policies" now quotes Oracle's roadmap: Java 29 in September 2027 is "the next planned LTS release", marked "subject to change" (re-read with `curl`, 2026-11-29), which matches 07 §1; the "do not assume" clause is gone. (2) `[Removed in Java 23]` for string templates stays: it is a STYLE-GUIDE §4.2 marker and JEP 465 says the feature was removed from JDK 23. Both questions are closed.
+  Files: `VERSIONS.md`, `_meta/TASKS.md` (HOUSE-12 row), `_meta/LOG.md`.
+  Checks: row 5 `check-links --planned` → exit 0 ("All links resolve"). No lab or module change.
