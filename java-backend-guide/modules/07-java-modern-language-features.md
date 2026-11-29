@@ -538,15 +538,195 @@ Sealing is checked when code compiles and when classes are loaded, so load, time
 Questions that drill this section: [Q07.06](#q07-06), [Q07.07](#q07-07), [Q07.08](#q07-08), and [Ex07.2](#ex07-2) for a sealed hierarchy built end to end.
 
 ## 4. Pattern matching: `instanceof`, record patterns and unnamed patterns
-<!-- TASK: SEC-M07-04 -->
 ### The problem it solves
+
+An order service reads events from a message bus. The JSON library deserializes each message into one of several record types, and the handler gets it typed as `Object`. To route an order to a warehouse, the handler needs the shipping country, three levels down: `Order` → `Customer` → `Address` → `countryCode`. Before Java 16 that took a type test, a cast and a `null` check per level. JEP 394 calls the first two steps "tedious" and points out that repeating the type name "provides opportunities for errors to creep unnoticed into programs" [Doc: JEP 394](https://openjdk.org/jeps/394). One version of this handler tested `payload instanceof Order` and then cast `(Order) event` (a different variable, copied from the method above), which compiled and threw `ClassCastException` for the first refund event. Another forgot the `null` check on `customer()` and threw `NullPointerException` for guest checkouts. Neither the compiler nor the code review caught either mistake, because the test, the cast and the extraction were three separate statements that nothing tied together. Pattern matching makes them one construct: the compiler checks that the test and the extraction agree, and the extracted variables exist only where the test succeeded.
+
 ### Mental model
+
+A **pattern** is a stencil held against a value. If the value fits, the holes of the stencil pick up pieces of it and give them names, called **pattern variables** or **bindings**; if it does not fit, nothing is picked up and the names do not exist. A **type pattern** (`String text`) has one hole that takes the whole value; a **record pattern** (`Address(var city, String country)`) has one hole per record component, and each hole can hold a smaller stencil, so one pattern can describe a whole object graph. The compiler tracks where the stencil is known to have fit and lets you use the names only there.
+
+```mermaid
+flowchart TD
+    A["payload"] --> B{"an Order? (null: no)"}
+    B -- no --> X["no match, nothing bound"]
+    B -- yes --> C["call id(): var _ takes anything"]
+    C --> D["call customer()"]
+    D --> E{"a Customer? (null: no)"}
+    E -- no --> X
+    E -- yes --> F["call name(), then address()"]
+    F --> G{"an Address? (null: no)"}
+    G -- no --> X
+    G -- yes --> H["call city(), then countryCode()"]
+    H --> I["String country: total, so null fits too"]
+    I --> J["call totalCents()"]
+    J --> K["match: country bound"]
+    C -.->|"an accessor throws"| M["MatchException, cause = that exception"]
+```
+
+What to notice: matching a record pattern calls the record's accessors, one per component, from left to right, and stops at the first component that does not fit. A record whose accessor is overridden runs that code during matching, and if it throws, the match fails with a `MatchException`. A nested record pattern never fits `null`, but a nested type pattern whose type covers the whole component type does.
+
 ### How it actually works
+
+**Type patterns and the binding.** Since Java 16, the right operand of `instanceof` may be a pattern instead of a type: `obj instanceof String s` tests whether `obj` is a `String` and, if it is, initializes `s` with `obj` cast to `String` [Doc: JEP 394](https://openjdk.org/jeps/394) [Doc: JLS 25 §15.20.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.20.2). The pattern must be applicable to the operand's type, which means a cast from one to the other must be possible; a test that can never succeed is a compile-time error, as it already was for plain `instanceof`. In the lab, `Integer o` tested against `String s`, and `List<Integer>` against `ArrayList<String> a`, both fail with `compiler.err.prob.found.req`, while `ArrayList<Integer> a` compiles because that cast is checked [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). A pattern variable is an ordinary local variable apart from its scope: it can be assigned unless declared `final`, and it may shadow a field [Doc: JEP 394](https://openjdk.org/jeps/394), but it may not shadow another local variable [Doc: JLS 25 §6.3.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.1). The lab compiles `s = s.strip()` on a binding, rejects the same assignment on `final String s` with `compiler.err.cant.assign.val.to.var`, and rejects a binding named like a local with `compiler.err.already.defined` [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). A top-level type pattern must name a reference type and cannot use `var` (`compiler.err.restricted.type.not.allowed.here` in the lab) [Doc: JLS 25 §14.30.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.1) [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java).
+
+**`null` never matches at the top level.** If the operand is `null`, `instanceof` with a pattern is `false` and no pattern variable is initialized, exactly like the type-comparison form [Doc: JLS 25 §15.20.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.20.2). That is why the pattern form needs no separate `null` check before it. In the lab, `null instanceof String s && s.isEmpty()` is `false` without a `NullPointerException`, because the right side never runs [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java).
+
+**Flow scoping: where a binding exists.** A pattern variable is in scope only where the compiler can prove the match succeeded, which JEP 394 sums up as "a pattern variable is in scope where it has definitely matched" [Doc: JEP 394](https://openjdk.org/jeps/394). The JLS defines it with rules shaped like definite assignment (**definite assignment** is the compile-time check that a local is assigned before it is read; [Q01.11](01-java-oop-fundamentals.md#q01-11) owns it): an expression *introduces* a variable "when true" or "when false", and each operator and statement passes that on [Doc: JLS 25 §6.3.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.1) [Doc: JLS 25 §6.3.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.2):
+- `a instanceof T t` introduces `t` when true; `!e` swaps true and false.
+- In `a && b`, a variable introduced by `a` when true is in scope in `b`; in `a || b`, a variable introduced by `a` when *false* is in scope in `b`. So `o instanceof String s || s.isEmpty()` does not compile, and `!(o instanceof String s) || s.isEmpty()` does.
+- In `a ? b : c`, a variable introduced by `a` when true is in scope in `b`, and one introduced when false is in scope in `c`.
+- In `if (e) S else T`, variables introduced by `e` when true are in scope in `S`, and those introduced when false in `T`. After the whole `if`, a variable is in scope only if one branch cannot complete normally: `if (!(o instanceof String s)) return 0;` puts `s` in scope for the rest of the block.
+- `while (!(o instanceof String s)) { … }` puts `s` in scope after the loop, but only if the body contains no reachable `break` for that loop, because a `break` leaves the loop without a match.
+
+The lab compiles each case: the early return, the ternary, the negated `||` and the loop without `break` compile; using the binding after `||`, in the `else` branch, after an `if` that can complete normally, or after a loop that can `break` fails with `compiler.err.cant.resolve.location` [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). Flow scoping is also what lets two consecutive `if` statements both declare `s`: the first binding is out of scope by the second statement. JEP 394 explains the alternative it rejected: if a binding were in scope for the whole block, it would be "poisoned" after a failed match (in scope but unassigned), and every test would need a new name [Doc: JEP 394](https://openjdk.org/jeps/394). The opposite case is still an error: the same name declared on both sides of `&&` or `||` gives `compiler.err.match.binding.exists`, because the code after it could not tell which declaration it means [Doc: JLS 25 §6.3.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.1) [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java).
+
+**What the compiler generates for a type pattern.** Nothing new. The lab compiles `if (o instanceof String s) return s.length();` and the Java 8 idiom with a separate cast into the same class and compares the two methods instruction by instruction: both are `instanceof`, a branch, `checkcast` and a store, with no `invokedynamic` and no helper call [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). A type pattern changes what the compiler checks, not what the JVM runs, so it costs nothing at run time.
+
+**Record patterns.** Since Java 21 a pattern can also be a **record pattern**: a record class name followed by one component pattern per record component, as in `Point(int x, int y)` [Doc: JEP 440](https://openjdk.org/jeps/440). A value matches when it is an instance of the record class and each component value matches its component pattern; the component values are obtained "by invoking the accessor method" of each component, and the variables are initialized "only if all the patterns in the list match" [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2). Component patterns nest, so `Order(var _, Customer(var _, Address(var _, String country)), var _)` tests three types and extracts one field in a single expression. The names do not need to match the component names, the number of component patterns must equal the number of components, and only record classes can be deconstructed: the lab gets `compiler.err.incorrect.number.of.nested.patterns` for `B(int a)` against a two-component record, `compiler.err.deconstruction.pattern.only.records` for a plain class, and `compiler.err.match.binding.exists` for the same name used twice in one pattern [Doc: JLS 25 §14.30.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.1) [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). Records themselves (the canonical constructor, the accessors, `equals`) are [02 §6](02-java-equality-immutability-records.md#6-records)'s topic.
+
+**Accessors run during matching.** In the lab, a record whose overridden accessors append to a log shows that matching `Traced(var _, String a, String b)` calls `first()` and then `second()`, that a failed match on the first component never calls `second()`, and that a plain type pattern `Traced t` calls no accessor at all [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). If an accessor throws, "pattern matching completes abruptly by throwing a `MatchException`" whose cause is the accessor's exception [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2). The lab confirms it with an accessor that throws `IllegalStateException`, for `Fragile(String v)`, for `Fragile(var _)` and for the bare `_`: a component that is ignored is still read [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java) [Lab: UnnamedVariablesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/UnnamedVariablesTest.java). The compiled form explains both observations: `javac` emits `instanceof` and `checkcast` for the record type, then for each component an `invokevirtual` of its accessor followed by that component's test, and it covers each accessor call with an exception-table entry for `Throwable` whose handler constructs a `MatchException` around the caught exception. Again there is no `invokedynamic` [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). The `invokedynamic` belongs to pattern `switch`, [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)'s topic.
+
+**`null` inside a record pattern.** Three rules decide what a `null` component does [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2) [Doc: JLS 25 §14.30.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.3):
+- "The null reference does not match a record pattern", nested or not. So `Order(var _, Customer(…), var _)` does not match an order whose `customer()` is `null`.
+- A nested type pattern matches `null` when it is **unconditional** for the component's type, meaning every value of that type matches it (the JLS calls such a nested pattern *null-matching*; this guide also says the pattern is **total** for the type). `String country` is total for a `String` component, so a `null` country matches and `country` is `null`. `String s` against an `Object` component is not total, so a `null` `Object` component does not match it.
+- `var x` and `_` in a component take the component's type, so they are always total and always match `null`.
+
+In the lab, `Box<String>(String s)` and `Box(var s)` match a box holding `null`, `Box(String s)` on a `Box<Object>` holding `null` does not, a `null` box matches no record pattern, and `OrderCountry` returns empty for a missing customer and for a missing country [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). One way to remember the rule: for an unconditional pattern, JLS §14.30.3 says the run-time "testing aspect of pattern matching could be elided", so the component is bound as it is, `null` included [Doc: JLS 25 §14.30.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.3). The practical consequence is that a nested binding can be `null` even though the pattern matched.
+
+**`var` and generic inference.** `var` is allowed only directly inside a record pattern, where its type is the component's type [Doc: JLS 25 §14.30.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.1). A record pattern that names a generic record without type arguments has them inferred, nested patterns included: against a `Box<Box<String>>`, `Box(Box(var s))` is inferred as `Box<Box<String>>(Box<String>(var s))` [Doc: JEP 440](https://openjdk.org/jeps/440). In the lab, `s.length()` compiles on that binding and returning `s` as an `Integer` fails with `compiler.err.prob.found.req`, so `s` really is a `String` [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). Type patterns do not infer: "the type pattern `List l` is always treated as a raw type pattern" [Doc: JEP 440](https://openjdk.org/jeps/440). Generic inference itself is [03](03-java-generics.md)'s topic.
+
+**Unnamed variables and patterns.** Since Java 22 an underscore stands in for a name that the code must declare but never uses [Doc: JEP 456](https://openjdk.org/jeps/456). It appears in three forms:
+- An **unnamed variable** in a local variable declaration, a try-with-resources resource, the header of a basic or enhanced `for`, a `catch` parameter or a lambda parameter. "Declaring an unnamed variable does not place a name in scope", so it cannot be read or written, several can share one block, and a local or resource declared with `_` needs an initializer [Doc: JEP 456](https://openjdk.org/jeps/456).
+- An **unnamed pattern variable** in a type pattern: `case BankTransfer _` in [§3](#3-sealed-classes-and-interfaces)'s fee switch, or `String _` inside a record pattern.
+- The **unnamed pattern** (the JLS calls it the *match-all pattern*), a bare `_` that "can only appear directly in the component pattern list of a record pattern" and is equivalent to `var _` [Doc: JLS 25 §14.30.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.1).
+
+`_` is not allowed for fields or method parameters; JEP 456 lists both as non-goals, because fields carry state across methods and an unnamed parameter would complicate overriding and Javadoc [Doc: JEP 456](https://openjdk.org/jeps/456). In the lab, reading `_`, declaring a field or a parameter named `_`, and `o instanceof _` all fail with `compiler.err.use.of.underscore.not.allowed.non.variable`, and `int _;` without an initializer fails with `compiler.err.expected` [Lab: UnnamedVariablesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/UnnamedVariablesTest.java). The keyword history is [01 §3](01-java-oop-fundamentals.md#3-lexical-structure-operators-and-control-flow)'s: `_` was an identifier until Java 8, which warned, and an error from Java 9 [Doc: JEP 456](https://openjdk.org/jeps/456). The lab reproduces each step with the JDK 25 compiler: `--release 8` compiles `int _ = 1;` with `compiler.warn.underscore.as.identifier`, `--release 21` rejects it as a feature not supported before 22, and `--release 22` compiles it as an unnamed variable [Lab: UnnamedVariablesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/UnnamedVariablesTest.java). JEP 456 also allows several patterns in one `case` label, which is [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)'s.
+
+**Patterns in `equals`.** JEP 394 uses `equals` as its showcase: `return o instanceof Point other && x == other.x && y == other.y;` replaces a test, a cast and a separate return [Doc: JEP 394](https://openjdk.org/jeps/394). The pattern changes nothing about the `instanceof` versus `getClass()` choice and its symmetry trap, which [02 §3](02-java-equality-immutability-records.md#3-equality-across-a-class-hierarchy) and [Q02.09](02-java-equality-immutability-records.md#q02-09) cover.
+
 ### Code
+
+The approach: read the shipping country from a payload of unknown type with one nested record pattern, so the type tests, the casts and the `null` checks for `Order`, `Customer` and `Address` are one expression the compiler checks; and use `_` wherever a declaration is required but its value is not.
+
+1. Return early when the payload is not a `String`, so the binding is in scope for the rest of the method.
+2. Combine a type pattern with a condition through `&&`, where the binding is already in scope.
+3. Deconstruct `Order`, `Customer` and `Address` in one record pattern, ignoring every component except the country.
+4. Wrap the country with `Optional.ofNullable`, because the nested `String country` is total and matches `null`.
+5. Use unnamed variables for a parse result, a caught exception, a loop variable and a lambda parameter that the code never reads.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s04/PayloadChecks.java
+    public static int textLength(Object payload) {
+        if (!(payload instanceof String text)) {
+            return 0;
+        }
+        return text.strip().length();
+    }
+
+    public static boolean isLongText(Object payload) {
+        return payload instanceof String text && text.length() > LONG_TEXT_LENGTH;
+    }
+```
+
+In the lab, `textLength("  hello ")` is 5, and `textLength(42)` and `textLength(null)` are 0 [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java).
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s04/OrderCountry.java
+    public static Optional<String> countryOf(Object payload) {
+        if (payload instanceof Order(var _, Customer(var _, Address(var _, String country)), var _)) {
+            // String is total for the String component, so a null country matches too.
+            return Optional.ofNullable(country);
+        }
+        return Optional.empty();
+    }
+```
+
+`Order`, `Customer` and `Address` are one-line records (`Order(String id, Customer customer, long totalCents)`, `Customer(String name, Address address)`, `Address(String city, String countryCode)`). The lab writes `var _` where a bare `_` would do: palantir-java-format 2.102.0, the formatter `labs/pom.xml` runs, stops with "expected token: '_'" on a bare `_` component pattern while it accepts every other form of `_` (observed in the lab build on 2026-11-28). The bare form is compiled and run in memory instead, with the same results [Lab: UnnamedVariablesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/UnnamedVariablesTest.java). In the lab, the method returns `CO` for a complete order and empty for a string, `null`, a `null` customer, a `null` address and a `null` country [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). `Optional` as a return type is [05 §10](05-java-lambdas-streams-optional.md#10-optional-a-return-type-for-maybe-absent-results)'s.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s04/UnnamedVariables.java
+    public static int countParsable(List<String> values) {
+        int parsable = 0;
+        for (String value : values) {
+            try {
+                var _ = Integer.parseInt(value);
+                parsable++;
+            } catch (NumberFormatException _) {
+                // not a number: skipped on purpose
+            }
+        }
+        return parsable;
+    }
+
+    public static int size(Iterable<?> items) {
+        int count = 0;
+        for (var _ : items) {
+            count++;
+        }
+        return count;
+    }
+
+    public static Map<String, Integer> zeroCounters(List<String> keys) {
+        return keys.stream().collect(Collectors.toMap(Function.identity(), _ -> 0));
+    }
+```
+
+In the lab, `countParsable` counts 2 of `"1"`, `"x"`, `"42"` and `""`, `size` counts a three-element set, and `zeroCounters` maps each key to 0 [Lab: UnnamedVariablesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/UnnamedVariablesTest.java).
+
+#### Legacy
+
+Before Java 16 the same extraction was a type test, a cast and a `null` check per level, and each cast repeated a type name the test had already checked:
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s04/LegacyOrderCountry.java
+    public static Optional<String> countryOf(Object payload) {
+        if (!(payload instanceof Order)) {
+            return Optional.empty();
+        }
+        Customer customer = ((Order) payload).customer();
+        if (customer == null || customer.address() == null) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(customer.address().countryCode());
+    }
+```
+
+The lab checks that both versions agree on seven payloads, including `null` at each level [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). Note that the legacy code's `null` checks are written by hand and easy to drop, while the record pattern's are part of the rule that `null` does not match a record pattern.
+
 ### Failure modes and operations
+
+Pattern matching is resolved when the code compiles, and a match runs the same bytecode a hand-written test and cast would (the lab's instruction comparison above), so load, contention and timeouts play no part. What fails at run time is the code that matching calls, and the `null` that a total pattern lets through:
+- **An accessor that throws.** A record pattern calls every component's accessor, even for `var _` and `_`, and wraps any exception in `MatchException` [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2) [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). In a log, the stack trace therefore shows `MatchException` at the `instanceof` or `case` line and the real failure as its cause, for example an accessor that computes or validates its value; read the "Caused by" line, not the top line. `MatchException` is unchecked and `@since 21` ([06 §1](06-java-exceptions-strings-io.md#1-the-exception-hierarchy-throwable-error-checked-and-unchecked)).
+- **Accessors with side effects or cost.** Each match calls the accessors again; the lab's traced record logs one call per component per match [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). An accessor that logs, counts, copies a collection or loads data runs once per pattern that reaches it, so keep accessors plain, as records intend ([02 §6](02-java-equality-immutability-records.md#6-records)).
+- **A `null` that the pattern let through.** A nested total type pattern or `var` binds `null` when the component is `null` [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2). `Optional.of(country)` in place of `Optional.ofNullable(country)` in `OrderCountry` would throw `NullPointerException` for an address without a country, on a line where the pattern has just "matched". Validate components in the record's compact constructor, or treat nested bindings of total types as nullable.
+- **Tooling that lags the language.** Formatters, linters and code generators parse source code with their own parsers, which may not know the newest syntax. The lab's formatter rejects the bare `_` component pattern that `javac` 25 accepts, and the build fails in the formatting step, not the compile step (observed with palantir-java-format 2.102.0 on 2026-11-28; see the Code note above). When a team adopts new syntax, upgrade the build plugins in the same change, and check that the release targeted by `--release` supports the feature: the lab's record pattern fails with `--release 17` and compiles with `--release 21` [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). `--release` itself is [01 §1](01-java-oop-fundamentals.md#1-how-java-runs)'s topic.
+
+> [!NOTE]
+> **Version notes.** Java 14 and 15: pattern matching for `instanceof` as a preview [Doc: JEP 305](https://openjdk.org/jeps/305) [Doc: JEP 375](https://openjdk.org/jeps/375). Java 16: final, with two refinements: pattern variables are no longer implicitly `final`, and a pattern `instanceof` whose operand type is already a subtype of the pattern type became a compile-time error [Final since Java 16, JEP 394] [Doc: JEP 394](https://openjdk.org/jeps/394). [Changed in Java 21: an always-true pattern `instanceof` compiles again]: the JLS 17 rule "If the type of the RelationalExpression is a subtype of the type of the Pattern, then a compile-time error occurs" is gone from JLS 21 and 25 [Doc: JLS 17 §15.20.2](https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.20.2) [Doc: JLS 21 §15.20.2](https://docs.oracle.com/javase/specs/jls/se21/html/jls-15.html#jls-15.20.2) [Doc: JLS 25 §15.20.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.20.2); in the lab, `String o` tested against `CharSequence c` fails with `--release 17` and compiles with 21 and 25 [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). Java 19 and 20: record patterns as a preview [Doc: JEP 405](https://openjdk.org/jeps/405) [Doc: JEP 432](https://openjdk.org/jeps/432). Java 21: record patterns final, with record patterns in the header of an enhanced `for` removed from the final version [Final since Java 21, JEP 440] [Doc: JEP 440](https://openjdk.org/jeps/440). Java 21: unnamed patterns and variables as a preview [Doc: JEP 443](https://openjdk.org/jeps/443). Java 22: final without change [Final since Java 22, JEP 456] [Doc: JEP 456](https://openjdk.org/jeps/456). Java 25: a component pattern with a primitive type that differs from the component's type, such as `int a` for a `long` component, is a primitive pattern [Preview in Java 25, JEP 507]; in the lab it fails with `compiler.err.preview.feature.disabled.plural` without `--enable-preview` [Doc: JEP 507](https://openjdk.org/jeps/507) [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). [§1](#1-the-release-model-cadence-lts-and-preview-features) explains why this guide does not teach preview features. On Java 8, 11 and 17 the record pattern in this section is written as the Legacy chain above.
+
 ### Best practices and anti-patterns
+
+- Replace every `instanceof` followed by a cast of the same variable with a type pattern, because the compiler then ties the test to the cast, and a cast of the wrong variable can no longer compile and fail at run time [Doc: JEP 394](https://openjdk.org/jeps/394).
+- Prefer an early return on the negated test (`if (!(o instanceof T t)) return …;`) to nesting the rest of the method inside the `if`, because flow scoping keeps `t` in scope after the `if` and the method stays flat [Doc: JLS 25 §6.3.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.2).
+- Use a nested record pattern when the code needs data several levels down, because one pattern replaces a type test, a cast and a `null` check per level, and the `null` checks cannot be forgotten [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2) [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java).
+- Treat a nested binding of a total type or `var` as nullable, because it matches a `null` component even though the pattern matched [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2); reject `null` components in the record's compact constructor when they are invalid.
+- Keep accessors of records that are matched by patterns free of side effects and cheap, because every match calls them, and an exception becomes a `MatchException` [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java).
+- Use `_` for a `catch` parameter, a lambda parameter, a loop variable or a pattern component the code does not read, because the compiler then enforces that it is not read, and static analysis tools have no unused variable to report [Doc: JEP 456](https://openjdk.org/jeps/456).
+- Do not deconstruct a record into all its components only to use one of them; use `_` or `var _` for the others, because a pattern that names every component reads as if every component mattered [Doc: JEP 456](https://openjdk.org/jeps/456).
+- Do not use a pattern match to work around a missing polymorphic method on types you own; when the same `instanceof` chain appears in many places over a closed set of types, seal the type and use a `switch` ([§3](#3-sealed-classes-and-interfaces), [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)), because an `instanceof` chain is never checked for completeness [Doc: JEP 409](https://openjdk.org/jeps/409).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M07-04 -->
+
+- *"Pattern matching is only syntactic sugar for a cast."* For a type pattern the bytecode is indeed the same as the cast idiom [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java), but the semantics are new: flow scoping lets the compiler reject a binding used where the match may have failed, record patterns add nested matching with their own `null` rules and the `MatchException` for a failing accessor, and [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)'s exhaustiveness checks are built on patterns [Doc: JLS 25 §6.3.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.1) [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2). The myth comes from the first example everyone sees, `if (o instanceof String s)`, where the cast is the only visible difference.
+- *"The binding is in scope for the whole `if` statement."* It is in scope only where the match is certain: the `then` branch, not the `else` branch, and after the `if` only when the other branch cannot complete normally [Doc: JLS 25 §6.3.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.2) [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). The belief comes from ordinary block scoping, where a declaration is visible to the end of its block.
+- *"A pattern variable is final."* Once true: in the Java 14 and 15 previews. Now: [Changed in Java 16: pattern variables are assignable unless declared `final`] [Doc: JEP 394](https://openjdk.org/jeps/394) [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). Early articles written against the previews still say so.
+- *"A pattern `instanceof` that is always true does not compile."* Once true: in Java 16 and 17. Now: it compiles [Changed in Java 21: the subtype restriction was dropped from JLS §15.20.2] [Doc: JLS 17 §15.20.2](https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.20.2) [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). JEP 394 still lists the restriction as one of its refinements, which is where readers pick it up.
+- *"A nested `String s` never matches `null`."* It does when `String` is the component's own type, because the pattern is then total; only a top-level pattern and a record pattern always reject `null` [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2) [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). The myth generalizes the top-level rule, which is the one every tutorial shows.
+- *"A record pattern reads the fields directly, so an ignored component costs nothing."* It calls the accessor of every component, `_` included, left to right [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2) [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). The name "deconstruction pattern" suggests the reverse of the constructor, which assigns fields, so people assume matching reads them.
+- *"`_` is just a convention for an unused name."* That was true in Java 1.0 to 8, where `_` was an identifier. Now: since Java 22 it declares an unnamed variable or pattern that cannot be read, and in Java 9 to 21 it was a compile error (unless the Java 21 preview was enabled) [Doc: JEP 456](https://openjdk.org/jeps/456) [Lab: UnnamedVariablesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/UnnamedVariablesTest.java). The convention comes from other languages (Scala, Python) and from Java code written before Java 9.
+
+Questions that drill this section: [Q07.09](#q07-09), [Q07.10](#q07-10), and [Ex07.2](#ex07-2) for nested patterns over a sealed hierarchy.
 
 ## 5. Pattern matching for `switch`: guards, dominance, `null` and exhaustiveness
 <!-- TASK: SEC-M07-05 -->
