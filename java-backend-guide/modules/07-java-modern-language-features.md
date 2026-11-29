@@ -1050,12 +1050,186 @@ Questions that drill this section: [Q07.15](#q07-15) for module imports against 
 ## 7. The module system (JPMS)
 <!-- TASK: SEC-M07-07 -->
 ### The problem it solves
+
+Before Java 9, every JAR on the class path went into one flat namespace. Three failures came from that, and Java 8 had no defence against any of them:
+- **Everything public was API.** A `public` class in a package called `internal` could be called by any other JAR, so library authors could not change their own internals without breaking someone. The JDK suffered from it most: code all over the ecosystem called `sun.misc.Unsafe` and other `sun.*` classes that were never meant to be used, which tied libraries to one JDK's implementation details [Doc: JEP 260](https://openjdk.org/jeps/260).
+- **Missing or duplicated JARs showed up only at run time.** The class path has no notion of "this JAR needs that one". A missing dependency appears as a `NoClassDefFoundError` the first time some code path touches the class, maybe days after deployment. Two versions of the same library both load, and which class wins depends on class-path order, because the class loader searches its URLs in the order given (the "JAR hell" of large applications) [Doc: JEP 261](https://openjdk.org/jeps/261) [Src: JDK 25, URLClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java).
+- **The runtime was all or nothing.** A service that used `java.base` and `java.sql` still shipped the whole JDK, because nothing said which parts of it the service needed [Doc: JEP 200](https://openjdk.org/jeps/200).
+
+The **Java Platform Module System** (JPMS, [Final since Java 9, JEP 261](https://openjdk.org/jeps/261)) answers all three with one idea: a **module** is a named set of packages with a declaration, `module-info.java`, that says which other modules it needs and which of its packages other modules may use. The compiler and the JVM both enforce it. The JDK itself was split into modules (`java.base`, `java.sql`, `java.net.http`, …) [Doc: JEP 200](https://openjdk.org/jeps/200), and since Java 16 its internal packages are closed to application code by default (see the Version notes below). This is why a Java 8 service that reflects into JDK classes can fail at start-up on Java 17, the incident [Q07.25](#q07-25) works through.
+
 ### Mental model
+
+Think of a module as an office building with a reception desk. The `module-info.java` is the building's rule sheet:
+- `requires other.building` says "our staff may visit that building". Without it, the doors stay shut even if the other building has public rooms (**readability**).
+- `exports some.floor` says "visitors may walk into the public rooms on this floor and talk to whoever sits at a public desk". Visitors still cannot open locked drawers (**accessibility**: public types and their public and protected members only).
+- `opens some.floor` says "inspectors may open every drawer on this floor, at run time" (**deep reflection** with `setAccessible`). It does not let visitors in at compile time.
+- `requires transitive` is a promise to your own visitors: "whoever may visit us may also visit that building", because our public rooms hand out its forms.
+- Floors that are neither exported nor opened are staff-only, for everyone, including the inspectors (**strong encapsulation**).
+
+Code on the class path lives in one shared, open-plan building with no rule sheet: the **unnamed module**. It can visit every building, but no named building lists it, so named modules cannot call into it.
+
+```mermaid
+flowchart LR
+    R["root modules (--module, or the defaults for class-path code)"] --> RES["resolution: follow requires edges, check for missing modules and split packages"]
+    RES --> G["readability graph: who reads whom (requires, requires transitive)"]
+    G --> CT["compile time: javac allows a reference if the module reads the target and the package is exported"]
+    G --> RT["run time: the JVM checks the same rule on every linked reference"]
+    G --> REF["reflection: setAccessible needs the package opened to the caller"]
+    EXP["exports p"] --> CT
+    EXP --> RT
+    OPN["opens p"] --> REF
+```
+
+What to notice: exports and opens are two separate permissions. Exports feeds the compile-time and run-time checks; opens feeds only reflection. Both checks happen on top of readability, which resolution decides once, before any code runs.
+
 ### How it actually works
+
+**The declaration.** A module declaration names the module and lists directives: `requires` (with the modifiers `transitive` and `static`), `exports` and `opens` (each optionally qualified with `to` and a list of modules), `uses` and `provides … with` [Doc: JLS 25 §7.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7). A module that does not mention `java.base` has an implicitly declared dependence on it [Doc: JLS 25 §7.7.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7.1). Compiled, the declaration becomes `module-info.class` in the root of the module's JAR or directory, and the JVM reads it as a `ModuleDescriptor` [Doc: Java 25 API, ModuleFinder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/ModuleFinder.html).
+
+**Resolution builds the readability graph.** At start-up, the module system starts from the **root modules** (the module named by `--module`, or, for class-path code, every system module that exports at least one package without qualification, which is the rule since JDK 11), follows `requires` edges through the **observable** modules (those on the module path and in the runtime image), and fails fast if a required module is missing [Doc: JEP 261](https://openjdk.org/jeps/261). The result is a `Configuration`; defining it to class loaders gives a `ModuleLayer` (the boot layer for the application, or a child layer built at run time, which is how the lab loads its test modules) [Doc: Java 25 API, Configuration](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/Configuration.html). How a layer maps modules to class loaders is the subject of [08](08-jvm-memory-and-class-loading.md); here a layer is just "the set of modules the JVM is running with". Readability is fixed by this step: in the lab, a module that does not `requires m.lib` cannot use `m.lib`'s exported `Api` (`compiler.err.package.not.visible`) [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java).
+
+**`requires` modifiers.** `requires transitive M` gives every module that reads the current module an implied dependence on `M` too [Doc: JLS 25 §7.7.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7.1). Use it when `M`'s types appear in your exported API: in the lab, `m.app` requires only `m.mid`, `m.mid` declares `requires transitive m.lib`, and `m.app` compiles and runs against `m.lib.api.Api`; change it to a plain `requires` and `m.app` fails with `compiler.err.package.not.visible` [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java). `requires static M` means "mandatory at compile time, optional at run time" [Doc: JLS 25 §7.7.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7.1): resolution does not pull `M` in. In the lab, a layer built with `m.app` as its only root leaves `m.lib` out even though it is on the module path, and the first call that touches `m.lib.api.Api` throws `NoClassDefFoundError`; with `m.lib` added as a root, the same call works [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java). That is the pattern for optional integrations (an annotation processor's annotations, an optional metrics library): the code must check that the module is present before using it.
+
+**Accessibility: exports.** For code outside a module, only the `public` and `protected` types of exported packages, and their `public` and `protected` members, are accessible, at compile time and at run time; nothing in a package that is not exported is [Doc: JLS 25 §7.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7). The JVM enforces this itself, not only `javac`. The lab shows each layer of enforcement [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java):
+- `javac` rejects a reference to `m.lib.internal.Secret` with `compiler.err.package.not.visible`, the same key as for a module that is not read;
+- if `m.app` was compiled against a version of `m.lib` that exported the package and runs against one that does not (separate compilation, as after a library upgrade), the call fails at run time with `IllegalAccessError: … because module m.lib does not export m.lib.internal to module m.app`;
+- reflection is checked too: `getMethod("s").invoke(…)` on that public method from class-path code throws `IllegalAccessException` ("module m.lib does not export m.lib.internal to unnamed module").
+
+A **qualified export**, `exports p to friend.a, friend.b`, makes the package accessible to the listed modules only; in the lab, `m.friend` compiles against `m.lib.internal` and `m.app` does not [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java). The JDK uses qualified exports to share internals between its own modules: `java.base` exports packages such as `jdk.internal.misc` only to a list of named JDK modules [Src: JDK 25, java.base module-info.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/module-info.java).
+
+**Reflection: opens.** Frameworks that map objects (JSON mappers, ORMs, dependency-injection containers) read and write private fields with `setAccessible(true)`, which the JLS calls reflective access [Doc: JLS 25 §7.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7). `setAccessible` succeeds on a member of another module only if the member's package is **open** to the caller's module, or if the member is public in a public class of a package exported to the caller [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)). Everything else throws `InaccessibleObjectException`, a `RuntimeException` added in Java 9 [Src: JDK 25, InaccessibleObjectException](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/InaccessibleObjectException.java). In the lab [Lab: ModuleReflectionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleReflectionTest.java):
+- with `exports m.lib.conf;`, calling the public `name()` reflectively works, and `setAccessible(true)` on the private field `secret` throws `InaccessibleObjectException: Unable to make field private java.lang.String m.lib.conf.Config.secret accessible: module m.lib does not "opens m.lib.conf" to unnamed module …`;
+- with `opens m.lib.conf;` (and no `exports`), the same `setAccessible` works, but `javac` still rejects a compile-time reference to `m.lib.conf.Config` (`compiler.err.package.not.visible`): opens is a run-time-only permission;
+- at run time an opened package also counts as exported, so `Module.isExported("m.lib.conf")` is `true` while the descriptor's `exports()` is empty [Doc: Java 25 API, Module.isExported](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Module.html#isExported(java.lang.String,java.lang.Module));
+- `open module m.lib { }` opens every package to every module, so the deep reflection works without any `opens` line [Doc: JLS 25 §7.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7);
+- `trySetAccessible()` returns `false` instead of throwing, which lets a library fall back quietly.
+
+The JDK's own packages follow the same rule: from class-path code, `String.class.getDeclaredField("value").setAccessible(true)` throws `InaccessibleObjectException` ("module java.base does not "opens java.lang" to unnamed module") [Lab: ModuleReflectionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleReflectionTest.java). The exceptions are the "critical internal APIs" such as `sun.misc.Unsafe`, which live in the module `jdk.unsupported`, which exports and opens `sun.misc` and `sun.reflect`, so they stay usable until they get supported replacements [Doc: JEP 260](https://openjdk.org/jeps/260).
+
+**Breaking encapsulation on purpose: launcher options.** The `java` launcher can change a module's declaration at start-up [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html):
+- `--add-opens module/package=target` opens a package to a module (`ALL-UNNAMED` means the class path). In the lab, the probe that fails without it prints `opened` when run with `--add-opens java.base/java.lang=ALL-UNNAMED` [Lab: LauncherFlagsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/LauncherFlagsTest.java);
+- `--add-exports module/package=target` exports one, at compile time (`javac`) and at run time;
+- `--add-reads`, `--add-modules` (add root modules, such as one only loaded reflectively), `--limit-modules` (shrink the observable modules) and `--patch-module` cover the rest. In the lab, a class-path program run with `--limit-modules java.base` has no `java.sql` in its boot layer, and `Class.forName("java.sql.Connection")` throws `ClassNotFoundException` [Lab: LauncherFlagsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/LauncherFlagsTest.java).
+
+An executable JAR can carry the same grants in its manifest: the launcher reads `Add-Exports` and `Add-Opens` (values `module/package`, separated by spaces, granted to all unnamed modules) from the main manifest only when it starts the application with `java -jar` [Src: JDK 25, LauncherHelper.getMainClassFromJar](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/sun/launcher/LauncherHelper.java). A library JAR's manifest has no such effect.
+
+**The unnamed module and automatic modules.** Every class loaded from the class path is in its class loader's unnamed module: in the lab, the test class reports `getModule().isNamed()` as `false` and `getName()` as `null`, while `String.class.getModule()` is `java.base` [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java). The unnamed module reads every module and exports and opens all its packages, but a named module cannot declare a dependence on it (it has no name), and in the lab a named module's `canRead` of the unnamed module is `false` [Doc: JEP 261](https://openjdk.org/jeps/261) [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java). To let modular code use a library that has no `module-info.class`, a plain JAR put on the **module path** becomes an **automatic module**. Its name comes from the `Automatic-Module-Name` manifest attribute if present, or else from the file name: the `.jar` suffix and the version part are dropped and non-alphanumeric characters become dots [Doc: Java 25 API, ModuleFinder.of](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/ModuleFinder.html#of(java.nio.file.Path...)). In the lab, `commons-text-1.13.0.jar` becomes `commons.text` with version `1.13.0`, the same file with `Automatic-Module-Name: org.apache.commons.text` becomes `org.apache.commons.text`, and the automatic module exports and opens every package and reads the unnamed module [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java). A name derived from a file name changes when someone renames the file, which is why library maintainers publish `Automatic-Module-Name`.
+
+**Split packages.** A package must belong to one module. The module system enforces this in two places, both checked in the lab [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java):
+- if a module reads two modules that both export `shared.util`, `javac` reports `compiler.err.package.clash.from.requires`, and resolution at run time fails with `ResolutionException: Modules m.a and m.b export package shared.util to module m.app` (the two names come in either order);
+- even when neither exports it, two modules containing `shared.util` cannot be defined to one class loader: `defineModulesWithOneLoader` throws `LayerInstantiationException: Package shared.util in more than one module`. With one loader per module (`defineModulesWithManyLoaders`), the same two modules load. At start-up the JVM checks for split packages among the modules it maps to its built-in class loaders, which includes the application's modules from the module path, so there the split package stops the application before `main` [Src: JDK 25, ModuleBootstrap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/module/ModuleBootstrap.java).
+
+On the class path the same two JARs load without complaint and the first one on the path wins for each class [Src: JDK 25, URLClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java), which is how split packages hide in class-path applications until they move to the module path.
+
+**Services.** `uses S` in a consumer and `provides S with Impl` in a provider replace the `META-INF/services` files of the class path (which still work for JARs on the class path) [Doc: Java 25 API, ServiceLoader](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html). The provider's package does not have to be exported: `ServiceLoader` instantiates it anyway. Three details the lab checks [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java):
+- a module that calls `ServiceLoader.load` for a service it did not declare with `uses` gets `ServiceConfigurationError` ("… does not declare `uses`");
+- provider modules nobody `requires` enter the graph only through **service binding**: `Configuration.resolveAndBind` adds them, plain `resolve` does not, so a layer resolved without binding finds no provider (the boot layer is resolved with binding [Src: JDK 25, jdk.internal.module.Modules](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/module/Modules.java));
+- `ServiceLoader.load(S.class)` searches from the thread's context class loader; in the lab that is the system class loader, which cannot see a child layer, so a host that loads plugins in its own layer must call `ServiceLoader.load(layer, S.class)`.
+
+**`jlink`.** Because the JDK is modular, `jlink` can assemble a custom runtime image that holds only the modules an application needs and their dependences [Final since Java 9, JEP 282](https://openjdk.org/jeps/282). `jdeps --print-module-deps` prints the comma-separated module list to pass to `jlink --add-modules` [Doc: jdeps man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeps.html). Building small container images with it belongs to [49](49-containers-kubernetes-and-aws.md).
+
+**In practice.** Most Spring Boot services never write a `module-info.java`: they run on the class path, so their code and their libraries are in unnamed modules, and the module system shows up for them only as the strong encapsulation of the JDK (the Framework vs language note below). Teams that do modularize get reliable configuration, enforced API boundaries and `jlink` images, and pay for it with `opens` lines for every framework that reflects on their classes and with libraries that are not modules yet. Boundaries between the packages of one application are usually enforced with architecture tests instead, which is how [52](52-ddd-and-clean-architecture.md) does it.
+
 ### Code
+
+**Approach.** Build a small shop out of four modules and let a reflection-based "framework" read a private field, so each directive in one `module-info.java` has a visible job. Steps:
+1. `shop.money` exports a `Money` record.
+2. `shop.mapper` stands in for a JSON mapper: `FieldMapper.toMap` reads every declared field with `setAccessible(true)`.
+3. `shop.billing` returns `Money` from its exported API, so it `requires transitive shop.money`; it uses the mapper, so it `requires shop.mapper`; it `exports` its API package, `opens` its model package to the mapper only, and keeps its tax table package hidden.
+4. `shop.app` requires only `shop.billing` and still uses `Money`.
+
+The sources live in `src/test/resources/m07/s07/shop/` and are compiled and loaded by the tests through `ModuleWorkspace`, because a `module-info.java` in the lab's own `src/main` would turn the whole lab into a module.
+
+```java
+module shop.billing {
+    requires transitive shop.money; // Money appears in the exported API, so readers of shop.billing get it too
+    requires shop.mapper; // used only inside this module
+
+    exports shop.billing.api; // the public API: compile-time and run-time access to public types
+    opens shop.billing.model to shop.mapper; // deep reflection, at run time only, for the mapper only
+    // shop.billing.internal is neither exported nor opened: strongly encapsulated
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/s07/shop/shop.billing/module-info.java](../labs/java-language/src/test/resources/m07/s07/shop/shop.billing/module-info.java)</sub>
+
+```java
+package shop.mapper;
+
+import java.lang.reflect.Field;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public final class FieldMapper {
+
+    private FieldMapper() {}
+
+    // Deep reflection: setAccessible on private fields works only if the object's package is open to this module.
+    public static Map<String, Object> toMap(Object object) throws IllegalAccessException {
+        Map<String, Object> values = new LinkedHashMap<>();
+        for (Field field : object.getClass().getDeclaredFields()) {
+            field.setAccessible(true);
+            values.put(field.getName(), field.get(object));
+        }
+        return values;
+    }
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/s07/shop/shop.mapper/shop/mapper/FieldMapper.java](../labs/java-language/src/test/resources/m07/s07/shop/shop.mapper/shop/mapper/FieldMapper.java)</sub>
+
+```java
+module shop.app {
+    requires shop.billing; // no "requires shop.money": shop.billing passes it on with requires transitive
+
+    exports shop.app;
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/s07/shop/shop.app/module-info.java](../labs/java-language/src/test/resources/m07/s07/shop/shop.app/module-info.java)</sub>
+
+In the lab, `shop.app.Main.run()` returns `Money[cents=11900, currency=EUR] {number=INV-7, total=Money[cents=11900, currency=EUR]}`, and the layer holds exactly the four modules. Each directive is then removed or bypassed once [Lab: ShopModulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ShopModulesTest.java):
+- without the `opens` line, the call fails inside `FieldMapper` with `InaccessibleObjectException` ("module shop.billing does not "opens shop.billing.model" to module shop.mapper"): the exact message a framework user sees;
+- because the `opens` is qualified, test code on the class path still cannot `setAccessible` on `Invoice.number`;
+- a class in `shop.app` that names `shop.billing.internal.TaxTable` fails with `compiler.err.package.not.visible`;
+- with `requires shop.money;` instead of `requires transitive`, `shop.app` no longer compiles (`compiler.err.package.not.visible`).
+
+Without modules (Java 8, or any class-path application today), the same four JARs need no declarations, and nothing stops `shop.app` from calling `TaxTable` or the mapper from reading any field.
+
 ### Failure modes and operations
+
+The module system fails at three moments, and each has its own signal:
+- **At start-up, during resolution.** A missing required module or a split package stops the JVM before `main` runs, with a `FindException` ("Module m.lib not found, required by m.app") or a `ResolutionException` naming the modules (or, for a split package inside one loader, `LayerInstantiationException`) [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java). This is the point of reliable configuration: the failure is in the deploy, not hours later. It shows up when a service moves from the class path to the module path, or when a new dependency brings a second JAR that contains one of your packages.
+- **On first use of a class.** A module that is observable but not in the graph (a `requires static` dependency nobody added, a module the application only loads by name, a `jlink` image built without a module used through reflection or `ServiceLoader`) produces `NoClassDefFoundError` or `ClassNotFoundException` on the code path that needs it [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java) [Lab: LauncherFlagsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/LauncherFlagsTest.java). The fix is `--add-modules` (or `requires`), and for images, adding the module to `jlink --add-modules` and testing the image itself, not only the build. `jdeps` sees static references only, so modules used reflectively must be added by hand [Doc: jdeps man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeps.html).
+- **On first reflective access.** `InaccessibleObjectException` from a framework at start-up or on the first request that serializes a type, typically right after a JDK upgrade or after a class moved into a module. The stack trace names the module, the package and the target module, which tells you exactly which `opens` (or `--add-opens`) is missing. The 11 → 17 version of this incident is [Q07.25](#q07-25).
+
+Load plays no part: resolution runs once, at start-up, and the access checks are done when the JVM links a reference or when reflection is set up, not per call. To see what the JVM resolved, start it with `--show-module-resolution` (prints the resolution during start-up), use `--describe-module` for one module's declaration, and `java --list-modules` for what an image contains [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). At deployment, every `--add-opens` and `--add-exports` lives in a launch script, a `JAVA_TOOL_OPTIONS` variable or an executable JAR's manifest, so keep them in one place under version control and review them on each JDK upgrade.
+
+> [!NOTE]
+> **Framework vs language.** The module system is the language and the JVM: `javac` checks readability and exports, the JVM checks them again when it links code and when reflection asks for access (JLS 25 §7.7, JEP 261). Spring adds no module rules of its own. A Spring Boot executable JAR is started by Boot's `JarLauncher`, which builds a `LaunchedClassLoader` (a `URLClassLoader` subclass) over `BOOT-INF/classes/` and the JARs in `BOOT-INF/lib/` and sets it as the thread's context class loader [Src: Spring Boot 4.1.2, Launcher](https://github.com/spring-projects/spring-boot/blob/v4.1.2/loader/spring-boot-loader/src/main/java/org/springframework/boot/loader/launch/Launcher.java) [Src: Spring Boot 4.1.2, JarUrlClassLoader](https://github.com/spring-projects/spring-boot/blob/v4.1.2/loader/spring-boot-loader/src/main/java/org/springframework/boot/loader/net/protocol/jar/JarUrlClassLoader.java). So the application and all its libraries are class-path code in an unnamed module, reflection by Spring, Hibernate or Jackson on your classes is never blocked by JPMS (all packages of an unnamed module are open to all modules [Src: JDK 25, AccessibleObject](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/AccessibleObject.java)), and only the JDK's own modules stay strongly encapsulated. How Boot packages and starts the application is in [20](20-spring-boot-autoconfiguration-and-config.md); compiler and launcher flags in the build are in [48](48-build-maven-and-gradle.md).
+
+> [!NOTE]
+> **Version notes.** Java 8: no modules; everything public on the class path is accessible, and `sun.*` internals are reachable with `setAccessible`. Java 9: the module system, the modular JDK and `jlink` [Final since Java 9, JEP 261](https://openjdk.org/jeps/261) [Doc: JEP 200](https://openjdk.org/jeps/200) [Doc: JEP 282](https://openjdk.org/jeps/282); internal JDK packages that existed in Java 8 stay open to class-path code by default, with a warning on first illegal access (`--illegal-access=permit`) [Doc: JEP 403](https://openjdk.org/jeps/403). Java 11: the default root modules for class-path code become every system module with an unqualified export (no longer `java.se`) [Doc: JEP 261](https://openjdk.org/jeps/261). Java 16: strong encapsulation by default (`--illegal-access=deny`) [Doc: JEP 396](https://openjdk.org/jeps/396). Java 17: `--illegal-access` is obsolete and has no effect except a warning; only `--add-opens`, `--add-exports` or the manifest attributes open JDK internals [Final since Java 17, JEP 403](https://openjdk.org/jeps/403); the JDK 25 `java` man page lists it under "Obsolete Java Options" [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). Java 25 (default): same rules; module import declarations ([§6](#6-java-25-language-additions-module-import-declarations)) use module names but change nothing about access.
+
 ### Best practices and anti-patterns
+
+- Export only the packages that form your API and keep implementation packages unexported, because whatever you export, someone will depend on, and the JVM then enforces the boundary for you [Doc: JLS 25 §7.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7).
+- Use `requires transitive` exactly for the modules whose types appear in your exported signatures, because readers then compile without having to know your dependencies, and a plain `requires` for everything used only inside [Lab: ShopModulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ShopModulesTest.java).
+- Open packages to the framework module that needs them (`opens p to <its module name>`) rather than declaring an `open module`, because a qualified `opens` gives deep reflection to one module and keeps every other caller out [Lab: ShopModulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ShopModulesTest.java).
+- Publish `Automatic-Module-Name` in the manifest of every library that is not a module yet, because otherwise modular users depend on a name derived from your file name, which changes when the file is renamed [Doc: Java 25 API, ModuleFinder.of](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/ModuleFinder.html#of(java.nio.file.Path...)).
+- Check that a `requires static` module is present (`ModuleLayer.findModule`) before using it, because otherwise the first call fails with `NoClassDefFoundError` [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java).
+- In a plugin host, pass the plugin layer to `ServiceLoader.load(layer, S.class)`, because the one-argument form searches from the context class loader and finds nothing in a child layer [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java).
+- Stay on the class path for a typical Spring Boot service unless you need `jlink` images or enforced boundaries between teams' code, because the frameworks expect it and an architecture test ([52](52-ddd-and-clean-architecture.md)) gives package boundaries at a fraction of the cost.
+- **Security:** Treat every `--add-opens` and `Add-Opens` entry as a permanent hole: it opens that package to every class in the target module (all class-path code for `ALL-UNNAMED`) for the whole life of the JVM, not only to the library that needed it, because the JDK's strong encapsulation exists to protect the integrity of the platform [Doc: JEP 403](https://openjdk.org/jeps/403) [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). Add each one with the library and version that needs it, and remove it when the library is upgraded.
+
 ### Misconceptions and traps
+
+- *"Since Java 9, code has to be modular."* The class path still works in Java 25, and most applications use it [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java). The myth comes from Java 9's launch, when the module system was the headline feature and the first JDK 9 builds broke tools that reached into JDK internals.
+- *"`exports` makes private members reflectively accessible."* `exports` gives access to public and protected members only; `setAccessible` on a private field needs `opens` [Doc: JLS 25 §7.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7) [Lab: ModuleReflectionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleReflectionTest.java). The confusion comes from the class-path years, when anything visible could be made accessible.
+- *"`opens` is a stronger `exports`."* `opens` is run time only: an opened, unexported package cannot be compiled against [Lab: ModuleReflectionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleReflectionTest.java). It feels stronger because at run time it grants more (all members), so people expect it to include compile-time access too.
+- *"Access is only checked by `javac`."* The JVM checks it again: code compiled against an exported package fails with `IllegalAccessError` when it runs against a version that no longer exports it [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java). The myth comes from `private`, which many developers know mainly as a compiler error.
+- *"`--add-opens` is only a risk in production."* It removes the protection for that package for every caller in that runtime, in every environment where it is set [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). It is often added to make a test or a local run pass and then copied into production launch scripts unchanged.
+- *"`--illegal-access=permit` brings back the Java 8 behavior."* Once true: until Java 16 it opened the JDK's internal packages to class-path code. Now: since Java 17 the option is ignored with a warning [Changed in Java 17: --illegal-access is obsolete] [Doc: JEP 403](https://openjdk.org/jeps/403).
+
+Questions that drill this section: [Q07.16](#q07-16) for the directives, [Q07.17](#q07-17) for `exports` against `opens`, [Q07.18](#q07-18) for class path against module path, and [Q07.25](#q07-25) for the upgrade incident. [Exercise 07.3](#ex07-3) builds a modular plugin host.
 <!-- /TASK: SEC-M07-07 -->
 
 ## 8. `HttpClient` and the library changes worth knowing
