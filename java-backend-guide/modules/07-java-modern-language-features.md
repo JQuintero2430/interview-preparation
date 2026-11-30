@@ -2290,20 +2290,488 @@ The lab compiles each hierarchy, asserts each key, compiles C as a module, and c
 <a id="q07-08"></a>
 ### Q07.08 · Design · Trade-off · Model a payment outcome as an algebraic data type: sealed interface, records and exhaustive `switch`, versus an enum, a class hierarchy with methods, and the visitor pattern
 
+A checkout service calls a payment provider and gets back one of three outcomes. **Approved** carries an authorization code and the captured amount. **Declined** carries a reason and whether a retry may succeed. **Pending** means the customer must finish a bank challenge (a 3-D Secure page), and carries the challenge URL and how long it stays valid. Three parts of the system use the outcome: the web layer maps it to an HTTP status, the checkout workflow decides the next step, and the metrics code counts it. Design the type, and argue against the three alternatives the team proposes: an enum, an abstract class whose subclasses implement the operations, and a visitor.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Make `Outcome` a sealed interface with three records, `Approved`, `Declined` and `Pending`. Each operation is then one method with an exhaustive `switch` and no `default`, in the layer that owns it. This is an **algebraic data type**: a record is a *product* (this field and that field), and the sealed interface is a *sum* (this kind or that kind). An enum fails because the kinds carry different data: you would need one class with every field, most of them `null` for most outcomes. Methods on the classes pull HTTP status codes and workflow rules into the payment types. A visitor gives the same compile-time check, but needs an `accept` method on every class and a class per operation. Choose by what changes more often. Here the set of outcomes is fixed by the provider contract, and operations get added. That is the case where a sealed type wins. An open hierarchy with methods wins when outside code must be able to add kinds.
+
+**Full explanation.** The design question is really two: how to give each outcome its own data, and how to make the compiler check that every operation handles every outcome. [§3](#3-sealed-classes-and-interfaces) gives the vocabulary, and [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness) gives the `switch` rules.
+
+1. **Each kind carries only its own data.** A record per kind makes illegal states impossible to build: an `Approved` has no decline reason, and a `Declined` has no authorization code. JEP 409 names the combination: "record classes allow us to express product types, and sealed classes allow us to express sum types" [Doc: JEP 409](https://openjdk.org/jeps/409).
+2. **The set of kinds is closed.** `permits Approved, Declined, Pending` lists every kind, and the JVM refuses any other class that tries to implement `Outcome` ([Q07.06](#q07-06)).
+3. **Each operation is exhaustive.** A `switch` over `Outcome` with a case per record needs no `default`. When a fourth kind is added, every such `switch` stops compiling until it handles the new kind. In the lab, adding `Refunded` to the `permits` list gives `compiler.err.not.exhaustive` in the status mapping [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+4. **Operations live where they belong.** The HTTP mapping goes in the web layer, and the next-step rule goes in the checkout service. The outcome types stay plain data, with no dependency on either layer.
+
+The alternatives, each judged on the same points:
+
+| Design | Per-kind data | Compiler checks every kind is handled | Adding a kind | Adding an operation |
+|---|---|---|---|---|
+| Enum `APPROVED, DECLINED, PENDING` plus fields on one result class | No: one class holds every field, and most are `null` for a given status | Only for an enum `switch` expression, and never for the fields | A constant, plus more nullable fields | A `switch` or a method on the enum |
+| Sealed interface + records + exhaustive `switch` | Yes | Yes, for every `switch` without `default` | Every `switch` fails to compile until it handles the kind | One new method |
+| Abstract class, each subclass implements `httpStatus()`, `nextStep()` … | Yes | Yes, for the abstract methods; not for any `switch` over the open type | One class, no other change | A method in every class, and the types now depend on the web layer |
+| Visitor (`accept` + one `visit` method per kind) | Yes | Yes: each visitor must implement every `visit` method | A class, a `visit` method, and every visitor fails to compile until it implements it | One visitor class |
+
+The lab checks the two compile-time claims that matter. First, the visitor gives the same guarantee as the `switch`: after `visitRefunded` is added to the visitor interface, the existing status visitor fails with `compiler.err.does.not.override.abstract`. Second, the guarantee needs the type to be sealed: the same two-case `switch` over an open (not sealed) `Outcome` interface fails with `compiler.err.not.exhaustive`, so it would need a `default` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). JEP 441 calls such a `default`, in a `switch` that could be exhaustive, "pernicious, since the compiler can do a better job of checking exhaustiveness without one" [Doc: JEP 441](https://openjdk.org/jeps/441).
+
+When each design wins:
+- **Enum:** when the kinds carry no data of their own. `DeclineReason` below is an enum, and it is the right type for it.
+- **Sealed type + records:** when the kinds are fixed by the domain or by a contract, and new operations keep appearing in different layers. That is this case.
+- **Methods on an open hierarchy:** when the behavior belongs to the data, and other code must be able to add kinds (a plugin per payment provider, say). No `switch` over that type can be exhaustive, so do not write one.
+- **Visitor:** when the hierarchy cannot be sealed, for example because it predates Java 17 or is in a library you cannot change, or when the code base cannot yet use pattern `switch` (final only since Java 21).
+
+**Code.** The approach: one sealed interface with three records, and two operations, each one `switch` without `default` that reads only the components it needs.
+
+1. Declare `Outcome` sealed, with the three records as its permitted subtypes.
+2. Map to an HTTP status: a guarded record pattern sends a suspected-fraud decline to 403, before the general `Declined` case sends the rest to 402.
+3. Decide the next step: deconstruct each record, and use the `retryable` component as a guard.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_08.java
+    public enum DeclineReason {
+        INSUFFICIENT_FUNDS,
+        CARD_EXPIRED,
+        SUSPECTED_FRAUD,
+        ISSUER_UNAVAILABLE
+    }
+
+    public sealed interface Outcome permits Approved, Declined, Pending {}
+
+    public record Approved(String authorizationCode, long capturedCents) implements Outcome {}
+
+    public record Declined(DeclineReason reason, boolean retryable) implements Outcome {}
+
+    public record Pending(String challengeUrl, Duration expiresIn) implements Outcome {}
+
+    // Presentation concern: lives in the web layer, not in the outcome types.
+    public static int httpStatus(Outcome outcome) {
+        return switch (outcome) {
+            case Approved _ -> 200;
+            case Declined(var reason, var _) when reason == DeclineReason.SUSPECTED_FRAUD -> 403;
+            case Declined _ -> 402;
+            case Pending _ -> 202;
+        };
+    }
+
+    // Workflow concern: lives in the checkout service.
+    public static String nextStep(Outcome outcome) {
+        return switch (outcome) {
+            case Approved(var code, var cents) -> "ship: captured " + cents + " cents, auth " + code;
+            case Declined(var reason, var retryable) when retryable -> "retry later: " + reason;
+            case Declined(var reason, var _) -> "ask for another payment method: " + reason;
+            case Pending(var url, var expiresIn) -> "redirect to " + url + " within " + expiresIn.toMinutes() + " min";
+        };
+    }
+```
+
+The visitor version of `httpStatus` needs an `accept` method in each record and a class for the operation:
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_08Visitor.java
+    public interface OutcomeVisitor<R> {
+        R visitApproved(Approved approved);
+
+        R visitDeclined(Declined declined);
+
+        R visitPending(Pending pending);
+    }
+
+    public interface Outcome {
+        <R> R accept(OutcomeVisitor<R> visitor);
+    }
+
+    public record Approved(String authorizationCode, long capturedCents) implements Outcome {
+        @Override
+        public <R> R accept(OutcomeVisitor<R> visitor) {
+            return visitor.visitApproved(this);
+        }
+    }
+
+    public record Declined(DeclineReason reason, boolean retryable) implements Outcome {
+        @Override
+        public <R> R accept(OutcomeVisitor<R> visitor) {
+            return visitor.visitDeclined(this);
+        }
+    }
+
+    public record Pending(String challengeUrl, Duration expiresIn) implements Outcome {
+        @Override
+        public <R> R accept(OutcomeVisitor<R> visitor) {
+            return visitor.visitPending(this);
+        }
+    }
+
+    static final class HttpStatus implements OutcomeVisitor<Integer> {
+        @Override
+        public Integer visitApproved(Approved approved) {
+            return 200;
+        }
+
+        @Override
+        public Integer visitDeclined(Declined declined) {
+            return declined.reason() == DeclineReason.SUSPECTED_FRAUD ? 403 : 402;
+        }
+
+        @Override
+        public Integer visitPending(Pending pending) {
+            return 202;
+        }
+    }
+
+    public static int httpStatus(Outcome outcome) {
+        return outcome.accept(new HttpStatus());
+    }
+```
+
+In the lab, both versions return 200, 402, 402, 403 and 202 for an approval, two ordinary declines, a fraud decline and a pending challenge, and `nextStep` returns one documented sentence per outcome [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *The provider adds a fourth outcome next year. What happens?* If the service owns the type, adding the record makes every `switch` over `Outcome` a compile error until it handles the new kind, which is the reason for the design. If `Outcome` is in a library that other services use, their binaries still link, and each `switch` they compiled earlier throws `MatchException` for the new kind until they are rebuilt ([Q07.13](#q07-13)). The JLS calls adding a permitted subclass a "migration incompatible change" [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1).
+- *Why not `default -> 500` in `httpStatus`, to be safe?* Because then a new outcome compiles, and goes silently to 500. Without the `default`, it is a compile error in the one place that must decide ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)).
+- *Could `Outcome` be an abstract sealed class with a shared field, such as the provider's transaction ID?* Yes. An `abstract` sealed class is covered by its permitted subclasses just like an interface. But a record cannot extend a class (its direct superclass is always `java.lang.Record`) [Doc: JLS 25 §8.10](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10), so the subtypes would become ordinary final classes, and you would write their `equals` and `hashCode` yourself. A component repeated in each record, or a method declared in the interface that each record implements, usually costs less ([02 §6](02-java-equality-immutability-records.md#6-records)).
+- *How does the enum design go wrong in practice?* The result class has `authorizationCode`, `declineReason` and `challengeUrl`, all nullable, and every reader has to know which field is set for which status. Nothing stops a `DECLINED` result that carries an authorization code. The compiler checks the `switch` on the status, but not the fields that go with each status.
+
+**Trap to avoid.** Answering "sealed types replace polymorphism". They replace it for a closed set of kinds whose operations live outside the types. For an open set of kinds whose behavior belongs to the data, a polymorphic method is still the better design, and no `switch` over that type can ever be exhaustive.
+
+</details>
+
 <a id="q07-09"></a>
 ### Q07.09 · Output · Pattern matching for `instanceof`: where is the binding in scope, and what happens with `null`?
+<!-- ledger: core-java-240-01-36, core-java-pdf-03-24 -->
+
+What does `main` print? Then: of the two lines below, which compiles, and why?
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_09.java
+    static String label = "field";
+
+    private Q07_09() {}
+
+    static String describe(Object o) {
+        if (o instanceof String label && label.length() > 3) {
+            return "long text " + label;
+        }
+        return "other, label = " + label;
+    }
+
+    static int lengthOrZero(Object o) {
+        if (!(o instanceof String text)) {
+            return 0;
+        }
+        return text.length();
+    }
+
+    static String trimmed(Object o) {
+        if (o instanceof String s) {
+            s = s.strip();
+            return "[" + s + "]";
+        }
+        return "[]";
+    }
+
+    static String sign(Object o) {
+        return !(o instanceof Integer i) || i <= 0 ? "not a positive int" : "positive int " + i;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(describe("hello"));
+        System.out.println(describe("hi"));
+        System.out.println(describe(null));
+        System.out.println(lengthOrZero("four") + " " + lengthOrZero(null));
+        System.out.println(trimmed("  x  ") + trimmed(null));
+        System.out.println(sign(5) + ", " + sign(-3) + ", " + sign("5"));
+    }
+```
+
+```java
+boolean a = o instanceof String s || s.isEmpty();
+boolean b = !(o instanceof String s) || s.isEmpty();
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).**
+
+```text
+long text hello
+other, label = field
+other, label = field
+4 0
+[x][]
+positive int 5, not a positive int, not a positive int
+```
+
+A pattern variable exists only where the match is certain. In `describe("hi")` the pattern matches, but `label.length() > 3` is false, so the `if` body does not run. After the `if`, the binding is out of scope, and `label` means the static field again. `null` never matches a top-level pattern, so `describe(null)` and `lengthOrZero(null)` take the "no match" path without a `NullPointerException`. Line `b` compiles and line `a` does not: after `||`, the right side runs only when the left side was false, so a binding from a plain `instanceof` on the left is not in scope there (`compiler.err.cant.resolve.location`), while a binding from a negated one is.
+
+**Full explanation.** The rules are [§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)'s flow scoping; each call shows one:
+- **`describe("hello")`.** The pattern matches and the length test is true, so both conditions of `&&` hold and the binding is in scope in the body. In `a && b`, a variable introduced by `a` when true is in scope in `b` [Doc: JLS 25 §6.3.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.1).
+- **`describe("hi")`.** The match succeeds, but the `&&` is false. The `if` can complete normally, so no binding is in scope after it [Doc: JLS 25 §6.3.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.2), and the simple name `label` resolves to the field. A pattern variable may shadow a field, but not another local variable [Doc: JEP 394](https://openjdk.org/jeps/394). This is the trap in the question: the name looks bound to `"hi"`, but it is not.
+- **`describe(null)` and `lengthOrZero(null)`.** when the left operand is `null`, `instanceof` is `false`, with or without a pattern, and no pattern variable is initialized [Doc: JLS 25 §15.20.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.20.2). That is why the pattern form needs no `null` check in front of it.
+- **`lengthOrZero("four")`.** The negated test returns early, so the `if` cannot complete normally when the match fails, and `text` is in scope for the rest of the method.
+- **`trimmed`.** Since Java 16 a pattern variable is an ordinary local variable that can be assigned, unless it is declared `final` [Doc: JEP 394](https://openjdk.org/jeps/394). `trimmed(null)` returns `"[]"`.
+- **`sign`.** In `a || b`, a variable that `a` introduces when *false* is in scope in `b`, and `!(o instanceof Integer i)` is false exactly when `o` is an `Integer`. The whole condition is then false only when both sides are false, so `i` is also in scope in the third operand of `?:` [Doc: JLS 25 §6.3.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.1). `sign(5)` takes it, `sign(-3)` and `sign("5")` do not.
+
+The two lines follow the same `||` rule: in `a`, `s` would be needed exactly when the match failed, so it is not in scope; in `b`, the right side runs only when the match succeeded. The lab asserts the six lines, the error key for `a`, and that `b` compiles [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *What does `instanceof` without a pattern do, and what may its right side be?* It tests whether the left operand is non-`null` and could be cast to the reference type on the right without a `ClassCastException`. A test that could never be true, such as an `Integer` tested against `String`, is a compile-time error, and that rule did not change with patterns [Doc: JLS 25 §15.20.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.20.2) [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java). Older material that shows the operator with `new Integer(5)` uses a constructor that has been deprecated since Java 9. Write `Integer.valueOf(5)`, or let autoboxing do it ([02 §8](02-java-equality-immutability-records.md#8-value-based-classes-and-identity)).
+- *Is a pattern `instanceof` slower than a test and a cast?* No. `javac` emits the same `instanceof`, `checkcast` and store instructions for both, with no `invokedynamic` [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java).
+- *Can you test against a generic type, such as `o instanceof List<String> l`?* Only when the cast is checked at compile time: a `List<Integer>` may be tested against `ArrayList<Integer> a`, but an `Object` cannot be tested against `List<String> l` (`compiler.err.instanceof.reifiable.not.safe`), because erasure leaves no type argument to test at run time [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Erasure is [03](03-java-generics.md)'s topic.
+- *Would `if (o instanceof String s) { … } else { s.length(); }` compile?* No. `s` is introduced when the test is true, so it is in scope in the `then` branch only [Lab: PatternScopeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/PatternScopeTest.java).
+
+**Trap to avoid.** Answering `other, label = hi` for the second line. The pattern matched, but the binding's scope ends with the `if`, and after it the same name means the field.
+
+</details>
 
 <a id="q07-10"></a>
 ### Q07.10 · Concept · Record patterns, nested deconstruction, `var` in patterns, and unnamed variables and patterns
+<!-- ledger: core-java-240-02-07 -->
+
+An interviewer shows `payload instanceof Order(var _, Customer(var _, Address(var _, String country)), var _)` and asks: "What does this do, and what can go wrong?" A candidate answers: "It is a shortcut for reading fields. It reads the fields directly, so the ignored ones cost nothing. `var` here means `Object`. If the customer is `null` you get a `NullPointerException`, and `country` is never `null` after a match. The underscore is just a naming convention, like in Scala." Explain record patterns, and correct each claim.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A record pattern matches a value when it is an instance of the record class and each component, read through its accessor, matches the nested pattern in its place. On a match, the pattern variables are bound. The pattern above tests three types and extracts one field in one expression. All five of the candidate's claims are wrong. Matching calls the accessors, every one of them, left to right, including those for the `var _` components. `var` takes the component's declared type. A `null` customer simply makes the match fail, because `null` never matches a record pattern. `country` can be `null`, because `String country` is total for a `String` component. Finally, `_` has been a real language feature since Java 22, an unnamed variable or pattern that cannot be read; before that, `_` alone was a compile error from Java 9.
+
+**Full explanation.** The rules, with their lab tests, are in [§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns). Taking the claims in order:
+- **"It reads the fields directly."** The component values are obtained "by invoking the accessor method" of each component, and the variables are bound "only if all the patterns in the list match" [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2). In the lab, a record with logging accessors shows one call per component, left to right; matching stops at the first component that does not fit. If an accessor throws, the match throws `MatchException`, with the accessor's exception as its cause, even for a component written `_` [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java) [Lab: UnnamedVariablesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/UnnamedVariablesTest.java).
+- **"`var` means `Object`."** `var` is allowed only directly inside a record pattern, and it takes the component's type [Doc: JLS 25 §14.30.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.1). For a generic record, the type arguments are inferred: against a `Box<Box<String>>`, `Box(Box(var s))` binds `s` as a `String` [Doc: JEP 440](https://openjdk.org/jeps/440) [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java).
+- **"A `null` customer throws."** "The null reference does not match a record pattern", nested or not, so the whole pattern fails, and the `instanceof` is `false` [Doc: JLS 25 §14.30.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.2). This is where the pattern beats a getter chain: the `null` checks are part of the match, so none can be forgotten.
+- **"`country` is never `null`."** A nested type pattern that is unconditional (total) for the component's type matches `null` too, and the same holds for `var` and `_`. So an address without a country code matches, and `country` is `null` [Doc: JLS 25 §14.30.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.3). §4's `OrderCountry` wraps it with `Optional.ofNullable` for that reason.
+- **"`_` is a convention."** Since Java 22, `_` declares an unnamed variable (a local, a resource, a loop variable, a `catch` parameter, a lambda parameter), an unnamed pattern variable (`String _`), or the unnamed pattern, a bare `_` that "can only appear directly in the component pattern list of a record pattern" and means the same as `var _` [Doc: JEP 456](https://openjdk.org/jeps/456) [Doc: JLS 25 §14.30.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.1). It places no name in scope, so the compiler rejects any read of it. Its history explains the misconception: `_` was an identifier until Java 8, which warned, and a compile error from Java 9 to 21 [Doc: JEP 456](https://openjdk.org/jeps/456). The lab reproduces each step with `--release 8`, `21` and `22` [Lab: UnnamedVariablesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/UnnamedVariablesTest.java). It is still not an ordinary identifier: a field or method parameter named `_` is rejected.
+
+The rest of the rules an interviewer may probe: the number of component patterns must equal the number of record components, only record classes can be deconstructed, and the same name cannot be bound twice in one pattern. Each gives its own `javac` key in the lab [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). For a type pattern, `javac` emits a plain `instanceof` and `checkcast`; for a record pattern, it adds one accessor call per component and an exception handler that builds the `MatchException`. Neither uses `invokedynamic`, which belongs to pattern `switch` ([Q07.12](#q07-12)).
+
+**Follow-ups an interviewer will ask.**
+- *Can a record pattern be used in an enhanced `for` header, as in `for (Point(int x, int y) : points)`?* Not in any final release. The Java 20 preview allowed it [Doc: JEP 432](https://openjdk.org/jeps/432), and JEP 440 removed it from the final version in Java 21 [Doc: JEP 440](https://openjdk.org/jeps/440). `javac` 25 does not parse it [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Deconstruct inside the loop body instead.
+- *Can `case _ ->` be the catch-all of a `switch`?* No. A bare `_` is allowed only as a component of a record pattern, and `javac` rejects the `case` with `compiler.err.use.of.underscore.not.allowed.non.variable` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Write `default`, or `case Object _` when the type should be explicit.
+- *When does `_` pay off in a `switch`?* When one label lists several types that are handled the same way: `case Integer _, String _` compiles since Java 22. A label with several patterns may not bind variables, so the unnamed pattern variable is what makes it possible ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)).
+- *A record overrides an accessor to return a defensive copy. Does that matter for patterns?* Yes: every match that reaches that component calls it, and copies the collection again. Keep the accessors of matched records cheap, and free of side effects ([§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)).
+
+**Trap to avoid.** Calling `.length()` on a nested `String` binding right after a successful match, and assuming it cannot be `null`. A total nested pattern lets `null` through. Only the record patterns themselves, and top-level patterns, reject `null`.
+
+</details>
 
 <a id="q07-11"></a>
 ### Q07.11 · Output · A pattern `switch` with guards, `case null` and overlapping types: which label runs, and which version does not compile?
 
+What does `main` print? Then consider five edits, each made alone to this file. Which do not compile, with which `javac` error, and what changes for the ones that do?
+- **A.** Move `case CharSequence cs` above the two `String` labels.
+- **B.** In `bucket`, move `case 0` to the end.
+- **C.** In `bucket`, swap `case 0` and the guarded `case Integer i when i < 0`.
+- **D.** Delete the `default` line in `classify`.
+- **E.** Delete the `case null` line in `classify`.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_11.java
+    static String classify(Object o) {
+        return switch (o) {
+            case null -> "null";
+            case String s when s.isEmpty() -> "empty string";
+            case String s -> "string of " + s.length();
+            case CharSequence cs -> "char sequence of " + cs.length();
+            case Integer i when i > 10 -> "big int";
+            case Integer i -> "int " + i;
+            default -> "other " + o.getClass().getSimpleName();
+        };
+    }
+
+    static String bucket(Integer n) {
+        return switch (n) {
+            case 0 -> "zero";
+            case Integer i when i < 0 -> "negative";
+            case Integer i -> "positive " + i;
+        };
+    }
+
+    public static void main(String[] args) {
+        Object[] inputs = {null, "", "abc", new StringBuilder("xy"), 42, 7, 3.5, 'c'};
+        for (Object input : inputs) {
+            System.out.println(classify(input));
+        }
+        System.out.println(bucket(0) + ", " + bucket(-5) + ", " + bucket(5));
+        try {
+            bucket(null);
+        } catch (NullPointerException e) {
+            System.out.println("bucket(null): " + e.getClass().getSimpleName() + ", message " + e.getMessage());
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).**
+
+```text
+null
+empty string
+string of 3
+char sequence of 2
+big int
+int 7
+other Double
+other Character
+zero, negative, positive 5
+bucket(null): NullPointerException, message null
+```
+
+The first label that applies wins, and a guard that is `false` moves the search on to the next label: `"abc"` fails the empty-string guard and takes `case String s`, and 7 fails `i > 10` and takes `case Integer i`. A `StringBuilder` is a `CharSequence` but not a `String`, so it reaches the third label. `bucket` has no `case null`, so `bucket(null)` throws a `NullPointerException` with no message before any label is tried. A and B do not compile (`compiler.err.pattern.dominated`), and neither does D (`compiler.err.not.exhaustive`). C compiles and returns the same results. E compiles, but then `classify(null)` throws a `NullPointerException`, because `default` never matches `null`.
+
+**Full explanation.** The search order is JLS §14.11.1.2's, explained in [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness): a `null` selector can be taken only by `case null`; otherwise the first label in source order that applies, with its guard `true`; otherwise `default` [Doc: JLS 25 §14.11.1.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.2). Walking the inputs:
+- `null` takes `case null`. `""` matches `case String s` and its guard. `"abc"` matches the same pattern, the guard is `false`, and the search continues with the next label, the unguarded `case String s`.
+- `new StringBuilder("xy")` fails both `String` labels and matches `case CharSequence cs`.
+- 42 passes the `i > 10` guard. 7 fails it and goes on to `case Integer i`.
+- `3.5` (a `Double`) and `'c'` (a `Character`) match no pattern and go to `default`.
+- `bucket(0)` takes the constant label; -5 takes the guarded label; 5 fails the guard and takes `case Integer i`.
+- `bucket(null)`: without `case null`, the compiled code calls `Objects.requireNonNull` on the selector before the search starts, and that method throws a `NullPointerException` without a message [Lab: PatternSwitchCompiledFormTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s05/PatternSwitchCompiledFormTest.java).
+
+The edits, against the dominance and exhaustiveness rules of JLS §14.11.1 [Doc: JLS 25 §14.11.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1):
+- **A.** An unguarded `case CharSequence cs` takes every `String`, so both `String` labels after it are dominated, and `javac` reports `compiler.err.pattern.dominated` twice, once per label.
+- **B.** An unguarded `case Integer i` dominates every later constant of type `Integer`, so `case 0` at the end can never run: `compiler.err.pattern.dominated`.
+- **C.** A guarded label dominates no constant, because JLS 21 and 25 apply that rule only to an unguarded pattern. So C compiles, and 0 fails the `i < 0` guard and reaches `case 0`, as before. (JEP 441's prose states a stricter rule; [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness) explains the difference, and `javac` follows the JLS.)
+- **D.** A `switch` expression over `Object` is exhaustive only with an unconditional pattern or a `default`; the guarded labels never count: `compiler.err.not.exhaustive`.
+- **E.** `case null` is optional, and `default` "does not match a null selector" [Doc: JEP 441](https://openjdk.org/jeps/441). The edited `classify` still returns `other Double` for 3.5, but throws a `NullPointerException` for `null`, whose top stack frame is `Objects.requireNonNull`.
+
+The lab asserts the ten lines, then compiles each edit from the real source file: the error keys for A, B and D, the `bucket` results for C, and the exception and its top frame for E [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *How many times does a guard run?* Once for each selector that matches its pattern, and never for one that does not: in the lab, a counting guard on a `String` label runs once per `String` and never for an `Integer` [Lab: PatternSwitchRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s05/PatternSwitchRuntimeTest.java). Here, `i > 10` runs for 42 and 7 only.
+- *What does a guard that throws do?* The `switch` "completes abruptly for the same reason", so the guard's exception leaves the `switch` as it is; it is not wrapped and the search does not continue [Doc: JEP 441](https://openjdk.org/jeps/441) [Lab: PatternSwitchRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s05/PatternSwitchRuntimeTest.java).
+- *Could `classify` use `case 42 ->` for one number?* No. A constant label needs a selector of type `char`, `byte`, `short`, `int`, `Character`, `Byte`, `Short`, `Integer` or `String` [Doc: JLS 25 §14.11.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1), and on `Object` `javac` reports `compiler.err.constant.label.not.compatible` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Write `case Integer i when i == 42` instead. The classic constant-label rules are [Q01.09](01-java-oop-fundamentals.md#q01-09)'s.
+- *Which label order should a team adopt?* Constants first, then guarded patterns, then unguarded patterns, then `default`. That is the only order in which every label can be reached, and the compiler rejects most others ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)).
+
+**Trap to avoid.** Expecting the most specific label to win, as in overload resolution. The `switch` takes the first label that applies in source order; the compiler rejects an order only when it can prove a label unreachable, as in A and B, and it never looks inside guards.
+
+</details>
+
 <a id="q07-12"></a>
 ### Q07.12 · Concept · Exhaustiveness: when a `switch` must cover every case, how the compiler checks sealed types and record patterns, and how a pattern `switch` compiles
 
+An interviewer asks three things. Which `switch` constructs must cover every possible value, and which may skip some? How does `javac` decide that a set of labels covers a sealed type or a record type? And what does a pattern `switch` look like in bytecode: a chain of `instanceof` tests, or something else?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A `switch` expression must always be exhaustive. A `switch` statement must be exhaustive only when it is *enhanced*: when it uses a pattern or `case null`, or when its selector type is not one of the legacy ones (`char`, `byte`, `short`, `int`, their wrappers, `String`, or an enum). The compiler checks coverage from the unguarded labels only, because it cannot know when a guard is true. A `default` or an unconditional pattern covers everything. An enum is covered when every constant is named. A sealed interface or abstract sealed class is covered when every permitted subtype is. A record type is covered when record patterns cover each component, and several patterns can combine to do it. Exhaustiveness is checked at compile time only, so `javac` adds a synthetic default that throws `MatchException` for a value it did not know about. A pattern `switch` compiles to one `invokedynamic` call site bootstrapped by `SwitchBootstraps.typeSwitch`. The call returns the index of the first label that fits, and a `tableswitch` jumps to that label's code. A guard that is `false` calls the same site again, starting after its own label.
+
+**Full explanation.** Each part with its rule:
+- **Which constructs.** The JLS defines an enhanced `switch` statement as one where "the type of the selector expression is not `char`, `byte`, `short`, `int`, `Character`, `Byte`, `Short`, `Integer`, `String`, or an enum type", or where "there is a case pattern or null literal associated with the switch block", and only those statements, plus every `switch` expression, must be exhaustive [Doc: JLS 25 §14.11.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2). The rule kept old code compiling, since a Java 8 statement over a `String` or an enum never had to cover every value ([§2](#2-var-and-switch-expressions)). The consequence surprises people: adding `case null` to such a statement makes it enhanced, and then it must be exhaustive. In the lab, a `String` statement with `case null` and `case "start"` fails with `compiler.err.not.exhaustive.statement`, and the same statement without `case null` compiles [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+- **How coverage is decided.** JLS §14.11.1.1 checks whether the *unguarded* labels cover the selector type, using rules that recurse into the type's structure [Doc: JLS 25 §14.11.1.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1). For a sealed interface, or an `abstract` sealed class, the permitted subtypes are covered one by one, and subtypes that cannot be instances of the selector's parameterization are skipped. For a record type, the compiler groups the record patterns and checks that their component patterns, together, cover each component type. Guards never count: two labels `case Integer i when i < 0` and `case Integer i when i >= 0` cover every `Integer` in fact, but the lab's `switch` with only those two fails with `compiler.err.not.exhaustive` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness) has the full list, with a lab test per rule, including the `Pair` example where three record patterns do *not* cover a pair of two sealed components.
+- **What exhaustiveness does not promise.** It is "a compile-time approximation of true run-time exhaustiveness": a subtype or enum constant can appear after compilation, so the compiler inserts "a synthetic default clause that throws" [Doc: JEP 441](https://openjdk.org/jeps/441). The exception is `MatchException` [Doc: JLS 25 §15.28.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.2). The JVM does not re-check switches when classes change [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1); [Q07.13](#q07-13) is the incident.
+- **The compiled form.** In the lab's `javac` 25 output: without `case null`, a call to `Objects.requireNonNull(selector)` comes first. Then one `invokedynamic`, bootstrapped by `java.lang.runtime.SwitchBootstraps.typeSwitch` (or `enumSwitch` for an enum selector with a pattern label), takes the selector and a restart index. Its static arguments are the labels in source order. The result feeds a `tableswitch` or `lookupswitch`, and a failed guard stores its label's index plus one as the new restart index and jumps back to the same `invokedynamic` [Lab: PatternSwitchCompiledFormTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s05/PatternSwitchCompiledFormTest.java). The bootstrap's contract is in its Javadoc: -1 for `null`, otherwise "the index of the first element in the labels array starting from the restart index" that matches, and "the length of the labels array" when none does [Src: JDK 25, java.lang.runtime.SwitchBootstraps](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/runtime/SwitchBootstraps.java). How the JDK implements the test chain behind the call site is not part of that contract ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)).
+
+**Code.** The approach: three small `switch` constructs that each isolate one coverage rule, compiled in the lab with `--release 25`.
+
+1. A `switch` statement over a `String` with `case null`: enhanced, so it must be exhaustive, and it is not. The same statement without `case null` is a legacy statement, which may skip values.
+2. Two record patterns over `Box(Object content)`: `Box(Object o)` is unconditional for the component, so the pair covers `Box` without `default`.
+3. Two guarded labels that cover every `Integer` in fact, but not for the compiler.
+
+```java
+// Excerpt of labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java
+    // Q07.12: case null makes a switch statement enhanced, and an enhanced statement must be exhaustive.
+    private static final String STATEMENT_WITH_CASE_NULL = """
+            class Commands {
+                static void run(String command) {
+                    switch (command) {
+                        case null -> System.out.println("no command");
+                        case "start" -> System.out.println("starting");
+                    }
+                }
+            }
+            """;
+    private static final String STATEMENT_WITHOUT_CASE_NULL = """
+            class Commands {
+                static void run(String command) {
+                    switch (command) {
+                        case "start" -> System.out.println("starting");
+                    }
+                }
+            }
+            """;
+    private static final String RECORD_PATTERNS_COVER_BOX = """
+            record Box(Object content) {}
+            class Boxes {
+                static int kind(Box box) {
+                    return switch (box) {
+                        case Box(String s) -> 1;
+                        case Box(Object o) -> 2;
+                    };
+                }
+            }
+            """;
+    private static final String GUARD_DOES_NOT_COUNT = """
+            class Signs {
+                static String sign(Integer n) {
+                    return switch (n) {
+                        case Integer i when i < 0 -> "negative";
+                        case Integer i when i >= 0 -> "non-negative";
+                    };
+                }
+            }
+            """;
+```
+
+The lab asserts `compiler.err.not.exhaustive.statement` for the first statement, success for the second and for `Boxes`, and `compiler.err.not.exhaustive` for `Signs` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Is `case Object o` the same as `default`?* For coverage, both make the `switch` exhaustive. They differ in two ways. `case Object o` is a pattern, so it binds a variable and counts in dominance: a `default` after it is an error (`compiler.err.unconditional.pattern.and.default`). And neither matches `null`; only `case null` does ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)).
+- *Why compile to `invokedynamic` instead of a chain of `instanceof` tests?* The bytecode then states only "which label fits first, from this index", and the JDK chooses at link time how to compute it; in JDK 25, `typeSwitch` generates the test code once per call site, as a hidden class [Src: JDK 25, java.lang.runtime.SwitchBootstraps](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/runtime/SwitchBootstraps.java). A later JDK can therefore change that strategy without the class being recompiled. A classic `switch` over constants needs no call site at all, and the lab finds none in it ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)).
+- *Does a type pattern in `instanceof` also use `invokedynamic`?* No. A type pattern compiles to `instanceof` and `checkcast`, and a record pattern adds accessor calls; only pattern `switch` uses a call site ([§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)).
+- *Why does an exhaustive enum `switch` compiled for Java 17 fail differently?* Its synthetic default throws `IncompatibleClassChangeError`. JEP 433 (a Java 20 preview, final in Java 21 through JEP 441) changed it to `MatchException` [Doc: JEP 433](https://openjdk.org/jeps/433). In the lab, `javac` 25 emits the first with `--release 17` and the second with `--release 21`, so the exception depends on the release the code was compiled for, not on the JVM that runs it [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). [Q07.13](#q07-13) uses both.
+
+**Trap to avoid.** Saying that guards can make a `switch` exhaustive. Coverage is computed from unguarded labels only, so a `switch` whose guards obviously cover every value still needs an unguarded final label or a `default`.
+
+</details>
+
 <a id="q07-13"></a>
 ### Q07.13 · Production scenario · `MatchException` in production after a dependency upgrade, in code that has not changed
+
+*As the interviewer frames it:* "Our settlement service consumes payment events. Last night's release only upgraded `events-api`, the shared library that defines the sealed `PaymentEvent` type, from 2.3 to 2.4, to pick up a security fix. The build was green. Since the deploy, about 2% of events fail with `java.lang.MatchException`, with no message and no 'Caused by'. The top stack frame is `Ledger.signedCents`, in `billing-rules`, an internal library our team published three months ago and has not touched since. The other 98% of events are processed normally. What happened, how do you prove it, and how do you stop it from happening again?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `events-api` 2.4 almost certainly added a permitted subtype to `PaymentEvent`. `billing-rules` was compiled against 2.3, so its exhaustive `switch` has no case for the new kind. The JVM does not re-check old switches against new subtypes, so the new events reach the synthetic default that `javac` generated, and it throws a `MatchException` with no message and no cause. The service build stayed green because the service's own code never switches over `PaymentEvent`, and the `billing-rules` JAR was not recompiled. To prove it, compare the `PermittedSubclasses` attribute of `PaymentEvent` in the two JARs, and check the types of the failing events. Mitigate by rolling back to 2.3 if the security fix allows, or by shipping a `billing-rules` release that handles the new kind. To prevent a repeat, rebuild and test every library that switches over the sealed type whenever the type's library changes, and treat a new permitted subtype as a breaking change in the API's version number.
+
+**Full explanation.**
+
+*What the symptoms tell you.* A `MatchException` means a pattern or exhaustive `switch` found no label for a non-`null` value [Doc: JLS 25 §15.28.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.2). It has two common sources, and the stack trace tells them apart. When a record accessor throws during matching, the `MatchException` carries that exception as its cause ([§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)) [Lab: RecordPatternTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s04/RecordPatternTest.java). When the synthetic default throws, it has no message and no cause, and its top frame is the method that contains the `switch`. That is what the lab shows for a `Ledger` compiled against v1 of a sealed type and run against v2 [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). The symptoms here match the second case. A failure rate that is a fixed share of events, starting with a deploy that changed nothing but a library, points at one kind of event that did not exist before.
+
+*Hypotheses, ranked.*
+1. **A new permitted subtype in `events-api` 2.4.** Adding a permitted subclass is binary compatible, so every old class still links; the JLS calls it "migration incompatible" because old switches then meet a value they do not handle [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1). This fits every symptom.
+2. **A new enum constant** in an enum that `billing-rules` switches over exhaustively, for example a status inside the event. Same mechanism, with one difference worth knowing: a `switch` compiled with `--release 21` or later throws `MatchException`, and one compiled for Java 17 throws `IncompatibleClassChangeError` [Doc: JEP 433](https://openjdk.org/jeps/433) [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+3. **An accessor that now throws.** If 2.4 changed a record's accessor to validate or compute its value, a record pattern in `billing-rules` would wrap the failure in `MatchException`. The missing "Caused by" makes this unlikely, but it is a one-line check.
+
+*Evidence that confirms one.*
+- The stack trace: no message, no cause, top frame in the `switch` method. That rules out hypothesis 3.
+- The class files of both versions: `javap -v -cp events-api-2.4.jar PaymentEvent` prints a `PermittedSubclasses:` list. Compare it with 2.3's. In the lab's reproduction, v2's list ends with `PartialRefund`, which v1's does not have (observed with `javap` 25 on 2026-11-30).
+- The failing events: log the event's class name in the error handler, or read a few failed events from the dead-letter queue. If they are all the new type, hypothesis 1 is confirmed. If they are the old types with a new enum value inside, it is hypothesis 2.
+- The dependency graph: `mvn dependency:tree -Dincludes=<events-api groupId>` shows which version was resolved and which dependency brought it in (the lab runs the same goal for AssertJ, 2026-11-30). This also catches the variant where nobody upgraded the library on purpose and a transitive dependency did it.
+- The release notes or diff of `events-api` 2.4, which should name the new kind.
+
+*Fix.*
+- **Mitigate.** If the security fix can wait, roll back to 2.3, which stops the failures immediately. If it cannot, keep 2.4 and route the failing kind to a parking queue: catch `MatchException` at the consumer boundary, log the event type, and do not acknowledge the event as processed. Failing loudly is better than a guess about how to settle money.
+- **Repair.** Rebuild `billing-rules` against 2.4. The compiler now reports `compiler.err.not.exhaustive` at exactly the `switch` that needs the new case, which is how the lab's recompiled `Ledger` behaves [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Decide what the new kind means for settlement, add the case, release `billing-rules`, upgrade the service, and replay the parked events.
+- Do not "fix" it by adding `default -> 0` to the `switch`. The failure stops, and partial refunds are then settled as zero, silently, which is worse than an exception ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)).
+
+*Prevention and what to monitor.*
+- In the build of every library that switches over `PaymentEvent`, add a compatibility job that recompiles the library against the newest `events-api` (or against the version the services are about to use). Recompilation turns the run-time gap into a compile error, while the change is still in review.
+- Version the API honestly: in a published library, a new permitted subtype or enum constant breaks consumers' exhaustive switches, so release it as a major version, or announce it before consumers upgrade.
+- When a service upgrades a library that defines sealed types, upgrade or rebuild the other libraries in the service that switch over them in the same change, and test with one event of each kind.
+- Monitor the count of `MatchException` and `IncompatibleClassChangeError` in the logs, alert on any non-zero rate, and track the size of the dead-letter queue per event type. Both exceptions mean the code met a kind it was not compiled for.
+
+**Follow-ups an interviewer will ask.**
+- *Why didn't the JVM reject the old `billing-rules` classes at load time?* Because nothing about them is invalid: they link to `PaymentEvent`, `Captured` and `Refunded`, which all still exist. The JVM checks that a class is a permitted subclass when it is loaded, but it never checks whether a `switch` covers the permitted list ([Q07.06](#q07-06)) [Doc: JLS 25 §13.4.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1).
+- *Should `billing-rules` have used a `default` from the start, since the type belongs to another team?* That is the real design question. Without `default`, a new kind is a compile error at the next rebuild, and a `MatchException` until then. With a `default`, the code runs on, but takes whatever the `default` does for a kind nobody reviewed. For money, a `default` that throws a domain exception naming the unknown type, plus the compatibility build above, gives the clearest failure. Silently handling an unknown kind is the one option to avoid ([Q07.08](#q07-08)).
+- *Would the module system or a newer JDK have caught it?* No. Neither the module system nor any JDK version re-checks old switches; only recompiling the code that contains the `switch` does.
+
+**Trap to avoid.** Looking for the bug in `Ledger`'s code because the stack trace points there. The code is correct for the type it was compiled against; what changed is the type, and the fix starts with recompiling `billing-rules` against it.
+
+</details>
 <!-- /TASK: QB-M07-02 -->
 
 <!-- TASK: QB-M07-03 -->

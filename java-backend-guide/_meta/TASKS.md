@@ -1869,11 +1869,11 @@ Appended by PLAN-M07 (S20261128-0001-claudecode-cloud). Plan: [M07](modules/M07.
 - Done by: S20261130-1202-claudecode-cloud (main session)
 
 ### QB-M07-02 · M · Q07.08–Q07.13
-- Status: `todo` · Deps: SEC-M07-03, -04, -05 · needs: none
+- Status: `done` · Deps: SEC-M07-03, -04, -05 · needs: none
 - Files touched: `modules/07-java-modern-language-features.md` (region `QB-M07-02`), lab `m07/outputs/**` (main `Q07_mm` classes and their tests), `SOURCES.md`; `labs/java-language/src/test/java/dev/interview/javalanguage/m07/support/**` read-only (separate compilation for Q07.13)
 - Inputs: [M07](modules/M07.md) §5 rows Q07.08–Q07.13 and §3; STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
 - Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M07 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching, REVIEW-M03 G1); every non-trivial snippet preceded by its approach and numbered steps (STYLE-GUIDE §2.2(4)); terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `java-language`.
-- Done by: —
+- Done by: S20261130-1801-claudecode-cloud (main session)
 
 ### QB-M07-03 · M · Q07.14–Q07.20
 - Status: `todo` · Deps: SEC-M07-06, -07, -08 · needs: none

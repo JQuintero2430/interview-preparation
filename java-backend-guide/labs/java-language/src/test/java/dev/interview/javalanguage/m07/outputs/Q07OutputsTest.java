@@ -1,17 +1,21 @@
 package dev.interview.javalanguage.m07.outputs;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.interview.javalanguage.m01.support.InMemoryCompiler;
 import dev.interview.javalanguage.m01.support.OutputCapture;
 import dev.interview.javalanguage.m05.support.ClassFileView;
 import dev.interview.javalanguage.m07.support.ModuleWorkspace;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -172,6 +176,170 @@ class Q07OutputsTest {
     private static final String EVENT = "package a; public sealed interface Event permits b.Created, b.Cancelled {}";
     private static final String CREATED = "package b; public record Created(String id) implements a.Event {}";
     private static final String CANCELLED = "package b; public record Cancelled(String id) implements a.Event {}";
+
+    // Q07.08: the switch version with a fourth kind added to the permits list but not to the switch.
+    private static final String OUTCOME_SWITCH_WITH_REFUND = """
+            sealed interface Outcome permits Approved, Declined, Refunded {}
+            record Approved(long cents) implements Outcome {}
+            record Declined(String reason) implements Outcome {}
+            record Refunded(long cents) implements Outcome {}
+            class Status {
+                static int httpStatus(Outcome outcome) {
+                    return switch (outcome) {
+                        case Approved _ -> 200;
+                        case Declined _ -> 402;
+                    };
+                }
+            }
+            """;
+    // Q07.08: the visitor version after visitRefunded was added to the visitor interface.
+    private static final String OUTCOME_VISITOR_WITH_REFUND = """
+            interface OutcomeVisitor<R> {
+                R visitApproved(Approved approved);
+                R visitDeclined(Declined declined);
+                R visitRefunded(Refunded refunded);
+            }
+            interface Outcome { <R> R accept(OutcomeVisitor<R> visitor); }
+            record Approved(long cents) implements Outcome {
+                public <R> R accept(OutcomeVisitor<R> visitor) { return visitor.visitApproved(this); }
+            }
+            record Declined(String reason) implements Outcome {
+                public <R> R accept(OutcomeVisitor<R> visitor) { return visitor.visitDeclined(this); }
+            }
+            record Refunded(long cents) implements Outcome {
+                public <R> R accept(OutcomeVisitor<R> visitor) { return visitor.visitRefunded(this); }
+            }
+            class HttpStatus implements OutcomeVisitor<Integer> {
+                public Integer visitApproved(Approved approved) { return 200; }
+                public Integer visitDeclined(Declined declined) { return 402; }
+            }
+            """;
+    // Q07.08: the same kinds under an open (not sealed) interface: no switch without default is exhaustive.
+    private static final String OUTCOME_OPEN_HIERARCHY = """
+            interface Outcome {}
+            record Approved(long cents) implements Outcome {}
+            record Declined(String reason) implements Outcome {}
+            class Status {
+                static int httpStatus(Outcome outcome) {
+                    return switch (outcome) {
+                        case Approved _ -> 200;
+                        case Declined _ -> 402;
+                    };
+                }
+            }
+            """;
+    private static final String SCOPE_AFTER_OR = """
+            class Scope {
+                static boolean blank(Object o) { return o instanceof String s || s.isEmpty(); }
+            }
+            """;
+    private static final String SCOPE_AFTER_NEGATED_OR = """
+            class Scope {
+                static boolean notTextOrEmpty(Object o) { return !(o instanceof String s) || s.isEmpty(); }
+            }
+            """;
+    private static final String GENERIC_TYPE_TEST = """
+            import java.util.List;
+            class Generic {
+                static boolean emptyStrings(Object o) { return o instanceof List<String> l && l.isEmpty(); }
+            }
+            """;
+    // Q07.10: record patterns in an enhanced for header were dropped before JEP 440 became final.
+    private static final String RECORD_PATTERN_IN_FOR = """
+            import java.util.List;
+            record Point(int x, int y) {}
+            class Points {
+                static int sum(List<Point> points) {
+                    int total = 0;
+                    for (Point(int x, int y) : points) { total += x + y; }
+                    return total;
+                }
+            }
+            """;
+    private static final String TOP_LEVEL_UNDERSCORE_CASE = """
+            class Any {
+                static int one(Object o) { return switch (o) { case _ -> 1; }; }
+            }
+            """;
+    private static final String CONSTANT_ON_OBJECT = """
+            class Constants {
+                static String answer(Object o) { return switch (o) { case 42 -> "answer"; default -> "other"; }; }
+            }
+            """;
+    private static final Path Q07_11_SOURCE =
+            Path.of("src/main/java/dev/interview/javalanguage/m07/outputs/Q07_11.java");
+    private static final String Q07_11_NAME = "Q07_11";
+    // Q07.12: case null makes a switch statement enhanced, and an enhanced statement must be exhaustive.
+    private static final String STATEMENT_WITH_CASE_NULL = """
+            class Commands {
+                static void run(String command) {
+                    switch (command) {
+                        case null -> System.out.println("no command");
+                        case "start" -> System.out.println("starting");
+                    }
+                }
+            }
+            """;
+    private static final String STATEMENT_WITHOUT_CASE_NULL = """
+            class Commands {
+                static void run(String command) {
+                    switch (command) {
+                        case "start" -> System.out.println("starting");
+                    }
+                }
+            }
+            """;
+    private static final String RECORD_PATTERNS_COVER_BOX = """
+            record Box(Object content) {}
+            class Boxes {
+                static int kind(Box box) {
+                    return switch (box) {
+                        case Box(String s) -> 1;
+                        case Box(Object o) -> 2;
+                    };
+                }
+            }
+            """;
+    private static final String GUARD_DOES_NOT_COUNT = """
+            class Signs {
+                static String sign(Integer n) {
+                    return switch (n) {
+                        case Integer i when i < 0 -> "negative";
+                        case Integer i when i >= 0 -> "non-negative";
+                    };
+                }
+            }
+            """;
+    // Q07.13: events-api v1 and v2 (v2 permits PartialRefund), and billing-rules compiled against v1 only.
+    private static final String EVENT_V1 = "public sealed interface PaymentEvent permits Captured, Refunded {}";
+    private static final String EVENT_V2 =
+            "public sealed interface PaymentEvent permits Captured, Refunded, PartialRefund {}";
+    private static final String CAPTURED = "public record Captured(String id, long cents) implements PaymentEvent {}";
+    private static final String REFUNDED = "public record Refunded(String id, long cents) implements PaymentEvent {}";
+    private static final String PARTIAL_REFUND =
+            "public record PartialRefund(String id, long cents) implements PaymentEvent {}";
+    private static final String LEDGER = """
+            public class Ledger {
+                public static long signedCents(PaymentEvent event) {
+                    return switch (event) {
+                        case Captured c -> c.cents();
+                        case Refunded r -> -r.cents();
+                    };
+                }
+            }
+            """;
+    private static final String STATUS_V1 = "public enum Status { OK, FAILED }";
+    private static final String STATUS_V2 = "public enum Status { OK, FAILED, PENDING }";
+    private static final String STATUS_RULES = """
+            public class StatusRules {
+                public static int httpCode(Status status) {
+                    return switch (status) {
+                        case OK -> 200;
+                        case FAILED -> 500;
+                    };
+                }
+            }
+            """;
 
     private static InMemoryCompiler.Result compilePreviewMain(String... options) {
         return InMemoryCompiler.compile(Map.of("Main", PREVIEW_MAIN), options);
@@ -373,6 +541,285 @@ class Q07OutputsTest {
                 .hasSize(2)
                 .containsOnly("compiler.err.class.in.unnamed.module.cant.extend.sealed.in.diff.package");
         assertThat(module.success()).as(module.messages()).isTrue();
+    }
+
+    @Test
+    @DisplayName("Q07.08 · the sealed switch and the visitor give the same status; nextStep reads each kind's data")
+    void q07_08_switchAndVisitorAgree() {
+        List<Q07_08.Outcome> outcomes = List.of(
+                new Q07_08.Approved("A1B2", 12_500),
+                new Q07_08.Declined(Q07_08.DeclineReason.INSUFFICIENT_FUNDS, false),
+                new Q07_08.Declined(Q07_08.DeclineReason.ISSUER_UNAVAILABLE, true),
+                new Q07_08.Declined(Q07_08.DeclineReason.SUSPECTED_FRAUD, false),
+                new Q07_08.Pending("https://bank.example/3ds", Duration.ofMinutes(10)));
+
+        List<Integer> bySwitch = outcomes.stream().map(Q07_08::httpStatus).toList();
+        List<Integer> byVisitor = outcomes.stream()
+                .map(Q07OutputsTest::asVisitable)
+                .map(Q07_08Visitor::httpStatus)
+                .toList();
+
+        assertThat(bySwitch).containsExactly(200, 402, 402, 403, 202).isEqualTo(byVisitor);
+        assertThat(outcomes.stream().map(Q07_08::nextStep))
+                .containsExactly(
+                        "ship: captured 12500 cents, auth A1B2",
+                        "ask for another payment method: INSUFFICIENT_FUNDS",
+                        "retry later: ISSUER_UNAVAILABLE",
+                        "ask for another payment method: SUSPECTED_FRAUD",
+                        "redirect to https://bank.example/3ds within 10 min");
+    }
+
+    private static Q07_08Visitor.Outcome asVisitable(Q07_08.Outcome outcome) {
+        return switch (outcome) {
+            case Q07_08.Approved(var code, var cents) -> new Q07_08Visitor.Approved(code, cents);
+            case Q07_08.Declined(var reason, var retryable) -> new Q07_08Visitor.Declined(reason, retryable);
+            case Q07_08.Pending(var url, var expiresIn) -> new Q07_08Visitor.Pending(url, expiresIn);
+        };
+    }
+
+    @Test
+    @DisplayName("Q07.08 · a new kind breaks the switch and the visitor at compile time, but not an open hierarchy")
+    void q07_08_newKindAtCompileTime() {
+        var sealedSwitch = InMemoryCompiler.compile(Map.of("Outcome", OUTCOME_SWITCH_WITH_REFUND), "--release", "25");
+        var visitor = InMemoryCompiler.compile(Map.of("Outcome", OUTCOME_VISITOR_WITH_REFUND), "--release", "25");
+        var open = InMemoryCompiler.compile(Map.of("Outcome", OUTCOME_OPEN_HIERARCHY), "--release", "25");
+
+        assertThat(sealedSwitch.errorCodes()).containsExactly("compiler.err.not.exhaustive");
+        assertThat(visitor.errorCodes()).containsExactly("compiler.err.does.not.override.abstract");
+        assertThat(open.errorCodes()).containsExactly("compiler.err.not.exhaustive");
+    }
+
+    @Test
+    @DisplayName("Q07.09 · flow scoping, a shadowed field and null print the documented lines")
+    void q07_09_printsLines() {
+        assertThat(OutputCapture.linesOf(() -> Q07_09.main(new String[0])))
+                .containsExactly(
+                        "long text hello",
+                        "other, label = field",
+                        "other, label = field",
+                        "4 0",
+                        "[x][]",
+                        "positive int 5, not a positive int, not a positive int");
+    }
+
+    @Test
+    @DisplayName("Q07.09 · the binding is out of scope after || and in scope after a negated ||")
+    void q07_09_scopeAcrossOr() {
+        var afterOr = InMemoryCompiler.compile(Map.of("Scope", SCOPE_AFTER_OR), "--release", "25");
+        var afterNegatedOr = InMemoryCompiler.compile(Map.of("Scope", SCOPE_AFTER_NEGATED_OR), "--release", "25");
+
+        assertThat(afterOr.errorCodes()).containsExactly("compiler.err.cant.resolve.location");
+        assertThat(afterNegatedOr.success()).isTrue();
+    }
+
+    @Test
+    @DisplayName("Q07.09 · an Object cannot be tested against List<String>")
+    void q07_09_genericTypeTest() {
+        var result = InMemoryCompiler.compile(Map.of("Generic", GENERIC_TYPE_TEST), "--release", "25");
+
+        assertThat(result.errorCodes()).containsExactly("compiler.err.instanceof.reifiable.not.safe");
+    }
+
+    @Test
+    @DisplayName("Q07.10 · a record pattern in a for header and a top-level _ in a case do not compile")
+    void q07_10_patternPlacementRules() {
+        var forHeader = InMemoryCompiler.compile(Map.of("Points", RECORD_PATTERN_IN_FOR), "--release", "25");
+        var topLevelUnderscore = InMemoryCompiler.compile(Map.of("Any", TOP_LEVEL_UNDERSCORE_CASE), "--release", "25");
+
+        assertThat(forHeader.success()).isFalse();
+        assertThat(topLevelUnderscore.errorCodes())
+                .containsExactly("compiler.err.use.of.underscore.not.allowed.non.variable");
+    }
+
+    @Test
+    @DisplayName("Q07.11 · the first applicable label wins and default never takes null")
+    void q07_11_printsLines() {
+        assertThat(OutputCapture.linesOf(() -> Q07_11.main(new String[0])))
+                .containsExactly(
+                        "null",
+                        "empty string",
+                        "string of 3",
+                        "char sequence of 2",
+                        "big int",
+                        "int 7",
+                        "other Double",
+                        "other Character",
+                        "zero, negative, positive 5",
+                        "bucket(null): NullPointerException, message null");
+    }
+
+    @Test
+    @DisplayName("Q07.11 · variants A, B and D do not compile; C compiles and E throws NPE for null")
+    void q07_11_variants() throws IOException, ReflectiveOperationException {
+        String source = Files.readString(Q07_11_SOURCE);
+        String variantA = replaceOnce(source, """
+                            case String s when s.isEmpty() -> "empty string";
+                            case String s -> "string of " + s.length();
+                            case CharSequence cs -> "char sequence of " + cs.length();
+                """, """
+                            case CharSequence cs -> "char sequence of " + cs.length();
+                            case String s when s.isEmpty() -> "empty string";
+                            case String s -> "string of " + s.length();
+                """);
+        String variantB = replaceOnce(source, """
+                            case 0 -> "zero";
+                            case Integer i when i < 0 -> "negative";
+                            case Integer i -> "positive " + i;
+                """, """
+                            case Integer i when i < 0 -> "negative";
+                            case Integer i -> "positive " + i;
+                            case 0 -> "zero";
+                """);
+        String variantC = replaceOnce(source, """
+                            case 0 -> "zero";
+                            case Integer i when i < 0 -> "negative";
+                """, """
+                            case Integer i when i < 0 -> "negative";
+                            case 0 -> "zero";
+                """);
+        String variantD =
+                replaceOnce(source, "            default -> \"other \" + o.getClass().getSimpleName();\n", "");
+        String variantE = replaceOnce(source, "            case null -> \"null\";\n", "");
+
+        assertThat(compileQ07_11(variantA).errorCodes())
+                .containsExactly("compiler.err.pattern.dominated", "compiler.err.pattern.dominated");
+        assertThat(compileQ07_11(variantB).errorCodes()).containsExactly("compiler.err.pattern.dominated");
+        assertThat(compileQ07_11(variantD).errorCodes()).containsExactly("compiler.err.not.exhaustive");
+
+        Class<?> c = compileQ07_11(variantC).load(Q07_11_NAME);
+        Method bucket = c.getDeclaredMethod("bucket", Integer.class);
+        bucket.setAccessible(true);
+        assertThat(List.of(bucket.invoke(null, 0), bucket.invoke(null, -5), bucket.invoke(null, 5)))
+                .containsExactly("zero", "negative", "positive 5");
+
+        Class<?> e = compileQ07_11(variantE).load(Q07_11_NAME);
+        Method classify = e.getDeclaredMethod("classify", Object.class);
+        classify.setAccessible(true);
+        assertThat(classify.invoke(null, 3.5)).isEqualTo("other Double");
+        assertThatThrownBy(() -> classify.invoke(null, (Object) null))
+                .isInstanceOf(InvocationTargetException.class)
+                .cause()
+                .isExactlyInstanceOf(NullPointerException.class)
+                .hasMessage(null)
+                .satisfies(npe ->
+                        assertThat(npe.getStackTrace()[0].getMethodName()).isEqualTo("requireNonNull"));
+    }
+
+    @Test
+    @DisplayName("Q07.11 · a constant label is not allowed on an Object selector")
+    void q07_11_constantOnObject() {
+        var result = InMemoryCompiler.compile(Map.of("Constants", CONSTANT_ON_OBJECT), "--release", "25");
+
+        assertThat(result.errorCodes()).containsExactly("compiler.err.constant.label.not.compatible");
+    }
+
+    // The variant moves to the unnamed package: the parent loader would otherwise return the original Q07_11.
+    private static InMemoryCompiler.Result compileQ07_11(String source) {
+        String unpackaged = replaceOnce(source, "package dev.interview.javalanguage.m07.outputs;", "");
+        return InMemoryCompiler.compile(Map.of("Q07_11", unpackaged), "--release", "25");
+    }
+
+    private static String replaceOnce(String source, String target, String replacement) {
+        assertThat(source).contains(target);
+        return source.replace(target, replacement);
+    }
+
+    @Test
+    @DisplayName("Q07.12 · case null makes a statement enhanced, record patterns combine, guards never count")
+    void q07_12_exhaustivenessRules() {
+        var withCaseNull = InMemoryCompiler.compile(Map.of("Commands", STATEMENT_WITH_CASE_NULL), "--release", "25");
+        var withoutCaseNull =
+                InMemoryCompiler.compile(Map.of("Commands", STATEMENT_WITHOUT_CASE_NULL), "--release", "25");
+        var boxes = InMemoryCompiler.compile(Map.of("Boxes", RECORD_PATTERNS_COVER_BOX), "--release", "25");
+        var guards = InMemoryCompiler.compile(Map.of("Signs", GUARD_DOES_NOT_COUNT), "--release", "25");
+
+        assertThat(withCaseNull.errorCodes()).containsExactly("compiler.err.not.exhaustive.statement");
+        assertThat(withoutCaseNull.success()).isTrue();
+        assertThat(boxes.success()).isTrue();
+        assertThat(guards.errorCodes()).containsExactly("compiler.err.not.exhaustive");
+    }
+
+    @Test
+    @DisplayName("Q07.13 · billing rules built against v1 throw MatchException without message or cause on v2")
+    void q07_13_newSubtypeFromDependency() throws ReflectiveOperationException {
+        var rules = InMemoryCompiler.compile(
+                Map.of("PaymentEvent", EVENT_V1, "Captured", CAPTURED, "Refunded", REFUNDED, "Ledger", LEDGER),
+                "--release",
+                "25");
+        var eventsV2 = InMemoryCompiler.compile(
+                Map.of(
+                        "PaymentEvent",
+                        EVENT_V2,
+                        "Captured",
+                        CAPTURED,
+                        "Refunded",
+                        REFUNDED,
+                        "PartialRefund",
+                        PARTIAL_REFUND),
+                "--release",
+                "25");
+        Map<String, byte[]> deployed = new HashMap<>(rules.classes());
+        deployed.putAll(eventsV2.classes());
+        Class<?> ledger = new InMemoryCompiler.Result(true, List.of(), Map.copyOf(deployed)).load("Ledger");
+        ClassLoader loader = ledger.getClassLoader();
+        Method signedCents = ledger.getMethod("signedCents", loader.loadClass("PaymentEvent"));
+        Object captured =
+                loader.loadClass("Captured").getDeclaredConstructors()[0].newInstance("c1", 500L);
+        Object partial =
+                loader.loadClass("PartialRefund").getDeclaredConstructors()[0].newInstance("p1", 200L);
+
+        assertThat(signedCents.invoke(null, captured)).isEqualTo(500L);
+        assertThatThrownBy(() -> signedCents.invoke(null, partial))
+                .isInstanceOf(InvocationTargetException.class)
+                .cause()
+                .isExactlyInstanceOf(MatchException.class)
+                .hasMessage(null)
+                .hasNoCause()
+                .satisfies(match ->
+                        assertThat(match.getStackTrace()[0].getMethodName()).isEqualTo("signedCents"));
+
+        var recompiled = InMemoryCompiler.compile(
+                Map.of(
+                        "PaymentEvent",
+                        EVENT_V2,
+                        "Captured",
+                        CAPTURED,
+                        "Refunded",
+                        REFUNDED,
+                        "PartialRefund",
+                        PARTIAL_REFUND,
+                        "Ledger",
+                        LEDGER),
+                "--release",
+                "25");
+        assertThat(recompiled.errorCodes()).containsExactly("compiler.err.not.exhaustive");
+    }
+
+    @Test
+    @DisplayName(
+            "Q07.13 · an enum switch built for release 17 throws IncompatibleClassChangeError, for 21 MatchException")
+    void q07_13_newEnumConstantFromDependency() throws ReflectiveOperationException {
+        assertThat(newConstantFailure("17")).isExactlyInstanceOf(IncompatibleClassChangeError.class);
+        assertThat(newConstantFailure("21")).isExactlyInstanceOf(MatchException.class);
+    }
+
+    private static Throwable newConstantFailure(String release) throws ReflectiveOperationException {
+        var rules = InMemoryCompiler.compile(
+                Map.of("Status", STATUS_V1, "StatusRules", STATUS_RULES), "--release", release);
+        var statusV2 = InMemoryCompiler.compile(Map.of("Status", STATUS_V2), "--release", release);
+        // Every class of the rules build (StatusRules$1 holds the release 17 switch map), then the new enum.
+        Map<String, byte[]> deployed = new HashMap<>(rules.classes());
+        deployed.putAll(statusV2.classes());
+        Class<?> statusRules = new InMemoryCompiler.Result(true, List.of(), Map.copyOf(deployed)).load("StatusRules");
+        Class<?> status = statusRules.getClassLoader().loadClass("Status");
+        Method httpCode = statusRules.getMethod("httpCode", status);
+        Object pending = status.getField("PENDING").get(null);
+        try {
+            httpCode.invoke(null, pending);
+        } catch (InvocationTargetException e) {
+            return e.getCause();
+        }
+        throw new AssertionError("no failure for PENDING");
     }
 
     private record Launch(int exitCode, List<String> lines) {}
