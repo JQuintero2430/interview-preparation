@@ -1506,15 +1506,188 @@ Configuration: the connect timeout and redirect policy live on the builder (no d
 Questions that drill this section: [Q07.19](#q07-19) for the client's mechanics, [Q07.20](#q07-20) for the stuck-poller incident, and [Q07.21](#q07-21) for the library additions and the exact `Math` methods.
 
 ## 9. Date and time: from `Date` and `Calendar` to `java.time`
-<!-- TASK: SEC-M07-09 -->
 ### The problem it solves
+
+An invoicing service runs in a data centre in Bogotá, and every server's default zone is `America/Bogota`. The team moves it to containers, whose default zone is UTC. Nothing fails, and no test breaks. A week later, finance notices that invoices created in the evening are dated the next day. The code computes the issue date by formatting `new Date()` with a `SimpleDateFormat("yyyy-MM-dd")`, and that formatter silently takes the JVM's default zone when it is created. At 19:30 in Bogotá it is 00:30 UTC the next day, so on the new servers the same instant formats as `2026-12-01` instead of `2026-11-30`. In the lab, the same `Date` gives `2026-11-30` from a `LegacyInvoiceDates` created under `America/Bogota` and `2026-12-01` from one created under UTC [Lab: InvoiceDatesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/InvoiceDatesTest.java).
+
+The same API has more traps of that kind. `Calendar` numbers months from 0, so `Calendar.JANUARY` is 0 and `DECEMBER` is 11 [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java). `Date` and `Calendar` are mutable. `SimpleDateFormat` is lenient by default, so `2026-02-30` parses without complaint as March 2, and it is not thread-safe: "Date formats are not synchronized" [Doc: Java 25 API, SimpleDateFormat](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/text/SimpleDateFormat.html). The JEP that replaced it states the problem in one line: "the existing Java date and time classes are poor, mutable, and have unpredictable performance" [Doc: JEP 150](https://openjdk.org/jeps/150). Twice a year a daylight-saving change adds its own failure: a job scheduled at 02:30 local time runs twice in autumn or not at all in spring ([Q07.24](#q07-24)).
+
 ### Mental model
+
+Each `java.time` type is **a label that says how much you know** about a moment. A birthday is a date and nothing else: `LocalDate`. "The shop opens at 09:00" is a time with no date and no place: `LocalTime`. "The meeting is on 1 July at 09:00" is a date and a time, but still no place, so it is not yet a moment anyone can agree on: `LocalDateTime`. Add the offset from UTC, "+02:00", and you have one exact moment: `OffsetDateTime`. Add instead the zone's name, "Europe/Berlin", and you have the moment plus the rules that say what the offset will be on any other date, including the daylight-saving changes: `ZonedDateTime`. Strip everything human from the moment and keep only "seconds and nanoseconds since 1970-01-01T00:00Z": `Instant`. Two kinds of amount sit beside them: `Duration` counts machine time (seconds), `Period` counts calendar time (years, months, days).
+
+The old API had one label for everything. A `java.util.Date` is "a specific instant in time, with millisecond precision" [Doc: Java 25 API, Date](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Date.html), so it cannot say "a birthday", and a `Calendar` is a mutable instant plus a zone plus a set of fields. Code had to remember which part of a `Date` mattered.
+
+```mermaid
+flowchart LR
+    LD["LocalDate (date)"] --> LDT["LocalDateTime (date + time)"]
+    LT["LocalTime (time)"] --> LDT
+    LDT -- "+ ZoneOffset" --> ODT["OffsetDateTime (an instant + its offset)"]
+    LDT -- "+ ZoneId (rules)" --> ZDT["ZonedDateTime (an instant + zone rules)"]
+    ODT -- "toInstant()" --> I["Instant (point on the UTC timeline)"]
+    ZDT -- "toInstant()" --> I
+    D["java.util.Date"] -.->|"Date.from / toInstant"| I
+    GC["GregorianCalendar"] -.->|"GregorianCalendar.from / toZonedDateTime"| ZDT
+```
+
+What to notice: only the types to the right of the zone or offset arrows are moments on the timeline; choosing a type is choosing what information you store, and moving left (dropping the zone) loses information that cannot be recovered.
+
 ### How it actually works
+
+**The legacy types and what replaces each.** The old classes were added in layers: `Date` in 1.0, `Calendar`, `GregorianCalendar`, `TimeZone`, `SimpleTimeZone` and `SimpleDateFormat` in 1.1 [Src: JDK 25, java.util.Date](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Date.java) [Src: JDK 25, java.util.Calendar](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Calendar.java). Since 1.1, `Date`'s own field methods (`getYear`, `getMonth`, the `Date(int year, int month, int date)` constructor) are deprecated in favour of `Calendar` [Doc: Java 25 API, Date](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Date.html), which left `Date` as a mutable wrapper around a `long` of milliseconds.
+
+| Legacy type | What it really is | Failure mode | `java.time` replacement |
+|---|---|---|---|
+| `java.util.Date` | an instant in milliseconds, mutable (`setTime`) | `toString` prints it in the JVM's default zone, which suggests it stores one; a mutated `Date` breaks the `HashMap` it is a key of | `Instant` |
+| `Calendar`, `GregorianCalendar` | a mutable instant + a `TimeZone` + computed fields | months from 0; lenient by default, so field overflow rolls over instead of failing | `ZonedDateTime` (`LocalDate` and friends when the zone is not part of the value) |
+| `TimeZone` | a zone ID with its rules | `getTimeZone` returns GMT for an ID it does not know | `ZoneId` (and `ZoneOffset` for a fixed offset) |
+| `SimpleTimeZone` | a raw offset plus one DST rule | "cannot handle historical changes in the offset" | `ZoneId` with the tz database's rules |
+| `SimpleDateFormat` | a mutable formatter holding a `Calendar` | not thread-safe; lenient by default; takes the default zone when created | `DateTimeFormatter` |
+
+Each row is run in the lab or quoted from the class documentation. A `Calendar` set to `2026, 11, 30` is December 30 because month 11 is December, and `add(DAY_OF_MONTH, 2)` changes that same object to January 1, 2027 [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java). A lenient `Calendar` set to February 30, 2026 reads back as March 2; with `setLenient(false)`, `getTime()` throws `IllegalArgumentException` [Doc: Java 25 API, Calendar](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Calendar.html) [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java). `new Date(0).toString()` is `Thu Jan 01 00:00:00 UTC 1970` under a UTC default and `Wed Dec 31 19:00:00 … 1969` under `America/Bogota`, while `getTime()` stays 0: the zone in the text belongs to the JVM, not to the `Date` [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java). `TimeZone.getTimeZone` returns "the GMT zone if the given ID cannot be understood" [Doc: Java 25 API, TimeZone](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/TimeZone.html), so a typo such as `Europe/Berln` silently becomes GMT, where `ZoneId.of("Europe/Berln")` throws `ZoneRulesException: Unknown time-zone ID` [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java). `SimpleTimeZone` "holds an offset from GMT ... and start and end rules for a daylight saving time schedule. Since it only holds single values for each, it cannot handle historical changes in the offset from GMT and the daylight saving schedule" [Doc: Java 25 API, SimpleTimeZone](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/SimpleTimeZone.html). The `SimpleDateFormat` contract continues after "not synchronized": "It is recommended to create separate format instances for each thread. If multiple threads access a format concurrently, it must be synchronized externally", and its API note points to `DateTimeFormatter` "as an immutable and thread-safe alternative" [Doc: Java 25 API, SimpleDateFormat](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/text/SimpleDateFormat.html). The guide states the race from the documentation only: a test cannot make it happen reliably (STYLE-GUIDE §7.5).
+
+**`java.time`: immutable values.** JSR 310 became `java.time` in Java 8 [Final since Java 8, JEP 150](https://openjdk.org/jeps/150), with "immutable implementations" as a goal and Joda-Time as its starting point: "there has been a long-standing desire for a better date and time API based on the Joda-Time project" [Doc: JEP 150](https://openjdk.org/jeps/150). In the package, "all the classes are immutable and thread-safe" [Doc: Java 25 API, java.time](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/package-summary.html). Every "change" returns a new object: `LocalDate.of(2026, 1, 31).plusDays(1)` is a new `2026-02-01` and the original is still January 31 [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). Months run from 1 to 12 (and the `Month` enum). `LocalDateTime` "cannot represent an instant on the time-line without additional information such as an offset or time-zone" [Doc: Java 25 API, LocalDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/LocalDateTime.html). `OffsetDateTime` adds the offset; the class documentation advises `ZonedDateTime` or `Instant` for modelling data "in simpler applications", and `OffsetDateTime` "when communicating to a database or in a network protocol" [Doc: Java 25 API, OffsetDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/OffsetDateTime.html).
+
+**Month-end arithmetic clamps.** `plusMonths` keeps the day of month when it can and otherwise uses the last valid day: in the lab, January 31, 2026 plus one month is February 28, February 29, 2024 plus one month is March 29, and February 29, 2024 plus one year is February 28, 2025 [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java) [Doc: Java 25 API, LocalDate](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/LocalDate.html). So `start.plusMonths(1).plusMonths(1)` is not always `start.plusMonths(2)`: a monthly billing date must be computed from the original start date each time, which is the first criterion of [Ex07.1](#ex07-1).
+
+**Zones, offsets and the two DST cases.** A `ZoneId` such as `Europe/Berlin` names a set of rules; a `ZoneOffset` such as `+02:00` is one fixed offset and is itself a `ZoneId`: `ZoneId.of("+02:00")` returns a `ZoneOffset` whose rules are fixed, while Berlin's are not [Doc: Java 25 API, ZoneId](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/ZoneId.html) [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). Converting a local date-time to an instant has three cases: normal (one valid offset), a **gap** "with zero valid offsets", when clocks jump forward, and an **overlap** "with two valid offsets", when clocks are set back. For a gap, "the resulting zoned date-time will have a local date-time shifted forwards by the length of the Gap"; for an overlap, "the previous offset will be retained. If there is no previous offset, or the previous offset is invalid, then the earlier offset is used", and `withEarlierOffsetAtOverlap()` and `withLaterOffsetAtOverlap()` choose explicitly [Doc: Java 25 API, ZonedDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/ZonedDateTime.html). In the lab, the JDK's rules put Berlin's 2026 changes at 02:00 on March 29 (a one-hour gap) and 03:00 on October 25 (an overlap); `ZonedDateTime.of(2026-03-29T02:30, Europe/Berlin)` becomes 03:30+02:00, `ZonedDateTime.ofStrict` with +01:00 rejects that local time with a `DateTimeException` ("does not exist in zone 'Europe/Berlin' due to a gap"), and 2026-10-25T02:30 resolves to +02:00, the earlier offset, with `withLaterOffsetAtOverlap()` giving +01:00, one hour later on the timeline [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java).
+
+**`Duration` and `Period`.** `Duration` is time-based and `Period` date-based, and they differ exactly at DST changes: "a `Duration` will add an exact number of seconds, thus a duration of one day is always exactly 24 hours. By contrast, a `Period` will add a conceptual day, trying to maintain the local time" [Doc: Java 25 API, Period](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Period.html). In the lab, March 29, 2026 in Berlin lasts 23 hours (`Duration.between` of its two midnights is `PT23H`, and `ChronoUnit.HOURS.between` is 23) and still `Period.between` of the two dates is `P1D`; from 18:00 the evening before, `plus(Period.ofDays(1))` lands on 18:00 and `plus(Duration.ofDays(1))` on 19:00 [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). The same rule decides offsets far from the starting point: an `OffsetDateTime` at +02:00 in July is still +02:00 six months later, while the same instant as a Berlin `ZonedDateTime` moves to +01:00 in January [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). That is why a future local appointment is stored with its zone ID, not with today's offset.
+
+**`DateTimeFormatter`: immutable, and strict only if asked.** "This class is immutable and thread-safe" [Doc: Java 25 API, DateTimeFormatter](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/format/DateTimeFormatter.html), so one constant can serve every thread; in the lab, eight threads sharing one formatter all round-trip 2,000 dates correctly (an invariant over every result) [Lab: InvoiceDatesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/InvoiceDatesTest.java). The built-in ISO formatters use the `STRICT` resolver style, but `ofPattern` uses `SMART` [Doc: Java 25 API, DateTimeFormatter](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/format/DateTimeFormatter.html), which for the ISO calendar "will ensure that the day-of-month is from 1 to 31, converting any value beyond the last valid day-of-month to be the last valid day-of-month", while `STRICT` "will ensure that the day-of-month is valid for the year-month, rejecting invalid values" [Doc: Java 25 API, ResolverStyle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/format/ResolverStyle.html). In the lab, `ofPattern("uuuu-MM-dd")` turns `2026-02-30` into February 28, the same pattern with `STRICT` throws `DateTimeParseException` ("Invalid date 'FEBRUARY 30'"), and `LocalDate.parse("2026-02-30")` with the default ISO formatter throws too [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). The pattern letter matters with `STRICT`: `u` is the year and `y` is the "year-of-era" [Doc: Java 25 API, DateTimeFormatter](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/format/DateTimeFormatter.html), and a year-of-era cannot be resolved strictly without an era (`G`), so `ofPattern("yyyy-MM-dd")` with `STRICT` rejects even the valid `2026-02-28` ("Unable to obtain LocalDate ... YearOfEra=2026") [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). Use `uuuu` with `STRICT`. Locale-sensitive patterns (month names, `ofLocalizedDate`) are [06 §10](06-java-exceptions-strings-io.md#10-internationalization-locale-resourcebundle-and-locale-sensitive-formatting)'s.
+
+**`Clock`: "now" as a dependency.** Every `now()` without arguments "uses the system clock in the default time zone", and the class documentation's advice is direct: "best practice for applications is to pass a `Clock` into any method that requires the current instant and time-zone", so that a `fixed` or `offset` clock can be used in tests [Doc: Java 25 API, Clock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Clock.html). A `Clock` carries an instant source and a zone, and `withZone` changes only the zone: in the lab, one fixed clock at 23:30 UTC on November 30 gives `LocalDate.now` of November 30 in UTC and in Bogotá and December 1 in Tokyo, with the same `instant()` throughout [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). "Today" is a question about a place, never only about a moment.
+
+**Converting at the boundary.** Java 8 added bridge methods to the old classes rather than removing them: `Date.from(Instant)` and `Date.toInstant()`, `GregorianCalendar.from(ZonedDateTime)` and `toZonedDateTime()`, `TimeZone.toZoneId()` and `getTimeZone(ZoneId)` (each `@since 1.8`) [Src: JDK 25, java.util.Date](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Date.java) [Src: JDK 25, java.util.GregorianCalendar](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/GregorianCalendar.java) [Src: JDK 25, java.util.TimeZone](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/TimeZone.java). The conversion keeps the instant but not always the precision: "`Instant` uses a precision of nanoseconds, whereas `Date` uses a precision of milliseconds. The conversion will truncate any excess precision", and an instant outside `Date`'s range throws `IllegalArgumentException` [Doc: Java 25 API, Date](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Date.html). In the lab, a millisecond instant survives `Date.from(...).toInstant()` unchanged, an instant with nanoseconds comes back truncated to `.123`, and a Berlin `ZonedDateTime` survives `GregorianCalendar.from(...).toZonedDateTime()` with its zone [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). The legacy `java.sql.Timestamp` and its asymmetric `equals` with `Date` are [02 §3](02-java-equality-immutability-records.md#3-equality-across-a-class-hierarchy)'s; how JDBC and JPA map `java.time` types to columns is [22](22-jdbc-and-connection-pooling.md)'s and [23](23-jpa-hibernate-fundamentals.md)'s, and what a PostgreSQL `timestamptz` stores is [26](26-postgresql-internals.md)'s.
+
+**The tz database inside the JDK.** Zone rules are data, not code. "The Java virtual machine has a default provider that provides zone rules for the time-zones defined by IANA Time Zone Database (TZDB)" [Doc: Java 25 API, ZoneRulesProvider](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/zone/ZoneRulesProvider.html); in the JDK 25 image used by the lab it is the file `lib/tzdb.dat`, and `ZoneRulesProvider.getVersions("Europe/Berlin")` reports the TZDB version it was built from (a year and a letter) [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). When a government changes its DST rules, an old JDK keeps computing the old offsets until the JDK is updated. Oracle "recommends that you use the latest ... JDK or JRE update release as the preferred means of delivering ... timezone data updates", and provides the TZUpdater tool for runtimes that cannot be updated [Doc: Oracle, TZUpdater README](https://www.oracle.com/java/technologies/javase/tzupdater-readme.html).
+
 ### Code
+
+The approach: compute "today" from an injected `Clock` in the customer's zone, keep payment terms as a `Period` so the cutoff keeps its wall-clock time, and parse and format through one strict, shared formatter.
+1. The constructor takes a `Clock`, so the class never reads the system clock or the default zone, and tests pass `Clock.fixed`.
+2. `issueDate` asks the clock for the date in the customer's `ZoneId`.
+3. `dueAt` adds the terms to the date first and attaches the zone last, so a DST change between the two dates does not move the cutoff.
+4. `ISSUE_DATE` uses `uuuu` and `ResolverStyle.STRICT`, so an impossible date is an error instead of a silent correction.
+
+```java
+package dev.interview.javalanguage.m07.s09;
+
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.Period;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
+import java.util.Objects;
+
+// Business dates for invoices. "Today" is computed from an injected Clock in the customer's zone, never
+// from the server's default zone, and dates travel as text through one immutable, thread-safe formatter.
+public final class InvoiceDates {
+
+    // uuuu is the proleptic year; with STRICT, 2026-02-30 is rejected instead of becoming 2026-02-28.
+    private static final DateTimeFormatter ISSUE_DATE =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd").withResolverStyle(ResolverStyle.STRICT);
+
+    private final Clock clock;
+
+    public InvoiceDates(Clock clock) {
+        this.clock = Objects.requireNonNull(clock);
+    }
+
+    public LocalDate issueDate(ZoneId customerZone) {
+        return LocalDate.now(clock.withZone(customerZone));
+    }
+
+    // Payment terms are a date-based Period: the cutoff stays at the same wall-clock time across DST changes.
+    public ZonedDateTime dueAt(LocalDate issueDate, Period terms, LocalTime cutoff, ZoneId customerZone) {
+        return issueDate.plus(terms).atTime(cutoff).atZone(customerZone);
+    }
+
+    public static String format(LocalDate date) {
+        return ISSUE_DATE.format(date);
+    }
+
+    public static LocalDate parse(String text) {
+        return LocalDate.parse(text, ISSUE_DATE);
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/s09/InvoiceDates.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/s09/InvoiceDates.java)</sub>
+
+In the lab, with a fixed clock at 00:30 UTC on December 1, `issueDate(America/Bogota)` is November 30 whether the JVM's default zone is UTC or `America/Bogota`, and `issueDate(Asia/Tokyo)` is December 1; `dueAt(2026-03-15, P30D, 23:59, Europe/Berlin)` is April 14 at 23:59+02:00, after the March change; `parse("2026-02-30")` throws `DateTimeParseException` [Lab: InvoiceDatesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/InvoiceDatesTest.java). Spring users get the same testability by declaring a `Clock` bean and injecting it; the class itself needs no framework.
+
+#### Legacy
+
+The Java 7 version that caused the incident above. Each `SimpleDateFormat` takes the default zone when it is constructed and is lenient by default, and the instance is not thread-safe, so the class must not be shared between threads either.
+
+```java
+package dev.interview.javalanguage.m07.s09;
+
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+
+// Java 7 style. The SimpleDateFormat takes the JVM's default zone when it is created and is lenient by
+// default; it is also not thread-safe, so an instance of this class must not be shared between threads.
+public final class LegacyInvoiceDates {
+
+    private final SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd");
+
+    public String issueDate(Date now) {
+        return format.format(now);
+    }
+
+    public Date parse(String text) throws ParseException {
+        return format.parse(text);
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/s09/LegacyInvoiceDates.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/s09/LegacyInvoiceDates.java)</sub>
+
+In the lab, the same instant gives `2026-11-30` or `2026-12-01` depending on the default zone at construction, and `parse("2026-02-30")` returns March 2 [Lab: InvoiceDatesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/InvoiceDatesTest.java). Migrating it means replacing `Date` with a `Clock` and a `ZoneId`, and the formatter with a `DateTimeFormatter` constant; where old interfaces still demand `Date` or `Calendar`, convert at that boundary only, as [Ex07.1](#ex07-1) asks.
+
 ### Failure modes and operations
+
+- **DST double runs and skipped runs.** A job scheduled at a local time inside the gap or the overlap runs at a shifted time in spring and can fire twice in autumn, depending on how the scheduler maps the local time to instants [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). The full incident, with its diagnosis, is [Q07.24](#q07-24). What shows it: job-run records with two entries, or none, on the two change dates of the year.
+- **`LocalDateTime.now()` stored and read in another zone.** A `LocalDateTime` carries no zone [Doc: Java 25 API, LocalDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/LocalDateTime.html), so a value written by a server in one zone and read by a service in another is silently off by the difference, and ordering events by it breaks twice a year. Store instants (`Instant`, or `OffsetDateTime` at the database boundary) for "when did it happen", and `LocalDate` or `LocalDateTime` plus a `ZoneId` for "what did the user ask for".
+- **A shared `SimpleDateFormat`.** A `static` formatter used by many request threads violates its documented contract ("must be synchronized externally") [Doc: Java 25 API, SimpleDateFormat](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/text/SimpleDateFormat.html). The documentation promises nothing for concurrent use, so wrong dates and exceptions from inside `parse` are both possible, and a single-threaded test never shows them. Replace it with a `DateTimeFormatter` constant.
+- **A mutable `Date` as a key or a field.** A `Date` changed after it was put in a `HashMap` cannot be found again, by itself or by an equal new `Date`, while the entry is still there [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java); the same mutability leaks through "immutable" objects that hold a `Date` ([02 §5](02-java-equality-immutability-records.md#5-immutability)).
+- **The server's default zone as an input.** `TimeZone.getDefault()`, `ZoneId.systemDefault()` and every argument-less `now()` read one JVM-wide default: `ZoneId.systemDefault()` queries `TimeZone.getDefault()`, which uses the `user.timezone` system property if set and otherwise the platform time zone it detects, falling back to GMT [Doc: Java 25 API, TimeZone](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/TimeZone.html) [Doc: Java 25 API, ZoneId](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/ZoneId.html), so a new host or container image changes it [Lab: InvoiceDatesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/InvoiceDatesTest.java). The incident below is this failure.
+- **An outdated tz database.** The JDK computes offsets from its own `tzdb.dat`, so a country's rule change takes effect only after a JDK update (or TZUpdater) reaches the runtime [Doc: Java 25 API, ZoneRulesProvider](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/zone/ZoneRulesProvider.html) [Doc: Oracle, TZUpdater README](https://www.oracle.com/java/technologies/javase/tzupdater-readme.html). A container image pinned to an old JDK keeps the old rules; log `ZoneRulesProvider.getVersions(...)` at start-up so the version is visible.
+
+Configuration: the JVM's default zone (`user.timezone`, or the operating system's zone) should be set deliberately, usually to UTC on servers, and then not relied on by business code. Observability: log timestamps as `Instant` (UTC, ISO-8601) so logs from different zones sort together; alert on scheduled jobs with zero or two runs per period. Deployment: a move between hosts, containers or regions changes the default zone; a test at the day boundary with a fixed `Clock` and a non-UTC zone catches the code that depends on it.
+
+> [!IMPORTANT]
+> **Production scenario: invoices issued late in the evening carry the next day's date.** *As the interviewer frames it:* "After we moved our billing service from VMs in Bogotá to Kubernetes, finance found invoices dated one day late. Only invoices created after 19:00 local time are wrong, and they are wrong by exactly one day. Totals, customers and amounts are all correct. Nothing in the code changed."
+> **Reasoning.** "Nothing changed in the code, only the hosts" points at an input the code does not show: the JVM's default zone. The 19:00 boundary is the evidence: 19:00 in Bogotá (UTC-5) is midnight UTC, so the shift starts exactly where the offset says it would, and the old VMs ran with `America/Bogota` while the container image defaults to UTC. The code formats `new Date()` with a `SimpleDateFormat`, which takes the default zone at construction; in the lab the same instant formats as `2026-11-30` on a Bogotá JVM and `2026-12-01` on a UTC JVM [Lab: InvoiceDatesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/InvoiceDatesTest.java). Setting `-Duser.timezone=America/Bogota` on the pods hides the bug again, but breaks the day you add a customer in another zone. The fix is to make the zone part of the business rule: compute the issue date as `LocalDate.now(clock.withZone(customerZone))`, with the customer's `ZoneId` from their account and a `Clock` injected [Doc: Java 25 API, Clock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Clock.html), as `InvoiceDates` does, which gives November 30 under either default [Lab: InvoiceDatesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/InvoiceDatesTest.java). Prevention: forbid argument-less `now()` and `new Date()` in business code (an ArchUnit or static-analysis rule, [52](52-ddd-and-clean-architecture.md)); keep a test with a fixed clock just after midnight UTC and a non-UTC customer; correct the affected invoices from their creation instants, which were stored correctly.
+
+> [!NOTE]
+> **Version notes.** Java 1.0: `java.util.Date` [Src: JDK 25, java.util.Date](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Date.java). Java 1.1: `Calendar`, `GregorianCalendar`, `TimeZone`, `SimpleTimeZone` and `SimpleDateFormat`, and `Date`'s field methods `[Deprecated since Java 1.1 — use Calendar]` [Doc: Java 25 API, Date](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Date.html). Java 8: `java.time` [Final since Java 8, JEP 150](https://openjdk.org/jeps/150), plus the bridge methods on the old types (`@since 1.8`); before it, the third-party Joda-Time library, which JEP 150 names as the basis of the new API. Java 25 (default): the same API; `Date`, `Calendar`, `TimeZone` and `SimpleDateFormat` carry no class-level `@Deprecated` [Src: JDK 25, java.util.Calendar](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Calendar.java), so existing code compiles without warnings, and new code should still not use them.
+
 ### Best practices and anti-patterns
+
+- Use `java.time` types in all new code and convert to `Date` or `Calendar` only at the edge where an old API demands them, because the old types are mutable and the new ones are "immutable and thread-safe" [Doc: Java 25 API, java.time](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/package-summary.html).
+- Inject a `Clock` into anything that asks for "now", because the class documentation calls it the best practice and it is the only way to test the day boundary and DST [Doc: Java 25 API, Clock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Clock.html).
+- Pass a `ZoneId` explicitly wherever a business date is computed, because "today" depends on the place [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java).
+- Store "when it happened" as an `Instant` (UTC), and "what the user scheduled" as a local date-time plus its `ZoneId`, because a fixed offset stored today is wrong for a date on the other side of a DST change [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java).
+- Use `Period` for calendar amounts (terms, subscriptions, "one day later at the same time") and `Duration` for elapsed time (timeouts, SLAs), because they differ by an hour on a DST day [Doc: Java 25 API, Period](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Period.html).
+- Keep `DateTimeFormatter`s as `static final` constants, and use `uuuu` with `ResolverStyle.STRICT` for input you validate, because `ofPattern` alone clamps impossible dates [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java).
+- Compute recurring month-end dates from the original start date, not from the previous result, because `plusMonths` clamps and the clamped day sticks [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java).
+- **Security:** Validate zone IDs that come from users with `ZoneId.of`, which rejects unknown IDs, never with `TimeZone.getTimeZone`, which turns any string into GMT [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java); and compare token expiry times as `Instant`s from a trusted `Clock`, never from a timestamp the client sends.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M07-09 -->
+
+- *"A `Date` stores a time zone."* It stores milliseconds since the epoch; `toString` formats them in the JVM's default zone at the moment it is called [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java). The myth comes from that `toString`, which prints a zone abbreviation.
+- *"`LocalDateTime` is a point in time."* It is a wall-clock reading with no zone, and "cannot represent an instant on the time-line without additional information" [Doc: Java 25 API, LocalDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/LocalDateTime.html). The name sounds more precise than `LocalDate`, and in a single-zone system the difference never shows.
+- *"A day is always 24 hours."* In zones with DST, one day a year has 23 hours and one has 25: Berlin's March 29, 2026 lasts `PT23H` [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). The myth survives because servers usually run in UTC, which has no DST.
+- *"`Duration.ofDays(1)` and `Period.ofDays(1)` are the same."* Added to a `ZonedDateTime` across a gap, one gives 19:00 and the other 18:00 [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). Both print as "one day", and on `LocalDate` or in UTC they agree.
+- *"`yyyy` is the year."* In `DateTimeFormatter` it is the year-of-era; `u` is the year, and with `STRICT` only `uuuu` parses without an era [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). The habit comes from `SimpleDateFormat`, where `yyyy` was the normal choice.
+- *"`DateTimeFormatter` rejects invalid dates."* Only when the resolver style is `STRICT`, as in the predefined ISO formatters; a formatter from `ofPattern` is `SMART` and turns February 30 into February 28 [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). People test with `LocalDate.parse(text)`, which uses the strict ISO formatter, and assume a custom pattern behaves the same.
+
+Questions that drill this section: [Q07.22](#q07-22) for the legacy types and their replacements, [Q07.23](#q07-23) for choosing a `java.time` type, and [Q07.24](#q07-24) for the DST double-run incident; [Ex07.1](#ex07-1) migrates a legacy billing calendar.
 
 ## 10. Migration paths from Java 8 to 25
 <!-- TASK: SEC-M07-10 -->

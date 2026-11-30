@@ -834,8 +834,24 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/HttpURLConnection.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/URLConnection.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/text/SimpleDateFormat.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Clock.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/LocalDate.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/LocalDateTime.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/OffsetDateTime.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Period.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/ZoneId.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/ZonedDateTime.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/format/DateTimeFormatter.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/format/ResolverStyle.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/package-summary.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/zone/ZoneRulesProvider.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Calendar.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Date.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/HexFormat.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/SimpleTimeZone.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/TimeZone.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/random/package-summary.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html
@@ -899,10 +915,14 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/HttpURLConnection.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/file/Files.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Calendar.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Date.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/GregorianCalendar.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HexFormat.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/List.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Objects.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/SequencedCollection.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/TimeZone.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/random/RandomGenerator.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/stream/Stream.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/module/ModuleBootstrap.java
@@ -986,6 +1006,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/517
 - https://openjdk.org/projects/amber/guides/lvti-style-guide
 - https://www.oracle.com/java/technologies/java-se-support-roadmap.html
+- https://www.oracle.com/java/technologies/javase/tzupdater-readme.html
 
 ## 17 spring-transactions
 
