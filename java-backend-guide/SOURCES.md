@@ -852,7 +852,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/SimpleTimeZone.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/TimeZone.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/jar/JarFile.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/random/package-summary.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/RuntimeMXBean.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpConnectTimeoutException.html
@@ -861,6 +863,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpTimeoutException.html
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeprscan.html
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeps.html
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.20.2
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.28.2
@@ -901,6 +904,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.31
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5
+- https://github.com/jakartaee/platform/blob/gh-pages/jakartaee9/JakartaEE9ReleasePlan.md
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/IO.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/MatchException.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Math.java
@@ -934,6 +938,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/jdk/internal/net/http/HttpClientImpl.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.se/share/classes/module-info.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.sql/share/classes/module-info.java
+- https://github.com/spring-projects/spring-boot/blob/v2.7.0/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc
+- https://github.com/spring-projects/spring-boot/blob/v3.0.0/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc
+- https://github.com/spring-projects/spring-boot/blob/v4.1.2/documentation/spring-boot-docs/src/docs/antora/modules/ROOT/pages/system-requirements.adoc
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/loader/spring-boot-loader/src/main/java/org/springframework/boot/loader/launch/Launcher.java
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/loader/spring-boot-loader/src/main/java/org/springframework/boot/loader/net/protocol/jar/JarUrlClassLoader.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/framework/AopProxyUtils.java
@@ -949,6 +956,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/150
 - https://openjdk.org/jeps/200
 - https://openjdk.org/jeps/223
+- https://openjdk.org/jeps/238
 - https://openjdk.org/jeps/247
 - https://openjdk.org/jeps/260
 - https://openjdk.org/jeps/261
@@ -966,17 +974,25 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/358
 - https://openjdk.org/jeps/360
 - https://openjdk.org/jeps/361
+- https://openjdk.org/jeps/363
+- https://openjdk.org/jeps/367
+- https://openjdk.org/jeps/372
 - https://openjdk.org/jeps/375
 - https://openjdk.org/jeps/378
 - https://openjdk.org/jeps/394
 - https://openjdk.org/jeps/395
 - https://openjdk.org/jeps/396
 - https://openjdk.org/jeps/397
+- https://openjdk.org/jeps/398
+- https://openjdk.org/jeps/400
 - https://openjdk.org/jeps/403
 - https://openjdk.org/jeps/405
 - https://openjdk.org/jeps/406
+- https://openjdk.org/jeps/407
 - https://openjdk.org/jeps/409
+- https://openjdk.org/jeps/411
 - https://openjdk.org/jeps/420
+- https://openjdk.org/jeps/421
 - https://openjdk.org/jeps/427
 - https://openjdk.org/jeps/430
 - https://openjdk.org/jeps/431
@@ -987,6 +1003,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/443
 - https://openjdk.org/jeps/444
 - https://openjdk.org/jeps/445
+- https://openjdk.org/jeps/451
 - https://openjdk.org/jeps/456
 - https://openjdk.org/jeps/459
 - https://openjdk.org/jeps/463
@@ -994,8 +1011,12 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/476
 - https://openjdk.org/jeps/477
 - https://openjdk.org/jeps/485
+- https://openjdk.org/jeps/486
 - https://openjdk.org/jeps/494
 - https://openjdk.org/jeps/495
+- https://openjdk.org/jeps/498
+- https://openjdk.org/jeps/503
+- https://openjdk.org/jeps/504
 - https://openjdk.org/jeps/505
 - https://openjdk.org/jeps/506
 - https://openjdk.org/jeps/507
@@ -1005,7 +1026,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/513
 - https://openjdk.org/jeps/517
 - https://openjdk.org/projects/amber/guides/lvti-style-guide
+- https://repo1.maven.org/maven2/jakarta/xml/bind/jakarta.xml.bind-api/4.0.4/jakarta.xml.bind-api-4.0.4.jar
 - https://www.oracle.com/java/technologies/java-se-support-roadmap.html
+- https://www.oracle.com/java/technologies/javase/20-relnote-issues.html
+- https://www.oracle.com/java/technologies/javase/23-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/tzupdater-readme.html
 
 ## 17 spring-transactions

@@ -1855,11 +1855,11 @@ Appended by PLAN-M07 (S20261128-0001-claudecode-cloud). Plan: [M07](modules/M07.
 - Done by: S20261130-0002-claudecode-cloud (main session)
 
 ### SEC-M07-10 · M · §10 Migration paths from Java 8 to 25
-- Status: `todo` · Deps: SEC-M07-09 · needs: none
+- Status: `done` · Deps: SEC-M07-09 · needs: none
 - Files touched: `modules/07-java-modern-language-features.md` (region `SEC-M07-10`), lab `m07/s10/**` (main and test), `SOURCES.md`; `VERSIONS.md` only per the shared rules
 - Inputs: [M07](modules/M07.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §10) and §4 entry §10; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); src.zip for JDK sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M07 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify in the task" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M07 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `java-language`.
-- Done by: —
+- Done by: S20261130-0601-claudecode-cloud (main session)
 
 ### QB-M07-01 · M · Q07.01–Q07.07
 - Status: `todo` · Deps: SEC-M07-01, -02, -03 · needs: none
