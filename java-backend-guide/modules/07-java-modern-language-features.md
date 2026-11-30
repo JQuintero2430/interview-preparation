@@ -1887,23 +1887,403 @@ Questions that drill this section: [Q07.25](#q07-25) for the strong-encapsulatio
 <a id="q07-01"></a>
 ### Q07.01 · Concept · The Java release model: six-month feature releases, LTS, and what preview, incubator and experimental mean
 
+A team on Java 17 plans its next upgrade. One engineer says: "We only ever move to LTS releases, because the releases in between are betas without the important features. Once we are on 21 we can also use its preview features, string templates for example, because 21 is an LTS and LTS means stable." Explain how Java releases work, what LTS, preview, incubator and experimental mean, and which parts of the engineer's statement are wrong.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Since JDK 10, OpenJDK ships a feature release every six months, in March and September, whether or not a given feature is ready; a feature boards the first release in which it is done. Every feature release goes through the same process. LTS (long-term support) is a promise a vendor makes to maintain some releases for years: Oracle names 8, 11, 17, 21 and 25, and plans 29 for September 2027. It is not a different kind of build, and the releases in between are not betas. A **preview** feature is a language or JVM feature that is fully specified and implemented but may still change or disappear; it is off unless both `javac` and `java` get `--enable-preview`, and its class files run only on the release that compiled them. An **incubator** module is a non-final API in a `jdk.incubator.*` module that must be added with `--add-modules`. An **experimental** feature is a HotSpot option that must be unlocked with `-XX:+UnlockExperimentalVMOptions`. The engineer is wrong twice: non-LTS releases are full releases, and an LTS does not make its preview features stable. String templates, a preview in 21 and 22, were removed in 23.
+
+**Full explanation.** [§1](#1-the-release-model-cadence-lts-and-preview-features) has the mechanism; here is what the engineer got wrong.
+- *"The releases in between are betas."* JEP 3 gives every feature release the same schedule: a fork from the main line three months before release, then rampdown phases [Doc: JEP 3](https://openjdk.org/jeps/3). Update releases follow one month after each feature release and then every three months, and are expected "never to include incompatible changes" [Doc: JEP 322](https://openjdk.org/jeps/322). What a non-LTS release lacks is a long support window: Oracle treats it as superseded as soon as the next feature release ships [Doc: Oracle Java SE Support Roadmap](https://www.oracle.com/java/technologies/java-se-support-roadmap.html). Staying on non-LTS releases is a valid choice for a team that can upgrade every six months.
+- *"Without the important features."* Features land in whichever release they are ready for. Records were final in 16 and switch expressions in 14, both non-LTS releases; a team that moves from LTS to LTS meets them together in 17, which is why they look like a "Java 17 package" ([§1](#1-the-release-model-cadence-lts-and-preview-features) has the map by LTS step).
+- *"LTS means stable, so its preview features are safe."* LTS covers the release's final features. A preview feature is "fully specified, fully implemented, and yet impermanent" [Doc: JEP 12](https://openjdk.org/jeps/12), and its status does not change because the release is an LTS. String templates were previewed in JDK 21 and 22 and then withdrawn: "we withdrew this feature and removed it from JDK 23" [Doc: JEP 430](https://openjdk.org/jeps/430) [Doc: JEP 465](https://openjdk.org/jeps/465). Code that used them had to be rewritten, and its class files were pinned to the release that compiled them ([Q07.02](#q07-02), [Q07.03](#q07-03)).
+
+The three kinds of "not final yet" differ in what they are, where they live, and how you turn them on:
+
+| | Preview | Incubator | Experimental |
+|---|---|---|---|
+| What | a Java SE language or JVM feature, at least "95% done" [Doc: JEP 12](https://openjdk.org/jeps/12) | a non-final API, not part of Java SE [Doc: JEP 11](https://openjdk.org/jeps/11) | a HotSpot (JVM implementation) feature, possibly far from done [Doc: JEP 12](https://openjdk.org/jeps/12) |
+| Where | in the language and the JVM, with its final syntax | a `jdk.incubator.*` module | a `-XX` option |
+| How to turn it on | `--enable-preview` on `javac` (with `--release` or `-source` of that JDK) and on `java`, all preview features at once | `--add-modules jdk.incubator.<name>`; the module is not resolved by default [Lab: ReleaseModelTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s01/ReleaseModelTest.java) | `-XX:+UnlockExperimentalVMOptions` plus the feature's option; JEP 12's example is ZGC in JDK 11 [Doc: JEP 12](https://openjdk.org/jeps/12) |
+| What you risk | rewriting the code, and class files that load only on one release | API changes in every release (the Vector API was in its tenth incubator round in JDK 25 [Doc: JEP 508](https://openjdk.org/jeps/508)) | instability; the option can change or go away |
+
+**Follow-ups an interviewer will ask.**
+- *How does code find out which release it runs on?* With `Runtime.version().feature()`, which returns 25 on JDK 25 [Lab: ReleaseModelTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s01/ReleaseModelTest.java). Parsing the `java.version` string breaks, because its format changed in 9 (JEP 223 dropped the `1.` prefix) and again in 10 (JEP 322) [Doc: JEP 223](https://openjdk.org/jeps/223) [Doc: JEP 322](https://openjdk.org/jeps/322).
+- *Can you turn on only the one preview feature you want?* No. An implementation "must not allow preview features to be enabled on an individual basis" [Doc: JEP 12](https://openjdk.org/jeps/12), so `--enable-preview` turns them all on.
+- *Who decides how long a release is supported?* The vendor that builds and ships it, not OpenJDK. JEP 322 only lets an implementor add an `LTS` suffix to the version string [Doc: JEP 322](https://openjdk.org/jeps/322); Oracle's dates are on its roadmap, which marks the next LTS date "subject to change" [Doc: Oracle Java SE Support Roadmap](https://www.oracle.com/java/technologies/java-se-support-roadmap.html), and other vendors' dates are in [VERSIONS.md "Support policies"](../VERSIONS.md#support-policies).
+
+**Trap to avoid.** Calling LTS releases "the stable ones" and the others "betas". Every feature release is a production release built the same way; LTS is a support contract a vendor offers for some of them.
+
+</details>
+
 <a id="q07-02"></a>
 ### Q07.02 · Output · A preview feature with and without `--enable-preview`: what does `javac` report, what does the class file record, and what does `java` say?
+
+`Main.java` uses primitive type patterns [Preview in Java 25, JEP 507], a preview feature of JDK 25 used here only as a specimen [Doc: JEP 507](https://openjdk.org/jeps/507):
+
+```java
+// Excerpt of labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java
+    // Q07.02: primitive type patterns are a preview feature in Java 25 (JEP 507), used only as a specimen.
+    private static final String PREVIEW_MAIN = """
+            public class Main {
+                static String size(int value) {
+                    return switch (value) {
+                        case byte b -> "byte " + b;
+                        case int i -> "int " + i;
+                    };
+                }
+
+                public static void main(String[] args) {
+                    System.out.println(size(100) + ", " + size(300));
+                }
+            }
+            """;
+```
+
+On JDK 25, in an empty directory, what does each command print?
+
+```bash
+javac --release 25 Main.java                    # 1
+javac --release 25 --enable-preview Main.java   # 2
+javap -v Main.class | grep -E 'minor|major'     # 3
+java -cp . Main                                 # 4
+java --enable-preview -cp . Main                # 5
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).**
+
+```text
+# 1
+Main.java:4: error: primitive patterns are a preview feature and are disabled by default.
+            case byte b -> "byte " + b;
+                 ^
+  (use --enable-preview to enable primitive patterns)
+1 error
+# 2
+Note: Main.java uses preview features of Java SE 25.
+Note: Recompile with -Xlint:preview for details.
+# 3
+  minor version: 65535
+  major version: 69
+# 4
+Error: LinkageError occurred while loading main class Main
+	java.lang.UnsupportedClassVersionError: Preview features are not enabled for Main (class file version 69.65535). Try running with '--enable-preview'
+# 5
+byte 100, int 300
+```
+
+Preview features are off by default, so command 1 fails and writes no class file. With the flag, `javac` compiles and always prints the two notes. The class file records the dependency as minor version 65535, and the JVM refuses to load such a class unless it was started with `--enable-preview` too.
+
+**Full explanation.** Each line comes from one rule of [§1](#1-the-release-model-cadence-lts-and-preview-features). Command 1: all preview features are disabled unless enabled, and the diagnostic key is `compiler.err.preview.feature.disabled.plural`. Command 2: `--enable-preview` is accepted only with `--release 25` or `-source 25` on JDK 25, and the notes cannot be turned off, because "developers must be unfailingly aware of their reliance" on a preview feature [Doc: JEP 12](https://openjdk.org/jeps/12) [Doc: javac 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html). Command 3: "a class file with version number 69.65535 depends on the preview features of Java SE 25" [Doc: JVMS 25 §4.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1); 69 is the class file major version of Java 25. Commands 4 and 5: the JVM checks the minor version when it defines the class, and the launcher reports the `UnsupportedClassVersionError` as a `LinkageError` while loading the main class, with exit status 1 [Doc: java 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). With the flag, `size(100)` matches `case byte b`, because 100 fits in a byte without loss, and `size(300)` falls to `case int i`. The lab compiles the same source in memory and launches the class in a child JVM with and without the flag. It asserts the diagnostic, the notes, the version 69.65535 and the launcher's lines [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). The `javap` lines are the same two numbers in `javap`'s format.
+
+**Follow-ups an interviewer will ask.**
+- *What does `javac --enable-preview Main.java` (without `--release`) say?* It refuses the flag on its own (`compiler.err.preview.without.source.or.release`), and `--release 24 --enable-preview` fails with "preview language features are only supported for release 25" (`compiler.err.preview.not.latest`) [Lab: ReleaseModelTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s01/ReleaseModelTest.java).
+- *How do you list which classes use preview features at run time?* Start the JVM with `-Xlog:class+preview`. In the lab, command 5 with that option also prints `Loading class Main that depends on preview features (class file version 69.65535)` [Doc: JEP 12](https://openjdk.org/jeps/12) [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). It lists only classes that load, so a build step that reads the class files (§1's `PreviewClassScan`) is the complete check.
+- *Is every class compiled with `--enable-preview` marked 65535?* No, only those that use a preview feature; a class with only final features keeps 69.0 [Lab: ReleaseModelTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s01/ReleaseModelTest.java).
+
+**Trap to avoid.** Answering that command 4 prints the output with a warning. The JVM does not run the class at all: preview is enforced at class definition, not by a warning.
+
+</details>
 
 <a id="q07-03"></a>
 ### Q07.03 · Production scenario · After a JDK upgrade, a service built with `--enable-preview` no longer starts
 
+*As the interviewer frames it:* "An order service was built on JDK 21 in 2024. The team added `--enable-preview` to the compiler arguments and to the start-up options, to use unnamed variables (`_`) in loops and string templates in log messages. Today the platform team moved the base image to JDK 25, the new LTS. The service no longer starts: every pod crash-loops, and the log shows a `LinkageError` while loading the main class, `UnsupportedClassVersionError: … (class file version 65.65535) was compiled with preview features that are unsupported`. The start-up options still contain `--enable-preview`. What happened, how do you confirm it, and how do you fix and prevent it?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The application's classes were compiled by JDK 21 with preview features, so they carry version 65.65535, and a JVM loads a preview class only on the release that compiled it, whatever its options. JDK 25 refuses them even with `--enable-preview`. Confirm it from the version in the message and with `javap -v` or a class-file scan of the JAR and its dependencies. To restore service, roll the image back to JDK 21. The real fix is to remove `--enable-preview`, recompile with `--release 25`, and rewrite what no longer compiles. The unnamed variables compile unchanged, because they are final since Java 22, but the string templates must be rewritten, because they were removed. To prevent a repeat, make the build fail on any class with minor version 65535, never pass `--enable-preview` in production builds, and build and test against the next JDK before the base image changes.
+
+**Full explanation.**
+- **What the symptoms tell you.** All pods fail the same way at start-up, right after the image change and with no code change, so the cause is the class files meeting a new runtime, not data or load. The message has two parts: 65 is the class file major version of Java 21, and 65535 is the preview marker ([Q07.02](#q07-02)).
+- **Hypotheses, ranked.**
+  1. *The application was compiled with JDK 21 preview features.* JVMS §4.1: a class file with version M.65535 for an M older than the running release "may not be loaded, regardless of whether preview features are enabled" [Doc: JVMS 25 §4.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1). This fits every symptom, including the fact that `--enable-preview` in the start-up options does not help.
+  2. *A dependency was compiled with preview features.* An internal library built by another team with the same flag fails the same way, as soon as one of its classes loads. The class named in the message tells you which JAR it comes from.
+  3. *A plain version mismatch.* A runtime older than the compiler fails with a different message, "compiled by a more recent version of the Java Runtime", and with a minor version of 0 ([01 §1](01-java-oop-fundamentals.md#1-how-java-runs)). The 65535 in this message rules it out, but it is the usual first guess, and the wrong fix for it (lowering `--release`) changes nothing here.
+- **The evidence that confirms one.** Run `javap -v` on the class named in the error: `minor version: 65535`, `major version: 65`. Then list every affected class in the application JAR and in each dependency JAR with a class-file scan such as §1's `PreviewClassScan`, which reads the version instead of trusting build flags [Lab: PreviewClassScanTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s01/PreviewClassScanTest.java). Check the build for `--enable-preview` in the compiler arguments and in `JAVA_TOOL_OPTIONS` or `JDK_JAVA_OPTIONS` in the image. On the old JDK 21 image, `-Xlog:class+preview` lists each preview class as it loads [Doc: JEP 12](https://openjdk.org/jeps/12). The lab reproduces the failure: a preview class with its header set to 65.65535 is refused by JDK 25 with the message above, with and without `--enable-preview` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+- **The fix.** First restore service: the classes run on JDK 21 with `--enable-preview`, so roll the base image back. Then remove the dependency on preview features. Delete `--enable-preview` from the build and the start-up options and compile with `--release 25`. Unnamed variables were a preview in 21 (JEP 443) and are final since 22 (JEP 456) [Doc: JEP 443](https://openjdk.org/jeps/443) [Doc: JEP 456](https://openjdk.org/jeps/456), so that code compiles unchanged on 25 without any flag, and its class file has minor version 0. On `--release 21` the same loop fails with `compiler.err.feature.not.supported.in.source.plural`, which is why the team needed the flag in the first place [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). String templates no longer exist: `STR."Hello \{name}"` fails on JDK 25 with `illegal escape character` (`compiler.err.illegal.esc.char`), with or without `--enable-preview` [Doc: JEP 465](https://openjdk.org/jeps/465) [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Rewrite those lines with concatenation or `String.formatted`. Rebuild the dependencies the scan found in the same way, then roll the JDK 25 image forward again.
+- **Prevention and what to monitor.** Fail the build when any class in the artifact or its dependencies has minor version 65535 ([§1](#1-the-release-model-cadence-lts-and-preview-features) Best practices). Keep `--enable-preview` out of production build profiles and launch scripts, and try preview features only in a separate module or branch. Run CI against the next target JDK before the platform team switches the base image, so the failure shows up as a red build and not as a crash loop. On the operations side, alert on a deployment whose pods restart at start-up, and roll it back automatically. [§10](#10-migration-paths-from-java-8-to-25) covers the other ways a JDK upgrade fails at start-up.
+
+**Follow-ups an interviewer will ask.**
+- *Why does the JVM refuse an old preview class at all, when it runs Java 8 classes happily?* Because the preview feature may have changed or gone: the rule "prevents such class files from running years into the future, long after the preview features that were enjoyed by the developer have been removed or finalized in a different form" [Doc: JEP 12](https://openjdk.org/jeps/12). Old class files without the marker keep running.
+- *Could the team have stayed on JDK 22 or 23 instead?* Not with these class files. A 65.65535 class runs only on JDK 21, so every upgrade, even to a non-LTS release, needs a rebuild. On 23 the string templates would not compile either.
+- *The fix for unnamed variables was just a rebuild. Why not keep `--enable-preview` for the next feature?* Because each release repeats the problem: the next base-image change crash-loops again, and if a feature is withdrawn, as string templates were, the rebuild becomes a rewrite.
+
+**Trap to avoid.** Treating it as an ordinary "compiled by a more recent version" error and changing `--release` or the image tag until it starts. Only rebuilding without preview features on the target JDK fixes it; on any JDK other than 21, `--enable-preview` does not help.
+
+</details>
+
 <a id="q07-04"></a>
 ### Q07.04 · Concept · `var`: what it infers, where it is not allowed, and when it hurts readability
+<!-- ledger: honeywell-optum-md-01-11 -->
+
+A candidate explains `var`: "It is like JavaScript's `var`: the variable takes whatever you assign to it, and the type is worked out at run time. You can use it anywhere a type goes, including fields, to save typing. `var x = null;` gives you an `Object`. And since `var` is a keyword now, you can no longer call a variable `var`." Correct each claim, then say what `var` infers, where it is rejected, and when it makes code harder to read.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `var` is local variable type inference: the compiler takes the static type of the initializer and writes it in for you, once, at compile time. The variable keeps that type, and the class file is identical to the one with the type written out. It works only for local variables that have an initializer (including `for` loops, enhanced `for` loops and try-with-resources) and, since Java 11, for lambda parameters. It is rejected for fields, method parameters, return types and `catch` parameters, and when there is nothing usable to infer from: no initializer, `null`, an array initializer, a lambda or a method reference. `var` is a contextual keyword, so `var var = 1;` still compiles. It hurts readability when the initializer does not show the type (`var result = service.process(input)`), with literals that should not be `int` or `double`, and with the diamond, where it infers `Object` type arguments. All four of the candidate's claims are wrong.
+
+**Full explanation.** The rules and their `javac` keys are in [§2](#2-var-and-switch-expressions). Here is each claim corrected:
+- *"The type is worked out at run time and follows what you assign."* The variable gets the type of its initializer, computed by `javac`, and a later assignment of another type is a compile error [Doc: JEP 286](https://openjdk.org/jeps/286) [Doc: JLS 25 §14.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4.1). Nothing is left for run time: in the lab, a method that uses `var items = new ArrayList<String>()` and the same method with `ArrayList<String>` written out compile to byte-identical class files, with or without debug information (`-g`) [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+- *"Anywhere a type goes, including fields."* JEP 286 excludes "method formals, constructor formals, method return types, fields, catch formals, or any other kind of variable declaration" [Doc: JEP 286](https://openjdk.org/jeps/286). These types are part of a contract that other code compiles against, so they must be written out. `javac` reports `compiler.err.restricted.type.not.allowed.here` [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java).
+- *"`var x = null;` gives an `Object`."* It does not compile: the null type is not a usable variable type, and `javac` reports `compiler.err.cant.infer.local.var.type`, the same key as for a missing initializer, an array initializer, a lambda or a method reference [Doc: JLS 25 §14.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4.1) [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java).
+- *"`var` is a keyword, so no variable can be called `var`."* It is a contextual keyword. It means "infer the type" only where a local variable type is expected, so `var var = 1;` compiles. Only a *type* named `var` is rejected [Doc: JLS 25 §3.9](https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.9) [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java). This kept existing code that used `var` as a name compiling.
+
+**What it infers.** The compiler types the initializer as a standalone expression, without a target type, and uses the upward projection of that type, a supertype with no capture variables [Doc: JLS 25 §14.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4.1). This has three effects:
+- the concrete class, not an interface: `var list = new ArrayList<String>()` is an `ArrayList<String>`;
+- `int` for an integer literal and `double` for a decimal one, so `var flags = 0;` cannot later be assigned to a `byte`;
+- types you cannot write: in the lab, a `var` holding an anonymous class can use that class's extra fields [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java).
+
+**When it hurts readability.** The OpenJDK style guidelines start from "reading code is more important than writing code" and "code should be clear from local reasoning" [Doc: LVTI style guidelines](https://openjdk.org/projects/amber/guides/lvti-style-guide). By those rules:
+- `var` fits when the initializer names the type (`var orders = new ArrayList<Order>()`) or when it breaks up a long chained expression;
+- it hurts when the type matters and the right-hand side hides it (`var result = service.process(input)`) and when the variable's scope is long;
+- it needs care with literals and with the diamond or generic methods, the style guide's G6 and G7.
+
+Use descriptive names, since the name now carries what the type used to [Doc: LVTI style guidelines](https://openjdk.org/projects/amber/guides/lvti-style-guide).
+
+**Follow-ups an interviewer will ask.**
+- *Why allow `var` on lambda parameters, when `(x, y) -> x + y` already infers them?* So that the parameters can carry annotations without writing out their types: `(@NonNull var x, @NonNull var y) -> x + y`. A lambda must use `var` for all of its parameters or none (`compiler.err.invalid.lambda.parameter.declaration`) [Doc: JEP 323](https://openjdk.org/jeps/323) [Lab: VarRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/VarRulesTest.java).
+- *What is `var list = new ArrayList<>();`?* An `ArrayList<Object>`, because without a target type the diamond infers its broadest type; [Q03.05](03-java-generics.md#q03-05) drills it.
+- *Why doesn't `var f = x -> x` compile?* A lambda has no type of its own and needs a target type, which `var` does not provide; [Q05.02](05-java-lambdas-streams-optional.md#q05-02) explains target typing.
+
+**Trap to avoid.** Saying `var` "makes Java dynamically typed" or "infers the most general type". It fixes one static type at compile time, and that type is the initializer's exact type, often more specific than the declaration you would have written.
+
+</details>
 
 <a id="q07-05"></a>
 ### Q07.05 · Output · `switch` statement vs `switch` expression: fall-through, arrow labels, `yield`, and an enum switch without `default`
+<!-- ledger: core-java-240-06-22, core-java-pdf-02-57, core-java-pdf-03-72 -->
+
+What does this print? Then: if `case HIGH` is deleted from `weight`, what does `javac` say, and why does `arrowStatement`, which has no `case HIGH` at all, compile?
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_05.java
+    enum Level {
+        LOW,
+        MEDIUM,
+        HIGH
+    }
+
+    static String statement(int code) {
+        StringBuilder out = new StringBuilder();
+        switch (code) {
+            case 1:
+                out.append("one ");
+            case 2:
+                out.append("two ");
+                break;
+            case 3:
+                out.append("three ");
+            default:
+                out.append("other ");
+        }
+        return out.toString().trim();
+    }
+
+    static String arrow(int code) {
+        return switch (code) {
+            case 1, 2 -> "small";
+            case 3 -> {
+                String word = "th" + "ree";
+                yield word.toUpperCase();
+            }
+            default -> "other";
+        };
+    }
+
+    static String colonExpression(int code) {
+        return switch (code) {
+            case 1:
+                System.out.print("[one] ");
+            case 2:
+                yield "low";
+            default:
+                yield "high";
+        };
+    }
+
+    static int weight(Level level) {
+        return switch (level) {
+            case LOW -> 1;
+            case MEDIUM -> 5;
+            case HIGH -> 10;
+        };
+    }
+
+    static int arrowStatement(Level level) {
+        int score = -1;
+        switch (level) {
+            case LOW -> score = 1;
+            case MEDIUM -> score = 5;
+        }
+        return score;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(statement(1));
+        System.out.println(statement(3));
+        System.out.println(statement(7));
+        System.out.println(arrow(2) + " " + arrow(3) + " " + arrow(9));
+        System.out.println(colonExpression(1));
+        System.out.println(colonExpression(5));
+        System.out.println(weight(Level.HIGH) + weight(Level.LOW));
+        System.out.println(arrowStatement(Level.HIGH));
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).**
+
+```text
+one two
+three other
+other
+small THREE other
+[one] low
+high
+11
+-1
+```
+
+Colon labels fall through until a `break` or `yield`, in a statement and in an expression alike. So `statement(1)` runs the `case 2` code too, `statement(3)` runs into `default`, and `colonExpression(1)` prints `[one] ` and then falls into `yield "low"`. Arrow labels never fall through, and one label can list several constants. `weight` names every constant, so it needs no `default`. Deleting `case HIGH` from it is a compile error, `compiler.err.not.exhaustive`. The arrow-form *statement* is not checked for exhaustiveness, so `arrowStatement` compiles without `case HIGH`, and `arrowStatement(HIGH)` silently keeps its initial value, -1.
+
+**Full explanation.** Two choices are independent: the label form (colon, which falls through, or arrow, which does not) and statement or expression [Doc: JEP 361](https://openjdk.org/jeps/361). Each method shows one combination:
+- `statement` is the classic colon-form statement. Execution starts at the matching label and runs on through the labels below it until `break` [Doc: JLS 25 §14.11.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.3). For 7 only `default` matches.
+- `arrow` is an arrow-form expression. A label may list `1, 2`, and a block produces its value with `yield`.
+- `colonExpression` is a colon-form expression. It falls through exactly like the statement does, and `yield` both ends it and gives its value [Doc: JLS 25 §15.28](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28).
+- `weight` is exhaustive because it names every constant of `Level`, so "a `default` label is permitted, but not required" [Doc: JLS 25 §14.11.1.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1).
+- `arrowStatement` is a `switch` statement over an enum with no pattern and no `case null` label. That is not an *enhanced* statement, and only enhanced statements must be exhaustive [Doc: JLS 25 §14.11.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.2).
+
+The lab runs `main` and asserts the eight lines, and it compiles `weight` without `case HIGH` and asserts `compiler.err.not.exhaustive` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). [§2](#2-var-and-switch-expressions) has the evaluation rules and what happens when an enum gains a constant after the switch was compiled.
+
+**Follow-ups an interviewer will ask.**
+- *Which types can a `switch` select on?* In Java 17 the selector had to be `char`, `byte`, `short`, `int`, their wrappers `Character`, `Byte`, `Short`, `Integer`, `String` or an enum [Doc: JLS 17 §14.11](https://docs.oracle.com/javase/specs/jls/se17/html/jls-14.html#jls-14.11). Since Java 21 it may be `char`, `byte`, `short`, `int` "or a reference type", and patterns make any reference type useful [Doc: JLS 25 §14.11](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11) ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)). `long`, `float`, `double` and `boolean` are still rejected. In the lab, `javac` 25 rejects a `long` selector with the message that primitive patterns are a preview feature, because that preview (JEP 507) is what would allow it [Doc: JEP 507](https://openjdk.org/jeps/507) [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). What a `case` constant may be and what a `null` selector does are [Q01.09](01-java-oop-fundamentals.md#q01-09).
+- *When do you use `if` and when `switch`?* An `if` tests any boolean condition. A `switch` compares one selector against constants, or since Java 21 against patterns. In return, the compiler can check that the cases are distinct and, for an expression, that they are exhaustive. Use a `switch` when you are branching on the value or the type of one thing, and `if` for unrelated conditions or ranges.
+- *Can a `switch` mix arrow and colon labels?* No: `compiler.err.switch.mixing.case.types` [Lab: SwitchExpressionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s02/SwitchExpressionTest.java).
+- *Why `yield` and not `return` inside a switch expression block?* `return` would leave the method, and `break`, `continue` and `return` are all forbidden as jumps out of a switch expression [Doc: JLS 25 §15.28.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.1). `yield` gives the value of the switch, not of the method.
+
+**Trap to avoid.** Answering `[one] high` or `low` for `colonExpression(1)`, on the belief that switch expressions never fall through. Fall-through belongs to colon labels, in either form; only arrow labels remove it.
+
+</details>
 
 <a id="q07-06"></a>
 ### Q07.06 · Concept · Sealed classes and interfaces: `permits`, the `final`/`sealed`/`non-sealed` rule, where subclasses may live, and what the JVM enforces
 
+An interviewer asks: "What is a sealed class? How is it different from `final`, where do its subclasses have to live, and is it only a compiler check?" A candidate answers: "It is `final` with a list of exceptions. The subclasses must be in the same file, and it is just a compile-time check, so a bytecode library can still subclass it." Give the full answer and correct the candidate.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A sealed class or interface names its permitted direct subtypes in a `permits` clause. Any other class that tries to extend it is rejected, first by `javac` and again by the JVM when the class is loaded. Each permitted subclass must say how the hierarchy continues: `final` (it stops), `sealed` (its own list) or `non-sealed` (open again from there). Records and enums do this implicitly. `permits` may be left out only when all subclasses are in the same source file. Otherwise they may be in other files, in the same module, or in the same package when the code is on the class path. Because the list is complete, a `switch` that handles every permitted subtype is exhaustive without `default`. The candidate is wrong on two of three points: subclasses are not limited to one file, and the JVM enforces the list for every class it defines. "`final` with exceptions" is close, but a `final` class has no subclasses, while a sealed one must have at least one.
+
+**Full explanation.** The rules, the `javac` keys and the JVM check are [§3](#3-sealed-classes-and-interfaces). The interview points:
+- **The modifier rule.** Every class with a sealed direct supertype must be declared `final`, `sealed` or `non-sealed`, "either explicitly or implicitly", so that a hierarchy is not "accidentally" reopened [Doc: JLS 25 §8.1.1.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2). A record is implicitly final, and an enum is implicitly final, or implicitly sealed when a constant has a body, which is why both can implement a sealed interface with no modifier [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java).
+- **Where subclasses may live.** With `permits`, the subclasses may be in other files. In a named module they must be in the same module; on the class path (the unnamed module) they must be in the same package. The sealed type and its subclasses refer to each other, and the JLS wants a sealed hierarchy "within a single maintenance domain" [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6). Without `permits`, the permitted subclasses are inferred from the classes with a canonical name in the same file. [Q07.07](#q07-07) puts each rule on one hierarchy.
+- **What the JVM enforces.** The class file of a sealed type carries a `PermittedSubclasses` attribute [Doc: JVMS 25 §4.7.31](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.31). When the JVM derives a class whose direct supertype has that attribute and the class is not listed, it throws `IncompatibleClassChangeError` [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5). In the lab, a stale subclass binary and a subclass generated at run time are both refused, and Spring's CGLIB proxy of a concrete sealed class cannot be built [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java). What the JVM does *not* check is `switch` exhaustiveness: a newly permitted subtype reaches old code as a `MatchException` ([Q07.13](#q07-13)).
+- **`sealed` versus `final`.** JEP 409 calls `final` "conceptually equivalent to `sealed` plus a `permits` clause which specifies nothing", but the two are different in the language and in the class file. A sealed type with no permitted subclass is an error (`compiler.err.sealed.class.must.have.subclasses`), and a class file has either `ACC_FINAL` or `PermittedSubclasses`, never both [Doc: JEP 409](https://openjdk.org/jeps/409) [Doc: JVMS 25 §4.7.31](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.31).
+- **What the compiler gains.** A `switch` over a sealed interface, or over an abstract sealed class, is exhaustive when it covers every permitted subtype [Doc: JLS 25 §14.11.1.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1). A cast from a sealed class to an interface becomes a compile error when every permitted subclass is final and none implements that interface. Reflection exposes the list through `Class.isSealed()` and `getPermittedSubclasses()`, which returns `null`, not an empty array, for a type that is not sealed [Lab: SealedRuntimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRuntimeTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Can a record be sealed?* No. A record class is implicitly final, and "it is a compile-time error if a record declaration has the modifier `abstract`, `sealed`, or `non-sealed`" [Doc: JLS 25 §8.10](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10); `javac` rejects `sealed record` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Records are leaves of a sealed hierarchy; the root is a sealed interface.
+- *What did you do before Java 17?* A `final` class (no subclasses) or a class with only package-private constructors (subclasses only in the same package). Neither could be "public to use, closed to extend" for an interface [Doc: JEP 409](https://openjdk.org/jeps/409).
+- *Can a sealed class stop a `non-sealed` subclass from being extended?* No: "a sealed class cannot prevent its permitted subclasses from doing this" [Doc: JEP 409](https://openjdk.org/jeps/409). Exhaustiveness survives, because every unknown subclass is still an instance of the `non-sealed` type.
+- *Why can't a sealed type be the target of `@Transactional` or another proxy-based feature?* The JDK's `Proxy` refuses a sealed interface, and a generated subclass of a sealed class fails the JVM check; [§3](#3-sealed-classes-and-interfaces) (Framework vs language) shows what Spring does in each case.
+
+**Trap to avoid.** "Sealing is only a compiler check." The JVM checks every class it defines against the permitted list, whoever generated the bytes; what it does not check is whether a `switch` covers the list.
+
+</details>
+
 <a id="q07-07"></a>
 ### Q07.07 · Bug hunt · Five sealed hierarchies: which compile, and why?
+
+Each of A, B, D and E is one source file; C is three files in packages `a` and `b`, compiled together on the class path. Which compile? For each that does not, what does `javac` report, and what is the fix? For E, what does `Calculator.sample()` return?
+
+```java
+// Excerpt of labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java
+    // Q07.07 hierarchy A: a final class and a record (implicitly final) as the permitted subclasses.
+    private static final String HIERARCHY_A = """
+            sealed interface Shape permits Circle, Square {}
+            final class Circle implements Shape {}
+            record Square(double side) implements Shape {}
+            """;
+    // Q07.07 hierarchy B: Truck is permitted but says neither final, sealed nor non-sealed.
+    private static final String HIERARCHY_B = """
+            sealed class Vehicle permits Car, Truck {}
+            final class Car extends Vehicle {}
+            class Truck extends Vehicle {}
+            """;
+    private static final String EVENT = "package a; public sealed interface Event permits b.Created, b.Cancelled {}";
+    private static final String CREATED = "package b; public record Created(String id) implements a.Event {}";
+    private static final String CANCELLED = "package b; public record Cancelled(String id) implements a.Event {}";
+    // Q07.07 hierarchy D: permits omitted, and a local record tries to join the hierarchy.
+    private static final String HIERARCHY_D = """
+            sealed interface Node {}
+            record Leaf(int value) implements Node {}
+            record Branch(Node left, Node right) implements Node {}
+            class Trees {
+                static int sum(Node node) {
+                    record Empty() implements Node {}
+                    return switch (node) {
+                        case Leaf leaf -> leaf.value();
+                        case Branch branch -> sum(branch.left()) + sum(branch.right());
+                    };
+                }
+            }
+            """;
+    // Q07.07 hierarchy E: an enum and a non-sealed interface as the permitted subtypes, and a class two levels
+    // below the non-sealed branch.
+    private static final String HIERARCHY_E = """
+            sealed interface Op permits Basic, Custom {}
+            enum Basic implements Op { ADD, SUBTRACT }
+            non-sealed interface Custom extends Op { int apply(int a, int b); }
+            class Power implements Custom {
+                public int apply(int a, int b) { return (int) Math.pow(a, b); }
+            }
+            class SquaredPower extends Power {}
+            public class Calculator {
+                public static String describe(Op op) {
+                    return switch (op) {
+                        case Basic basic -> "basic " + basic;
+                        case Custom custom -> "custom " + custom.getClass().getSimpleName();
+                    };
+                }
+                public static String sample() {
+                    return describe(Basic.ADD) + " / " + describe(new SquaredPower());
+                }
+            }
+            """;
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A and E compile; `Calculator.sample()` returns `"basic ADD / custom SquaredPower"`. B fails with `compiler.err.non.sealed.sealed.or.final.expected`, because `Truck` does not say how the hierarchy continues; fix it with `final`, `sealed … permits …` or `non-sealed`. C fails with `compiler.err.class.in.unnamed.module.cant.extend.sealed.in.diff.package`, because on the class path permitted subclasses must be in the sealed type's package; move them there, or put the three files in one named module, where C compiles as written. D fails with `compiler.err.local.classes.cant.extend.sealed`, because the local record `Empty` has no canonical name and can never be permitted. Delete it, or move it to the top level of the file. At the top level it joins the inferred `permits` list, and then `sum` no longer compiles until its `switch` handles `Empty`.
+
+**Full explanation.** One rule of [§3](#3-sealed-classes-and-interfaces) per hierarchy:
+- **A.** `Circle` is `final`, and the record `Square` is implicitly final [Doc: JLS 25 §8.10](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10), so both satisfy the rule that a permitted subclass is `final`, `sealed` or `non-sealed` [Doc: JLS 25 §8.1.1.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2).
+- **B.** `Truck` extends a sealed class and has none of the three modifiers. Being listed in `permits` is necessary but not sufficient. Which modifier to add is a design decision: `final` unless trucks are meant to be extended by other code, because `non-sealed` cannot be taken back later.
+- **C.** `a.Event` is in the unnamed module, so its permitted subclasses must be in package `a` [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6). `javac` reports the error once per permitted record. The same three files with `module m.events { exports a; exports b; }` compile, because inside a named module the rule is "same module", not "same package" [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). [§7](#7-the-module-system-jpms) covers modules.
+- **D.** With `permits` omitted, the permitted subclasses are the classes in the same file that have a canonical name and extend `Node` [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6). A local record has no canonical name, so it can never be in that list, and `javac` rejects it. Without the local record the file compiles, and the `switch` in `sum` is exhaustive with two cases. With `Empty` moved to the top level, the inferred list has three entries, and the same `switch` fails with `compiler.err.not.exhaustive` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Adding a subclass to a sealed type is meant to break every `switch` that does not handle it.
+- **E.** `Basic` is an enum with no constant bodies, so it is implicitly final. `Custom` is a `non-sealed` interface, which reopens that branch, so `Power` needs no modifier: its direct supertype `Custom` is not sealed. `SquaredPower extends Power` is just as free. The `switch` in `describe` is still exhaustive with two cases, because every `SquaredPower` is a `Custom` [Doc: JEP 409](https://openjdk.org/jeps/409). `describe(Basic.ADD)` matches `case Basic` and prints the constant's name, and `describe(new SquaredPower())` matches `case Custom`.
+
+The lab compiles each hierarchy, asserts each key, compiles C as a module, and calls `sample()` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Could `Power` in E be declared `non-sealed`?* No. `non-sealed` requires a sealed direct supertype, and `Custom` is not sealed (`compiler.err.non.sealed.with.no.sealed.supertype`, the same rule as a `non-sealed` subclass of a `non-sealed` class in §3's table) [Doc: JLS 25 §8.1.1.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2).
+- *In C, why does a named module allow different packages when the class path does not?* The class path is one unnamed module that anyone can add classes to, so the package is the only boundary small enough to stand for "one maintenance domain"; a named module is a declared boundary [Doc: JLS 25 §8.1.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6). At run time the JVM applies the same rule: a subclass in another run-time package of the unnamed module fails derivation unless it is public, and one in another module always fails [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5).
+- *Could an anonymous class implement `Node` in D?* No, for the same reason as the local record: it has no canonical name (`compiler.err.local.classes.cant.extend.sealed`) [Lab: SealedRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s03/SealedRulesTest.java).
+
+**Trap to avoid.** Fixing B with `non-sealed` because it makes the error go away. It compiles, but it silently opens the hierarchy below `Truck` for good, and the compiler's exhaustiveness knowledge then stops at `Truck`.
+
+</details>
 <!-- /TASK: QB-M07-01 -->
 
 <!-- TASK: QB-M07-02 -->

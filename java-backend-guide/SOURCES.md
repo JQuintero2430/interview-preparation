@@ -865,6 +865,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeprscan.html
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeps.html
+- https://docs.oracle.com/javase/specs/jls/se17/html/jls-14.html#jls-14.11
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.20.2
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-15.html#jls-15.28.2
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.9
