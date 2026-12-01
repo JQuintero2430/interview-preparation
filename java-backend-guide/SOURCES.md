@@ -920,6 +920,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/HttpURLConnection.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/file/Files.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/OffsetDateTime.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Calendar.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Date.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/GregorianCalendar.java
@@ -940,11 +941,16 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.se/share/classes/module-info.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.sql/share/classes/module-info.java
 - https://github.com/spring-projects/spring-boot/blob/v2.7.0/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc
+- https://github.com/spring-projects/spring-boot/blob/v2.7.18/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc
 - https://github.com/spring-projects/spring-boot/blob/v3.0.0/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc
+- https://github.com/spring-projects/spring-boot/blob/v3.5.16/spring-boot-project/spring-boot-docs/src/docs/antora/modules/ROOT/pages/system-requirements.adoc
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/documentation/spring-boot-docs/src/docs/antora/modules/ROOT/pages/system-requirements.adoc
+- https://github.com/spring-projects/spring-boot/blob/v4.1.2/documentation/spring-boot-docs/src/docs/antora/modules/ROOT/pages/upgrading.adoc
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/loader/spring-boot-loader/src/main/java/org/springframework/boot/loader/launch/Launcher.java
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/loader/spring-boot-loader/src/main/java/org/springframework/boot/loader/net/protocol/jar/JarUrlClassLoader.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/framework/AopProxyUtils.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/Scheduled.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/CronExpression.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/cglib/core/ReflectUtils.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/http/client/JdkClientHttpRequestFactory.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/web/client/DefaultRestClientBuilder.java
@@ -1009,6 +1015,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/459
 - https://openjdk.org/jeps/463
 - https://openjdk.org/jeps/465
+- https://openjdk.org/jeps/471
 - https://openjdk.org/jeps/476
 - https://openjdk.org/jeps/477
 - https://openjdk.org/jeps/485

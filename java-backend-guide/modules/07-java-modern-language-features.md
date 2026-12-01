@@ -3172,21 +3172,338 @@ In the lab, `fetchAll` over `/status`, a handler that never answers, `/missing` 
 <!-- TASK: QB-M07-04 -->
 <a id="q07-21"></a>
 ### Q07.21 · Concept · The library additions since Java 8 an interviewer expects you to know, and the exact `Math` methods
+<!-- ledger: core-java-pdf-02-68 -->
+
+An interviewer asks: "Which method gives you the absolute value of a number, and when can it lie? And beyond the language features, which library additions since Java 8 do you actually use, and which `Math` methods would you reach for when overflow must not go unnoticed?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `Math.abs` gives the absolute value, and it lies once: `Math.abs(Integer.MIN_VALUE)` is still `Integer.MIN_VALUE`, because +2,147,483,648 does not fit in an `int`. `Math.absExact` (Java 15) throws `ArithmeticException` instead. It belongs to the `*Exact` family that started in Java 8 (`addExact`, `subtractExact`, `multiplyExact`, `incrementExact`, `decrementExact`, `negateExact`, `toIntExact`), grew `divideExact`, `floorDivExact` and `ceilDivExact` in 18, and `powExact` and `unsignedMultiplyExact` in 25. The library additions worth naming, by LTS step: `List.of` and `Optional` improvements and `HttpClient` by 11; `Stream.toList()`, `HexFormat` and `RandomGenerator` by 17; sequenced collections, `Math.clamp` and virtual threads by 21; stream gatherers by 25.
+
+**Full explanation.**
+- **Why `abs` wraps.** Integer arithmetic in Java is two's complement and silently wraps on overflow; the `int` range is asymmetric, so the negation of `MIN_VALUE` is itself. The mechanism is [Q01.04](01-java-oop-fundamentals.md#q01-04)'s; the same wrap makes `Integer.MIN_VALUE / -1` equal `Integer.MIN_VALUE` [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java).
+- **The exact family.** Each method does the same arithmetic as the operator and throws `ArithmeticException` when the true result does not fit. The `@since` tags in the JDK 25 source give the timeline [Src: JDK 25, java.lang.Math](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Math.java):
+
+| Since | Methods | What they catch |
+|---|---|---|
+| 8 | `addExact`, `subtractExact`, `multiplyExact`, `incrementExact`, `decrementExact`, `negateExact`, `toIntExact` | sums, products, `i++` and narrowing that wrap |
+| 9 | `multiplyExact(long, int)` | the mixed-width product |
+| 15 | `absExact` | `abs(MIN_VALUE)` |
+| 18 | `divideExact`, `floorDivExact`, `ceilDivExact` (and the non-exact `ceilDiv`, `ceilMod`) | `MIN_VALUE / -1` |
+| 21 | `clamp` | not exact: it saturates instead of throwing |
+| 25 | `powExact`, `unsignedPowExact`, `unsignedMultiplyExact` | powers, and products of unsigned values |
+
+In the lab, `absExact(Long.MIN_VALUE)` throws with "Overflow to represent absolute value of Long.MIN_VALUE", `floorDivExact(Integer.MIN_VALUE, -1)` with "integer overflow", `multiplyExact(Long.MAX_VALUE, 2)` with "long overflow"; `powExact(2, 30)` is 1,073,741,824 and `powExact(2, 31)` throws; `unsignedMultiplyExact(65_536, 65_535)` read with `Integer.toUnsignedString` is `4294901760`, and `unsignedMultiplyExact(65_536, 65_536)` throws "unsigned integer overflow" [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). `clamp` and `absExact` against `int` are in [§8](#8-httpclient-and-the-library-changes-worth-knowing) [Lab: LibraryAdditionsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/LibraryAdditionsTest.java).
+- **The library additions, and who teaches them.** [§8](#8-httpclient-and-the-library-changes-worth-knowing) has the full map with the `@since` of every row. The ones an interviewer most often probes, each with its owner: unmodifiable `List.of`/`copyOf` and `Stream.toList()` ([04 §8](04-java-collections-internals.md#8-immutable-unmodifiable-and-fixed-size-lists)); `SequencedCollection`'s `getFirst`, `getLast` and `reversed` ([04 §1](04-java-collections-internals.md#1-the-collections-framework-interfaces-contracts-and-sequenced-collections)); `Optional.orElseThrow()`, `ifPresentOrElse` and `stream` ([05 §10](05-java-lambdas-streams-optional.md#10-optional-a-return-type-for-maybe-absent-results)); `takeWhile`, `mapMulti` and gatherers ([05](05-java-lambdas-streams-optional.md)); `String.isBlank`, `strip`, `lines`, `repeat` and `Files.readString` ([06 §6](06-java-exceptions-strings-io.md#6-strings-the-pool-compact-strings-concatenation-and-the-string-api)); `HttpClient` ([Q07.19](#q07-19)); virtual threads ([14](14-concurrency-virtual-threads.md)). The rest are small but real: `HexFormat` replaces the hex helpers people used to import from JAXB, `RandomGenerator` gives one interface over every generator, and `ProcessHandle` gives the JVM its own pid without native code.
+
+**Follow-ups an interviewer will ask.**
+- *Why not use `long` everywhere instead of the exact methods?* A wider type only moves the boundary: a `long` product of two large `long`s wraps the same way. The exact methods make the boundary an error you see, which matters for money, quantities and sizes that flow into allocation.
+- *When is `clamp` right and `absExact` wrong?* When saturating is the business rule: a progress percentage, a retry delay capped at a maximum. When an out-of-range value means the input was wrong, throw instead.
+- *Is there an `addExact` for `double`?* No: every exact method takes `int` or `long` [Src: JDK 25, java.lang.Math](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Math.java). Floating-point overflow does not wrap: "the operation overflows; the result is then an infinity of appropriate sign" [Doc: JLS 25 §15.18.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.18.2), so the check there is `Double.isFinite` on the result.
+
+**Trap to avoid.** Answering "`Math.abs`, it always returns a non-negative number". It returns a negative number for `MIN_VALUE`, and code such as `buckets[Math.abs(key.hashCode()) % n]` computes a negative index for a key whose hash code is `MIN_VALUE` (whenever `n` is not a power of two) and throws `ArrayIndexOutOfBoundsException`; `Math.floorMod(hash, n)` is the safe form ([Q01.04](01-java-oop-fundamentals.md#q01-04)).
+
+</details>
 
 <a id="q07-22"></a>
 ### Q07.22 · Difference · `Date`, `Calendar`, `GregorianCalendar` and `TimeZone` vs `java.time`: what went wrong with the old API and what replaces each type
+<!-- ledger: core-java-pdf-02-10, core-java-pdf-02-47 -->
+
+An interviewer asks: "You inherit a service full of `Date`, `Calendar`, `GregorianCalendar`, `TimeZone` and even a `SimpleTimeZone`. What is each of these, what goes wrong with them, and what would you replace each one with?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** They are the Java 1.0 and 1.1 date API, and all of them are mutable. `Date` is only an instant in milliseconds, despite its name and its `toString`; replace it with `Instant`. `Calendar` is an abstract, mutable instant plus a zone plus computed fields, with months from 0 and lenient field overflow; `GregorianCalendar` is its usual subclass. Replace them with `ZonedDateTime`, or with `LocalDate` and friends when the zone is not part of the value. `TimeZone` names a zone but silently turns an unknown ID into GMT; replace it with `ZoneId`, or `ZoneOffset` for a fixed offset. `SimpleTimeZone` holds one offset and one DST rule, so it cannot know a zone's history; replace it with a `ZoneId` backed by the tz database. `java.time` (Java 8) is immutable and thread-safe, and keeps "date", "date-time" and "instant" as separate types.
+
+**Full explanation.** [§9](#9-date-and-time-from-date-and-calendar-to-javatime) has the mechanism and the table; here are the points an interviewer checks, each run in the lab.
+- **`Date`.** "A specific instant in time, with millisecond precision" [Doc: Java 25 API, Date](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Date.html). Its `toString` prints the JVM's default zone, which makes it look like it stores one: `new Date(0)` prints 1970 under UTC and 1969 under `America/Bogota` with the same `getTime()` [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java). Mutable through `setTime`, so a `Date` used as a `HashMap` key and then changed cannot be found again (same test class).
+- **`Calendar` and `GregorianCalendar`.** `Calendar.DECEMBER` is 11, `add` mutates the object, and a lenient calendar turns February 30 into March 2 [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java). `GregorianCalendar` is the concrete Gregorian/Julian implementation that `Calendar.getInstance()` usually returns, but not always: the factory picks the calendar from the locale, so a Thai locale gets a Buddhist calendar and a `ja-JP-u-ca-japanese` locale a Japanese imperial one [Src: JDK 25, java.util.Calendar](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Calendar.java). In the lab, the same instant in July 2026 reads `YEAR` 2026 from a `Locale.US` calendar and 2569 from a `th-TH` one [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). Code that reads `Calendar.getInstance().get(YEAR)` therefore depends on the server's default locale.
+- **`TimeZone`.** `getTimeZone` returns "the GMT zone if the given ID cannot be understood" [Doc: Java 25 API, TimeZone](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/TimeZone.html): `Europe/Berln` silently becomes GMT, where `ZoneId.of` throws [Lab: LegacyDateTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/LegacyDateTimeTest.java).
+- **`SimpleTimeZone`.** It "cannot handle historical changes in the offset from GMT and the daylight saving schedule" [Doc: Java 25 API, SimpleTimeZone](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/SimpleTimeZone.html). In the lab, a `SimpleTimeZone` with today's Central European rule (+01:00, summer time from the last Sunday of March to the last Sunday of October) says +02:00 for July 1979, while the tz database behind `ZoneId.of("Europe/Berlin")` says +01:00, because West Germany did not observe summer time that year [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). One rule cannot describe a zone whose rules changed.
+- **What replaces them.** `java.time` was designed from Joda-Time with immutable types as a goal [Doc: JEP 150](https://openjdk.org/jeps/150), and "all the classes are immutable and thread-safe" [Doc: Java 25 API, java.time](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/package-summary.html):
+
+| Legacy | Replace with | Bridge (Java 8) |
+|---|---|---|
+| `Date` | `Instant` | `Date.from(instant)`, `date.toInstant()` |
+| `Calendar`, `GregorianCalendar` | `ZonedDateTime`; `LocalDate`, `LocalDateTime` when no zone belongs to the value | `GregorianCalendar.from(zdt)`, `toZonedDateTime()` |
+| `TimeZone` | `ZoneId` (`ZoneOffset` for a fixed offset) | `TimeZone.getTimeZone(zoneId)`, `toZoneId()` |
+| `SimpleTimeZone` | `ZoneId` with the tz database's rules | none needed |
+| `SimpleDateFormat` | `DateTimeFormatter` | none needed |
+
+The bridges keep the instant; `Date` truncates to milliseconds [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java), and `TimeZone.getTimeZone(Europe/Berlin).toZoneId()` comes back as `Europe/Berlin` [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Are `Date` and `Calendar` deprecated?* The classes are not: in JDK 25 they carry no class-level `@Deprecated`; only `Date`'s field methods and constructors have been deprecated since 1.1 ([§9](#9-date-and-time-from-date-and-calendar-to-javatime), Version notes). They stay for compatibility, and new code should still not use them.
+- *An old interface demands a `Date`. What do you do?* Keep `Instant` (or `ZonedDateTime`) everywhere inside, and convert at that one call with `Date.from(...)`; that is the shape [Ex07.1](#ex07-1) asks for.
+- *Why is `SimpleDateFormat` the most dangerous of them?* It is mutable and not thread-safe, so a shared `static` instance can return wrong dates under load without any exception; `DateTimeFormatter` is immutable ([§9](#9-date-and-time-from-date-and-calendar-to-javatime), Failure modes).
+
+**Trap to avoid.** Saying "`Date` stores a date in the server's time zone". It stores no zone and no date, only milliseconds since 1970-01-01T00:00Z; the zone appears only when the value is formatted, which is the source of most bugs with it.
+
+</details>
 
 <a id="q07-23"></a>
 ### Q07.23 · Concept · Choosing a `java.time` type: `Instant`, `LocalDateTime`, `ZonedDateTime`, `OffsetDateTime`, `Duration` vs `Period`, and `Clock`
 
+An interviewer asks: "You are designing a booking service. For each of these, which `java.time` type do you use, and why: when a payment was captured, a customer's date of birth, a dentist appointment next spring in Madrid, a timestamp in a JSON API, a request timeout, a 30-day payment term? And how do you make code that asks for 'now' testable?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Pick the type by what you know and what the value means. Something that happened at one moment, such as a captured payment: `Instant`. A date with no time and no place, such as a birth date: `LocalDate`. A future appointment people will attend by the wall clock: a `LocalDateTime` plus the `ZoneId` (or a `ZonedDateTime`), so the zone's rules, not today's offset, decide the instant. A timestamp on the wire or in a database column: `OffsetDateTime` or `Instant`, which say exactly which moment they mean. Elapsed machine time, such as a timeout: `Duration`. A calendar amount, such as a 30-day term or a monthly subscription: `Period`. "Now" comes from an injected `Clock`, never from an argument-less `now()`.
+
+**Full explanation.** The mental model and the DST rules are [§9](#9-date-and-time-from-date-and-calendar-to-javatime)'s; each choice below follows from what the type can and cannot express.
+- **`Instant`** is a point on the UTC timeline and nothing else. It has no year or month: `Instant.EPOCH.get(ChronoField.YEAR)` throws `UnsupportedTemporalTypeException` ("Unsupported field: Year"), and so does `plus(1, ChronoUnit.MONTHS)` ("Unsupported unit: Months") [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). That is the point: a month has no fixed length until you say where. Use it for event times, audit columns, token expiry and log timestamps.
+- **`LocalDate`, `LocalTime`, `LocalDateTime`** are wall-clock readings without a place. `LocalDateTime` "cannot represent an instant on the time-line without additional information such as an offset or time-zone" [Doc: Java 25 API, LocalDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/LocalDateTime.html). Right for birth dates, opening hours and "what the user asked for"; wrong as "when it happened" ([§9](#9-date-and-time-from-date-and-calendar-to-javatime), Failure modes).
+- **`ZonedDateTime`** is a local date-time plus a `ZoneId` and its rules. Arithmetic across a DST change follows the rules, and a gap or overlap resolves as documented [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). Right for a future appointment: if Spain changes its summer-time rules before next spring, the stored local time and zone still mean "10:00 in Madrid", while a stored offset would now point at the wrong hour.
+- **`OffsetDateTime`** is a local date-time plus a fixed offset: one exact instant, written the way people read it. The class documentation recommends it "when communicating to a database or in a network protocol" [Doc: Java 25 API, OffsetDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/OffsetDateTime.html), and ISO-8601 strings such as `2026-07-01T14:00+02:00` map onto it. Watch its equality: two values for the same instant at different offsets are not `equals`, but they are `isEqual`, and `compareTo` is not 0 either, because "the comparison is based on the instant then on the local date-time" [Src: JDK 25, java.time.OffsetDateTime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/OffsetDateTime.java) [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). Compare instants, or normalize to UTC, before using them as keys.
+- **`Duration` vs `Period`.** `Duration` counts seconds and nanoseconds, `Period` years, months and days; "a duration of one day is always exactly 24 hours", while a period "will add a conceptual day, trying to maintain the local time" [Doc: Java 25 API, Period](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Period.html). Across Berlin's spring change, the two give 19:00 and 18:00 [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java). They do not mix: `Duration.between` two `LocalDate`s throws ("Unsupported unit: Seconds"), while `Period.between(2026-01-31, 2026-03-01)` is one month and one day [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java).
+- **`Clock`.** "Best practice for applications is to pass a `Clock` into any method that requires the current instant and time-zone" [Doc: Java 25 API, Clock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Clock.html). Production wires `Clock.systemUTC()` (in Spring, a `Clock` bean); tests pass `Clock.fixed(...)` at the boundary they care about: midnight in the customer's zone, the night of a DST change. `InvoiceDates` in [§9](#9-date-and-time-from-date-and-calendar-to-javatime) is the pattern [Lab: InvoiceDatesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/InvoiceDatesTest.java).
+
+So, for the interviewer's list:
+
+| Value | Type | Why |
+|---|---|---|
+| payment captured | `Instant` | one moment, no human interpretation |
+| date of birth | `LocalDate` | a calendar date, the same everywhere |
+| appointment next spring in Madrid | `LocalDateTime` + `ZoneId` (`ZonedDateTime`) | the zone's future rules decide the instant |
+| timestamp in a JSON API | `OffsetDateTime` (or `Instant` as UTC) | unambiguous on the wire, ISO-8601 |
+| request timeout | `Duration` | elapsed machine time |
+| 30-day payment term | `Period` | calendar days; the cutoff keeps its wall-clock time |
+| "now" | `Clock` | injectable and testable |
+
+**Code.** The approach: show, in one test, why an `OffsetDateTime` key needs normalizing.
+1. Build one instant at UTC and the same instant at +02:00.
+2. Compare them three ways: `equals`, `isEqual` and their `toInstant()`.
+
+```java
+// Excerpt of labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java
+    @Test
+    @DisplayName("Q07.23 · the same instant at two offsets: equals is false, isEqual is true")
+    void q07_23_offsetEqualsVersusIsEqual() {
+        OffsetDateTime utc = OffsetDateTime.of(2026, 7, 1, 12, 0, 0, 0, ZoneOffset.UTC);
+        OffsetDateTime plusTwo = utc.withOffsetSameInstant(ZoneOffset.ofHours(2));
+
+        assertThat(utc.equals(plusTwo)).isFalse();
+        assertThat(utc.isEqual(plusTwo)).isTrue();
+        assertThat(utc.toInstant()).isEqualTo(plusTwo.toInstant());
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *How do you store the appointment in a relational database?* As the local date-time and the zone ID in two columns, because an instant or an offset computed today does not follow a rule change made before the appointment; how JDBC and JPA map each `java.time` type is [22](22-jdbc-and-connection-pooling.md)'s and [23](23-jpa-hibernate-fundamentals.md)'s, and what a PostgreSQL `timestamptz` column stores is [26](26-postgresql-internals.md)'s.
+- *Is `ZonedDateTime` ever wrong for the wire?* Its `toString` appends the region in brackets (`2026-07-01T14:00+02:00[Europe/Madrid]`, observed on JDK 25 on 2026-12-01), a format the JDK itself calls "ISO-like" because it "extends the ISO-8601 extended offset date-time format" [Src: JDK 25, java.time.format.DateTimeFormatter](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/format/DateTimeFormatter.java), so a client that expects plain ISO-8601 may reject it. Send `OffsetDateTime` or an `Instant`, and the zone ID as its own field if the receiver needs the rules.
+- *Why not `System.currentTimeMillis()` to measure a timeout?* It reads the wall clock, which can be adjusted while the program runs. `System.nanoTime()` "can only be used to measure elapsed time and is not related to any other notion of system or wall-clock time" [Src: JDK 25, java.lang.System](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java); turn the difference into a `Duration` with `Duration.ofNanos`.
+
+**Trap to avoid.** Choosing `LocalDateTime` "because the service runs in one zone". It works until the first DST change, the first server in another zone, or the first report read in another country; then values that look exact turn out to have no instant at all.
+
+</details>
+
 <a id="q07-24"></a>
 ### Q07.24 · Production scenario · Twice a year a nightly billing job runs twice, or not at all
+
+*As the interviewer frames it:* "Our billing service runs a job every night at 02:30 Berlin time that charges every customer whose renewal falls on the previous day. Last Sunday in October, about 4,000 customers were charged twice. Last March, on a Sunday as well, nobody was charged that night, and support only noticed on Monday afternoon. The job is a Spring `@Scheduled(cron = \"0 30 2 * * *\", zone = \"Europe/Berlin\")` method, it has run for two years, and nothing else has ever gone wrong with it. What happened, how do you prove it, and how do you fix it for good?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Both dates are daylight-saving changes in Berlin, and 02:30 is exactly the hour that moves. On the last Sunday of March the clocks jump from 02:00 to 03:00, so 02:30 never happens that night and a trigger that waits for 02:30 skips the day. On the last Sunday of October the clocks go back from 03:00 to 02:00, so 02:30 happens twice, an hour apart, and the trigger fires twice. Spring's cron evaluation matches local wall-clock fields in the given zone, and it does exactly that. Prove it with the job-run records (none on the March date, two on the October date, 60 minutes apart in UTC) and the zone rules. Fix it by making the run idempotent per business date, so a second trigger does nothing, and by choosing a schedule that does not depend on a local hour that can vanish: run outside 02:00–03:00, or in UTC, or compute one run instant per business date. Prevent it with tests on the two change dates and an alert on "not exactly one run per business date".
+
+**Full explanation.**
+
+*What the symptoms tell you.* Two incidents, both on Sundays, both at night, both in a job that is otherwise flawless, and opposite effects (one run too many, one too few). A code bug would not pick two specific nights a year. A time-dependent input would, and the one input that changes twice a year on a Sunday night in Europe is the clock itself. The JDK's current rules for Berlin are a gap "SUNDAY on or after MARCH 25 at 01:00 UTC" and an overlap "SUNDAY on or after OCTOBER 25 at 01:00 UTC", that is, the last Sunday of each month (`getRules().getTransitionRules()`, observed on JDK 25 on 2026-12-01). In 2026, the JDK's rules put Berlin's changes at 02:00 on March 29 (a gap) and 03:00 on October 25 (an overlap) [Lab: JavaTimeTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s09/JavaTimeTest.java).
+
+*Hypotheses, ranked.*
+1. **The trigger matches a local time that does not exist, then exists twice.** Any trigger that fires "when the wall clock reads 02:30" behaves this way: a minute tick comparing `LocalTime.now(zone)` to 02:30, or a cron expression evaluated against local fields. In the lab, such a trigger run minute by minute from March 27 to March 31 fires on March 27, 28 and 30 only, and from October 23 to 27 fires on October 25 at 00:30Z and again at 01:30Z [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). Spring's `CronExpression` in spring-context 7.0.10 shows the same pattern: from March 28 its next times for `0 30 2 * * *` in `Europe/Berlin` are March 30 and 31, and from October 24 they are 02:30+02:00 and 02:30+01:00 on October 25 (observed on 2026-12-01 by calling `CronExpression.next`). Its `next` searches forward for the next date-time whose fields match the expression, so a local time that does not exist is never matched and one that occurs twice is matched twice [Src: spring-context 7.0.10, CronExpression](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/CronExpression.java).
+2. **Two instances ran the job.** In a cluster, every pod runs a `@Scheduled` method unless something coordinates them ([21](21-spring-boot-actuator-and-operations.md)). That gives double charges, but on every night, not only on one, and it does not explain the missing March run. A deployment that overlapped the old and new pods at 02:30 is a weaker version of the same: check the deployment history for that night.
+3. **A retry after a timeout.** A job that failed half-way and was retried by an operator would charge part of the customers twice. The run records show a failure in between; here they do not.
+
+*Evidence that separates them.*
+- **The job-run table or log**, by business date, in UTC: on October 25, two starts at 00:30Z and 01:30Z from the same pod name confirm hypothesis 1, and rule out 2 (two pods would start at the same instant). On March 29, no start at all.
+- **The payment ledger**: the duplicate charges carry two different creation instants one hour apart.
+- **The zone rules**: `ZoneId.of("Europe/Berlin").getRules().nextTransition(instant)` gives each change with its instant and offsets (for 2026 it reports the gap at 2026-03-29T02:00+01:00 to +02:00, observed on JDK 25); the incidents line up with the changes exactly.
+- **A replay**: the two lab tests above, or `CronExpression.next` called with the incident dates, reproduce both nights in milliseconds.
+
+*Fix.*
+- **Make the job idempotent per business date first.** This is the fix that matters, because it also covers hypotheses 2 and 3. The run is keyed by the date it bills for: a second trigger for the same date finds the key taken and does nothing; a failed run releases it so it can be retried. In production the key is a row with a unique constraint (or the charge itself carries an idempotency key per customer and billing period) ([43](43-distributed-transactions-and-data-patterns.md)).
+- **Then make the schedule unambiguous.** Options, from simplest: move the job out of the 02:00–03:00 window (for example 04:30 local), because Berlin's changes happen at 01:00 UTC, which is 02:00 or 03:00 local; or schedule in UTC (`zone = "UTC"`) and accept that the local run time shifts by an hour in summer; or compute one run instant per business date with `java.time`'s documented resolution, so the March run moves to 03:30 and the October run takes the earlier 02:30.
+- **Repair the damage**: refund the duplicate charges found by the ledger query above, and run March 29's billing for that business date, which the idempotency key makes safe to run now.
+
+*Prevention and what to monitor.*
+- Tests for any scheduled job at the two change dates of the current year, in the zone it runs in, with a fixed `Clock` ([§9](#9-date-and-time-from-date-and-calendar-to-javatime)); a test in UTC never sees the problem, because UTC has no DST: in the lab the same trigger fires exactly once a day in UTC across both weeks [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java).
+- An alert on "runs per business date ≠ 1" for every daily job, checked the morning after; it fires on a skipped run as well as a doubled one, which an error-rate alert never does.
+- A review rule: no local cron time between 01:00 and 03:00 in a zone with DST, unless the job is idempotent and the team has decided what happens on the change nights.
+
+**Code.** The approach: key every run by its business date, and resolve one instant per date.
+1. `runInstant` attaches the zone to the business date and run time; `atZone` moves a time in a gap forward and keeps the earlier offset in an overlap.
+2. `runOnce` claims the date before running; a second claim returns `false`, and a failure releases the claim.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_24.java
+    // The fix, part 1: one instant per business date. A gap moves the run forward, an overlap takes the
+    // earlier offset (ZonedDateTime's documented rules).
+    public static Instant runInstant(LocalDate businessDate, LocalTime runAt, ZoneId zone) {
+        return businessDate.atTime(runAt).atZone(zone).toInstant();
+    }
+
+    // The fix, part 2: the run is keyed by its business date, so a second trigger for the same date does
+    // nothing. A failed run releases its key so it can be retried. In production the key is a unique row.
+    public static final class BillingRunLedger {
+
+        private final Set<LocalDate> completed = ConcurrentHashMap.newKeySet();
+
+        public boolean runOnce(LocalDate businessDate, Runnable billing) {
+            if (!completed.add(businessDate)) {
+                return false;
+            }
+            try {
+                billing.run();
+                return true;
+            } catch (RuntimeException e) {
+                completed.remove(businessDate);
+                throw e;
+            }
+        }
+    }
+```
+
+In the lab, `runInstant` gives 01:30Z (03:30 local) for March 29, 2026, 00:30Z (02:30+02:00) for October 25 and 01:30Z for October 26; the ledger runs October 24 once, refuses the second trigger, and lets a failed October 25 run be retried [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Would `fixedRate = 24h` instead of cron have avoided it?* It would never skip or double, because it counts elapsed time; but the run then drifts by an hour of local time at each change, and after a restart it starts counting from the restart. Acceptable for housekeeping, wrong for "bill at night".
+- *Why not just set the servers to UTC?* The `zone` attribute already overrides the server zone for this job: it is "a time zone for which the cron expression will be resolved" [Src: spring-context 7.0.10, Scheduled](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/Scheduled.java), so the server's zone is not the cause. Running the schedule in UTC does avoid the gap and the overlap, at the cost of a local run time that moves twice a year; the idempotency key is still needed for retries and multiple pods.
+- *How do you run it on only one of five pods?* With a lock shared by the pods (a database row lock or a lease) or an external scheduler that starts one job instance; that is [21](21-spring-boot-actuator-and-operations.md)'s topic, and it does not replace the idempotency key, because a lock that expires during a long run lets a second pod in.
+
+**Trap to avoid.** Fixing it with "skip if a run started in the last 60 minutes". That hides October's double run and does nothing for March's missing run, and the next job scheduled at 02:59 or one with a longer run breaks it again. Key the run by its business date.
+
+</details>
 
 <a id="q07-25"></a>
 ### Q07.25 · Production scenario · After the move from Java 11 to 17, the service fails at start-up with `InaccessibleObjectException`
 
+*As the interviewer frames it:* "We moved a Spring Boot 2.7 order service from a Java 11 base image to Java 17. The pods now crash at start-up: bean creation fails with `java.lang.reflect.InaccessibleObjectException: Unable to make field transient java.lang.Object[] java.util.ArrayList.elementData accessible: module java.base does not \"opens java.util\" to unnamed module @2b2fa4f7`, thrown from a serialization library we use for the order cache. Our CI is green, because it still runs the tests on JDK 11. On Java 11 the service had been running for two years. We rolled back. What happened, and what is the right fix?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The serialization library reaches into the private fields of JDK classes with `setAccessible(true)`. Since Java 9 the JDK's packages belong to modules that do not open them to class-path code; Java 9 to 15 still allowed it by default with a single warning at start-up, Java 16 denied it by default, and Java 17 removed the switch to allow it (JEP 403). So the library's first deep reflection into `java.util` now throws `InaccessibleObjectException`, at start-up because the cache is built during bean creation. The message names everything you need: the member, the module (`java.base`) and the package to open (`java.util`). The right fix is a library version that no longer needs the access. If none exists yet, open exactly that package with `--add-opens java.base/java.util=ALL-UNNAMED` (or `Add-Opens` in the executable JAR's manifest), as a tracked, temporary exception. `--illegal-access=permit` no longer does anything. Prevent it by running the tests on the target JDK, and by listing every illegal access on the old JDK before the move.
+
+**Full explanation.**
+
+*What the symptoms tell you.* A failure at start-up, on every pod, right after a JDK change and nothing else, with an exception from `java.lang.reflect` that names a JDK class: this is the JDK's strong encapsulation, not a bug in the order service. The message has a fixed shape: "Unable to make *member* accessible: module *M* does not \"opens *package*\" to unnamed module @…". "Unnamed module" means the caller is on the class path, which is where a Spring Boot application's code and libraries run ([§7](#7-the-module-system-jpms), [Q07.18](#q07-18)).
+
+*Hypotheses, ranked.*
+1. **Deep reflection into a JDK package by a library.** The exception and the stack trace say so: `InaccessibleObjectException` comes from `setAccessible`, and the frames under it belong to the library. JEP 403 lists the kinds of code it breaks, among them frameworks that call `ClassLoader.defineClass` reflectively and code that manipulates `sun.util.calendar.ZoneInfo` [Doc: JEP 403](https://openjdk.org/jeps/403).
+2. **A static reference to a JDK-internal class**, compiled against an internal API that is no longer exported. That fails with `IllegalAccessError` ("module java.base does not export sun.security.x509 to unnamed module", observed on JDK 25 on 2026-12-01 for a class compiled with `--add-exports` and run without it), not with `InaccessibleObjectException`, and `jdeps --jdk-internals` finds it in the JAR ([§10](#10-migration-paths-from-java-8-to-25)). The exception type rules it out here.
+3. **A launcher option that changed meaning.** A start script that relies on `--illegal-access=permit` runs on 17, but the option only prints a warning and has no effect. That is why "we already had the flag" does not help.
+
+*Evidence that confirms it.*
+- **The message**, which names member, module and package. In the lab, a probe that calls `setAccessible(true)` on `ArrayList.elementData` from the class path prints exactly this message on JDK 25, with exit code 0 because the probe catches it [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java).
+- **The Java 11 logs.** Under the default `--illegal-access=permit` (the default from JDK 9 through 15), "the first reflective-access operation to any such element causes a warning to be issued, but no warnings are issued after that point" [Doc: JEP 403](https://openjdk.org/jeps/403). The warning has the form "WARNING: Illegal reflective access by $PERPETRATOR to $VICTIM", where the perpetrator is the calling class with its JAR [Doc: JEP 261](https://openjdk.org/jeps/261). Search two years of start-up logs for "An illegal reflective access operation has occurred": it names the library, and it has been predicting this failure since the service moved to 11. Because the default mode shows only the first access, there may be more.
+- **A run of the same build on JDK 16** (where `deny` was the default but the option still worked), or on 11 with `--illegal-access=deny`, reproduces the failure while the old JDK can still list the rest with `--illegal-access=warn` and `debug`, which is the procedure JEP 403 recommends for finding every access [Doc: JEP 403](https://openjdk.org/jeps/403).
+
+*Fix.*
+- **Upgrade the library.** JEP 403's own advice: "update to the latest versions of the components upon which your application depends" [Doc: JEP 403](https://openjdk.org/jeps/403). Most maintainers replaced internal access with standard APIs years ago; check the library's release notes for the first version that supports 17, and run your tests with it on 17.
+- **If no fixed version exists, open exactly one package.** `--add-opens java.base/java.util=ALL-UNNAMED` opens `java.util` to class-path code and nothing else; the lab's probe then reads the field [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). For an application started with `java -jar`, the main manifest attribute `Add-Opens: java.base/java.util` has "the same meaning", but these attributes "are interpreted only in the main executable JAR file of an application ... they are ignored in all other JAR files" [Doc: JEP 261](https://openjdk.org/jeps/261): in the lab, the same JAR opens `java.util` when started with `-jar` and does not when put on `-cp` [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). Put the option where the start command lives (the Dockerfile `ENTRYPOINT` or `JDK_JAVA_OPTIONS`), with a comment naming the library and a ticket to remove it.
+- **What does not work.** `--illegal-access=permit` on 17 or later: "any use of this option ... will have no effect other than to issue a warning message" [Doc: JEP 403](https://openjdk.org/jeps/403); in the lab on JDK 25 the JVM prints "Ignoring option --illegal-access=permit; support was removed in 17.0" and the probe still fails [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java). Opening every package "to be safe" switches off the protection for the whole JVM ([§10](#10-migration-paths-from-java-8-to-25), Best practices).
+
+*Prevention and what to monitor.*
+- Run CI on the JDK the image runs: the build that tested on 11 and shipped on 17 is the root cause of the outage, not the library ([§10](#10-migration-paths-from-java-8-to-25)).
+- Before the next upgrade, start the service on the old JDK with every code path exercised and collect the reflective-access warnings; run `jdeps --jdk-internals` on every JAR for the static uses, which reflection warnings do not show [Lab: UpgradeCheckTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s10/UpgradeCheckTest.java).
+- Alert on JVM warning lines at start-up (`WARNING:`, `Ignoring option`) after a deployment; each one is a future failure announced in advance.
+- Keep a register of every `--add-opens` with its owner library and the version that will remove it.
+
+**Code.** The approach: reduce the library's start-up call to one probe, then run it with the different launcher options.
+1. Look the class up by name and call `setAccessible(true)` on a private field, as a reflection-based serializer does.
+2. Report the outcome instead of throwing, so one run shows a closed package (`java.util`) and an open one (`sun.misc`).
+
+```java
+package dev.interview.javalanguage.m07.outputs;
+
+import java.lang.reflect.Field;
+
+// Q07.25: what an old serialization library does at start-up, reduced to one call: deep reflection into a
+// JDK class. Run in a child JVM with and without --add-opens, and as an executable JAR with Add-Opens.
+public final class Q07_25 {
+
+    private Q07_25() {}
+
+    public static void main(String[] args) {
+        System.out.println("elementData: " + probe("java.util.ArrayList", "elementData"));
+        System.out.println("theUnsafe: " + probe("sun.misc.Unsafe", "theUnsafe"));
+    }
+
+    // Looks the class up by name, as libraries do, and reports the outcome instead of throwing.
+    static String probe(String className, String fieldName) {
+        try {
+            Field field = Class.forName(className).getDeclaredField(fieldName);
+            field.setAccessible(true);
+            return "accessible";
+        } catch (RuntimeException | ReflectiveOperationException e) {
+            return e.getClass().getSimpleName() + ": " + e.getMessage();
+        }
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_25.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_25.java)</sub>
+
+On JDK 25, from the class path the first line is the `InaccessibleObjectException` message quoted in the question and the second is `theUnsafe: accessible`; with `--add-opens java.base/java.util=ALL-UNNAMED`, or from an executable JAR whose manifest has `Add-Opens: java.base/java.util`, both lines say `accessible` [Lab: Q07ScenariosTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07ScenariosTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Why does `sun.misc.Unsafe` still work?* JEP 403 deliberately left the critical internal APIs alone: "the `sun.misc` and `sun.reflect` packages will still be exported by the `jdk.unsupported` module, and will still be open" [Doc: JEP 403](https://openjdk.org/jeps/403). In the lab, `theUnsafe` is accessible without any option. Its memory-access methods are a separate story: deprecated for removal in JDK 23 [Doc: JEP 471](https://openjdk.org/jeps/471), with a warning on first use since JDK 24 [Doc: JEP 498](https://openjdk.org/jeps/498) ([§10](#10-migration-paths-from-java-8-to-25)).
+- *Why did it work on Java 16 with a flag, and not on 17?* On 16, `deny` was the default but `--illegal-access=permit` could still restore the old behavior; 17 made the option obsolete [Doc: JEP 403](https://openjdk.org/jeps/403). Teams that set the flag on 16 met the failure again on 17.
+- *Is `--add-opens` a security problem?* It widens access only for the package named, and only for class-path code, so it is far narrower than the old `permit` mode; but every opened package is one where any library on the class path can read and change JDK internals, so it is a debt to pay off, not a configuration ([§7](#7-the-module-system-jpms)).
+
+**Trap to avoid.** Answering "add `--illegal-access=permit`" or "add `--add-opens` for every package in the stack trace and move on". The first does nothing since 17; the second silences the symptom, leaves a library that depends on JDK internals in place, and breaks again when that internal field changes.
+
+</details>
+
 <a id="q07-26"></a>
 ### Q07.26 · Design · Plan the upgrade of a Java 8 Spring Boot 2 service to Java 25: order, tools, removed APIs, and what is not a Java change
+
+An interviewer asks: "You own a payments service on Java 8 and Spring Boot 2.5, with Hibernate, a SOAP client and a few internal libraries. The company wants it on Java 25 and a supported Spring Boot within two quarters, without a freeze on feature work. Walk me through the plan: the order of the steps, the tools you would use, what will break, and which of those changes are not Java changes at all."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Change one thing at a time, and keep each step deployable and reversible. First, still on Java 8, move to the last Boot 2.7 release, which runs on Java 8 through 21, and upgrade the libraries. Then run `jdeps` and `jdeprscan` on the application and every JAR, and fix what they find, notably the Java EE APIs removed in Java 11 and the JDK internals closed in 17. Move the runtime to Java 17 with the bytecode still at `--release 8`, run a canary, then raise `--release`. Then move to Spring Boot 3, which needs Java 17 and brings the `javax` → `jakarta` rename. Then Java 21 and 25 the same way, and finally Spring Boot 4. The tools are the JDK's (`javac --release`, `jdeps`, `jdeprscan`), Spring Boot's properties migrator, the test suite run on the target JDK, and a canary. What is not a Java change: `javax` → `jakarta`, renamed configuration properties, and the new Spring, Hibernate and servlet-container versions. They come with Spring Boot 3, whatever the JDK.
+
+**Full explanation.** The JDK side of each step, and why the order works, is [§10](#10-migration-paths-from-java-8-to-25); here is the plan, with the constraint that decides each step.
+
+*The constraints that fix the order.* The Spring Boot generations overlap with the JDKs like this (each line from that release's "System Requirements" page):
+
+| Spring Boot | Requires | Compatible up to | Basis |
+|---|---|---|---|
+| 2.7.18 (last 2.7) | Java 8 | Java 21 | [Doc: Spring Boot 2.7.18, System Requirements](https://github.com/spring-projects/spring-boot/blob/v2.7.18/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc) |
+| 3.0.0 | Java 17 | Java 19 | [Doc: Spring Boot 3.0.0, System Requirements](https://github.com/spring-projects/spring-boot/blob/v3.0.0/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc) |
+| 3.5.16 | Java 17 | Java 25 | [Doc: Spring Boot 3.5.16, System Requirements](https://github.com/spring-projects/spring-boot/blob/v3.5.16/spring-boot-project/spring-boot-docs/src/docs/antora/modules/ROOT/pages/system-requirements.adoc) |
+| 4.1.2 | Java 17 | Java 27 | [Doc: Spring Boot 4.1.2, System Requirements](https://github.com/spring-projects/spring-boot/blob/v4.1.2/documentation/spring-boot-docs/src/docs/antora/modules/ROOT/pages/system-requirements.adoc) |
+
+So Java 17 is the meeting point: the last Boot 2.7 runs on it, and Boot 3 requires it. The JDK can move from 8 to 17 under Boot 2.7, and Boot can move from 2 to 3 on 17, but neither move needs the other to happen in the same release. Spring Boot 3.5's open-source support ended on 2026-06-30 ([VERSIONS](../VERSIONS.md)), so the plan ends on Boot 4.1.
+
+*The plan.*
+1. **On Java 8: dependencies first.** Upgrade to Boot 2.7.18 and to each library's newest version that still supports Java 8, starting with those that touch JDK internals or bytecode (serialization, mocking, agents, ORM), because they break first on a new JDK ([§10](#10-migration-paths-from-java-8-to-25), Best practices). Add `spring-boot-properties-migrator` with `runtime` scope for the Boot upgrades: it can "analyze your application's environment and print diagnostics at startup, but also temporarily migrate properties at runtime", and must be removed afterwards [Doc: Spring Boot 4.1.2, Upgrading](https://github.com/spring-projects/spring-boot/blob/v4.1.2/documentation/spring-boot-docs/src/docs/antora/modules/ROOT/pages/upgrading.adoc). Fix deprecation warnings.
+2. **Inventory with the JDK's tools, run on the target JDK.** `jdeps --missing-deps` names classes the new JDK no longer has, such as `javax.xml.bind.DatatypeConverter`; `jdeps --jdk-internals` names uses of internal APIs; `jdeprscan --for-removal` names calls to APIs on their way out, such as `Thread.stop` [Lab: UpgradeCheckTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s10/UpgradeCheckTest.java). Run them on the application and on every JAR it ships. Neither sees reflection, so also run the service on Java 8 or 11 with every path exercised and collect the "illegal reflective access" warnings ([Q07.25](#q07-25)).
+3. **Fix what the inventory found, still on Java 8.** The SOAP client needs JAXB and JAX-WS as libraries, because JEP 320 removed those modules in 11 ([§10](#10-migration-paths-from-java-8-to-25), Production scenario). Libraries that reflect into JDK internals need versions that do not ([Q07.25](#q07-25)). Remove launcher options that no longer exist: CMS flags, `--illegal-access`, any Security Manager settings ([§10](#10-migration-paths-from-java-8-to-25)), and search `JAVA_TOOL_OPTIONS`, Dockerfiles and Helm values for them too.
+4. **Java 17 runtime, old bytecode.** Change the base image to 17 and build with JDK 17 but `--release 8`; deploy as a canary next to the Java 8 pods and compare errors, latency and memory on the same traffic. Then raise `--release` to 17 in a separate change, which turns any remaining removed API into a compile error ([§10](#10-migration-paths-from-java-8-to-25)). Each step rolls back on its own.
+5. **Spring Boot 3 on Java 17.** This is the step with the largest diff and it is not a Java change: Jakarta EE 9 moved the APIs to `jakarta.*`, so every `javax.servlet`, `javax.persistence` and `javax.validation` import changes, and generated code (the SOAP client) is regenerated for the new namespace ([§10](#10-migration-paths-from-java-8-to-25), Framework vs language). Go straight to the latest 3.5.x, which runs on 17 through 25; the configuration and behavior changes are [20](20-spring-boot-autoconfiguration-and-config.md)'s, and the Hibernate changes [23](23-jpa-hibernate-fundamentals.md)'s.
+6. **Java 21, then 25, the same way as step 4.** Runtime first, then `--release`. What changes here is behavior more than API: UTF-8 is the default charset from 18 ([Q06.22](06-java-exceptions-strings-io.md#q06-22)), `Thread.stop` throws from 20 and `Thread.suspend` is gone from 23 ([§10](#10-migration-paths-from-java-8-to-25)), the Security Manager cannot be enabled from 24, and garbage-collector defaults and tuning flags move ([09](09-jvm-garbage-collection.md)). Bytecode tools (agents, coverage, mocking) must support class-file version 69 before `--release 25`.
+7. **Spring Boot 4.1** on Java 25, with the properties migrator again, then remove it.
+
+*Making it safe without a freeze.* Every step lands on the main branch behind the normal release process, so feature work continues on top of it; the build fails on removal warnings in your own code; CI runs the tests on the JDK the image runs, never an older one; each runtime step goes out as a canary with production launch options; and a log line at start-up records `Runtime.version()` and the JVM's input arguments, so every incident can be tied to the JDK and options that ran it ([§10](#10-migration-paths-from-java-8-to-25), Failure modes).
+
+*The trade-off: steps or a jump.* Going from 8 to 25 in one change is possible, because the target JDK's compiler and `jdeps` report all the removals at once ([§10](#10-migration-paths-from-java-8-to-25), Misconceptions). The cost is diagnosis: when the canary fails, you do not know whether the JDK, Boot, Hibernate or a library caused it. Steps cost more deployments and less risk; for a payments service, the steps win.
+
+**Follow-ups an interviewer will ask.**
+- *Why not move to Boot 3 first?* It needs Java 17 [Doc: Spring Boot 3.0.0, System Requirements](https://github.com/spring-projects/spring-boot/blob/v3.0.0/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc), so the JDK has to move first, and Boot 2.7.18 makes that possible because it already runs on 17 (and up to 21).
+- *Which of these failures would you find only in production without the canary?* The ones that need a code path to run: a removed class in a library called only by one integration (the SOAP client), deep reflection that happens lazily, and changed defaults that throw nothing, such as the charset and locale data ([§10](#10-migration-paths-from-java-8-to-25), Failure modes).
+- *Should the service use the module system after the move?* No: a Spring Boot application stays on the class path, and the upgrade does not need `module-info.java` ([Q07.18](#q07-18)).
+- *What about the new language features?* They are not part of the upgrade. Adopt records, sealed types and pattern matching in new code once the build is on `--release 17` or later ([Q07.14](#q07-14)), and never with preview features ([Q07.03](#q07-03)).
+
+**Trap to avoid.** Treating "Java 17 + `jakarta`" as one change. The JDK never renamed a package; Spring Boot 3 and Jakarta EE 9 did. Doing both in one step doubles the diff and hides which side broke, and a team that believes the rename is a Java change will search-and-replace `javax.sql` and `javax.crypto`, which never moved ([§10](#10-migration-paths-from-java-8-to-25), Misconceptions).
+
+</details>
 <!-- /TASK: QB-M07-04 -->
 
 ## Hands-on exercises
