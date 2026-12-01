@@ -1897,11 +1897,11 @@ Appended by PLAN-M07 (S20261128-0001-claudecode-cloud). Plan: [M07](modules/M07.
 - Done by: S20261201-1201-claudecode-cloud (main session)
 
 ### EX-M07-02 · M · Ex07.2 · An expression evaluator with sealed types and pattern `switch`
-- Status: `todo` · Deps: SEC-M07-02, -03, -04, -05 · needs: none
+- Status: `done` · Deps: SEC-M07-02, -03, -04, -05 · needs: none
 - Files touched: `modules/07-java-modern-language-features.md` (region `EX-M07-02`), lab `m07/ex2/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
 - Inputs: [M07](modules/M07.md) §6 row Ex07.2; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses (§3, §4, §5, §2).
 - Acceptance: QUALITY-BAR E1 anatomy; every M07 §6 criterion has a test `@DisplayName("Ex07.2 · …")` and every such test maps to a criterion (E2); the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `java-language`.
-- Done by: —
+- Done by: S20261201-1801-claudecode-cloud (main session)
 
 ### EX-M07-03 · M · Ex07.3 · A modular plugin host
 - Status: `todo` · Deps: SEC-M07-06, -07, -10 · needs: none

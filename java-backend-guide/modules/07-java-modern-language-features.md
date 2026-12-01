@@ -3713,6 +3713,292 @@ public final class LegacyDateAdapter {
 <!-- TASK: EX-M07-02 -->
 <a id="ex07-2"></a>
 ### Exercise 07.2 · An expression evaluator with sealed types and pattern `switch`
+
+**Problem.** A pricing service lets analysts write formulas such as `base * qty + fee` or `-(discount + 5)`. A parser, out of scope here, turns each formula into a tree; your job is the three operations over that tree: evaluate it against a map of variables, simplify it, and print it back. Model the tree as an algebraic data type, a sealed interface `Expr` with five records, `Num(long)`, `Var(String)`, `Add(Expr, Expr)`, `Mul(Expr, Expr)` and `Neg(Expr)`, and write every operation as a pattern `switch`, the data-oriented style of [§3](#3-sealed-classes-and-interfaces) and [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness). The point of the style is a promise the code must keep: when someone adds a sixth kind of node, every operation that must handle it stops compiling, and none silently does something wrong.
+
+**Constraints.** JDK only. The five records are nested in `Expr` and named in its `permits` clause. The operations live outside the records, in `Evaluator`, `Simplifier` and `Printer`, as static functions over immutable trees. Values are `long`, and arithmetic must never wrap around. No `default` in a `switch` over `Expr`, no `case Expr e`, and no `instanceof` chains. Parsing is not part of the exercise: the tests build trees with the record constructors.
+
+**Acceptance criteria.**
+- [ ] (1) `Evaluator.eval(expr, env)` evaluates with `Math.addExact`, `Math.multiplyExact` and an exact negation; an overflow becomes a domain `EvaluationException` with the `ArithmeticException` as its cause, and the message names the operation that overflowed.
+- [ ] (2) `Simplifier.simplify` applies `x + 0 → x`, `x * 0 → 0`, `x * 1 → x` and `-(-x) → x`, with the constant on either side of `+` and `*`, using nested record patterns and guards, until a pass changes nothing.
+- [ ] (3) No `switch` over `Expr` has a `default` or a `case Expr e` catch-all, asserted by reading the source; and a test that compiles a copy of the source with one more permitted record gets `compiler.err.not.exhaustive` at every `switch`.
+- [ ] (4) An unknown variable throws `EvaluationException` naming it.
+- [ ] (5) `Printer.show(expr)` prints with the fewest parentheses that keep the tree: `1 + 2 * x`, `(1 + 2) * x`, `-(a + b)`.
+- [ ] (6) A `null` expression is rejected with a `NullPointerException` from `Objects.requireNonNull` at the public entry points, not from inside a `switch`.
+
+<details><summary>Hint 1</summary>
+
+For (2), simplify bottom-up: rebuild the node from its simplified children, then give the rebuilt node to one `switch` whose labels are the rules, such as `case Add(var left, Num(var value)) when value == 0 -> left`. That `switch` still needs a label for "no rule applies", and criterion (3) forbids both `default` and `case Expr e`. What can you write that covers every kind today and stops covering `Expr` when a sixth kind appears? [§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns) has the piece you need.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+For (5), give each kind a precedence number (`+` lowest, then `*`, then unary minus, then numbers and variables) and give each operand position the precedence it needs. Wrap an operand in parentheses only when it binds more loosely than its position needs. Then ask what the right operand of `+` needs, if `a + (b + c)` and `(a + b) + c` are to print differently.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Put the shape of the data in one type, and every operation in one `switch` per question it asks of the data.
+1. **The type.** `Expr` names its five records in `permits`, so the compiler knows the full list ([§3](#3-sealed-classes-and-interfaces)); a record class is implicitly `final` [Doc: JLS 25 §8.10](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10), so the hierarchy ends there. The compact constructors reject `null` components, so a tree that exists never contains a `null`, and the only `null` an operation can meet is the one a caller passes in.
+2. **Evaluation.** One `switch` deconstructs each node with a record pattern ([§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)) and evaluates the children first. Every arithmetic step goes through one helper, `exact`, which calls the `Math` method and turns its `ArithmeticException` into an `EvaluationException` that names the node. Negation is `Math.subtractExact(0, x)`, which, like `Math.negateExact`, overflows only for `Long.MIN_VALUE` [Src: JDK 25, java.lang.Math](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Math.java), so the three operations share one helper.
+3. **Simplification.** `pass` rebuilds the tree bottom-up and gives each rebuilt node to `rewrite`, a `switch` of guarded nested record patterns. A guarded label dominates nothing ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)), so the rules can be listed in any order; where two apply to the same node, as in `0 * 1`, both give `0`. The last label is `case Num _, Var _, Add _, Mul _, Neg _ -> expr`: several patterns in one label are allowed only because they are unnamed ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)). Today that label covers `Expr` exactly as a `default` would; tomorrow, with a sixth record, it no longer does, and that is the difference criterion (3) tests. `simplify` repeats `pass` until the result `equals` its input, which for records compares the components ([02 §6](02-java-equality-immutability-records.md#6-records)), and so the whole tree. The loop ends, because every rule returns a part of its input or the constant `0`, so each change makes the tree smaller.
+4. **Printing.** Four precedence levels: sum, product, unary, atom. `+` and `*` group to the left, so a left operand needs its operator's own level and a right operand needs one more, which keeps `a + (b + c)`, a different tree from `a + b + c`, and a different computation when overflow is checked. A negative literal prints with a minus sign, so it ranks as unary, not as an atom: `-(-5)`, never `--5`.
+5. **`null`.** Each public entry point calls `Objects.requireNonNull(expr, "expr")` before any `switch` runs. A pattern `switch` with no `case null` has its own check, also compiled as a call to `Objects.requireNonNull`, but without a message ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)), so a caller's mistake would show up as an anonymous failure deep inside the evaluator. The explicit check names the parameter and fails at the boundary.
+
+```java
+package dev.interview.javalanguage.m07.ex2;
+
+import java.util.Objects;
+
+// An arithmetic expression as an algebraic data type: the sealed interface is the sum ("one of these five"),
+// each record a product ("these fields"). The permits list is the closed set every switch below must cover.
+public sealed interface Expr permits Expr.Num, Expr.Var, Expr.Add, Expr.Mul, Expr.Neg {
+
+    record Num(long value) implements Expr {}
+
+    record Var(String name) implements Expr {
+        public Var {
+            Objects.requireNonNull(name, "name");
+        }
+    }
+
+    record Add(Expr left, Expr right) implements Expr {
+        public Add {
+            Objects.requireNonNull(left, "left");
+            Objects.requireNonNull(right, "right");
+        }
+    }
+
+    record Mul(Expr left, Expr right) implements Expr {
+        public Mul {
+            Objects.requireNonNull(left, "left");
+            Objects.requireNonNull(right, "right");
+        }
+    }
+
+    record Neg(Expr operand) implements Expr {
+        public Neg {
+            Objects.requireNonNull(operand, "operand");
+        }
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/Expr.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/Expr.java)</sub>
+
+```java
+package dev.interview.javalanguage.m07.ex2;
+
+import dev.interview.javalanguage.m07.ex2.Expr.Add;
+import dev.interview.javalanguage.m07.ex2.Expr.Mul;
+import dev.interview.javalanguage.m07.ex2.Expr.Neg;
+import dev.interview.javalanguage.m07.ex2.Expr.Num;
+import dev.interview.javalanguage.m07.ex2.Expr.Var;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.LongBinaryOperator;
+
+// Evaluates an expression over long values with exact arithmetic: an overflow is an error, never a wrapped result.
+public final class Evaluator {
+
+    private Evaluator() {}
+
+    public static long eval(Expr expr, Map<String, Long> env) {
+        Objects.requireNonNull(expr, "expr");
+        Objects.requireNonNull(env, "env");
+        return evaluate(expr, env);
+    }
+
+    // No default: adding a sixth record to Expr makes this switch a compile error (not.exhaustive).
+    private static long evaluate(Expr expr, Map<String, Long> env) {
+        return switch (expr) {
+            case Num(var value) -> value;
+            case Var(var name) -> lookup(name, env);
+            case Add(var left, var right) -> exact(expr, Math::addExact, evaluate(left, env), evaluate(right, env));
+            case Mul(var left, var right) ->
+                exact(expr, Math::multiplyExact, evaluate(left, env), evaluate(right, env));
+            // -x is 0 - x, which overflows exactly when x is Long.MIN_VALUE, as Math.negateExact does.
+            case Neg(var operand) -> exact(expr, Math::subtractExact, 0, evaluate(operand, env));
+        };
+    }
+
+    private static long lookup(String name, Map<String, Long> env) {
+        Long value = env.get(name);
+        if (value == null) {
+            throw EvaluationException.unknownVariable(name);
+        }
+        return value;
+    }
+
+    private static long exact(Expr at, LongBinaryOperator operation, long left, long right) {
+        try {
+            return operation.applyAsLong(left, right);
+        } catch (ArithmeticException overflow) {
+            throw EvaluationException.overflow(at, overflow);
+        }
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/Evaluator.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/Evaluator.java)</sub>
+
+```java
+package dev.interview.javalanguage.m07.ex2;
+
+// The evaluator's domain failure: callers catch this one type, and an arithmetic overflow keeps
+// its ArithmeticException as the cause instead of leaking it as the exception callers must know.
+public final class EvaluationException extends RuntimeException {
+
+    private EvaluationException(String message, Throwable cause) {
+        super(message, cause);
+    }
+
+    static EvaluationException unknownVariable(String name) {
+        return new EvaluationException("unknown variable '" + name + "'", null);
+    }
+
+    static EvaluationException overflow(Expr at, ArithmeticException cause) {
+        return new EvaluationException("long overflow in " + Printer.show(at), cause);
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/EvaluationException.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/EvaluationException.java)</sub>
+
+```java
+package dev.interview.javalanguage.m07.ex2;
+
+import dev.interview.javalanguage.m07.ex2.Expr.Add;
+import dev.interview.javalanguage.m07.ex2.Expr.Mul;
+import dev.interview.javalanguage.m07.ex2.Expr.Neg;
+import dev.interview.javalanguage.m07.ex2.Expr.Num;
+import dev.interview.javalanguage.m07.ex2.Expr.Var;
+import java.util.Objects;
+
+// Algebraic simplification: x + 0 -> x, x * 0 -> 0, x * 1 -> x, -(-x) -> x (each with the constant on either
+// side of + and *), repeated until a pass changes nothing. Equality is the records' structural equals.
+public final class Simplifier {
+
+    private static final Num ZERO = new Num(0);
+
+    private Simplifier() {}
+
+    public static Expr simplify(Expr expr) {
+        Objects.requireNonNull(expr, "expr");
+        Expr current = expr;
+        Expr next = pass(current);
+        while (!next.equals(current)) {
+            current = next;
+            next = pass(current);
+        }
+        return next;
+    }
+
+    // One bottom-up pass: simplify the children, rebuild the node, then try the rules on the new node.
+    private static Expr pass(Expr expr) {
+        return switch (expr) {
+            case Num num -> num;
+            case Var variable -> variable;
+            case Add(var left, var right) -> rewrite(new Add(pass(left), pass(right)));
+            case Mul(var left, var right) -> rewrite(new Mul(pass(left), pass(right)));
+            case Neg(var operand) -> rewrite(new Neg(pass(operand)));
+        };
+    }
+
+    // Guarded nested record patterns first, in any order among themselves (a guard dominates nothing); the last
+    // label names the five kinds instead of being a default, so a sixth kind still fails to compile here.
+    private static Expr rewrite(Expr expr) {
+        return switch (expr) {
+            case Add(var left, Num(var value)) when value == 0 -> left;
+            case Add(Num(var value), var right) when value == 0 -> right;
+            case Mul(var _, Num(var value)) when value == 0 -> ZERO;
+            case Mul(Num(var value), var _) when value == 0 -> ZERO;
+            case Mul(var left, Num(var value)) when value == 1 -> left;
+            case Mul(Num(var value), var right) when value == 1 -> right;
+            case Neg(Neg(var inner)) -> inner;
+            case Num _, Var _, Add _, Mul _, Neg _ -> expr;
+        };
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/Simplifier.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/Simplifier.java)</sub>
+
+```java
+package dev.interview.javalanguage.m07.ex2;
+
+import dev.interview.javalanguage.m07.ex2.Expr.Add;
+import dev.interview.javalanguage.m07.ex2.Expr.Mul;
+import dev.interview.javalanguage.m07.ex2.Expr.Neg;
+import dev.interview.javalanguage.m07.ex2.Expr.Num;
+import dev.interview.javalanguage.m07.ex2.Expr.Var;
+import java.util.Objects;
+
+// Prints an expression with the fewest parentheses that keep its tree: an operand is wrapped only when it binds
+// more loosely than its position needs. + and * group to the left, so a right operand of the same operator is
+// wrapped: a + (b + c) stays different from (a + b) + c, which matters with overflow checks.
+public final class Printer {
+
+    private static final int SUM = 1;
+    private static final int PRODUCT = 2;
+    private static final int UNARY = 3;
+    private static final int ATOM = 4;
+
+    private Printer() {}
+
+    public static String show(Expr expr) {
+        Objects.requireNonNull(expr, "expr");
+        return render(expr);
+    }
+
+    private static String render(Expr expr) {
+        return switch (expr) {
+            case Num(var value) -> Long.toString(value);
+            case Var(var name) -> name;
+            case Add(var left, var right) -> operand(left, SUM) + " + " + operand(right, PRODUCT);
+            case Mul(var left, var right) -> operand(left, PRODUCT) + " * " + operand(right, UNARY);
+            case Neg(var inner) -> "-" + operand(inner, ATOM);
+        };
+    }
+
+    private static String operand(Expr expr, int needed) {
+        String text = render(expr);
+        return precedence(expr) >= needed ? text : "(" + text + ")";
+    }
+
+    // A negative literal prints with a leading minus, so it binds like a negation, not like an atom.
+    private static int precedence(Expr expr) {
+        return switch (expr) {
+            case Add _ -> SUM;
+            case Mul _ -> PRODUCT;
+            case Neg _ -> UNARY;
+            case Num(var value) when value < 0 -> UNARY;
+            case Num _, Var _ -> ATOM;
+        };
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/Printer.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex2/Printer.java)</sub>
+
+Every `switch` here is a `switch` expression whose labels name record types, so the compiler checks each one against the `permits` list. The one place that looks like a catch-all, the last label of `rewrite`, is a list of the five kinds. `EvaluationException` has a private constructor and two package-private factories, so every message is built in one place and callers outside the package can catch the type but not invent new causes for it.
+
+**How each criterion is met.** The tests build trees with the static factories of `ExprFixtures` (`num`, `v`, `add`, `mul`, `neg`).
+- (1) [Lab: EvaluatorTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/EvaluatorTest.java). `Ex07.2 · (1) eval computes sums, products and negations over the environment`: with `x = 4`, `a = 10`, `b = -3`, `1 + 2 * x` is 9, `(1 + 2) * x` is 12, `-(a + b)` is -7, `-MAX_VALUE` evaluates, and `MAX_VALUE + MIN_VALUE` is -1 (exact arithmetic rejects only results that do not fit). `Ex07.2 · (1) an overflow in +, * or unary - is an EvaluationException with the ArithmeticException as cause`: `MAX_VALUE + 1` fails with "long overflow in 9223372036854775807 + 1" and a cause whose message is `Math`'s "long overflow"; the product and `-(-9223372036854775808)` fail the same way. `Ex07.2 · (1) the exception names the innermost operation that overflowed, not the whole expression`: in `1 + MAX_VALUE * 2` the message names `9223372036854775807 * 2`, because the product throws before the sum is attempted and the sum's handler never sees an `ArithmeticException`.
+- (2) [Lab: SimplifierTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/SimplifierTest.java). `Ex07.2 · (2) each rule fires with the constant on either side`: the seven rewrites, each from its smallest tree. `Ex07.2 · (2) guards that fail leave the node alone: x + 1, x * 2, -x and constants are unchanged`. `Ex07.2 · (2) rules apply at every depth and combine until nothing changes`: `-(-((x + 0) * 1))` becomes `x`; `y * 0 + z` becomes `z`, where the outer rule can fire only after the inner one has produced the `0`; `-(-(-x))` becomes `-x`. `Ex07.2 · (2) the result is a fixed point, and keeps the value wherever the original has one`: for four mixed trees, simplifying twice gives the same tree, and both trees evaluate to the same number. `Ex07.2 · (2) the rules can remove an error: y * 0 and -(-MIN_VALUE) fail to evaluate, their results do not`: the honest limit of these rules, taken up in the follow-ups.
+- (3) [Lab: ExprSourceTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/ExprSourceTest.java). `Ex07.2 · (3) no switch has a default, and no case label is a catch-all for Expr`: the test reads the five source files without comments, finds no `default`, finds no `case` label that mentions `Expr`, and counts five `switch`es. `Ex07.2 · (3) a copy with one more permitted record fails with not.exhaustive at every switch`: the unchanged copy compiles; the copy with `record Pow(Expr base, Expr exponent)` added to `Expr` and to its `permits` list fails, and every error is `compiler.err.not.exhaustive`. With `javac`'s default options, though, the errors come from one class only: after the first error, `javac` stops the later phases for the remaining classes, because its default for `should-stop.ifError` is `INIT` [Src: JDK 25, com.sun.tools.javac.main.JavaCompiler](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.compiler/share/classes/com/sun/tools/javac/main/JavaCompiler.java), and the `not.exhaustive` errors are reported by the flow-analysis phase [Src: JDK 25, com.sun.tools.javac.comp.Flow](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.compiler/share/classes/com/sun/tools/javac/comp/Flow.java). On the command line, `javac` reported only `Evaluator.java`'s `switch` (observed 2026-12-01 in the session scratchpad). The test then passes the internal option `-XDshould-stop.ifError=FLOW`, which is not a supported flag, only a way for the lab to see every class: all five `switch`es fail, one in `Evaluator.java`, two in `Simplifier.java`, two in `Printer.java`. In a real build, expect the broken `switch`es to appear in rounds, one class at a time, as you fix them.
+- (4) `Ex07.2 · (4) an unknown variable throws EvaluationException naming it, wherever it is in the tree` [Lab: EvaluatorTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/EvaluatorTest.java): "unknown variable 'rate'" with no cause, and "unknown variable 'y'" from inside `x + -(2 * y)`.
+- (5) [Lab: PrinterTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/PrinterTest.java). `Ex07.2 · (5) show prints 1 + 2 * x, (1 + 2) * x and -(a + b)`. `Ex07.2 · (5) left-grouped chains need no parentheses; a right operand of the same operator does`: `a + b + c` and `a + (b + c)`, `a * b * c` and `a * (b * c)`, `a * b + c * d`, `(a + b) * (c + d)`. `Ex07.2 · (5) negation binds tightest: -x * y, -(x * y), -(-x), and negative literals`: also `x * -5`, `-(-5)` and `x + -y`.
+- (6) [Lab: NullRejectionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/NullRejectionTest.java). `Ex07.2 · (6) eval, simplify and show reject null with requireNonNull naming the parameter`: each `NullPointerException` has the message `expr` (or `env`), its top frame is `java.util.Objects.requireNonNull`, and the next frame is the public method. `Ex07.2 · (6) the record constructors reject null components, so no tree can hold a null`: messages `left`, `right`, `operand`, `name`, thrown from the constructors. `Ex07.2 · (6) without the entry check, the switch's own null check fails with no message`: calling the private `evaluate` reflectively with `null` gives a `NullPointerException` whose message is `null`, from `requireNonNull` called by `evaluate`: the anonymous failure of [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)'s production scenario, which the entry check replaces.
+
+**Alternative approach:** put the operations on the data instead: declare `long eval(Map<String, Long> env)`, `Expr simplify()` and `String show()` in `Expr` and implement them in each record (the Interpreter pattern), or keep the records plain and add a Visitor with one `visit` method per kind. **Trade-offs:** this is the expression problem in its two forms ([Q07.08](#q07-08)). With methods on the records, a new kind is one new class, and a new operation edits every record; with the `switch`es, a new operation is one new function, and a new kind breaks every `switch` that must handle it, which the compiler lists for you. For a closed grammar whose operations keep growing (type checking, constant folding, SQL rendering), the `switch` side wins. A Visitor gives the same compile-time completeness on Java versions before 21, at the price of `accept`/`visit` boilerplate in every class; and it matches one level at a time, so a rule such as `-(-x)` needs a nested check inside `visitNeg` that a nested record pattern states in one line. Methods on the records remain the better choice when outside code must add kinds, for example plugins that contribute their own functions.
+
+**Interviewer follow-ups.**
+- *Add subtraction and division.* Add `Sub` and `Div` records and list them in `permits`. The build now fails at every `switch` (class by class, as criterion (3) showed); each failure is a decision to make, not a crash to find in production. Division adds a new error: a zero divisor, and `MIN_VALUE / -1`, which `Math.divideExact` (Java 18, [Q07.21](#q07-21)) turns into an `ArithmeticException` that the existing `exact` helper already translates. A zero divisor gets its own `EvaluationException` factory, so its message does not say "overflow".
+- *Is `simplify` safe to run before `eval`?* Not with these rules. The last `SimplifierTest` case shows that `y * 0` without `y`, and `-(-MIN_VALUE)`, fail to evaluate while their simplified forms evaluate to `0` and `MIN_VALUE`. Either accept it and document that simplification can turn an error into a value, or restrict the dangerous rules: apply `x * 0 → 0` only when `x` has no variables and evaluates without error, and drop `-(-x) → x` for `x = MIN_VALUE`.
+- *A formula arrives as a chain of 100,000 additions.* Every operation here recurses once per level of the tree, and so does the records' `equals` in `simplify`'s loop. A thread that needs more stack than it has gets a `StackOverflowError` [Doc: JVMS 25 §2.5.2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.2). Reject trees deeper than a limit when parsing (the cheap, usual answer for input from users), or rewrite the operations with an explicit stack.
+- *Why static functions in three classes and not an `ExpressionService`?* They have no state and no dependencies to inject, so nothing is gained by an instance, and each class answers one question. If evaluation later needs collaborators (a function registry, a clock for `now()`), make `Evaluator` an instance with those as constructor arguments; the `switch` does not change.
+
+**Tests:** [EvaluatorTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/EvaluatorTest.java), [SimplifierTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/SimplifierTest.java), [ExprSourceTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/ExprSourceTest.java), [PrinterTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/PrinterTest.java), [NullRejectionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/NullRejectionTest.java).
+
+</details>
 <!-- /TASK: EX-M07-02 -->
 
 <!-- TASK: EX-M07-03 -->

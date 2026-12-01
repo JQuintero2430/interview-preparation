@@ -899,9 +899,11 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.9
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.1.1.4
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.1.4
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.2
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.31
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5
@@ -943,6 +945,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/jdk/internal/net/http/HttpClientImpl.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.se/share/classes/module-info.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.sql/share/classes/module-info.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.compiler/share/classes/com/sun/tools/javac/comp/Flow.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.compiler/share/classes/com/sun/tools/javac/main/JavaCompiler.java
 - https://github.com/spring-projects/spring-boot/blob/v2.7.0/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc
 - https://github.com/spring-projects/spring-boot/blob/v2.7.18/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc
 - https://github.com/spring-projects/spring-boot/blob/v3.0.0/spring-boot-project/spring-boot-docs/src/docs/asciidoc/getting-started/system-requirements.adoc
