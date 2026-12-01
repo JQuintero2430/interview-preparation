@@ -2778,23 +2778,395 @@ The lab asserts `compiler.err.not.exhaustive.statement` for the first statement,
 <a id="q07-14"></a>
 ### Q07.14 · Concept · What each LTS step added to the language, 8 → 11 → 17 → 21 → 25, and why preview features stay out of production code
 
+An interviewer asks: "Our services are on Java 17 and the platform team wants to go to 25. Walk me through what each LTS release added to the language since Java 8, and tell me why we should not just turn on preview features to get the newest syntax sooner."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Counted by the first LTS release in which each feature is final: Java 11 added `var` for local variables and for lambda parameters. Java 17 added switch expressions, text blocks, records, pattern matching for `instanceof` and sealed classes. Java 21 added record patterns and pattern matching for `switch`. Java 25 added unnamed variables and patterns, module import declarations, statements before `super(…)` in constructors, and compact source files. Each feature was previewed first, usually in non-LTS releases, which is why a team that moves from LTS to LTS meets them in batches. Preview features stay out of production because a class that uses one runs only on the exact release that compiled it, and only with `--enable-preview`, and because the feature can still change or be withdrawn before it becomes final.
+
+**Full explanation.**
+- **The steps.** The lab compiles one snippet per feature with `javac` 25 and `--release 8`, `11`, `17`, `21` and `25`, and each snippet compiles from its LTS step on and fails before it [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). The final JEP and release of every row are in the map in [§1](#1-the-release-model-cadence-lts-and-preview-features):
+
+| LTS step | Language features (final JEP, release) | What changes in everyday code |
+|---|---|---|
+| 8 → 11 | `var` ([JEP 286](https://openjdk.org/jeps/286), 10); `var` in lambda parameters ([JEP 323](https://openjdk.org/jeps/323), 11) | shorter local declarations, annotations on lambda parameters ([§2](#2-var-and-switch-expressions)) |
+| 11 → 17 | switch expressions ([JEP 361](https://openjdk.org/jeps/361), 14); text blocks ([JEP 378](https://openjdk.org/jeps/378), 15); records ([JEP 395](https://openjdk.org/jeps/395), 16); `instanceof` patterns ([JEP 394](https://openjdk.org/jeps/394), 16); sealed classes ([JEP 409](https://openjdk.org/jeps/409), 17) | data carriers without boilerplate, closed hierarchies, casts folded into tests ([§2](#2-var-and-switch-expressions)–[§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)) |
+| 17 → 21 | record patterns ([JEP 440](https://openjdk.org/jeps/440), 21); pattern matching for `switch` ([JEP 441](https://openjdk.org/jeps/441), 21) | exhaustive `switch` over sealed types and records, the data-oriented style of [Q07.08](#q07-08) ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)) |
+| 21 → 25 | unnamed variables and patterns ([JEP 456](https://openjdk.org/jeps/456), 22); module imports ([JEP 511](https://openjdk.org/jeps/511), 25); compact source files ([JEP 512](https://openjdk.org/jeps/512), 25); flexible constructor bodies ([JEP 513](https://openjdk.org/jeps/513), 25) | `_` for unused names, shorter scripts, validation before `super(…)` ([§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns), [§6](#6-java-25-language-additions-module-import-declarations), [01 §5](01-java-oop-fundamentals.md#5-constructors-and-initialization-order)) |
+
+- **What the compiler says before the step.** For every feature after `var`, `javac` 25 rejects the snippet on an older `--release` with `compiler.err.feature.not.supported.in.source` (or its `.plural` form), and the message names the release that made the feature final: for an unnamed variable with `--release 11`, the arguments are "unnamed variables", 11 and 22 [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). Two old releases behave differently, because the new syntax reused a name that was once an ordinary identifier. With `--release 8`, `var n = 1;` fails with `compiler.err.cant.resolve.location`, because `javac` looks for a type called `var`. And `for (String _ : list)` compiles, with only `compiler.warn.underscore.as.identifier`, because in Java 8 `_` was still a variable name; its history is in [Q07.10](#q07-10).
+- **The platform moved with the language.** Each step also brought library and JVM features that interviewers group with it: the module system and `HttpClient` on the way to 11 ([§7](#7-the-module-system-jpms), [§8](#8-httpclient-and-the-library-changes-worth-knowing)), sequenced collections and virtual threads in 21, stream gatherers and scoped values in 25. [§1](#1-the-release-model-cadence-lts-and-preview-features) lists them with their JEPs, and [§8](#8-httpclient-and-the-library-changes-worth-knowing) maps the library additions.
+- **Why preview features stay out of production.** A preview feature is finished but impermanent, so it can still change or be withdrawn: string templates were previewed in 21 and 22 and removed in 23 [Doc: JEP 465](https://openjdk.org/jeps/465). A class that uses one gets class-file version `69.65535` on JDK 25, and the JVM refuses to load it on any other release, with or without the flag [Doc: JVMS 25 §4.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1). Each JDK upgrade then becomes a code change, which defeats the point of an LTS: being able to take security updates and the next LTS without touching code. JEP 12's own advice is that code using preview features is not distributed [Doc: JEP 12](https://openjdk.org/jeps/12). The mechanism is [Q07.01](#q07-01) and [Q07.02](#q07-02); the incident it causes is [Q07.03](#q07-03).
+
+**Code.** The approach: compile each feature's snippet with the release flag of every LTS and assert that it compiles exactly from its step on.
+
+1. `LTS_FEATURES` pairs each snippet with the first LTS that accepts it (one row per feature in the table above).
+2. The test compiles every snippet with `--release 8`, `11`, `17`, `21` and `25`.
+3. From the step on, compilation must succeed; before it, the first error must be the "feature not supported" key, except for the two reused identifiers.
+
+```java
+// Excerpt of labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java
+    @Test
+    @DisplayName("Q07.14 · each feature compiles from its LTS step on, and older releases reject it")
+    void q07_14_featuresByLtsStep() {
+        for (LtsFeature feature : LTS_FEATURES) {
+            for (int release : LTS_RELEASES) {
+                var result = InMemoryCompiler.compile(feature.sources(), "--release", String.valueOf(release));
+                String context = feature.name() + " with --release " + release;
+                if (release >= feature.firstLts()) {
+                    assertThat(result.success()).as(context).isTrue();
+                } else if (feature.name().equals("unnamed variable") && release == 8) {
+                    // In Java 8, _ is still an ordinary identifier: it compiles, with a warning.
+                    assertThat(result.success()).as(context).isTrue();
+                    assertThat(result.diagnostics())
+                            .extracting(Diagnostic::getCode)
+                            .contains("compiler.warn.underscore.as.identifier");
+                } else if (feature.name().startsWith("var") && release == 8) {
+                    // Before Java 10, var is an ordinary identifier, so javac looks for a type named var.
+                    assertThat(result.errorCodes()).as(context).contains("compiler.err.cant.resolve.location");
+                } else {
+                    // Later errors can be parser follow-ups (compiler.err.expected); the first one names the feature.
+                    assertThat(result.errorCodes())
+                            .as(context)
+                            .first()
+                            .asString()
+                            .startsWith("compiler.err.feature.not.supported.in.source");
+                }
+            }
+        }
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Unnamed variables were in Java 21. Can we use them on 21?* Only as a preview: JEP 443 previewed them in 21, and `javac` with `--release 21` rejects them without `--enable-preview`, which the lab shows. They are final since 22, so for an LTS-only team they are a Java 25 feature [Doc: JEP 443](https://openjdk.org/jeps/443) [Doc: JEP 456](https://openjdk.org/jeps/456) [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+- *Can we compile with JDK 25 but use Java 21 syntax while we still deploy to 17?* No. `--release 17` limits both the language and the API to Java 17, so record patterns and pattern `switch` are rejected [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). The language level and the oldest runtime move together ([01 §1](01-java-oop-fundamentals.md#1-how-java-runs)).
+- *What is still not final in 25?* Primitive types in patterns [Preview in Java 25, JEP 507] [Doc: JEP 507](https://openjdk.org/jeps/507) and structured concurrency [Preview in Java 25, JEP 505] [Doc: JEP 505](https://openjdk.org/jeps/505) are previews, and the Vector API is an incubator module. This guide teaches none of them ([§1](#1-the-release-model-cadence-lts-and-preview-features)).
+- *If we upgrade from 17 to 25, do we have to rewrite anything to use the new features?* No. Old code keeps compiling, and each feature can be adopted file by file. The upgrade work is in removed APIs, strong encapsulation and dependencies, which is [§10](#10-migration-paths-from-java-8-to-25) and [Q07.26](#q07-26).
+
+**Trap to avoid.** Dating a feature by its first preview. "Records are Java 14" and "unnamed variables are Java 21" describe previews that production code cannot use; for planning an upgrade, the release that matters is the first LTS in which the feature is final.
+
+</details>
+
 <a id="q07-15"></a>
 ### Q07.15 · Difference · `import module java.base;` vs `import java.util.*;`: what each imports, how ambiguities resolve, and where module imports belong
+
+A colleague proposes a Java 25 style rule: "Replace every block of imports with `import module java.base;`, it is the same as a wildcard import, just bigger." The interviewer asks what is right and what is wrong in that sentence, and what this file compiles to:
+
+```java
+// File 1
+import module java.base;
+import java.awt.*;
+public class Inventory { List items; }
+```
+
+```java
+// File 2
+import java.util.*;
+import module java.desktop;
+public class Inventory { List items; }
+```
+
+```java
+// File 3
+import java.util.*;
+import java.awt.*;
+public class Inventory { List items; }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `import java.util.*;` brings in, on demand, the types of one package. `import module java.base;` brings in, on demand, every public top-level type of every package that `java.base` exports, plus the exports of the modules it `requires transitive`. Both are on-demand imports, so neither is an error until a clashing simple name is used. They are not equal in rank, though: an on-demand import shadows a module import, and a single-type import shadows both. In file 1, `List` is therefore `java.awt.List`, silently, because `import java.awt.*;` outranks the module import. In file 2 it is `java.util.List`, and file 3 does not compile (`compiler.err.ref.ambiguous`). Module imports belong in scripts, compact source files, tests and prototypes; long-lived production code is clearer with single-type imports.
+
+**Full explanation.** Point by point, with the mechanism in [§6](#6-java-25-language-additions-module-import-declarations):
+- **What each imports.** A type-import-on-demand imports the accessible types of one package. A single-module-import imports "all the public top level classes and interfaces" of the packages the module exports to the current module, and of the modules read through it, which in practice are its `requires transitive` dependencies [Doc: JLS 25 §7.5.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5.5). For `java.base` that is 58 packages on the lab's JDK 25.0.5.1 [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java). Nested types are not imported by either form: `Map.Entry` works, a bare `Entry` does not.
+- **How clashes resolve.** JLS 25 §6.4.1 ranks the forms: a single-type import shadows the other forms; a type-import-on-demand or a static-import-on-demand shadows types from module imports; a module import shadows nothing [Doc: JLS 25 §6.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.4.1). Two imports of the same rank that offer the same simple name are an error only where the name is used. The lab confirms all three variants above: `java.awt.List` for file 1, `java.util.List` for file 2, `compiler.err.ref.ambiguous` for file 3 [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). The first is the dangerous one: it compiles, and code that calls `items.add("x")` then calls `java.awt.List.add(String)`, a different method on a different type.
+- **What the colleague got wrong.** "The same, just bigger" misses the ranking, and "bigger" is the problem: a module import puts dozens of packages' names in play, and a later JDK or library version can add an exported type that makes a name ambiguous in a file nobody edited ([§6](#6-java-25-language-additions-module-import-declarations), Failure modes). What they got right: the class file is the same either way, because imports only tell the compiler how to expand simple names, and the lab finds the class files byte-for-byte identical [Lab: ModuleImportSourcesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportSourcesTest.java).
+- **Where module imports belong.** JEP 511 aims them at exploration, scripts and teaching, and names the ambiguity risk itself [Doc: JEP 511](https://openjdk.org/jeps/511). A compact source file imports `java.base` implicitly [Doc: JLS 25 §7.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.3). They also need `--release 25`, so a library that still supports 21 cannot use them.
+
+**Follow-ups an interviewer will ask.**
+- *How do you fix the ambiguity when both `java.sql.Date` and `java.util.Date` come in?* Add one single-type import, `import java.sql.Date;`, which shadows both module imports. Reordering the lines does nothing, because the kind of declaration decides, not its position ([§6](#6-java-25-language-additions-module-import-declarations), `SqlDates`).
+- *Can class-path code use `import module`?* Yes, for any module the unnamed module reads. `import module java.se;` fails from the class path with `compiler.err.import.module.does.not.read.unnamed`, because `java.se` is not one of the root modules resolved for class-path code [Lab: ModuleImportRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s06/ModuleImportRulesTest.java).
+- *Does `import module java.sql;` give me `List`?* No: `java.sql` requires `java.base` but not transitively, so only `java.sql`, `javax.sql`, and the exports of `java.xml`, `java.logging` and `java.transaction.xa` come in ([§6](#6-java-25-language-additions-module-import-declarations)).
+
+**Trap to avoid.** Assuming that a name brought in by `import module java.base;` wins because `java.base` is "the" standard module. A module import has the lowest rank, so any wildcard import that offers the same simple name takes over, without a compile error.
+
+</details>
 
 <a id="q07-16"></a>
 ### Q07.16 · Concept · `module-info.java`: `requires`, `requires transitive`, `exports`, `opens`, `uses` and `provides`, and what strong encapsulation means
 
+The interviewer puts a module declaration on the screen and asks you to explain each line, say which ones affect compilation, which ones affect only run time, and what "strongly encapsulated" means for the packages the declaration does not mention.
+
+```java
+module pay.core {
+    requires transitive pay.money;
+    requires java.net.http;
+    exports pay.core.api;
+    exports pay.core.spi;
+    opens pay.core.model to pay.json;
+    uses pay.core.spi.FeeRule;
+    provides pay.core.spi.FeeRule with pay.core.internal.FlatFee;
+}
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `requires` says which modules this one reads; without it, even an exported type of another module is invisible. `requires transitive` also makes every reader of `pay.core` read `pay.money`, which is needed because `Money` appears in `pay.core`'s API. `exports` makes the public types of a package, and their public and protected members, accessible to other modules at compile time and at run time. `opens` allows deep reflection (`setAccessible` on private members) at run time only, here only for `pay.json`. `uses` declares that the module looks up a service with `ServiceLoader`, and `provides … with` registers an implementation, even from a package nobody can see. Every package that is neither exported nor opened, here `pay.core.internal`, is strongly encapsulated: no other module can reach it, not even through reflection, unless the application is launched with options such as `--add-opens`.
+
+**Full explanation.** Each directive and what it does, with the full mechanism in [§7](#7-the-module-system-jpms):
+- **`requires` and `requires transitive`.** They build the readability graph during resolution, which happens once, at start-up, and fails fast if a module is missing [Doc: JEP 261](https://openjdk.org/jeps/261). Every module reads `java.base` without saying so [Doc: JLS 25 §7.7.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7.1). The compiled descriptor records that dependence with the `MANDATED` modifier, `pay.money` with `TRANSITIVE`, and `java.net.http` with none [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). `javap -v` on the same `module-info.class` prints `ACC_MANDATED` and `ACC_TRANSITIVE` next to those names (observed with `javap` 25 on 2026-12-01). `requires static`, not used here, is "needed to compile, optional at run time" ([§7](#7-the-module-system-jpms)).
+- **`exports`.** The only way other modules can compile against a package, and the JVM checks it again when it links code: a class compiled against an exported package fails with `IllegalAccessError` if a later version stops exporting it [Lab: ModuleAccessTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleAccessTest.java). `exports p to m` limits it to named friend modules.
+- **`opens`.** A run-time-only permission for reflection, including private members; an opened but unexported package cannot be compiled against ([Q07.17](#q07-17) works through it). `opens pay.core.model to pay.json` gives that to one module only; `open module` would open every package to everyone.
+- **`uses` and `provides`.** They replace `META-INF/services` files for modules. In the lab, `Payments.fee()` finds `FlatFee` through `ServiceLoader` although `pay.core.internal` is not exported, and returns `Money[cents=30]` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). A module that calls `ServiceLoader.load` without `uses` gets a `ServiceConfigurationError` [Lab: ModuleGraphTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s07/ModuleGraphTest.java).
+- **Strong encapsulation.** For a package that is neither exported nor opened, the compiler rejects references, the JVM rejects linked calls, and reflection throws `IllegalAccessException` or `InaccessibleObjectException` [Doc: JLS 25 §7.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7). The JDK applies the same rule to its own internal packages, by default since Java 16 and with no switch to turn it off since Java 17 [Doc: JEP 403](https://openjdk.org/jeps/403). The only ways around it are launcher options (`--add-opens`, `--add-exports`) or the `Add-Opens` and `Add-Exports` attributes of an executable JAR's manifest ([§7](#7-the-module-system-jpms)).
+- **Compile time versus run time.** `requires`, `exports` and `uses` matter to both. `opens` and `provides` matter only at run time, although `javac` still reads them: it warns about an `opens` of a package it cannot find (`compiler.warn.package.empty.or.not.found`) and rejects a `provides … with` class that does not exist (`compiler.err.cant.resolve.location`) (both observed with `javac` 25 on 2026-12-01).
+
+**Code.** The approach: compile the declaration above with two small neighbor modules and read back what the compiler wrote into `module-info.class`.
+
+1. `pay.money` exports `Money`; `pay.json` is an empty module that only exists to be the target of the qualified `opens`.
+2. `pay.core` holds the four packages; `Payments.fee()` looks the service up in its own layer, because the one-argument `ServiceLoader.load` searches from the context class loader ([§7](#7-the-module-system-jpms)).
+3. The test reads the descriptor with `ModuleDescriptor.read`, then loads the modules in a layer resolved with service binding and calls `Payments.fee()`.
+
+The lab asserts three `requires` (`java.base` `MANDATED`, `pay.money` `TRANSITIVE`, `java.net.http` plain), the two exports, `pay.core.model to [pay.json]`, `uses pay.core.spi.FeeRule`, `pay.core.spi.FeeRule with [pay.core.internal.FlatFee]`, four packages, and `Money[cents=30]` from the call [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Why `requires transitive pay.money` and not a plain `requires`?* Because `Payments.fee()` returns `Money`. With a plain `requires`, a module that requires only `pay.core` could call `fee()` but not name the type it returns, and fails with `compiler.err.package.not.visible`; [§7](#7-the-module-system-jpms)'s `shop` modules show it.
+- *Does a module need `requires java.net.http` to use `HttpClient`?* A named module does. A class-path application does not, because class-path code gets every system module with an unqualified export as a root ([§8](#8-httpclient-and-the-library-changes-worth-knowing)).
+- *Is a `public` class in a non-exported package useful at all?* Yes, inside the module, and as a service provider: `FlatFee` is public so that `ServiceLoader` can instantiate it, and no other module can see it.
+
+**Trap to avoid.** Treating `exports` as "everything in the package is now reachable". It grants access to public types and their public and protected members only; reflection on private members still needs `opens`, which is exactly the error frameworks report.
+
+</details>
+
 <a id="q07-17"></a>
 ### Q07.17 · Difference · Output · `exports` vs `opens`: why a framework's reflection fails with `InaccessibleObjectException`, and what `--add-opens` changes
+
+A module `catalog` holds three public classes, each with a public no-argument constructor: `catalog.api.Product` (private `int priceCents = 1999`, public `name()` returning `"lamp"`), `catalog.model.Draft` (private `String note = "todo"`, public `title()` returning `"draft"`) and `catalog.internal.PriceTable` (private `double vat = 0.19`, public static `region()` returning `"EU"`). Its declaration:
+
+```java
+module catalog {
+    exports catalog.api;
+    opens catalog.model;
+}
+```
+
+A class on the class path plays the part of a reflection-based framework. `callMethod` calls a public method with `getMethod(…).invoke(…)`; `readField` calls `setAccessible(true)` on a private field and reads it. Each prints the result, or the exception's simple name and message (with the unnamed module's hash removed):
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_17.java
+    public static void main(String[] args) {
+        System.out.println(callMethod("catalog.api.Product", "name"));
+        System.out.println(readField("catalog.api.Product", "priceCents"));
+        System.out.println(callMethod("catalog.model.Draft", "title"));
+        System.out.println(readField("catalog.model.Draft", "note"));
+        System.out.println(callMethod("catalog.internal.PriceTable", "region"));
+        System.out.println(readField("catalog.internal.PriceTable", "vat"));
+    }
+```
+
+What does it print in each of these three launches? (`Q07_17` stands for its full name, `dev.interview.javalanguage.m07.outputs.Q07_17`; `mods` holds the compiled module and `probe` the class.)
+
+```bash
+java -p mods --add-modules catalog -cp probe Q07_17                                                         # 1
+java -p mods --add-modules catalog --add-opens catalog/catalog.internal=ALL-UNNAMED -cp probe Q07_17        # 2
+java -cp mods/catalog:probe Q07_17                                                                          # 3: the same compiled module, on the class path
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Launch 1 prints:
+
+```text
+Product.name() -> lamp
+Product.priceCents -> InaccessibleObjectException: Unable to make field private int catalog.api.Product.priceCents accessible: module catalog does not "opens catalog.api" to unnamed module
+Draft.title() -> draft
+Draft.note -> todo
+PriceTable.region() -> IllegalAccessException: class dev.interview.javalanguage.m07.outputs.Q07_17 cannot access class catalog.internal.PriceTable (in module catalog) because module catalog does not export catalog.internal to unnamed module
+PriceTable.vat -> InaccessibleObjectException: Unable to make field private double catalog.internal.PriceTable.vat accessible: module catalog does not "opens catalog.internal" to unnamed module
+```
+
+Launch 2 prints the same first four lines, then `PriceTable.region() -> EU` and `PriceTable.vat -> 0.19`. Launch 3 prints every value: `lamp`, `1999`, `draft`, `todo`, `EU`, `0.19`. The reasoning: `exports` gives access to public members only, so the private field of an exported class is refused; `opens` gives deep reflection, and at run time an open package also counts as exported, so both lines for `Draft` work; `--add-opens` opens exactly one package, so only the `PriceTable` lines change; and on the class path the directory is not a module at all, so there is nothing to enforce.
+
+**Full explanation.** Line by line, with the rules in [§7](#7-the-module-system-jpms):
+- **`Product.name()`.** `catalog.api` is exported, `Product` and `name()` are public: plain reflection behaves like a compiled call, and both are allowed [Doc: JLS 25 §7.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7).
+- **`Product.priceCents`.** `setAccessible(true)` on another module's member succeeds only if the package is open to the caller, or if the member is public in a public class of a package exported to the caller [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)). The field is private and the package is only exported, so `setAccessible` throws `InaccessibleObjectException`, an unchecked exception. This is the line a JSON mapper or an ORM hits when it reads fields of a class inside a module.
+- **`Draft.title()` and `Draft.note`.** `opens catalog.model;` opens the package to every module, which allows `setAccessible` on the private field. At run time an open package also counts as exported, so the public method works too, although the declaration has no `exports` for it [Doc: Java 25 API, Module.isExported](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Module.html#isExported(java.lang.String,java.lang.Module)). At compile time it does not: code in another module cannot name `Draft` ([§7](#7-the-module-system-jpms), `ModuleReflectionTest`).
+- **`PriceTable.region()` and `PriceTable.vat`.** `catalog.internal` is neither exported nor opened. The two lines fail with two different exceptions, which is worth knowing when you read a stack trace: `Method.invoke` checks access and throws the checked `IllegalAccessException` ("does not export"), while `setAccessible` throws `InaccessibleObjectException` ("does not "opens"").
+- **Launch 2.** `--add-opens catalog/catalog.internal=ALL-UNNAMED` makes the launcher open that one package to all class-path code, as if the declaration had a qualified `opens` for it [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). Both `PriceTable` lines now work, and the `Product.priceCents` line still fails, because `catalog.api` was not named.
+- **Launch 3.** On the class path, `module-info.class` is not used, and every class is in the unnamed module, which exports and opens all its packages, so all six lines succeed. The same compiled directory is a module or not depending only on which path it is put on.
+
+The lab compiles `catalog` with `javac` 25, runs the three launches in child JVMs and asserts every line [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Would `--add-exports catalog/catalog.internal=ALL-UNNAMED` have fixed both `PriceTable` lines?* Only the method call. An export grants access to public members; `setAccessible` on the private `vat` still needs the package open, by the `setAccessible` rule above [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)).
+- *The framework is on the class path. Would `opens catalog.model to some.framework;` work for it?* No. A qualified `opens` names modules, and class-path code is in the unnamed module, which has no name to list; the lab's `shop` example shows class-path code refused by a qualified `opens` ([§7](#7-the-module-system-jpms)). Use an unqualified `opens`, or put the framework on the module path and name its module.
+- *Why does a typical Spring Boot service never see this error for its own classes?* Its classes and its libraries all run on the class path, in unnamed modules, so everything is open to everything; only the JDK's own packages are strongly encapsulated against it ([§7](#7-the-module-system-jpms), Framework vs language). The 11 → 17 upgrade incident about JDK packages is [Q07.25](#q07-25).
+- *How does a library avoid crashing on this?* It calls `trySetAccessible()`, which returns `false` instead of throwing, and falls back to public accessors ([§7](#7-the-module-system-jpms)).
+
+**Trap to avoid.** Reading `InaccessibleObjectException` as "the field is private". Private fields were always reachable with `setAccessible` on the class path; the exception is about the package not being open to the caller's module, and its message names the exact `opens` that is missing.
+
+</details>
 
 <a id="q07-18"></a>
 ### Q07.18 · Trade-off · Classpath vs module path in practice: the unnamed module, automatic modules, split packages, and why most Spring Boot services stay on the classpath
 
+<!-- ledger: core-java-240-06-07 (secondary; primary in 08) -->
+
+The interviewer asks two things. First, the basics: "What is the class path and how do you set it?" Then the design question: "We have a Spring Boot service with about 150 dependencies. A teammate wants to move it to the module path 'because the module system is the modern way'. What do we gain, what does it cost, and what would you recommend?" To make it concrete, two JARs both contain `shared.util.Version`, whose `id()` returns `utils-1` in `legacy-utils-1.0.jar` and `utils-2` in `shared-utils-2.0.jar`, and a small class `Q07_18` prints which copy the JVM loaded:
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/outputs/Q07_18.java
+    public static void main(String[] args) throws ReflectiveOperationException {
+        Class<?> version = Class.forName("shared.util.Version");
+        Module module = version.getModule();
+        String origin = module.isNamed() ? "module " + module.getName() : "the unnamed module";
+        System.out.println(version.getMethod("id").invoke(null) + " from " + origin);
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The class path is the list of directories and JAR files where the application class loader looks for classes, set with `-cp` (or `--class-path`, or the `CLASSPATH` variable), separated by `:` on Linux and macOS and `;` on Windows. Everything on it lands in one unnamed module: no declared dependencies, no encapsulation, and when two JARs contain the same class, the first one on the path wins without a warning. The module path holds modules: explicit ones with a `module-info.class`, and plain JARs turned into automatic modules. There the JVM checks the dependency graph at start-up, refuses a package that is in two modules, and enforces exports and opens. For the 150-dependency service, the gains (reliable configuration, enforced boundaries, small `jlink` images) rarely pay for the costs (libraries that are not proper modules, an `opens` for every package a framework reflects on, and a build and launcher that expect the class path). I would keep it on the class path and get the main benefits another way: a dependency-convergence check in the build, architecture tests for package boundaries, and `jdeps` plus `jlink` for a smaller runtime if image size matters.
+
+**Full explanation.**
+
+*The class path, precisely.* The `java` man page defines `--class-path`, `-classpath` or `-cp` as "a list of directories, JAR files, and ZIP archives to search for class files"; on Windows "semicolons (;) separate entities in this list; on other platforms it is a colon (:)". The option overrides the `CLASSPATH` environment variable, and without either, the class path is the current directory. An entry `lib/*` stands for every `.jar` file in `lib`, "except that the order of JAR files is unspecified" [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). A directory entry is the root of a package tree: `com/acme/Main.class` must be found as `<entry>/com/acme/Main.class`. Code reads the separator from `File.pathSeparator`, which is how the lab builds its paths.
+
+*What the lab shows for the two JARs* [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java):
+
+| Launch | Output |
+|---|---|
+| `-cp legacy-utils-1.0.jar:shared-utils-2.0.jar:probe` | `utils-1 from the unnamed module` |
+| `-cp shared-utils-2.0.jar:legacy-utils-1.0.jar:probe` | `utils-2 from the unnamed module` |
+| `-p legacy-utils-1.0.jar:shared-utils-2.0.jar --add-modules ALL-MODULE-PATH -cp probe` | exit code 1: `Error occurred during initialization of boot layer`, then `java.lang.module.ResolutionException: Module shared.utils contains package shared.util, module legacy.utils exports package shared.util to shared.utils` (the two module names can come in either order) |
+| `-p legacy-utils-1.0.jar --add-modules legacy.utils -cp probe:shared-utils-2.0.jar` | `utils-1 from module legacy.utils` |
+
+The first two rows are the class path's weakness: the winner is decided by order, and with a `lib/*` entry the order is unspecified. The third row is the module path's strength: the two JARs became the automatic modules `legacy.utils` and `shared.utils` (names derived from the file names, [§7](#7-the-module-system-jpms)), and the split package stopped the JVM before `main`. The fourth row is JEP 261's rule that "if a package is defined in both a named module and on the class path then the package on the class path will be ignored" [Doc: JEP 261](https://openjdk.org/jeps/261).
+
+*The trade-off.*
+
+| Concern | Class path | Module path |
+|---|---|---|
+| Missing dependency | `NoClassDefFoundError` the first time a code path needs it | `FindException` at start-up |
+| Same package in two JARs | first JAR on the path wins, silently | start-up fails (`ResolutionException` or `LayerInstantiationException`) |
+| Boundaries between packages | none at run time: every `public` type is reachable | only exported packages are reachable, checked by `javac` and the JVM |
+| Framework reflection on your classes | always allowed | needs `opens` for each package, or `open module` |
+| Libraries without `module-info` | work as is | become automatic modules with names derived from the file name unless the library publishes `Automatic-Module-Name` |
+| Custom runtime image | `jdeps --print-module-deps` plus `jlink` still works for the JDK part | `jlink` can link the application's modules too |
+
+The rows come from [§7](#7-the-module-system-jpms), where each is shown in the lab (`ModuleAccessTest`, `ModuleGraphTest`, `ModuleReflectionTest`, `ShopModulesTest`).
+
+*Why most Spring Boot services stay on the class path.* A Boot executable JAR is started by Boot's own launcher, which puts `BOOT-INF/classes` and every JAR in `BOOT-INF/lib` behind one class loader, so the application and its libraries are class-path code in an unnamed module ([§7](#7-the-module-system-jpms), Framework vs language). Spring, Hibernate and Jackson then reflect on the application's classes without any `opens`. Moving to the module path means a `module-info.java` that opens each package those frameworks touch, a fix or an `Automatic-Module-Name` for each dependency that is not a module, and a launch command that uses `--module-path` instead of the packaging the team already has. What the move buys can mostly be had cheaper: the duplicate-class problem is caught in the build (a dependency-convergence or duplicate-class check, [48](48-build-maven-and-gradle.md)), package boundaries inside the service are enforced by architecture tests ([52](52-ddd-and-clean-architecture.md)), and a smaller runtime comes from `jdeps` and `jlink` over the JDK modules ([49](49-containers-kubernetes-and-aws.md)). The module path pays off for libraries and platforms whose API boundary is the product: a library that publishes a module, a plugin host ([Exercise 07.3](#ex07-3)), or a team that wants the JVM itself to enforce boundaries between teams' code.
+
+**Follow-ups an interviewer will ask.**
+- *What does `lib/*` include?* Every file in `lib` whose name ends in `.jar` or `.JAR`, hidden ones included, and nothing else; the launcher expands it before the JVM starts, in an unspecified order [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+- *Can a service mix both paths?* Yes, as the last row shows: modules on the module path, everything else on the class path. Class-path code reads every module, but named modules cannot read the unnamed module, so modular code cannot call into class-path JARs; automatic modules can, which is why they are the bridge ([§7](#7-the-module-system-jpms)).
+- *How do you find a split package before the JVM does?* `jdeps` prints, for each JAR, the packages it contains and what they depend on [Doc: jdeps man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeps.html); run over the two JARs above, it lists `shared.util` under both, which is the split (observed with `jdeps` 25 on 2026-12-01). In a class-path build, a duplicate-class check over the resolved dependencies finds the same thing on every build.
+- *Where do class loaders come into this?* The class path is searched by the application class loader, and which loader defines which class, and why the same class name can exist twice in one JVM, is [08](08-jvm-memory-and-class-loading.md).
+
+**Trap to avoid.** Calling the module path "the modern way" and the class path "legacy". Both are fully supported in Java 25; the choice is a trade-off between enforced structure and the friction of declaring it, and for a framework-heavy service the class path is usually the right answer.
+
+</details>
+
 <a id="q07-19"></a>
 ### Q07.19 · Concept · `HttpClient`: synchronous and asynchronous calls, HTTP/2, timeouts and redirects, and why it replaced `HttpURLConnection`
 
+An interviewer asks: "How do you call another service over HTTP with plain Java, no Spring? Explain `send` against `sendAsync`, which HTTP version you get, which timeouts exist and what their defaults are, what happens on a redirect, and why `HttpURLConnection` was not good enough."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Since Java 11 the JDK has `java.net.http.HttpClient`. You build one immutable client per application, with its connect timeout, redirect policy, preferred HTTP version and executor, and build an immutable `HttpRequest` per call, with its own `timeout`. `send` blocks the calling thread until the response arrives; `sendAsync` returns a `CompletableFuture` at once. A 404 or 500 is a normal response; only I/O failures throw. By default the client tries HTTP/2 and falls back to HTTP/1.1, follows no redirects, and has no timeout of either kind, so a request without `timeout(...)` can wait forever. It replaced `HttpURLConnection` because that API is blocking only, HTTP/1.1 only, configured per connection object, and was designed for many long-dead protocols.
+
+**Full explanation.** Each point, with the mechanism and its lab test in [§8](#8-httpclient-and-the-library-changes-worth-knowing):
+- **Client and request.** "Once built, an `HttpClient` is immutable, and can be used to send multiple requests", and it "typically manages its own pools of connections" [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html). One client per application, or per partner with different settings, is the rule; a client per request reuses no connection and starts a selector thread each time [Lab: HttpClientLifecycleTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientLifecycleTest.java). A `BodyHandler` decides what the body becomes (`ofString()`, `ofFile(path)`, `discarding()` …).
+- **`send` against `sendAsync`.** `send` blocks and throws `IOException`; `sendAsync` returns immediately, and its future completes exceptionally with the same exception, so `join()` throws a `CompletionException` that wraps it [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). Asynchronous work and dependent stages run on the client's executor, a cached thread pool by default. Composition of the futures is [13](13-concurrency-executors-and-completablefuture.md)'s topic.
+- **HTTP/2.** A client built without `version(...)` prefers HTTP/2: each request "will attempt to upgrade to HTTP/2", and falls back to HTTP/1.1 if the upgrade fails [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html). Against the lab's HTTP/1.1 server, a default client sends `Upgrade: h2c` and gets `HTTP_1_1` back [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java). Check `response.version()` before crediting HTTP/2 with anything.
+- **Two timeouts.** `connectTimeout` (client) bounds only opening a new connection, throws `HttpConnectTimeoutException`, and has no effect when a pooled connection is reused. `timeout` (request) bounds the wait for the response and throws `HttpTimeoutException`; not setting it is "the same as setting an infinite Duration, i.e. block forever" [Doc: Java 25 API, HttpRequest.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html). There is no client-wide request timeout [Lab: HttpClientTimeoutTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientTimeoutTest.java). [Q07.20](#q07-20) is what forgetting it does in production.
+- **Redirects.** The default policy is `NEVER`: a 302 comes back as a 302. `NORMAL` follows redirects except from HTTPS to HTTP, and `ALWAYS` follows all of them [Doc: Java 25 API, HttpClient](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.html). `HttpURLConnection` follows redirects by default, so migrated code can suddenly see 3xx responses [Lab: HttpClientBasicsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientBasicsTest.java).
+- **Why it replaced `HttpURLConnection`.** JEP 110 lists the old API's problems: designed for protocols "nearly all of which are now defunct", predating HTTP/1.1, "hard to use, with many undocumented behaviors", and blocking only, one thread per request/response [Doc: JEP 110](https://openjdk.org/jeps/110). Each `HttpURLConnection` serves one request, and both of its timeouts start at 0, meaning infinite [Doc: Java 25 API, URLConnection](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/net/URLConnection.html). The new client was incubated in Java 9 and standardized in Java 11 [Final since Java 11, JEP 321](https://openjdk.org/jeps/321); since Java 21 it is `AutoCloseable`.
+
+**Code.** The approach: keep every rule above in one place, so no call site can get it wrong. This is the request helper and the asynchronous path of [§8](#8-httpclient-and-the-library-changes-worth-knowing)'s `PartnerStatusClient`.
+
+1. Build every request in one helper that always sets the per-request timeout.
+2. Start the call with `sendAsync`, map the response to a value, and turn any failure into a value with `exceptionally`, so one failed partner cannot fail the whole batch.
+
+```java
+// Excerpt of labs/java-language/src/main/java/dev/interview/javalanguage/m07/s08/PartnerStatusClient.java
+    private CompletableFuture<StatusProbe> fetchAsync(URI uri) {
+        return client.sendAsync(request(uri), BodyHandlers.ofString())
+                .thenApply(response -> answered(uri, response))
+                .exceptionally(error -> failed(uri, error));
+    }
+
+    private HttpRequest request(URI uri) {
+        return HttpRequest.newBuilder(uri).timeout(requestTimeout).GET().build();
+    }
+```
+
+In the lab, `fetchAll` over `/status`, a handler that never answers, `/missing` and a closed port returns `Answered(200)`, `Failed(HttpTimeoutException)`, `Answered(404)` and `Failed(ConnectException)`, in input order [Lab: PartnerStatusClientTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/PartnerStatusClientTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Does `sendAsync` need a thread per request?* No. The client multiplexes its connections on one selector thread and runs dependent stages on its executor [Src: JDK 25, HttpClientImpl](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.net.http/share/classes/jdk/internal/net/http/HttpClientImpl.java). With virtual threads ([14](14-concurrency-virtual-threads.md)), the blocking `send` becomes cheap too, which is often the simpler code.
+- *How do you tell a connect timeout from a response timeout in a `catch`?* `HttpConnectTimeoutException` extends `HttpTimeoutException`, so catch the subclass first; the other order does not compile (`compiler.err.except.already.caught`) [Lab: HttpClientTimeoutTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientTimeoutTest.java).
+- *Does Spring's `RestClient` use it?* It can: `JdkClientHttpRequestFactory` is based on it, and `RestClient.builder()` falls back to it when Apache HttpClient 5, Jetty and Reactor Netty are all absent. Its no-argument constructor applies no read timeout until `setReadTimeout` is called ([§8](#8-httpclient-and-the-library-changes-worth-knowing), Framework vs language).
+- *Should you close the client?* For a client that lives as long as the application, no; it is released when unreachable and idle. For a short-lived one, yes: `try (var client = HttpClient.newHttpClient())` since Java 21, where `close()` waits for requests in flight to finish [Lab: HttpClientLifecycleTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/s08/HttpClientLifecycleTest.java).
+
+**Trap to avoid.** "I set `connectTimeout`, so my calls are bounded." The connect timeout covers only opening a new connection; a server that accepts the connection and never answers is bounded only by the request's own `timeout`.
+
+</details>
+
 <a id="q07-20"></a>
 ### Q07.20 · Production scenario · After the move to `HttpClient`, a status poller stops making progress and logs nothing
+
+*As the interviewer frames it:* "Our integration service polls the status endpoints of twelve partners every 30 seconds and publishes the results to an operations dashboard. Last sprint we replaced the old `HttpURLConnection` code with `java.net.http.HttpClient`: one shared client built with `connectTimeout(Duration.ofSeconds(2))`, and a `ScheduledExecutorService` that runs one task every 30 seconds with `scheduleAtFixedRate`. The task loops over the partners and calls `client.send(...)` for each. This morning the dashboard showed every partner's status frozen since 03:14. There are no errors in the logs, CPU is idle, the service's own health check is green, and restarting the pod fixed it. What happened, how do you prove it, and how do you make sure it does not come back?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Most likely one partner accepted a connection at 03:14 and never answered. The migration dropped the old read timeout: `HttpClient` has no client-wide request timeout, `connectTimeout` covers only opening the connection, and a request without `timeout(...)` waits forever. So the poller's thread is still inside `send` for that partner. Because a fixed-rate task never runs concurrently with itself, no later run starts, and all twelve partners freeze, with nothing logged because nothing failed. A thread dump proves it: one scheduler thread `WAITING` under `HttpClientImpl.send`. The second suspect is an unchecked exception in the task, which silently cancels every later run; the thread dump tells the two apart. The fix is a timeout on every request, one partner's call unable to block the others, and a catch-all inside the periodic task. Prevent it with a request helper that always sets a timeout, a test against a server that never answers, and an alert on the age of the last successful poll.
+
+**Full explanation.**
+
+*What the symptoms tell you.* Frozen output with no errors, idle CPU and a green health check means the work is not failing, it is not running. A restart that fixes it means the stuck state lives in memory: a thread, a lock or a cancelled schedule. Everything stopping at once, not one partner at a time, points at the scheduling shape: one task serves all twelve partners, so whatever stops that task stops the dashboard.
+
+*Hypotheses, ranked.*
+1. **A call blocked in `send` with no request timeout.** The `HttpURLConnection` code had a read timeout; the migration moved the connect timeout to the client builder, and nothing replaced the read timeout, because the client has no such setting. Without `HttpRequest.Builder.timeout`, the call "block[s] forever" [Doc: Java 25 API, HttpRequest.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpRequest.Builder.html), and the connect timeout "has no effect" once a connection exists [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html). Then `scheduleAtFixedRate` does the rest: "if any execution of this task takes longer than its period, then subsequent executions may start late, but will not concurrently execute" [Src: JDK 25, java.util.concurrent.ScheduledExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledExecutorService.java). An execution that never ends means no next execution, however many threads the pool has. The lab reproduces it with a pool of four threads and a handler that never answers: one run, its thread `WAITING` under `HttpClientImpl.send`, and still one run 300 ms later [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+2. **An exception escaped the periodic task.** The same Javadoc says that if "an execution of the task throws an exception", "subsequent executions are suppressed", and the exception is only visible through `get()` on the returned future. Nobody calls `get()` on a periodic task's future, so nothing is logged. A body the parser did not expect, or a `NullPointerException` on a missing field, is enough. The lab shows one run, then `isDone()` is `true` and `get()` throws `ExecutionException` with the task's exception as its cause [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java). It matches every symptom too, which is why the evidence has to separate them.
+3. **The executor was shut down**, for example by a component that closed a shared executor on a configuration refresh. Less likely, because nobody changed that code, but it produces the same silence.
+
+*Evidence that separates them.*
+- **A thread dump** (`jcmd <pid> Thread.print`, or `jstack <pid>`, both checked on JDK 25 on 2026-12-01) taken before the restart. For hypothesis 1, one scheduler thread is `WAITING` with `CompletableFuture.get` called from `jdk.internal.net.http.HttpClientImpl.send`, called from the poller's task; that is the stack the lab's reproduction shows (observed with JDK 25.0.5.1 on 2026-12-01). For hypotheses 2 and 3 no thread is in `send`: the pool's threads are idle, or gone.
+- **The partner.** The last partner whose result was published before 03:14 tells you which one the loop was calling next. On that partner's side, or in its load balancer's logs, look for a connection that was accepted and never answered.
+- **The schedule's future.** If the service exposes it (an actuator endpoint, a debug log at start-up), `isDone()` is `true` only for hypotheses 2 and 3, and `get()` returns the exception for hypothesis 2.
+- **Metrics, if they exist.** Requests in flight per partner stuck at 1 while completed requests drop to 0 is hypothesis 1 ([44](44-observability-logging-metrics-slos.md)).
+
+*Fix.*
+- **Now:** the restart already cleared the stuck thread; take a thread dump the next time before restarting.
+- **The timeout:** set `timeout(...)` on every `HttpRequest`, through one helper that builds all requests, as `PartnerStatusClient.request` does in [§8](#8-httpclient-and-the-library-changes-worth-knowing). In the lab, the same poller with a 100 ms request timeout keeps running, and every call to the silent handler ends in `HttpTimeoutException` [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+- **Isolation:** do not let one partner's call hold up the other eleven. Either schedule one task per partner, or call all twelve with `sendAsync` and a timeout each, and map each failure to a value, as `PartnerStatusClient.fetchAll` does ([Q07.19](#q07-19)). Cap concurrent calls per partner so a slow one cannot exhaust connections ([42](42-resilience-patterns.md)).
+- **The periodic task:** catch `RuntimeException` inside the task body, log it with the partner's name, and return, so one bad response cannot cancel the schedule. Consider `scheduleWithFixedDelay`, which waits a full period after each run instead of catching up: with `scheduleAtFixedRate`, a run that was blocked for a long time is followed by the missed runs back to back (observed on JDK 25 on 2026-12-01: about 30 runs within half a second of a release, with a 50 ms period), which hits a partner that has just recovered with a burst.
+
+*Prevention and what to monitor.*
+- A code rule, enforced in review or by a static check, that no `HttpRequest` is built outside the helper, and the same for every other outbound client (database, message broker): a timeout on every outbound call ([42](42-resilience-patterns.md)).
+- A test that points the poller at a server that accepts connections and never answers, and asserts that the next poll still happens; the lab's tests are the pattern, asserting invariants rather than timings [Lab: Q07OutputsTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/outputs/Q07OutputsTest.java).
+- An alert on "seconds since the last successful poll", per partner and overall, rather than on errors: this failure produces no errors. Add a gauge of requests in flight per partner ([44](44-observability-logging-metrics-slos.md)).
+- Make the health check cover the poller: a service whose only job has stopped should not report healthy.
+
+**Follow-ups an interviewer will ask.**
+- *Would virtual threads have prevented it?* No. A virtual thread blocked in `send` is still blocked; it is only cheaper. The fixed-rate task still never finishes, so it still never runs again ([14](14-concurrency-virtual-threads.md)).
+- *Why didn't `connectTimeout(2s)` fire?* The partner accepted the connection, so there was nothing left for the connect timeout to bound; and for a reused pooled connection it does not apply at all [Doc: Java 25 API, HttpClient.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.net.http/java/net/http/HttpClient.Builder.html).
+- *Would `sendAsync` without a timeout have been safer?* The task would no longer block, so the schedule would keep running, but each poll of the silent partner would add a future that never completes and a connection that stays open, growing until something else breaks. A timeout is still required ([§8](#8-httpclient-and-the-library-changes-worth-knowing), Failure modes).
+- *How is this different from the Java 8 version of the story?* There, `HttpURLConnection` defaults both timeouts to infinite and the thread pool fills one blocked thread at a time ([§8](#8-httpclient-and-the-library-changes-worth-knowing)). Here, the team did set a timeout, but on the wrong layer, and the fixed-rate scheduler turned one stuck call into a stopped service.
+
+**Trap to avoid.** Searching the logs, or raising the log level, to find the error. There is no error: the absence of output is the symptom, and the first evidence to collect is a thread dump, not a log line.
+
+</details>
 <!-- /TASK: QB-M07-03 -->
 
 <!-- TASK: QB-M07-04 -->
