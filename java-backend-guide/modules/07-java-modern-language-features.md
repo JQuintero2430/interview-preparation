@@ -3511,6 +3511,203 @@ So Java 17 is the meeting point: the last Boot 2.7 runs on it, and Boot 3 requir
 <!-- TASK: EX-M07-01 -->
 <a id="ex07-1"></a>
 ### Exercise 07.1 · Replace a legacy billing calendar with `java.time`
+
+**Problem.** A subscription service bills each customer once a month and runs its charging job every night at 02:30 in the company's zone, `Europe/Berlin`. Its date logic still lives in a Java 7 class, `LegacyBillingDates`, and it fails in four ways [§9](#9-date-and-time-from-date-and-calendar-to-javatime) describes: its `Calendar`s and its formatter take the JVM's default zone, so the same code computes other dates on a host with another default; "now" is `new Date()`, so no test can choose the moment; one lenient `SimpleDateFormat` is shared by every thread, against its documented contract; and each period end is computed by adding a month to the previous one. Replace it with `BillingCalendar`, constructed with a `Clock` and a `ZoneId`, and keep `java.util.Date` only where old interfaces still demand it.
+
+```java
+package dev.interview.javalanguage.m07.ex1.legacy;
+
+import java.text.ParseException;
+import java.text.SimpleDateFormat;
+import java.util.Calendar;
+import java.util.Date;
+
+// The starting code of Ex07.1, kept for comparison: Java 7 style, before the migration.
+// Every Calendar here takes the JVM's default zone, "now" is read from the system clock, and the
+// formatter is one lenient, mutable instance shared by every thread that calls parse or format.
+public final class LegacyBillingDates {
+
+    private static final SimpleDateFormat FORMAT = new SimpleDateFormat("yyyy-MM-dd");
+
+    // Adds one month to whatever the previous period end was, so a clamped day sticks.
+    public Date nextPeriodEnd(Date start) {
+        Calendar calendar = Calendar.getInstance();
+        calendar.setTime(start);
+        calendar.add(Calendar.MONTH, 1);
+        return calendar.getTime();
+    }
+
+    // Today's run at hour:minute in the default zone, or tomorrow's if it has passed.
+    public Date nextRun(int hour, int minute) {
+        Calendar calendar = Calendar.getInstance();
+        calendar.set(Calendar.HOUR_OF_DAY, hour);
+        calendar.set(Calendar.MINUTE, minute);
+        calendar.set(Calendar.SECOND, 0);
+        calendar.set(Calendar.MILLISECOND, 0);
+        if (!calendar.getTime().after(new Date())) {
+            calendar.add(Calendar.DAY_OF_MONTH, 1);
+        }
+        return calendar.getTime();
+    }
+
+    public static String format(Date date) {
+        return FORMAT.format(date);
+    }
+
+    public static Date parse(String text) throws ParseException {
+        return FORMAT.parse(text);
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex1/legacy/LegacyBillingDates.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex1/legacy/LegacyBillingDates.java)</sub>
+
+**Constraints.** JDK only. `BillingCalendar` takes exactly two constructor arguments, the `Clock` and the `ZoneId`, and reads nothing else from its environment: no argument-less `now()`, no `ZoneId.systemDefault()`, no `TimeZone`. The class is immutable, so one instance can serve every thread. `Date` ↔ `Instant` conversion lives in one adapter class at the boundary. The legacy class stays in its own `legacy` package as the reference for this exercise; in a real migration it is deleted once its callers have moved.
+
+**Acceptance criteria.**
+- [ ] (1) `nextPeriodEnd(LocalDate start)` adds one month with month-end clamping: January 31 → February 28 (or 29 in a leap year), February 29 → March 29; and `periodEnd(LocalDate anchor, int n)` counts the n-th period from the anchor, so a schedule anchored on January 31 returns to March 31 instead of sticking at the 28th.
+- [ ] (2) `nextRun(LocalTime at)` returns the next `Instant`, strictly after the clock's instant, at which the job must run in the configured zone: in a DST gap the run moves to the first valid instant after the gap; in an overlap it runs once, at the earlier offset.
+- [ ] (3) `parse` and `format` use one `DateTimeFormatter` constant with `uuuu` and `ResolverStyle.STRICT`, reject `2026-02-30`, and give the same results from 8 parallel threads (an invariant over all results, no timing).
+- [ ] (4) A boundary adapter converts `Date` ↔ `Instant` without changing the instant.
+- [ ] (5) No `java.util.Date`, `Calendar` or `SimpleDateFormat` outside the adapter class, asserted by a test that reads the source files.
+- [ ] (6) Every test uses a fixed `Clock` and never the system zone.
+
+<details><summary>Hint 1</summary>
+
+For (2), ask the zone's rules about the local date-time before converting it. `ZoneRules.getTransition(LocalDateTime)` returns `null` in the normal case and a `ZoneOffsetTransition` when the local time is in a gap or an overlap; the transition knows which one it is and the instant it happens. What does `ZonedDateTime.of` do with 02:30 on the gap day, and is that the policy the criterion asks for?
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+"Runs once" in an overlap is a property of the sequence of runs, not of one call. Write `nextRun` as "today's run if it is still ahead, else tomorrow's", then simulate a scheduler: start from a fixed instant, call `nextRun`, move the clock to the result, repeat for a year, and count the runs per local date.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Move every implicit input into the constructor and every date rule into a `java.time` call whose behavior is documented, then keep the one remaining decision, what to do in a gap, as explicit code.
+1. **Inputs.** The constructor takes the `Clock` and the `ZoneId`. "Now" is `clock.instant()` and "today" is `LocalDate.ofInstant(now, zone)`, so neither the JVM's default zone nor the system clock is read, which is the class documentation's advice for testable code [Doc: Java 25 API, Clock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/Clock.html).
+2. **Period ends.** `periodEnd(anchor, n)` is `anchor.plusMonths(n)`, which keeps the day of month when it can and otherwise uses the last valid day [Doc: Java 25 API, LocalDate](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/LocalDate.html); `nextPeriodEnd(start)` is `periodEnd(start, 1)`. Counting from the anchor is what keeps the 31st: the clamp happens once per call and is never fed back in ([§9](#9-date-and-time-from-date-and-calendar-to-javatime)).
+3. **Runs.** Compute the run for today's local date; if it is not after now, compute tomorrow's. For one date: `zone.getRules().getTransition(local)` is `null` in the normal case and a transition for a gap or an overlap [Src: JDK 25, java.time.zone.ZoneRules](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/zone/ZoneRules.java). For a gap, return `transition.getInstant()`, "the first instant that the 'after' offset applies" [Src: JDK 25, java.time.zone.ZoneOffsetTransition](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/zone/ZoneOffsetTransition.java): 03:00 local, the first valid instant after the gap. Otherwise convert with `atZone(zone).withEarlierOffsetAtOverlap()`, which picks the earlier of two offsets and changes nothing outside an overlap [Doc: Java 25 API, ZonedDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/ZonedDateTime.html).
+4. **Text.** One `static final` formatter, `ofPattern("uuuu-MM-dd").withResolverStyle(ResolverStyle.STRICT)`: immutable and thread-safe, and strict only because it is asked to be ([§9](#9-date-and-time-from-date-and-calendar-to-javatime)) [Doc: Java 25 API, DateTimeFormatter](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/format/DateTimeFormatter.html).
+5. **The boundary.** `LegacyDateAdapter` is two static methods over the Java 8 bridges, `Date.from(Instant)` and `Date.toInstant()`.
+
+```java
+package dev.interview.javalanguage.m07.ex1;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
+import java.time.zone.ZoneOffsetTransition;
+import java.util.Objects;
+
+// Billing dates in one configured zone. "Now" comes from the injected Clock and the zone from the
+// constructor, never from the JVM defaults; every value is immutable, so one instance serves every thread.
+public final class BillingCalendar {
+
+    // uuuu is the proleptic year; STRICT rejects 2026-02-30 instead of turning it into 2026-02-28.
+    private static final DateTimeFormatter BILLING_DATE =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd").withResolverStyle(ResolverStyle.STRICT);
+
+    private final Clock clock;
+    private final ZoneId zone;
+
+    public BillingCalendar(Clock clock, ZoneId zone) {
+        this.clock = Objects.requireNonNull(clock);
+        this.zone = Objects.requireNonNull(zone);
+    }
+
+    public LocalDate nextPeriodEnd(LocalDate start) {
+        return periodEnd(start, 1);
+    }
+
+    // The n-th period end, always counted from the anchor: plusMonths clamps (Jan 31 -> Feb 28),
+    // and counting from the anchor lets March 31 come back instead of sticking at the 28th.
+    public LocalDate periodEnd(LocalDate anchor, int period) {
+        return anchor.plusMonths(period);
+    }
+
+    // The first run strictly after the clock's instant, at the local time `at` in the configured zone.
+    public Instant nextRun(LocalTime at) {
+        Instant now = clock.instant();
+        LocalDate today = LocalDate.ofInstant(now, zone);
+        Instant run = runOn(today, at);
+        return run.isAfter(now) ? run : runOn(today.plusDays(1), at);
+    }
+
+    // A local time in a gap does not exist: run at the first valid instant after it (the transition).
+    // A local time in an overlap exists twice: run once, at the earlier offset.
+    private Instant runOn(LocalDate date, LocalTime at) {
+        LocalDateTime local = date.atTime(at);
+        ZoneOffsetTransition transition = zone.getRules().getTransition(local);
+        if (transition != null && transition.isGap()) {
+            return transition.getInstant();
+        }
+        return local.atZone(zone).withEarlierOffsetAtOverlap().toInstant();
+    }
+
+    public static String format(LocalDate date) {
+        return BILLING_DATE.format(date);
+    }
+
+    public static LocalDate parse(String text) {
+        return LocalDate.parse(text, BILLING_DATE);
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex1/BillingCalendar.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex1/BillingCalendar.java)</sub>
+
+```java
+package dev.interview.javalanguage.m07.ex1;
+
+import java.time.Instant;
+import java.util.Date;
+
+// The only place in the solution that knows java.util.Date: old interfaces that still take or return
+// a Date are adapted here, at the boundary, and the rest of the code sees Instant.
+public final class LegacyDateAdapter {
+
+    private LegacyDateAdapter() {}
+
+    // Date holds milliseconds: an Instant with finer precision is truncated (Date.from's contract), and
+    // one outside Date's range throws IllegalArgumentException.
+    public static Date toDate(Instant instant) {
+        return Date.from(instant);
+    }
+
+    public static Instant toInstant(Date date) {
+        return date.toInstant();
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex1/LegacyDateAdapter.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex1/LegacyDateAdapter.java)</sub>
+
+`runOn` is the only branch in the class, and it is the policy itself. `ZonedDateTime`'s own rule for a gap is different: it shifts the local time "forwards by the length of the Gap" [Doc: Java 25 API, ZonedDateTime](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/time/ZonedDateTime.html), so `local.atZone(zone)` alone would run the job at 03:30, not 03:00. Both are valid policies; the criterion chose the earliest possible run, and the code states it instead of inheriting it.
+
+**How each criterion is met** [Lab: BillingCalendarTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/BillingCalendarTest.java). Every `BillingCalendar` in the tests is built on `Clock.fixed(instant, UTC)` with the zone `Europe/Berlin`.
+- (1) `Ex07.1 · (1) nextPeriodEnd adds one month and clamps to the last day of a shorter month`: 2026-01-31 → 2026-02-28, 2024-01-31 → 2024-02-29, 2024-02-29 → 2024-03-29, 2026-03-15 → 2026-04-15, 2026-12-31 → 2027-01-31. `Ex07.1 · (1) periods counted from the anchor return to the 31st; chained periods stick at the 28th`: from the anchor 2026-01-31, periods 1 to 4 end on 02-28, 03-31, 04-30, 05-31; feeding each result back into `nextPeriodEnd` gives 02-28, 03-28, 04-28, 05-28. The legacy `Calendar.add` has the same clamp ("add rule 2" adjusts the day of month when it cannot keep it [Src: JDK 25, java.util.Calendar](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Calendar.java)), so the drift came from the chaining, not from the API.
+- (2) `Ex07.1 · (2) on an ordinary day the next run is today's local time, or tomorrow's once it has passed`: on 2026-06-10, at 00:00Z the next run is 00:30Z (02:30+02:00), and at exactly 00:30Z it is the next day's 00:30Z. `Ex07.1 · (2) in the spring gap 02:30 does not exist: the run moves to 03:00, the first valid instant`: from 2026-03-28T12:00Z the next run is 2026-03-29T01:00Z, which is 03:00 in Berlin, while `ZonedDateTime.of(2026-03-29, 02:30, Berlin)` is 03:30. `Ex07.1 · (2) in the autumn overlap 02:30 happens twice: the job runs once, at the earlier offset`: from 2026-10-24T12:00Z the next run is 2026-10-25T00:30Z, at +02:00; asked at 01:30Z, the second 02:30 of that night, the answer is already 2026-10-26T01:30Z. `Ex07.1 · (2) a scheduler that follows nextRun through 2026 runs exactly once on each of the 365 days`: the simulated scheduler collects 365 runs, one per Berlin date, and the only one not at 02:30 local is 2026-03-29T01:00Z.
+- (3) `Ex07.1 · (3) format and parse use uuuu-MM-dd and reject an impossible date`: `format(2026-02-08)` is `2026-02-08`, `parse("2024-02-29")` works, `parse("2026-02-30")` throws `DateTimeParseException` with "Invalid date 'FEBRUARY 30'", `parse("2026-02-29")` throws with "not a leap year", and `parse("2026-2-8")` throws. `Ex07.1 · (3) eight threads sharing the formatter all get the single-threaded results`: eight tasks wait on one latch, then each formats, parses and formats again the 1,461 dates of 2024–2027; every thread's list equals the single-threaded one. The test asserts that invariant, never an ordering or a duration (STYLE-GUIDE §7.5), and closes the pool with try-with-resources, since `ExecutorService.close()` (`@since 19`) shuts it down and waits for the tasks [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java).
+- (4) [Lab: LegacyDateAdapterTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/LegacyDateAdapterTest.java). `Ex07.1 · (4) Instant -> Date -> Instant keeps a millisecond instant unchanged`: 2026-10-25T00:30:00.123Z comes back equal, and the `Date` holds the same epoch milliseconds. `Ex07.1 · (4) Date -> Instant -> Date keeps the same milliseconds, before and after 1970`: −86,400,001, 0 and 1,792,369,800,123 survive both ways. `Ex07.1 · (4) the adapter's limits: nanoseconds are truncated, and Instant.MAX does not fit in a Date`: `.123456789` comes back as `.123`, and `toDate(Instant.MAX)` throws `IllegalArgumentException`, both as `Date.from`'s documentation states [Src: JDK 25, java.util.Date](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Date.java). "Without changing the instant" therefore holds for every instant a `Date` can represent, which is every value that came from a `Date`; an `Instant` from a `Clock` can carry finer precision, so a caller that needs the round trip exact truncates to milliseconds first.
+- (5) `Ex07.1 · (5) Date, Calendar and SimpleDateFormat appear only in the adapter class` [Lab: BillingCalendarSourceTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/BillingCalendarSourceTest.java): the test lists the `.java` files of `m07/ex1` (not the `legacy` sub-package), expects exactly `BillingCalendar.java` and `LegacyDateAdapter.java`, strips comments, and finds the words `Date`, `Calendar`, `GregorianCalendar` or `SimpleDateFormat` in the adapter only (`LocalDate` does not match, because the pattern needs a word boundary).
+- (6) `Ex07.1 · (6) every test builds its calendar on Clock.fixed, and nothing reads the system clock or zone` [Lab: BillingCalendarSourceTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/BillingCalendarSourceTest.java): in the two other test classes and the two solution files there is no `Clock.system`, `systemDefault`, `TimeZone`, `.now()`, `new Date()` or `Calendar.getInstance`, and every `new BillingCalendar(` in `BillingCalendarTest` is followed by `Clock.fixed(`. The source test leaves itself out, because its own patterns name the forbidden calls. A test that read the default zone would pass on a developer's laptop in Berlin and fail in a UTC container, which is the incident of [§9](#9-date-and-time-from-date-and-calendar-to-javatime); with no default read anywhere, the results cannot depend on the host.
+
+**Alternative approach:** make the DST policy a parameter instead of a fixed rule: an enum such as `GapPolicy { AT_TRANSITION, SHIFT_BY_GAP, SKIP_DAY }` passed to the constructor, each constant implementing the conversion of one local date-time (the Strategy pattern, as an enum). `SHIFT_BY_GAP` is plain `atZone(zone)` (03:30), and `SKIP_DAY` returns no run for that date, which is what Spring's cron triggers do ([Q07.24](#q07-24)). **Trade-offs:** different jobs really do want different answers (a report wants the day's run at any time, a job that sends customer e-mails may prefer to skip a night rather than run at an unusual time), and the enum makes that choice visible in configuration; the price is three policies to test and document instead of one, and one more decision for every caller. For a single nightly billing job the fixed rule is simpler. A second alternative keeps the legacy class and only fixes the formatter with a `ThreadLocal<SimpleDateFormat>`, the usual Java 7 repair: it removes the sharing, but not the default zone, the lenient parsing or the untestable `new Date()`, so it fixes one of the four problems.
+
+**Interviewer follow-ups.**
+- *Customers are in many zones and each must be billed at 02:30 in their own.* `BillingCalendar` is immutable and takes the zone in its constructor, so create one per zone (or cache them in a `Map<ZoneId, BillingCalendar>`), and keep each customer's `ZoneId` with their account. The scheduler then holds one next run per zone, and each zone's rules decide its own gaps and overlaps: Berlin's change on 29 March does not move a run in another zone.
+- *Two instances of the service run the job.* `nextRun` only computes an instant; it cannot stop two schedulers from acting on it. Make the charge idempotent per customer and business date, as [Q07.24](#q07-24)'s fix does, or let one instance hold a lock for the run. The same key also makes a retry after a crash safe.
+- *Why not store the next run as an `Instant` for the whole year ahead?* Because the rules can change: offsets come from the JDK's tz database, and a government that changes its DST dates changes them only after the JDK is updated ([§9](#9-date-and-time-from-date-and-calendar-to-javatime)). Store the intent, local time plus `ZoneId`, and compute the next instant shortly before it is needed, as `nextRun` does on every call.
+- *Why is `nextRun` "strictly after" now?* So that a scheduler that asks again at the moment the job fires gets the next day's run instead of the same one, which would run the job twice; the ordinary-day test pins this at exactly 00:30Z.
+
+**Tests:** [BillingCalendarTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/BillingCalendarTest.java), [LegacyDateAdapterTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/LegacyDateAdapterTest.java), [BillingCalendarSourceTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/BillingCalendarSourceTest.java).
+
+</details>
 <!-- /TASK: EX-M07-01 -->
 
 <!-- TASK: EX-M07-02 -->
