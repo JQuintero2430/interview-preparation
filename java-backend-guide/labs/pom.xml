@@ -18,6 +18,7 @@
 
     <modules>
         <module>java-language</module>
+        <module>jvm</module>
         <module>persistence</module>
         <module>spring-transactions</module>
     </modules>

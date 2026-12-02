@@ -3,11 +3,11 @@
 Single source of truth for where the job stands (keep under 60 lines). Files on disk win over this file, then TASKS.md.
 
 - **Phase:** Phase C (remaining modules, ROADMAP order). Phase A pilot done; G1 ticked by Jorge (recorded S20261101-2100). Planning P1 to P8 is done ([PLANNING.md](PLANNING.md)).
-- **Current module:** 07 `java-modern-language-features` (core, lab `java-language`): **closed, reviewed and fixed**. CLOSE-M07 (S20261202-0602); REVIEW-M07 (S20261202-1202, fresh sonnet subagent, CHANGES_REQUIRED 0 BLOCKER · 0 MAJOR · 9 MINOR · 5 NIT, [REVIEW-M07](reviews/REVIEW-M07.md)); FIX-M07-01..04 done (S20261202-1202); 0 TASK markers; [M07](modules/M07.md). Modules 17, 01, 02, 03, 04, 05, 06 and 07 closed, reviewed, fixed. Next module by ROADMAP: 08.
+- **Current module:** 08 `jvm-memory-and-class-loading` (core, lab `jvm`, a new Maven module): **planned** by PLAN-M08 (S20261202-1802), [M08](modules/M08.md); skeleton with 18 TASK regions; SEC-M08-01..08, QB-M08-01..04, EX-M08-01..03, CLOSE-M08, REVIEW-M08 queued. Modules 17, 01, 02, 03, 04, 05, 06 and 07 closed, reviewed, fixed.
 - **In progress:** none
-- **Last finished task:** FIX-M07-03 (S20261202-1202-claudecode-cloud): B6/B7/B14/C4 fixes and nits in module 07; SOURCES 07 block +7 URLs. REVIEW-M07 findings all resolved or rejected.
-- **Next task:** PLAN-M08 (M; RUN.md §4 priority 5, ROADMAP order: module 08).
-- **Counts:** modules done 0/55 (17, 01, 02, 03, 04, 05, 06 and 07 closed, reviewed, fixed); sources consolidated 0/11; EXTRACT 47/47 chunks; SYLLABUS-REVISE done; PLAN 8/55 (17, 01, 02, 03, 04, 05, 06, 07); CLOSE 8/55 (17, 01, 02, 03, 04, 05, 06, 07); REVIEW 8/55 (17, 01, 02, 03, 04, 05, 06, 07).
+- **Last finished task:** PLAN-M08 (S20261202-1802-claudecode-cloud): M08 plan (26 Q, 3 Ex, 19 ledger rows homed), module skeleton, new lab `labs/jvm/` with copied test helpers in `dev.interview.jvm.support` and a 3-test smoke test.
+- **Next task:** SEC-M08-01 (M; RUN.md §4 priority 3, first `todo` in TASKS order).
+- **Counts:** modules done 0/55 (17, 01, 02, 03, 04, 05, 06 and 07 closed, reviewed, fixed); sources consolidated 0/11; EXTRACT 47/47 chunks; SYLLABUS-REVISE done; PLAN 9/55 (17, 01, 02, 03, 04, 05, 06, 07, 08); CLOSE 8/55 (17, 01, 02, 03, 04, 05, 06, 07); REVIEW 8/55 (17, 01, 02, 03, 04, 05, 06, 07).
 - **Open UNVERIFIED:** 0 ([UNVERIFIED](UNVERIFIED.md)). U01 to U05 closed by VERIFY-01..05 (S20261025-0744-claudecode); U06 closed by VERIFY-06 (S20261029-0747-claudecode).
 - **Waiting gates (see [GATES](GATES.md)):**
   - G1 "Syllabus and pilot approved": **ticked** (noticed S20261101-2100); `PLAN-Mxx` tasks are eligible.

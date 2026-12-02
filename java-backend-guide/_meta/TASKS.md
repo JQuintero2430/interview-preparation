@@ -1952,6 +1952,134 @@ Appended by PLAN-M07 (S20261128-0001-claudecode-cloud). Plan: [M07](modules/M07.
 - Acceptance: before the §6 table, a short primer defines `requires`, `requires transitive`, `exports` and qualified `exports … to` and the unnamed module, with JLS 25 §7.7 tags and a link to §7 for the full treatment; no section is moved and no anchor changes; rows 5, 6.
 - Done by: S20261202-1202-claudecode-cloud (main session)
 
+### PLAN-M08 · M
+- Status: `done` · Deps: G1 (ticked), REVIEW-M07 fixes done · needs: none
+- Files touched: `_meta/modules/M08.md`, `modules/08-jvm-memory-and-class-loading.md` (skeleton with `<!-- TASK: <ID> -->` regions, STYLE-GUIDE §2.4), `labs/pom.xml` (`<module>jvm</module>`), `labs/jvm/**` (new Maven module: `pom.xml`, test helpers in `dev.interview.jvm.support`, one smoke test in `dev.interview.jvm.m08.smoke`), `_meta/TASKS.md` (append SEC, QB, EX, CLOSE, REVIEW tasks), `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: RUN.md §9; SYLLABUS §1 row 08, §4 module 08 checklist (and the 01, 05, 06, 07, 09, 10, 11, 15 checklists for boundaries); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md); ledger rows targeting 08; NEW-TOPICS row "JNI and the Foreign Function and Memory API"; `labs/java-language/` test helpers; the `### Q` headings of modules 01 to 07 and 17; [M07](modules/M07.md) as the shape reference.
+- Acceptance: the RUN.md §9 outputs 1 to 4; breadth gate (every SYLLABUS 08 checkbox and every ledger row targeting 08 has a section, a question or a recorded reason); the skeleton has every heading and anchor; Standard checks rows 3 (no Docker needed), 4, 5, 6 pass for `jvm`; SEC, QB, EX, CLOSE tasks appended with inputs, files, `needs:` and acceptance.
+- Done by: S20261202-1802-claudecode-cloud (main session)
+
+Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.md). Shared rules for every task below: write only inside the task's own `<!-- TASK: <ID> -->` region(s) of `modules/08-jvm-memory-and-class-loading.md`, in one edit at the end; lab paths are under `labs/jvm/src/{main,test}/java/dev/interview/jvm/m08/` (main and test mirror each other); `dev.interview.jvm.support.{InMemoryCompiler,OutputCapture,ClassFileView,ChildJvm}` are read-only, `support.AgentJar` is created by SEC-M08-02 and read-only afterwards, and an `m08.support` initialization-log helper, if built, is created by SEC-M08-04 and read-only afterwards; child-JVM tests go through `support.ChildJvm` (it strips `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`) and never change the test JVM's flags; JIT-, GC- and stack-depth-dependent claims follow M08 §1 "Nondeterminism" (an invariant with a wide margin kept only if stable over repeated runs, otherwise a dated observation or a Doc claim); a deadlock or crash is provoked only in a child JVM that ends itself; HotSpot-specific statements say "in HotSpot" and keep JVMS requirements apart (M08 header); `SOURCES.md` under a "08 jvm-memory-and-class-loading" heading for every new URL; `VERSIONS.md` only to add a JVM feature-status row the task verified (JEP 519 in SEC-M08-02, JEP 454 and 472 in SEC-M08-08) to its "Java language JEPs" table or a new "JVM JEPs" table beside it; `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md` for bookkeeping. No task needs Docker or vision. No dependency is added. No length target (SYLLABUS §9 decision 21). Every task that writes Java follows the java-workflow skill where the harness has it; otherwise tests first in the main session.
+
+### SEC-M08-01 · M · §1 Runtime data areas: heap, stacks, Metaspace, code cache and native memory
+- Status: `todo` · Deps: none · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-01`), lab `m08/s01/**` (main and test), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §1) and §4 entry §1; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M08-02 · M · §2 Object layout: headers, compressed pointers and compact object headers
+- Status: `todo` · Deps: none · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-02`), lab `m08/s02/**` (main and test), `support/AgentJar.java` (test; created here, read-only afterwards); `SOURCES.md`, `VERSIONS.md` (JEP 519 row)
+- Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §2) and §4 entry §2; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M08-03 · M · §3 Allocation: TLABs, escape analysis and scalar replacement
+- Status: `todo` · Deps: SEC-M08-01, -02 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-03`), lab `m08/s03/**` (main and test), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §3) and §4 entry §3; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M08-04 · M · §4 Class loading, linking and initialization
+- Status: `todo` · Deps: SEC-M08-01 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-04`), lab `m08/s04/**` (main and test), the initialization-log helper in `m08/support/**` if built (test; created here); `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §4) and §4 entry §4; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M08-05 · M · §5 Class loaders: delegation, identity, custom loaders and leaks
+- Status: `todo` · Deps: SEC-M08-04 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-05`), lab `m08/s05/**` (main and test), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §5) and §4 entry §5; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M08-06 · M · §6 Bytecode basics: `javap`, the constant pool and the invoke instructions
+- Status: `todo` · Deps: SEC-M08-01 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-06`), lab `m08/s06/**` (main and test), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §6) and §4 entry §6; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M08-07 · M · §7 Reflection, `MethodHandle`s and their cost
+- Status: `todo` · Deps: SEC-M08-04, -06 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-07`), lab `m08/s07/**` (main and test), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §7) and §4 entry §7; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M08-08 · M · §8 Native code and memory: JNI and the Foreign Function & Memory API
+- Status: `todo` · Deps: SEC-M08-01 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-08`), lab `m08/s08/**` (main and test), `labs/jvm/pom.xml` (only a surefire `argLine` with `--enable-native-access=ALL-UNNAMED`, if the task chooses it, M08 §1); `SOURCES.md`, `VERSIONS.md` (JEP 454, JEP 472 rows)
+- Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §8) and §4 entry §8; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### QB-M08-01 · M · Q08.01–Q08.07
+- Status: `todo` · Deps: SEC-M08-01, -02 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `QB-M08-01`), lab `m08/outputs/**` (main `Q08_mm` classes and their tests), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §5 rows Q08.01–Q08.07; `support.AgentJar` for Q08.06 and §3; STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
+- Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M08 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### QB-M08-02 · M · Q08.08–Q08.13
+- Status: `todo` · Deps: SEC-M08-03, -04 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `QB-M08-02`), lab `m08/outputs/**` (main `Q08_mm` classes and their tests), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §5 rows Q08.08–Q08.13 and §3; STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
+- Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M08 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### QB-M08-03 · M · Q08.14–Q08.19
+- Status: `todo` · Deps: SEC-M08-05 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `QB-M08-03`), lab `m08/outputs/**` (main `Q08_mm` classes and their tests), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §5 rows Q08.14–Q08.19 and §3; STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
+- Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M08 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### QB-M08-04 · M · Q08.20–Q08.26
+- Status: `todo` · Deps: SEC-M08-06, -07, -08 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `QB-M08-04`), lab `m08/outputs/**` (main `Q08_mm` classes and their tests), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §5 rows Q08.20–Q08.26 and §3; STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
+- Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M08 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### EX-M08-01 · M · Ex08.1 · A plugin host with isolated, unloadable plugin loaders
+- Status: `todo` · Deps: SEC-M08-04, -05 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `EX-M08-01`), lab `m08/ex1/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §6 row Ex08.1; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses (§5, §4).
+- Acceptance: QUALITY-BAR E1 anatomy; every M08 §6 criterion has a test `@DisplayName("Ex08.1 · …")` and every such test maps to a criterion (E2); the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### EX-M08-02 · M · Ex08.2 · Shrink a hot cache entry
+- Status: `todo` · Deps: SEC-M08-02, -03 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `EX-M08-02`), lab `m08/ex2/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §6 row Ex08.2; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses (§2, §3).
+- Acceptance: QUALITY-BAR E1 anatomy; every M08 §6 criterion has a test `@DisplayName("Ex08.2 · …")` and every such test maps to a criterion (E2); the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### EX-M08-03 · M · Ex08.3 · A property copier: reflection, then method handles
+- Status: `todo` · Deps: SEC-M08-04, -05, -06, -07 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `EX-M08-03`), lab `m08/ex3/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
+- Inputs: [M08](modules/M08.md) §6 row Ex08.3; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses (§7, §6, §4, §5).
+- Acceptance: QUALITY-BAR E1 anatomy; every M08 §6 criterion has a test `@DisplayName("Ex08.3 · …")` and every such test maps to a criterion (E2); the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### CLOSE-M08 · M
+- Status: `todo` · Deps: every SEC, QB and EX task of M08 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (the three `CLOSE-M08` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 08), `_meta/sources/*.md` (status `written` for every primary row of M08 §3), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: the whole module; [M08](modules/M08.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
+- Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/08-jvm-memory-and-class-loading.md` prints 0; every ledger row of M08 §3 whose primary target is 08 is `written` with its question or section (secondary rows untouched); the incoming links of 01 §11 and 05 §2 that point at 08 for "a strong path" and "the path to GC roots" land on §1's GC-root paragraph or are reported as a FIX for those modules (M08 §2); Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 08 has no flag.
+- Done by: 
+
+### REVIEW-M08 · L
+- Status: `todo` · Deps: CLOSE-M08 · needs: none
+- Files touched: `_meta/reviews/REVIEW-M08.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: RUN.md §4 (independent review); the module file; [M08](modules/M08.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
+- Acceptance: run in a session different from every `Done by` session of M08's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M08; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
+- Done by: 
+
 ## Phase D: source removal tasks (RUN.md §10.2, gate G2)
 
 Depends on gate G2 (Jorge ticks it only while no other guide session is running) and on every ledger row of the source being `written` in a CLOSEd module, `duplicate-of`, or "no interview content". 0 MOVE tasks needed because 0 chunks were unreadable. Steps per RUN.md §10.2: (1) write entries in `SOURCE-MAP.md`, (2) search repository for references, (3) rewrite references to new module anchors, (4) remove source file (`rm` if tracked).
