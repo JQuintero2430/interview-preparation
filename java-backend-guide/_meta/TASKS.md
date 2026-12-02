@@ -1911,11 +1911,11 @@ Appended by PLAN-M07 (S20261128-0001-claudecode-cloud). Plan: [M07](modules/M07.
 - Done by: S20261202-0002-claudecode-cloud (main session)
 
 ### CLOSE-M07 · M
-- Status: `todo` · Deps: every SEC, QB and EX task of M07 · needs: none
+- Status: `done` · Deps: every SEC, QB and EX task of M07 · needs: none
 - Files touched: `modules/07-java-modern-language-features.md` (the three `CLOSE-M07` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 07), `_meta/sources/*.md` (status `written` for every primary row of M07 §3), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the whole module; [M07](modules/M07.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
 - Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/07-java-modern-language-features.md` prints 0; every ledger row of M07 §3 whose primary target is 07 is `written` with its question or section (secondary rows untouched); Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 07 has no flag.
-- Done by: —
+- Done by: S20261202-0602-claudecode-cloud (main session)
 
 ### REVIEW-M07 · L
 - Status: `todo` · Deps: CLOSE-M07 · needs: none

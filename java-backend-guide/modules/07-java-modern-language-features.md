@@ -1048,7 +1048,6 @@ No **Security:** item: an import changes how the compiler spells names and leave
 Questions that drill this section: [Q07.15](#q07-15) for module imports against wildcard imports, and [Q07.14](#q07-14) for where Java 25's additions sit in the LTS map.
 
 ## 7. The module system (JPMS)
-<!-- TASK: SEC-M07-07 -->
 ### The problem it solves
 
 Before Java 9, every JAR on the class path went into one flat namespace. Three failures came from that, and Java 8 had no defence against any of them:
@@ -1230,7 +1229,6 @@ Load plays no part: resolution runs once, at start-up, and the access checks are
 - *"`--illegal-access=permit` brings back the Java 8 behavior."* Once true: until Java 16 it opened the JDK's internal packages to class-path code. Now: since Java 17 the option is ignored with a warning [Changed in Java 17: --illegal-access is obsolete] [Doc: JEP 403](https://openjdk.org/jeps/403).
 
 Questions that drill this section: [Q07.16](#q07-16) for the directives, [Q07.17](#q07-17) for `exports` against `opens`, [Q07.18](#q07-18) for class path against module path, and [Q07.25](#q07-25) for the upgrade incident. [Exercise 07.3](#ex07-3) builds a modular plugin host.
-<!-- /TASK: SEC-M07-07 -->
 
 ## 8. `HttpClient` and the library changes worth knowing
 ### The problem it solves
@@ -1878,12 +1876,14 @@ Configuration: the build pins the target with `--release` (Maven's `maven.compil
 Questions that drill this section: [Q07.25](#q07-25) for the strong-encapsulation start-up incident after 11 → 17, and [Q07.26](#q07-26) for planning a Java 8 Spring Boot 2 service's upgrade to Java 25.
 
 ## Summary
-<!-- TASK: CLOSE-M07 -->
-<!-- /TASK: CLOSE-M07 -->
+Since JDK 10 a feature release ships every six months, and a feature boards the first release in which it is ready; LTS is a vendor's promise to maintain some releases (8, 11, 17, 21, 25) for years, not a different kind of build, and the releases in between are not betas. A preview feature is fully specified and implemented but impermanent: it is off unless both `javac` and `java` get `--enable-preview`, which turns on every preview feature of that release at once, and a class that uses one is marked with minor version 65535 and runs only on the release that compiled it, so the next JDK refuses it even with the flag. An LTS does not make its previews stable: string templates were previewed in 21 and 22 and removed in 23. Incubator APIs live in `jdk.incubator.*` modules added with `--add-modules`, and experimental features are HotSpot options unlocked with `-XX:+UnlockExperimentalVMOptions` ([§1](#1-the-release-model-cadence-lts-and-preview-features)). `var` asks the compiler to write in the initializer's static type, once, at compile time, so nothing becomes dynamic; it works for local variables with an initializer and, since Java 11, lambda parameters, and it is a contextual keyword, so `var var = 1;` compiles. Colon labels fall through until `break` or `yield` in a statement and an expression alike, while arrow labels never do. A switch expression must be exhaustive, so naming every enum constant is enough and a `default` only throws away the compile error you would get when a constant is added; an arrow-form statement over an enum is not checked at all; and an exhaustive switch can still fail at run time with `MatchException` when the enum is recompiled with a new constant ([§2](#2-var-and-switch-expressions)). A sealed type lists its permitted direct subtypes, and each of them must say how the hierarchy continues: `final`, `sealed` or `non-sealed`, which records and enums do implicitly. `permits` may be left out only when every subtype is in the same file; otherwise they live in the same package on the class path, or anywhere in the same named module. `javac` checks the list, and so does the JVM for every class it defines, which is why a stale binary or a CGLIB proxy subclass of a sealed class fails; `non-sealed` reopens only its own branch, so a `switch` with one case per permitted subtype stays exhaustive ([§3](#3-sealed-classes-and-interfaces)).
+
+A pattern binds names only where the match is certain: in the `then` branch, not the `else` branch, and on the right of `||` only when the left side was a negated `instanceof`. `null` never matches a top-level pattern, so a pattern `instanceof` needs no null check. A record pattern calls the accessor of every component, `_` included, left to right, and an accessor that throws turns the match into a `MatchException`; a nested record pattern never matches `null`, but a nested type pattern that covers the component's whole type does. Since Java 22, `_` declares an unnamed variable or pattern that cannot be read ([§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns)). In a pattern `switch` the first label that applies wins and a guard that is `false` moves the search to the next label in source order, so label order is semantics; a label that an earlier one dominates and a `switch` that misses a kind are compile errors, and exhaustiveness is judged from the unguarded labels only. `default` never matches `null`: a `switch` without `case null` throws `NullPointerException` before any label is tried. The compiled code is one `invokedynamic` call site bootstrapped by `SwitchBootstraps.typeSwitch`, called again after a failed guard, plus a synthetic default that throws `MatchException` for a subtype or constant added after compilation, which is why a new permitted subtype in a library is a breaking change for every caller that switches over the type ([§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)). `import module java.base;` imports, on demand, every public top-level type of every package the module exports, plus the exports of the modules it `requires transitive`. It ranks below both other forms: a single-type import shadows everything and a package on-demand import shadows a module import, so a clash is an error only where the name is used, and can stay hidden until someone types it. The class file is identical to one written with single-type imports, and class-path code can use module imports too ([§6](#6-java-25-language-additions-module-import-declarations)).
+
+A module reads only what it `requires`; `requires transitive` passes that readability on to its own readers; `exports` makes a package's public types and their public and protected members accessible, checked by `javac` and again by the JVM; and `opens` grants deep reflection at run time only. Every package that is neither exported nor opened is strongly encapsulated, so `setAccessible` on a private field of an exported package throws `InaccessibleObjectException`. Class-path code lands in the unnamed module, where the first JAR that contains a class wins silently; the module path checks the graph at start-up and refuses a split package. Since Java 17 `--illegal-access` is ignored, and `--add-opens` removes one package's protection for every caller in that runtime ([§7](#7-the-module-system-jpms)). `HttpClient` is one immutable client per application, configured with its connect timeout, redirect policy, preferred version and executor, and every `HttpRequest` carries its own `timeout`. By default it follows no redirects and has no timeout of either kind; `connectTimeout` covers only opening a new connection, so a partner that accepts and never answers holds a `send` forever; a 404 or 500 is a response, not an exception; `sendAsync` returns a `CompletableFuture` without blocking a thread per request; and HTTP/2 is attempted with a fallback to HTTP/1.1. Among the library additions, `Math.absExact` (Java 15) throws where `Math.abs(Integer.MIN_VALUE)` returns a negative number ([§8](#8-httpclient-and-the-library-changes-worth-knowing)). A `java.time` type states how much you know about a moment: a `LocalDateTime` is a wall-clock reading, not an instant; a `ZonedDateTime` carries the zone's rules; an `Instant` is a point on the UTC timeline; `Duration` counts seconds and `Period` calendar units, so across a DST gap they give different results; and "now" comes from an injected `Clock`. A `java.util.Date` is only milliseconds since the epoch, whatever its `toString` prints; in a `DateTimeFormatter` pattern `yyyy` is the year-of-era, `uuuu` is the year, and an `ofPattern` formatter is `SMART`, which turns February 30 into February 28 ([§9](#9-date-and-time-from-date-and-calendar-to-javatime)). An upgrade passes three gates: the compiler, which checks only your source against the `--release` you give; the launcher, which rejects options that were removed; and run time, which finds removed APIs in libraries, closed JDK internals and changed defaults only on the paths that run. `jdeps` and `jdeprscan` move those findings to build time, the runtime moves first while `--release` stays old, and `javax` → `jakarta` comes from Jakarta EE 9 with Spring Boot 3.0, not from any JDK. A deprecated API can be degraded before it is removed: `Thread.stop` throws `UnsupportedOperationException` since Java 20 ([§10](#10-migration-paths-from-java-8-to-25)).
 
 ## Question bank
 
-<!-- TASK: QB-M07-01 -->
 <a id="q07-01"></a>
 ### Q07.01 · Concept · The Java release model: six-month feature releases, LTS, and what preview, incubator and experimental mean
 
@@ -2284,9 +2284,7 @@ The lab compiles each hierarchy, asserts each key, compiles C as a module, and c
 **Trap to avoid.** Fixing B with `non-sealed` because it makes the error go away. It compiles, but it silently opens the hierarchy below `Truck` for good, and the compiler's exhaustiveness knowledge then stops at `Truck`.
 
 </details>
-<!-- /TASK: QB-M07-01 -->
 
-<!-- TASK: QB-M07-02 -->
 <a id="q07-08"></a>
 ### Q07.08 · Design · Trade-off · Model a payment outcome as an algebraic data type: sealed interface, records and exhaustive `switch`, versus an enum, a class hierarchy with methods, and the visitor pattern
 
@@ -2772,9 +2770,7 @@ The lab asserts `compiler.err.not.exhaustive.statement` for the first statement,
 **Trap to avoid.** Looking for the bug in `Ledger`'s code because the stack trace points there. The code is correct for the type it was compiled against; what changed is the type, and the fix starts with recompiling `billing-rules` against it.
 
 </details>
-<!-- /TASK: QB-M07-02 -->
 
-<!-- TASK: QB-M07-03 -->
 <a id="q07-14"></a>
 ### Q07.14 · Concept · What each LTS step added to the language, 8 → 11 → 17 → 21 → 25, and why preview features stay out of production code
 
@@ -3167,9 +3163,7 @@ In the lab, `fetchAll` over `/status`, a handler that never answers, `/missing` 
 **Trap to avoid.** Searching the logs, or raising the log level, to find the error. There is no error: the absence of output is the symptom, and the first evidence to collect is a thread dump, not a log line.
 
 </details>
-<!-- /TASK: QB-M07-03 -->
 
-<!-- TASK: QB-M07-04 -->
 <a id="q07-21"></a>
 ### Q07.21 · Concept · The library additions since Java 8 an interviewer expects you to know, and the exact `Math` methods
 <!-- ledger: core-java-pdf-02-68 -->
@@ -3504,11 +3498,9 @@ So Java 17 is the meeting point: the last Boot 2.7 runs on it, and Boot 3 requir
 **Trap to avoid.** Treating "Java 17 + `jakarta`" as one change. The JDK never renamed a package; Spring Boot 3 and Jakarta EE 9 did. Doing both in one step doubles the diff and hides which side broke, and a team that believes the rename is a Java change will search-and-replace `javax.sql` and `javax.crypto`, which never moved ([§10](#10-migration-paths-from-java-8-to-25), Misconceptions).
 
 </details>
-<!-- /TASK: QB-M07-04 -->
 
 ## Hands-on exercises
 
-<!-- TASK: EX-M07-01 -->
 <a id="ex07-1"></a>
 ### Exercise 07.1 · Replace a legacy billing calendar with `java.time`
 
@@ -3708,9 +3700,7 @@ public final class LegacyDateAdapter {
 **Tests:** [BillingCalendarTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/BillingCalendarTest.java), [LegacyDateAdapterTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/LegacyDateAdapterTest.java), [BillingCalendarSourceTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex1/BillingCalendarSourceTest.java).
 
 </details>
-<!-- /TASK: EX-M07-01 -->
 
-<!-- TASK: EX-M07-02 -->
 <a id="ex07-2"></a>
 ### Exercise 07.2 · An expression evaluator with sealed types and pattern `switch`
 
@@ -3999,9 +3989,7 @@ Every `switch` here is a `switch` expression whose labels name record types, so 
 **Tests:** [EvaluatorTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/EvaluatorTest.java), [SimplifierTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/SimplifierTest.java), [ExprSourceTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/ExprSourceTest.java), [PrinterTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/PrinterTest.java), [NullRejectionTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex2/NullRejectionTest.java).
 
 </details>
-<!-- /TASK: EX-M07-02 -->
 
-<!-- TASK: EX-M07-03 -->
 <a id="ex07-3"></a>
 ### Exercise 07.3 · A modular plugin host
 
@@ -4297,12 +4285,80 @@ public final class OrderChecks {
 **Tests:** [PluginDiscoveryTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginDiscoveryTest.java), [PluginEncapsulationTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginEncapsulationTest.java), [PluginIsolationTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginIsolationTest.java), [PluginApiTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginApiTest.java), [PluginLoadFailureTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginLoadFailureTest.java).
 
 </details>
-<!-- /TASK: EX-M07-03 -->
 
 ## Check your understanding
-<!-- TASK: CLOSE-M07 -->
-<!-- /TASK: CLOSE-M07 -->
+**Explain it back.**
+1. To a teammate who wants to ship a preview feature because "Java 21 is an LTS, so it is stable": what LTS promises and what it does not, what `--enable-preview` turns on, and why the class files will not start on the next JDK, flag or no flag.
+2. To a reviewer who asks for a `default` in every `switch`: when a `switch` must be exhaustive, what a `default` costs in a `switch` over a sealed type or an enum, and what the compiled code does at run time when a library later adds a subtype or a constant.
+3. To a colleague who calls pattern matching "just a cast with a name": where a binding is in scope, which patterns match `null` and which never do, what a record pattern calls while it matches, and why the order of guarded labels changes which body runs.
+4. To an engineer whose JSON library fails at start-up with `InaccessibleObjectException` after the move to Java 17: what `exports` and `opens` each grant, why the class path no longer helps with JDK internals, and what `--add-opens` fixes and what it costs.
+5. To an on-call engineer whose status poller stopped after the move from `HttpURLConnection` to `HttpClient` and logged nothing: what `connectTimeout` covers, which timeout was missing, and what a thread dump would show.
+6. To a product owner who asks why a nightly job ran twice in October: what a `LocalDateTime` cannot say, what happens to 02:30 on the two DST change dates in Berlin, and which `java.time` type and which job design avoid it.
+
+**Flashcards.**
+
+<details><summary>A class compiled by JDK 21 with <code>--enable-preview</code>: does it run on JDK 25 with <code>--enable-preview</code>?</summary>
+
+No: its minor version 65535 ties it to the release that compiled it, and JDK 25 refuses it whatever the options ([Q07.03](#q07-03)).
+
+</details>
+
+<details><summary>A <code>switch</code> expression over an enum names every constant. Does it need a <code>default</code>?</summary>
+
+No: it is already exhaustive, and a `default` would hide the compile error you get when a constant is added ([Q07.05](#q07-05)).
+
+</details>
+
+<details><summary>What must every permitted subclass of a sealed type declare?</summary>
+
+How the hierarchy continues: `final`, `sealed` or `non-sealed`; records and enums do it implicitly ([Q07.06](#q07-06)).
+
+</details>
+
+<details><summary>Does <code>if (o instanceof String s || s.isEmpty())</code> compile?</summary>
+
+No: the right side of `||` runs only when the match failed, so `s` is not in scope there ([Q07.09](#q07-09)).
+
+</details>
+
+<details><summary>Does <code>default</code> catch a <code>null</code> selector in a <code>switch</code>?</summary>
+
+No: only `case null` or `case null, default` does; without one the `switch` throws `NullPointerException` ([Q07.11](#q07-11)).
+
+</details>
+
+<details><summary>Code compiled against a sealed type's 2.3 release meets a subtype added in 2.4. What happens in its exhaustive <code>switch</code>?</summary>
+
+The synthetic default that `javac` generated throws `MatchException`; the JVM does not re-check old switches ([Q07.13](#q07-13)).
+
+</details>
+
+<details><summary>A package is exported but not opened. Can a library call <code>setAccessible(true)</code> on a private field in it?</summary>
+
+No: `exports` covers public and protected members only, so it throws `InaccessibleObjectException`; deep reflection needs `opens` ([Q07.17](#q07-17)).
+
+</details>
+
+<details><summary>A request built without <code>timeout(...)</code> goes to a server that accepts the connection and never answers. When does <code>send</code> return?</summary>
+
+Never: `connectTimeout` covers only opening the connection, and the client has no default request timeout ([Q07.20](#q07-20)).
+
+</details>
+
+<details><summary>What does <code>Math.abs(Integer.MIN_VALUE)</code> return, and what does <code>Math.absExact</code> do instead?</summary>
+
+`Integer.MIN_VALUE`, still negative; `absExact` (Java 15) throws `ArithmeticException` ([Q07.21](#q07-21)).
+
+</details>
+
+<details><summary>Which type stores a future appointment that people attend by the local clock?</summary>
+
+A `LocalDateTime` plus the `ZoneId` (or a `ZonedDateTime`), so the zone's rules, not today's offset, decide the instant ([Q07.23](#q07-23)).
+
+</details>
 
 ## Connections
-<!-- TASK: CLOSE-M07 -->
-<!-- /TASK: CLOSE-M07 -->
+- **Builds on:** [01. OOP fundamentals § 1. How Java runs](01-java-oop-fundamentals.md#1-how-java-runs), because the class-file versions behind preview pinning in [§1](#1-the-release-model-cadence-lts-and-preview-features) and the `--release` gate of [§10](#10-migration-paths-from-java-8-to-25) start there; [§ 12. Enums](01-java-oop-fundamentals.md#12-enums), whose `switch` [§2](#2-var-and-switch-expressions) turns into an exhaustive expression and which [§3](#3-sealed-classes-and-interfaces) lets implement a sealed interface; [02. Equality, immutability and records § 6. Records](02-java-equality-immutability-records.md#6-records), because record patterns in [§4](#4-pattern-matching-instanceof-record-patterns-and-unnamed-patterns) match through the record's accessors and records are the usual permitted subtypes of [§3](#3-sealed-classes-and-interfaces); [03. Generics, Q03.05](03-java-generics.md#q03-05), for `var` with the diamond that [§2](#2-var-and-switch-expressions) warns about; [05. Lambdas, streams and `Optional` § 1. Functional interfaces and lambda expressions](05-java-lambdas-streams-optional.md#1-functional-interfaces-and-lambda-expressions), because `var` in lambda parameters and `invokedynamic` reappear in [§2](#2-var-and-switch-expressions) and [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness); [06. Exceptions, strings and I/O § 2. try, catch and finally](06-java-exceptions-strings-io.md#2-try-catch-and-finally-control-flow-and-compile-time-rules), whose catch-order rule decides how [§8](#8-httpclient-and-the-library-changes-worth-knowing)'s `HttpTimeoutException` and `HttpConnectTimeoutException` handlers may be written, and [§ 10. Internationalization](06-java-exceptions-strings-io.md#10-internationalization-locale-resourcebundle-and-locale-sensitive-formatting), the locale side of the formatting in [§9](#9-date-and-time-from-date-and-calendar-to-javatime).
+- **Read next:** [08. JVM memory and class loading](08-jvm-memory-and-class-loading.md), because the module layers and class loaders that [§7](#7-the-module-system-jpms) and [Exercise 07.3](#ex07-3) use are explained there from the JVM's side; [14. Virtual threads](14-concurrency-virtual-threads.md), because they make [§8](#8-httpclient-and-the-library-changes-worth-knowing)'s blocking `send` cheap and are part of the Java 21 step of the LTS map; [20. Spring Boot auto-configuration and configuration](20-spring-boot-autoconfiguration-and-config.md), which owns the application side of [§10](#10-migration-paths-from-java-8-to-25)'s migration (starters, imports, configuration properties) and how Boot packages and starts the application.
+- **Uses these ideas later:** [09. Garbage collection](09-jvm-garbage-collection.md) (the collector defaults and tuning flags that move between the LTS steps of [§10](#10-migration-paths-from-java-8-to-25)); [13. Executors and `CompletableFuture`](13-concurrency-executors-and-completablefuture.md) (composing the futures that `sendAsync` returns in [§8](#8-httpclient-and-the-library-changes-worth-knowing)); [16. Spring AOP and proxies](16-spring-aop-and-proxies.md) and [17. Spring transactions](17-spring-transactions.md) (the subclass proxies that the JVM's sealing check in [§3](#3-sealed-classes-and-interfaces) refuses); [18. Spring MVC and REST controllers](18-spring-mvc-and-rest-controllers.md) and [33. REST API design](33-rest-api-design.md) (Spring's `RestClient` on top of a pluggable request factory, one of which is [§8](#8-httpclient-and-the-library-changes-worth-knowing)'s `HttpClient`); [21. Boot Actuator and operations](21-spring-boot-actuator-and-operations.md) (running a scheduled job on one pod only, the other half of [Q07.24](#q07-24)); [22. JDBC](22-jdbc-and-connection-pooling.md), [23. JPA and Hibernate](23-jpa-hibernate-fundamentals.md) and [26. PostgreSQL internals](26-postgresql-internals.md) (how [§9](#9-date-and-time-from-date-and-calendar-to-javatime)'s `java.time` types map to columns, and what `timestamptz` stores); [42. Resilience patterns](42-resilience-patterns.md) (bulkheads that cap concurrent calls per partner, after [§8](#8-httpclient-and-the-library-changes-worth-knowing)'s request timeouts); [43. Distributed transactions and data patterns](43-distributed-transactions-and-data-patterns.md) (the idempotency key that makes [Q07.24](#q07-24)'s second run harmless); [44. Observability](44-observability-logging-metrics-slos.md) (in-flight and completed calls per partner, the signal of a missing timeout); [48. Build with Maven and Gradle](48-build-maven-and-gradle.md) (`maven.compiler.release` and the duplicate-class checks that replace the module path's split-package check of [§7](#7-the-module-system-jpms)); [49. Containers, Kubernetes and AWS](49-containers-kubernetes-and-aws.md) (`jdeps` and `jlink` for a smaller runtime image); [52. DDD and clean architecture](52-ddd-and-clean-architecture.md) (architecture tests that enforce package boundaries without modules and forbid an argument-less `now()`).
+- **Comparisons:** [Angular guide, 06. TypeScript type system essentials § 4. Unions, intersections and discriminated unions](../../angular-fullstack-guide/modules/06-ts-type-system-essentials.md#4-unions-intersections-and-discriminated-unions), where a discriminated union checked with `never` plays the role of [§3](#3-sealed-classes-and-interfaces)'s sealed type and [§5](#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)'s exhaustive `switch`, and where a plain `default` hides a missing case just as it does in Java; the difference is that TypeScript's check is erased, while `javac` adds a `MatchException` default as a run-time backstop; [Angular guide, 05. Modules, memory and modern features § 1. ES modules](../../angular-fullstack-guide/modules/05-js-modules-memory-modern-features.md#1-es-modules-static-structure-linking-and-live-bindings), where the engine links every import before any code runs, as module resolution in [§7](#7-the-module-system-jpms) checks the `requires` graph at start-up; [Angular guide, 39. Version history and migrations § 3. How Angular ships](../../angular-fullstack-guide/modules/39-version-history-and-migrations.md#3-how-angular-ships-semantic-versioning-the-release-cadence-support-windows-and-the-deprecation-policy) and [§ 8. Skipping versions safely](../../angular-fullstack-guide/modules/39-version-history-and-migrations.md#8-skipping-versions-safely-one-major-per-hop-node-and-typescript-ranges-and-libraries-that-block-a-hop), a framework's release cadence, support windows and one-major-per-hop upgrades, against [§1](#1-the-release-model-cadence-lts-and-preview-features)'s vendor-chosen LTS releases and [§10](#10-migration-paths-from-java-8-to-25)'s cumulative removals, which let a Java service jump LTS steps at the cost of harder diagnosis.
