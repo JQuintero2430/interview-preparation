@@ -4004,6 +4004,299 @@ Every `switch` here is a `switch` expression whose labels name record types, so 
 <!-- TASK: EX-M07-03 -->
 <a id="ex07-3"></a>
 ### Exercise 07.3 · A modular plugin host
+
+**Problem.** An order service lets other teams ship checks as plugins: the fraud team ships a spending limit, the compliance team ships a blocklist. Each plugin is a directory of modules dropped next to the service. At start-up the service must find the plugins, then run every check on each order, and show a plugin's configuration on an admin page. The class-path version of this system had two incidents: one plugin called into another plugin's internal classes, and two plugins that bundle different versions of the same formatting library both got whichever version came first on the class path. Build the host on the module system so that neither can happen, and so that a broken plugin directory stops the start-up with a message that says what is wrong.
+
+The pieces:
+- module `app.model`: the records `Order(String id, long amountCents)` and `Verdict(String plugin, boolean accepted, String reason)`;
+- module `app.api`: the service interface `Plugin`, with `String name()` and `Verdict check(Order order)`;
+- module `app.host`: the host you write;
+- two plugins, given: `plugin.limit` rejects orders over 500.00 and keeps its limit in a private field; `plugin.blocklist` rejects blocked order IDs, and its provider class lives in an internal package. Each bundles its own version of the helper module `text.format`: version 1.0 prints `EUR 120.00`, version 2.0 prints `120.00 EUR`.
+
+**Constraints.** JDK only. The host never names a plugin's classes in its code. The host's code is plain Java in the lab's `src/main` (packages `…m07.ex3.model`, `.api` and `.host`), and the tests compile those same files into the three modules, with the `module-info.java` files from `src/test/resources/m07/ex3/host`: a `module-info.java` in the lab's own `src/main` would turn the whole lab into a module, which is also why [§7](#7-the-module-system-jpms)'s shop lives in test resources. Plugins and helpers are module sources under `src/test/resources/m07/ex3`, compiled by the tests with `m07.support.ModuleWorkspace`, one output directory per plugin.
+
+**Acceptance criteria.**
+- [ ] (1) The host finds plugins with `ServiceLoader` (`uses` in `app.host`, `provides … with` in each plugin), loads each plugin directory into its own child `ModuleLayer` of the host's layer, and lists and runs the plugins ordered by module name, whatever the order of the directories.
+- [ ] (2) A plugin's internal package is not exported: `app.host` cannot compile against it (diagnostic key), even when it `requires` the plugin, and cannot reflect on the provider class in it (`InaccessibleObjectException` from `setAccessible`, `IllegalAccessException` from a reflective call), while it can still call the provider through `Plugin`.
+- [ ] (3) `plugin.limit` opens its package to `app.host` only (`opens … to app.host`): the host reads the private limit with `setAccessible`, and the same inspector code outside `app.host` is refused.
+- [ ] (4) The two plugins load side by side with different versions of `text.format`, and each runs against the version in its own directory.
+- [ ] (5) `app.api` requires `app.model` `transitive`, so plugins compile against `Order` and `Verdict` without naming `app.model`; with a plain `requires`, neither plugin compiles.
+- [ ] (6) A plugin directory the module system rejects (a split package, a missing module) fails the load with a domain `PluginLoadException` that names the directory and keeps the module system's exception as its cause.
+
+<details><summary>Hint 1</summary>
+
+For (1) and (4), ask what a layer is a set of. A configuration holds one module per name, so where can two modules called `text.format` exist at the same time? And which `ServiceLoader.load` overload sees modules in a layer the host created itself? [§7](#7-the-module-system-jpms) found that one of them sees nothing.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+For (3), `setAccessible` looks at the module of the class that calls it. Write the field-reading code once and run it in two places: inside `app.host`, and from the test's class path. For (5), write `import module app.api;` in one plugin ([§6](#6-java-25-language-additions-module-import-declarations)) and ask which types it brings in, and why.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** The module declarations say who may see what; a generic `PluginHost<S>` turns directories into layers and layers into service instances; `OrderChecks` is the application on top of it.
+1. **Declarations.** `app.api` declares `requires transitive app.model`, because `Plugin`'s methods take an `Order` and return a `Verdict`. `app.host` declares `requires transitive app.api` for the same reason (its public methods use those types), exports only its own package, and declares `uses` for `Plugin`. Each plugin requires `app.api` and its helper and declares `provides … with` for its class. Neither plugin exports anything; `plugin.limit` adds `opens plugin.limit to app.host`.
+2. **One layer per plugin directory.** `PluginHost.defineLayer` makes every module in the directory a root and resolves the roots with the host layer's configuration as the parent, so `app.api` and `app.model` come from the host's layer and the plugin's own modules from its directory [Doc: Java 25 API, Configuration](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/Configuration.html). It then defines all of them to one new class loader whose parent is the host's loader. Because each plugin gets its own configuration and its own loader, two modules named `text.format` can exist at once, with two `Formats` classes.
+3. **Finding the plugins.** `ServiceLoader.load(layer, Plugin.class)` locates providers in the layer and its ancestors, and does not look in unnamed modules [Doc: Java 25 API, ServiceLoader.load(ModuleLayer, Class)](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html#load(java.lang.ModuleLayer,java.lang.Class)). The calling module must declare `uses` for the service ([§7](#7-the-module-system-jpms)), which is why that line is in `app.host`, the module whose code makes the call. `PluginHost` keeps only the providers whose module is in the new layer, so a provider in a shared ancestor would not be loaded once per directory. The provider's package does not have to be exported, because `ServiceLoader` instantiates the class itself, and the Javadoc recommends not exporting it [Doc: Java 25 API, ServiceLoader](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html).
+4. **Order.** The same Javadoc states that the ordering of modules in a layer is not defined, and directories arrive in whatever order a listing or a configuration file gives. So `load` sorts by module name, then by provider class name, and the order no longer depends on the deployment.
+5. **Failures.** `Configuration.resolve` throws `FindException` when a module is missing and `ResolutionException` when a consistency check fails [Doc: Java 25 API, Configuration](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/Configuration.html); defining a layer with one class loader throws `LayerInstantiationException` when, among other reasons, two modules in the configuration have the same package [Doc: Java 25 API, ModuleLayer.defineModulesWithOneLoader](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ModuleLayer.html#defineModulesWithOneLoader(java.lang.module.Configuration,java.util.List,java.lang.ClassLoader)). `defineLayer` catches the three and throws a `PluginLoadException` that names the directory and keeps the original as its cause, because the cause's message names the module or package, which is what the operator must fix.
+6. **Settings.** `ConfigInspector.privateFields` reads every instance field with `setAccessible(true)`, as a JSON mapper does ([§7](#7-the-module-system-jpms)'s `FieldMapper`). Whether that works depends on the module the inspector's class is in, not on who calls it.
+
+The declarations first. `app.model` is two lines (`module app.model { exports dev.interview.javalanguage.m07.ex3.model; }`); the other two host modules carry the decisions:
+
+```java
+module app.api {
+    requires transitive app.model; // Plugin's methods take Order and return Verdict, so readers of app.api need them
+
+    exports dev.interview.javalanguage.m07.ex3.api;
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/ex3/host/app.api/module-info.java](../labs/java-language/src/test/resources/m07/ex3/host/app.api/module-info.java)</sub>
+
+```java
+module app.host {
+    requires transitive app.api; // OrderChecks' public methods use Plugin, Order and Verdict
+
+    exports dev.interview.javalanguage.m07.ex3.host;
+
+    uses dev.interview.javalanguage.m07.ex3.api.Plugin; // without it, ServiceLoader.load(layer, Plugin.class) throws ServiceConfigurationError
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/ex3/host/app.host/module-info.java](../labs/java-language/src/test/resources/m07/ex3/host/app.host/module-info.java)</sub>
+
+The two given plugins, which differ on purpose:
+
+```java
+module plugin.limit {
+    requires app.api; // no "requires app.model": app.api passes it on
+    requires text.format; // version 2.0, bundled in this plugin's directory
+
+    provides dev.interview.javalanguage.m07.ex3.api.Plugin with plugin.limit.LimitCheck;
+
+    opens plugin.limit to app.host; // deep reflection for the host only; nothing is exported
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/ex3/plugins/limit/plugin.limit/module-info.java](../labs/java-language/src/test/resources/m07/ex3/plugins/limit/plugin.limit/module-info.java)</sub>
+
+```java
+package plugin.limit;
+
+import module app.api; // Plugin, plus Order and Verdict from app.model, which app.api requires transitively
+
+import text.format.Formats;
+
+public final class LimitCheck implements Plugin {
+
+    private final long limitCents = 50_000;
+
+    @Override
+    public String name() {
+        return "limit";
+    }
+
+    @Override
+    public Verdict check(Order order) {
+        boolean accepted = order.amountCents() <= limitCents;
+        return new Verdict(name(), accepted, (accepted ? "within " : "over ") + Formats.money(limitCents));
+    }
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/ex3/plugins/limit/plugin.limit/plugin/limit/LimitCheck.java](../labs/java-language/src/test/resources/m07/ex3/plugins/limit/plugin.limit/plugin/limit/LimitCheck.java)</sub>
+
+```java
+module plugin.blocklist {
+    requires app.api;
+    requires text.format; // version 1.0, bundled in this plugin's directory
+
+    // The provider's package is neither exported nor opened: ServiceLoader instantiates it anyway.
+    provides dev.interview.javalanguage.m07.ex3.api.Plugin with plugin.blocklist.internal.BlocklistCheck;
+}
+```
+<sub>Source: [labs/java-language/src/test/resources/m07/ex3/plugins/blocklist/plugin.blocklist/module-info.java](../labs/java-language/src/test/resources/m07/ex3/plugins/blocklist/plugin.blocklist/module-info.java)</sub>
+
+`LimitCheck` uses a module import ([§6](#6-java-25-language-additions-module-import-declarations)): `import module app.api;` brings in `Plugin`, and also `Order` and `Verdict`, because a module import follows `requires transitive` edges. `BlocklistCheck` (in `plugin.blocklist.internal`) imports the three types by name. Then the host:
+
+```java
+package dev.interview.javalanguage.m07.ex3.host;
+
+import java.lang.module.Configuration;
+import java.lang.module.FindException;
+import java.lang.module.ModuleFinder;
+import java.lang.module.ResolutionException;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.List;
+import java.util.ServiceLoader;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+
+// Loads each plugin directory into its own child layer of the parent layer and finds the service providers in it.
+// One layer per directory keeps plugins' private dependencies apart, so two plugins may bundle two versions of
+// the same helper module. Every failure to build a layer becomes a PluginLoadException naming the directory.
+public final class PluginHost<S> {
+
+    private final ModuleLayer parent;
+    private final Class<S> service;
+
+    public PluginHost(ModuleLayer parent, Class<S> service) {
+        this.parent = parent;
+        this.service = service;
+    }
+
+    // All plugins of all directories, ordered by module name, then provider class: never by directory order.
+    public List<LoadedPlugin<S>> load(List<Path> pluginDirectories) {
+        Comparator<LoadedPlugin<S>> order = Comparator.comparing(LoadedPlugin::module);
+        return pluginDirectories.stream()
+                .flatMap(directory -> providers(defineLayer(directory)))
+                .sorted(order.thenComparing(
+                        plugin -> plugin.instance().getClass().getName()))
+                .toList();
+    }
+
+    // Every module in the directory is a root, resolved against the parent's configuration, and all of them
+    // are defined to one new class loader.
+    private ModuleLayer defineLayer(Path directory) {
+        try {
+            ModuleFinder finder = ModuleFinder.of(directory);
+            Configuration configuration = parent.configuration().resolve(finder, ModuleFinder.of(), roots(finder));
+            return parent.defineModulesWithOneLoader(configuration, PluginHost.class.getClassLoader());
+        } catch (FindException | ResolutionException | LayerInstantiationException e) {
+            throw new PluginLoadException(directory, e);
+        }
+    }
+
+    private static Set<String> roots(ModuleFinder finder) {
+        return finder.findAll().stream()
+                .map(reference -> reference.descriptor().name())
+                .collect(Collectors.toSet());
+    }
+
+    // ServiceLoader searches the layer and its ancestors; keeping this layer's providers only means a provider
+    // in a shared ancestor is not loaded once per plugin directory.
+    private Stream<LoadedPlugin<S>> providers(ModuleLayer layer) {
+        return ServiceLoader.load(layer, service).stream()
+                .filter(provider -> provider.type().getModule().getLayer() == layer)
+                .map(provider -> new LoadedPlugin<>(provider.type().getModule().getName(), provider.get(), layer));
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex3/host/PluginHost.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex3/host/PluginHost.java)</sub>
+
+```java
+package dev.interview.javalanguage.m07.ex3.host;
+
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+// Reads an object's private instance fields, the way a framework does. setAccessible succeeds only if the
+// object's package is open to the module this class is in: the same code works in app.host and fails elsewhere.
+public final class ConfigInspector {
+
+    private ConfigInspector() {}
+
+    public static Map<String, Object> privateFields(Object target) {
+        Map<String, Object> values = new LinkedHashMap<>();
+        for (Field field : target.getClass().getDeclaredFields()) {
+            if (!Modifier.isStatic(field.getModifiers())) {
+                field.setAccessible(true); // InaccessibleObjectException if the package is not open to us
+                values.put(field.getName(), read(field, target));
+            }
+        }
+        return values;
+    }
+
+    private static Object read(Field field, Object target) {
+        try {
+            return field.get(target);
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException("accessible field could not be read: " + field, e);
+        }
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex3/host/ConfigInspector.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex3/host/ConfigInspector.java)</sub>
+
+```java
+package dev.interview.javalanguage.m07.ex3.host;
+
+import dev.interview.javalanguage.m07.ex3.api.Plugin;
+import dev.interview.javalanguage.m07.ex3.model.Order;
+import dev.interview.javalanguage.m07.ex3.model.Verdict;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+// The host application: loads order-check plugins in layers below its own, runs them in a stable order, and shows
+// a plugin's private settings when the plugin opened its package to the host.
+public final class OrderChecks {
+
+    private final List<LoadedPlugin<Plugin>> plugins;
+
+    private OrderChecks(List<LoadedPlugin<Plugin>> plugins) {
+        this.plugins = plugins;
+    }
+
+    public static OrderChecks load(List<Path> pluginDirectories) {
+        // Inside a layer the host's module knows its layer; on the class path getLayer() is null.
+        ModuleLayer hostLayer =
+                Objects.requireNonNullElse(OrderChecks.class.getModule().getLayer(), ModuleLayer.boot());
+        return new OrderChecks(new PluginHost<>(hostLayer, Plugin.class).load(pluginDirectories));
+    }
+
+    public List<String> modules() {
+        return plugins.stream().map(LoadedPlugin::module).toList();
+    }
+
+    public List<LoadedPlugin<Plugin>> plugins() {
+        return plugins;
+    }
+
+    public List<Verdict> check(Order order) {
+        return plugins.stream().map(plugin -> plugin.instance().check(order)).toList();
+    }
+
+    public Map<String, Object> settings(String module) {
+        return ConfigInspector.privateFields(find(module).instance());
+    }
+
+    private LoadedPlugin<Plugin> find(String module) {
+        return plugins.stream()
+                .filter(plugin -> plugin.module().equals(module))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("no plugin module " + module));
+    }
+}
+```
+<sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex3/host/OrderChecks.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex3/host/OrderChecks.java)</sub>
+
+`LoadedPlugin<S>(String module, S instance, ModuleLayer layer)` is a record, and `PluginLoadException` is an unchecked exception with a `directory()` accessor [Lab: PluginLoadException](../labs/java-language/src/main/java/dev/interview/javalanguage/m07/ex3/host/PluginLoadException.java). `PluginHost` knows nothing about orders: it is generic in the service type, so a second kind of plugin needs a second `PluginHost`, not a second copy of the layer code. `OrderChecks` is a Facade over it for the rest of the application.
+
+**How each criterion is met.** The tests build everything through the test helper `PluginLab`: it copies the host's sources from `src/main` into a `ModuleWorkspace` next to the `module-info.java` files, compiles the three host modules and loads them in a layer over the boot layer, compiles each plugin into `plugins/<name>` after the helper version it bundles (with `--module-version 1.0` or `2.0`), and calls the host through reflection, because the host's classes in that layer are not the classes on the test's class path [Lab: PluginLab](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginLab.java).
+- (1) [Lab: PluginDiscoveryTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginDiscoveryTest.java). `Ex07.3 · (1) the host finds both plugins through ServiceLoader, each in its own child layer`: two plugins in two distinct layers, each with the host layer as its only parent, holding `plugin.blocklist` and `text.format`, and `plugin.limit` and `text.format`; the host layer holds only `app.host`, `app.api` and `app.model`. `Ex07.3 · (1) plugins are listed and run by module name, whatever the directory order`: both directory orders list `[plugin.blocklist, plugin.limit]`, and order `ORD-13` of 700.00 gives `[Verdict[plugin=blocklist, accepted=false, reason=blocked EUR 700.00], Verdict[plugin=limit, accepted=false, reason=over 500.00 EUR]]`. `Ex07.3 · (1) without uses in app.host, ServiceLoader refuses the lookup`: a host compiled without the `uses` line fails with `` ServiceConfigurationError: dev.interview.javalanguage.m07.ex3.api.Plugin: module app.host does not declare `uses` ``. `Ex07.3 · (1) the same host on the class path cannot load them: its parent layer has no app.api`: the test's own `OrderChecks`, loaded from the class path, is in the unnamed module, whose `getLayer()` is `null`, so the parent becomes the boot layer and resolution fails: a `PluginLoadException` caused by `FindException: Module app.api not found, required by plugin.limit`. Plugin layers must hang below the layer that holds the API.
+- (2) [Lab: PluginEncapsulationTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginEncapsulationTest.java). `Ex07.3 · (2) app.host cannot compile against a plugin's internal package, even when it reads it`: `app.host` with `requires plugin.blocklist;` added still compiles; add a class that names `plugin.blocklist.internal.BlocklistCheck` and the only error is `compiler.err.package.not.visible` ("package plugin.blocklist.internal is declared in module plugin.blocklist, which does not export it"). `Ex07.3 · (2) the host calls the internal provider through Plugin but cannot reflect on its class`: `check` returns `allowed EUR 10.00`; `settings("plugin.blocklist")` throws `InaccessibleObjectException` ("Unable to make field private final java.util.Set plugin.blocklist.internal.BlocklistCheck.blocked accessible: module plugin.blocklist does not "opens plugin.blocklist.internal" to module app.host"); and `instance.getClass().getMethod("name").invoke(instance)` throws `IllegalAccessException` ("… because module plugin.blocklist does not export plugin.blocklist.internal to unnamed module …"). The same public method runs when it is called through the exported interface `Plugin`, and is refused when it is called through the `Method` of its own class, because reflection checks the declaring class's package.
+- (3) [Lab: PluginEncapsulationTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginEncapsulationTest.java). `Ex07.3 · (3) the host reads the opened plugin's private limit with setAccessible`: `settings("plugin.limit")` is `{limitCents=50000}`, `isOpen("plugin.limit", app.host)` is `true`, and the descriptor exports nothing. `Ex07.3 · (3) the same inspector in another module is refused: the opens names app.host only`: the test's own `ConfigInspector`, from the class path, on the same instance throws `InaccessibleObjectException` ("… module plugin.limit does not "opens plugin.limit" to unnamed module …"). The same code, in another module, gets the other answer.
+- (4) [Lab: PluginIsolationTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginIsolationTest.java). `Ex07.3 · (4) each plugin runs against the version of text.format in its own directory`: order `ORD-7` of 120.00 gives `allowed EUR 120.00` (1.0) and `within 500.00 EUR` (2.0). `Ex07.3 · (4) the two text.format modules are distinct modules, classes and loaders; the host has none`: descriptor versions `1.0` and `2.0`, two `Module` objects, two class loaders, two `Formats` classes, and no `text.format` in the host layer.
+- (5) [Lab: PluginApiTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginApiTest.java). `Ex07.3 · (5) the plugins require app.api only and still read app.model`: each plugin's `requires` are exactly `app.api`, `text.format` and the implicit `java.base`, and `canRead(app.model)` is `true`. `Ex07.3 · (5) with a plain requires in app.api, neither plugin compiles against Order`: `plugin.limit` fails with `compiler.err.cant.resolve.location` only ("cannot find symbol … class Order"), because without the transitive edge the module import simply does not bring `Order` and `Verdict` in; `plugin.blocklist`, which imports them by name, fails with `compiler.err.package.not.visible` ("package dev.interview.javalanguage.m07.ex3.model is not visible … declared in module app.model, but module plugin.blocklist does not read it"). One cause gives two different messages, which is worth knowing when a build breaks after someone "tidies" a `module-info.java`.
+- (6) [Lab: PluginLoadFailureTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginLoadFailureTest.java). `Ex07.3 · (6) a split package in a plugin directory is a PluginLoadException caused by LayerInstantiationException`: `plugin.shaded` carries its own copy of the package `text.format` (a shaded helper), and its directory also holds the `text.format` module. Resolution succeeds, because `plugin.shaded` does not read `text.format`, but defining both modules to one class loader fails: "cannot load plugin directory …/plugins/shaded: Package text.format in more than one module", with that `LayerInstantiationException` as the cause. The whole load fails although `plugin.limit`'s directory is fine; loading `plugin.limit` alone works. `Ex07.3 · (6) a plugin directory without its helper is a PluginLoadException caused by FindException`: the cause is `FindException: Module text.format not found, required by plugin.limit`, and `directory()` returns the plugin's directory.
+
+**Alternative approach:** one shared plugin layer: resolve all plugin directories in one configuration (`ModuleFinder.of(dir1, dir2, …)`) and define it with `defineModulesWithManyLoaders`, one class loader per module. **Trade-offs:** plugins can then `requires` each other, and a package split between two plugins that do not read each other no longer fails, because each module has its own loader ([§7](#7-the-module-system-jpms)). But a configuration holds one module per name, and `ModuleFinder.of` with several directories takes the first module of a given name and ignores the later ones [Doc: Java 25 API, ModuleFinder.of](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/ModuleFinder.html#of(java.nio.file.Path...)): both plugins would run against `text.format` 1.0, the class-path problem this exercise set out to remove, now without even an error. A system that needs both, plugins that depend on other plugins and private helper versions, builds a tree of layers: shared plugins in one layer, each dependent plugin in a child layer of it. The static `ModuleLayer.defineModulesWithOneLoader(configuration, parents, loader)` takes a list of parent layers for that [Doc: Java 25 API, ModuleLayer.defineModulesWithOneLoader](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ModuleLayer.html#defineModulesWithOneLoader(java.lang.module.Configuration,java.util.List,java.lang.ClassLoader)).
+
+**Interviewer follow-ups.**
+- *How did plugin hosts do this on Java 8?* One `URLClassLoader` per plugin with the host's loader as its parent, a `META-INF/services` file in each plugin JAR, and `ServiceLoader.load(Plugin.class, pluginLoader)` [Doc: Java 25 API, ServiceLoader](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html). Private helper versions work that way too, because each loader defines its own copy of a class. What is missing is encapsulation: every public class of every plugin is accessible to the others, and `setAccessible` succeeds on any class-path class, so (2) and (3) can only be agreed, not enforced. Moving such a host to Java 25 does not require modules, since the class-path design still runs ([§10](#10-migration-paths-from-java-8-to-25)). Plugins can move one at a time: a plain JAR in a plugin directory becomes an automatic module, and the entries of its `META-INF/services` files become its `provides` [Doc: Java 25 API, ModuleFinder.of](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/ModuleFinder.html#of(java.nio.file.Path...)).
+- *Can the host unload a plugin at run time?* Only by forgetting it. There is no method that removes a layer; a class is unloaded only when its defining class loader can be reclaimed by the garbage collector [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7). So the host drops its `LoadedPlugin`, and nothing else may keep a plugin object, a plugin `Class`, the layer or the loader reachable: a thread the plugin started, a `ThreadLocal`, a cache keyed by a plugin class or a registered listener each keeps the whole loader alive. That class-loader leak is taken up in [08](08-jvm-memory-and-class-loading.md).
+- *One bad plugin directory stops the start-up. Is that right?* For checks that guard money, yes: running without the blocklist is worse than not starting, and failing during resolution, before any order is processed, is the point of reliable configuration ([§7](#7-the-module-system-jpms)). For optional plugins, call `PluginHost.load` once per directory, catch `PluginLoadException` per directory, log it with its cause, and report the failed directories on a health endpoint. `PluginHost` already fails per directory, so only the caller changes.
+- *Two plugins need the same 50 MB library in the same version.* With one layer per plugin, each plugin's loader defines its own copy of every class of the library, as the two `Formats` classes of (4) show: two copies to load and keep in memory, and objects that the other plugin sees as instances of a different class, so the plugins cannot pass them to each other. Put shared libraries in a layer between the host and the plugins (the tree of layers above), and keep only the private versions in the plugin directories.
+
+**Tests:** [PluginDiscoveryTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginDiscoveryTest.java), [PluginEncapsulationTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginEncapsulationTest.java), [PluginIsolationTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginIsolationTest.java), [PluginApiTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginApiTest.java), [PluginLoadFailureTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m07/ex3/PluginLoadFailureTest.java).
+
+</details>
 <!-- /TASK: EX-M07-03 -->
 
 ## Check your understanding

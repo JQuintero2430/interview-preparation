@@ -1904,11 +1904,11 @@ Appended by PLAN-M07 (S20261128-0001-claudecode-cloud). Plan: [M07](modules/M07.
 - Done by: S20261201-1801-claudecode-cloud (main session)
 
 ### EX-M07-03 · M · Ex07.3 · A modular plugin host
-- Status: `todo` · Deps: SEC-M07-06, -07, -10 · needs: none
+- Status: `done` · Deps: SEC-M07-06, -07, -10 · needs: none
 - Files touched: `modules/07-java-modern-language-features.md` (region `EX-M07-03`), lab `m07/ex3/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
 - Inputs: [M07](modules/M07.md) §6 row Ex07.3; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses (§7, §10, §6).
 - Acceptance: QUALITY-BAR E1 anatomy; every M07 §6 criterion has a test `@DisplayName("Ex07.3 · …")` and every such test maps to a criterion (E2); the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `java-language`.
-- Done by: —
+- Done by: S20261202-0002-claudecode-cloud (main session)
 
 ### CLOSE-M07 · M
 - Status: `todo` · Deps: every SEC, QB and EX task of M07 · needs: none

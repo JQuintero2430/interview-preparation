@@ -827,6 +827,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#isSealed()
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Math.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Module.html#isExported(java.lang.String,java.lang.Module)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ModuleLayer.html#defineModulesWithOneLoader(java.lang.module.Configuration,java.util.List,java.lang.ClassLoader)
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ProcessHandle.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/Configuration.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/module/ModuleFinder.html
@@ -850,6 +851,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Date.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/HexFormat.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/ServiceLoader.html#load(java.lang.ModuleLayer,java.lang.Class)
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/SimpleTimeZone.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/TimeZone.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/jar/JarFile.html
@@ -871,6 +873,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.9
 - https://docs.oracle.com/javase/specs/jls/se21/html/jls-14.html#jls-14.11.1
 - https://docs.oracle.com/javase/specs/jls/se21/html/jls-15.html#jls-15.20.2
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1
