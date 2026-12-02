@@ -5,8 +5,8 @@ Single source of truth for where the job stands (keep under 60 lines). Files on 
 - **Phase:** Phase C (remaining modules, ROADMAP order). Phase A pilot done; G1 ticked by Jorge (recorded S20261101-2100). Planning P1 to P8 is done ([PLANNING.md](PLANNING.md)).
 - **Current module:** 08 `jvm-memory-and-class-loading` (core, lab `jvm`, a new Maven module): **planned** by PLAN-M08 (S20261202-1802), [M08](modules/M08.md); skeleton with 18 TASK regions; SEC-M08-01..08, QB-M08-01..04, EX-M08-01..03, CLOSE-M08, REVIEW-M08 queued. Modules 17, 01, 02, 03, 04, 05, 06 and 07 closed, reviewed, fixed.
 - **In progress:** none
-- **Last finished task:** PLAN-M08 (S20261202-1802-claudecode-cloud): M08 plan (26 Q, 3 Ex, 19 ledger rows homed), module skeleton, new lab `labs/jvm/` with copied test helpers in `dev.interview.jvm.support` and a 3-test smoke test.
-- **Next task:** SEC-M08-01 (M; RUN.md §4 priority 3, first `todo` in TASKS order).
+- **Last finished task:** SEC-M08-01 (S20261202-1802-claudecode-cloud): §1 runtime data areas (JVMS areas, frames, GC roots, Metaspace, code cache, thread stacks, PermGen-flag Production scenario); lab `m08/s01` (10 tests) and `support/PrintedFlags`.
+- **Next task:** SEC-M08-02 (M; first `todo` in TASKS order).
 - **Counts:** modules done 0/55 (17, 01, 02, 03, 04, 05, 06 and 07 closed, reviewed, fixed); sources consolidated 0/11; EXTRACT 47/47 chunks; SYLLABUS-REVISE done; PLAN 9/55 (17, 01, 02, 03, 04, 05, 06, 07, 08); CLOSE 8/55 (17, 01, 02, 03, 04, 05, 06, 07); REVIEW 8/55 (17, 01, 02, 03, 04, 05, 06, 07).
 - **Open UNVERIFIED:** 0 ([UNVERIFIED](UNVERIFIED.md)). U01 to U05 closed by VERIFY-01..05 (S20261025-0744-claudecode); U06 closed by VERIFY-06 (S20261029-0747-claudecode).
 - **Waiting gates (see [GATES](GATES.md)):**
@@ -18,6 +18,7 @@ Single source of truth for where the job stands (keep under 60 lines). Files on 
   - `verify -DexcludedGroups=docker`: exit 0. `spotless:apply` then `verify`: exit 0.
   - Node tool tests: 8 pass, 0 fail. `check-links.mjs --planned`: exit 0. `module-stats.mjs`: exit 0 ("0 module(s) of 55 planned").
 - **Standing notes:**
+  - Lab `jvm` (PLAN-M08, S20261202-1802): modules 08–10 use `-pl jvm -am` in Standard checks rows 2–4; `dev.interview.jvm.support.*` are copies of java-language's test helpers (no test-jar dependency, so java-language's tests do not run with `-am`); `support.PrintedFlags` reads `-XX:+PrintFlagsFinal` from a child JVM; HotSpot defaults are per platform, so tests that assert one (for example `ThreadStackSize` 1024) assume Linux/x64 and skip elsewhere.
   - Spring behavior without a Spring dependency in `java-language` (S20261201-0601, Q07.24): download the exact jars (`spring-context`, `spring-core`, `spring-beans`, `spring-aop`, `spring-expression` 7.0.10 and `commons-logging`) from Maven Central into the session scratchpad and run a single-file program against them; record the result as "observed" with the date, and delete the jars. `spring-jcl` 7.0.10 on Central is a 554-byte stub, not a JAR.
   - Lab tests with `HttpClient` against a handler that never answers (S20261201-0002, Q07.20): release the handler's gate before `client.close()`, never through try-with-resources, because `close()` (Java 21+) waits for requests in flight and the test hangs (the first run of `Q07OutputsTest` hung that way).
   - `m07/s08/LoopbackServer` (test, S20261129-1801): JDK `HttpServer` on loopback port 0 with `/status`, `/missing`, `/moved`, `/slow` (latch released by `releaseSlow()`/`close()`) and `lastRequestHeaders()`; QB-M07-03 (Q07.19, Q07.20) should reuse it from the same package rather than build another. Loopback calls bypass the cloud proxy (`127.*` is in `http.nonProxyHosts` of `JAVA_TOOL_OPTIONS`).

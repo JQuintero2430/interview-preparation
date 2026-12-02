@@ -1061,6 +1061,37 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://www.oracle.com/java/technologies/javase/23-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/tzupdater-readme.html
 
+## 08 jvm-memory-and-class-loading
+
+- https://docs.oracle.com/en/java/javase/16/docs/specs/man/java.html#obsolete-java-options
+- https://docs.oracle.com/en/java/javase/17/docs/specs/man/java.html#removed-java-options
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/MemoryUsage.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#global-and-local-references
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.12.5
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.1
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.2
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.4
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.5
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.6
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.1
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/metaspace.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceMirrorKlass.hpp
+- https://openjdk.org/jeps/122
+- https://openjdk.org/jeps/197
+- https://openjdk.org/jeps/387
+- https://openjdk.org/jeps/444
+- https://www.oracle.com/java/technologies/javase/8-compatibility-guide.html
+
 ## 17 spring-transactions
 
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/module/spring-boot-jdbc/src/main/java/org/springframework/boot/jdbc/autoconfigure/DataSourceTransactionManagerAutoConfiguration.java
