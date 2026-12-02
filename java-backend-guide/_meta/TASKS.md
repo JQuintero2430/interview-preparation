@@ -1918,11 +1918,39 @@ Appended by PLAN-M07 (S20261128-0001-claudecode-cloud). Plan: [M07](modules/M07.
 - Done by: S20261202-0602-claudecode-cloud (main session)
 
 ### REVIEW-M07 · L
-- Status: `todo` · Deps: CLOSE-M07 · needs: none
+- Status: `done` · Deps: CLOSE-M07 · needs: none
 - Files touched: `_meta/reviews/REVIEW-M07.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: RUN.md §4 (independent review); the module file; [M07](modules/M07.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
 - Acceptance: run in a session different from every `Done by` of M07's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M07; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
-- Done by: —
+- Done by: S20261202-1202-claudecode-cloud (a fresh read-only general-purpose subagent on sonnet, in a session other than every M07 `Done by`; the main session transcribed its verdict into [REVIEW-M07](reviews/REVIEW-M07.md): CHANGES_REQUIRED, 0 BLOCKER · 0 MAJOR · 9 MINOR · 5 NIT → FIX-M07-01..04; N2 and N5 rejected)
+
+### FIX-M07-01 · S · SOURCES.md 07 block (finding 1)
+- Status: `done` · Deps: REVIEW-M07 · needs: none
+- Files touched: `SOURCES.md` (07 block), `_meta/reviews/REVIEW-M07.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [REVIEW-M07](reviews/REVIEW-M07.md) (the findings named); the module locations quoted there; STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
+- Acceptance: a script lists every URL in the module and finds each under the `07` heading of SOURCES.md (0 missing); row 5.
+- Done by: S20261202-1202-claudecode-cloud (main session)
+
+### FIX-M07-02 · M · Snippet kinds and Output tags (findings 2, 3, 4)
+- Status: `done` · Deps: REVIEW-M07 · needs: none
+- Files touched: `modules/07-java-modern-language-features.md` (Q07.07 Excerpt block; Q07.15 files 1–3 and Q07.16 `module pay.core` fences; headings of Q07.07, Q07.15, Q07.18), `PROGRESS.md` (row 07 only if its type mix is shown), `_meta/reviews/REVIEW-M07.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [REVIEW-M07](reviews/REVIEW-M07.md) (the findings named); the module locations quoted there; STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
+- Acceptance: the Q07.07 block is a verbatim, in-order subset of `Q07OutputsTest.java` (checked by script) or two Excerpt blocks each with its own first line; the four unmarked fences carry a snippet kind per STYLE-GUIDE and their lines are in the test file in order; the three headings carry `Output`, and each has its `Q07.xx` test whose assertions equal the stated answer; heading changes keep the anchors (`<a id>` lines unchanged); rows 5, 6 (type mix under the caps).
+- Done by: S20261202-1202-claudecode-cloud (main session)
+
+### FIX-M07-03 · M · Teaching completeness (findings 5, 6, 7, 9, 10, 12, 13)
+- Status: `done` · Deps: REVIEW-M07 · needs: none
+- Files touched: `modules/07-java-modern-language-features.md` (§9 Security line ~1677; misconceptions at lines ~353, 354, 532, 534, 536, 1502, 1873; first uses of CGLIB ~512, `invokedynamic` ~584, dead-letter queue ~870, canary ~1717; markers at ~1695–1697, 1738, 2517, 3448; line ~1764; line ~2509; lines ~866/881/2641), `SOURCES.md` (new URLs only), `_meta/reviews/REVIEW-M07.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [REVIEW-M07](reviews/REVIEW-M07.md) (the findings named); the module locations quoted there; STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
+- Acceptance: each named practice has a reason; each named misconception says where the myth comes from; each term glossed and linked to its owning module at first use; each removed/deprecated API carries the STYLE-GUIDE status marker at first mention, its version checked against JDK 25 `src.zip` or the release notes; one wording for the guard-exception behavior; every new claim tagged; rows 5, 6.
+- Done by: S20261202-1202-claudecode-cloud (main session)
+
+### FIX-M07-04 · S · §6 primer on module vocabulary (finding 8)
+- Status: `done` · Deps: REVIEW-M07 · needs: none
+- Files touched: `modules/07-java-modern-language-features.md` (top of §6), `_meta/reviews/REVIEW-M07.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [REVIEW-M07](reviews/REVIEW-M07.md) (the findings named); the module locations quoted there; STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
+- Acceptance: before the §6 table, a short primer defines `requires`, `requires transitive`, `exports` and qualified `exports … to` and the unnamed module, with JLS 25 §7.7 tags and a link to §7 for the full treatment; no section is moved and no anchor changes; rows 5, 6.
+- Done by: S20261202-1202-claudecode-cloud (main session)
 
 ## Phase D: source removal tasks (RUN.md §10.2, gate G2)
 

@@ -875,6 +875,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se21/html/jls-15.html#jls-15.20.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.2.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.11.1.2
@@ -886,12 +887,14 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30.3
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.4.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.18.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.20.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.8
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.9
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.6
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.3.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.4.1
@@ -900,6 +903,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5.5
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7.2
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7.5
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.1.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1.6
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10
@@ -909,14 +914,17 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.2
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.31
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.5
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5
 - https://github.com/jakartaee/platform/blob/gh-pages/jakartaee9/JakartaEE9ReleasePlan.md
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/IO.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Integer.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/MatchException.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Math.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ProcessHandle.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/String.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/AccessibleObject.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/InaccessibleObjectException.java
@@ -926,6 +934,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/file/Files.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/OffsetDateTime.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/format/DateTimeFormatter.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/zone/ZoneOffsetTransition.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/zone/ZoneRules.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Calendar.java
@@ -937,6 +946,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/SequencedCollection.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/TimeZone.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledExecutorService.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/random/RandomGenerator.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/stream/Stream.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/module/ModuleBootstrap.java
@@ -1046,6 +1056,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/projects/amber/guides/lvti-style-guide
 - https://repo1.maven.org/maven2/jakarta/xml/bind/jakarta.xml.bind-api/4.0.4/jakarta.xml.bind-api-4.0.4.jar
 - https://www.oracle.com/java/technologies/java-se-support-roadmap.html
+- https://www.oracle.com/java/technologies/javase/18-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/20-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/23-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/tzupdater-readme.html
