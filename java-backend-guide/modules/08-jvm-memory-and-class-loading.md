@@ -679,15 +679,184 @@ To watch initialization in a running JVM, `-Xlog:class+init=info` replaces the o
 Questions that drill this section: [Q08.10](#q08-10), [Q08.11](#q08-11), [Q08.12](#q08-12), [Q08.13](#q08-13); exercises [Ex08.1](#ex08-1) (a plugin whose initializer throws) and [Ex08.3](#ex08-3) (when the target class is initialized).
 
 ## 5. Class loaders: delegation, identity, custom loaders and leaks
-<!-- TASK: SEC-M08-05 -->
 ### The problem it solves
+
+A reporting platform runs customer plugins inside one JVM. Plugin A was built against version 1 of a JSON library and plugin B against version 2, which renamed a method. Put both JARs and both library versions on one class path and one of the two plugins breaks: the JVM keeps a single `com.acme.json.Parser` for the name, taken from whichever JAR comes first, and the other plugin fails with `NoSuchMethodError` the first time it calls the renamed method. The platform team fixes it by giving each plugin its own class loader, and a month later a second problem appears: after every plugin redeploy the JVM's class metadata grows, and after about a dozen redeploys the process dies with `OutOfMemoryError: Metaspace`. The old plugin's classes were never unloaded, because one object from the old plugin was still registered in a host-side listener list. Both problems come from the same two facts: a class is identified by its name *and* the loader that defined it, and a class can be unloaded only when that loader becomes unreachable.
+
 ### Mental model
+
+Think of a library network. Each branch (a class loader) has a parent branch it asks first. When you request a title at a branch, the librarian asks the parent branch, which asks its own parent, up to the central library (the bootstrap loader); only when no ancestor has the title does the local branch lend its own copy. That is **parent delegation**, and it is why everyone gets the same `java.lang.String`. Every book carries a stamp of the branch that catalogued it, and two books with the same title but different stamps are different books: a reader holding one cannot hand it in as the other (**class identity**). A branch that must offer its own edition of a popular title asks itself first and the parent only for what it lacks (**child-first**), but it may never catalogue anything under the "java" shelf mark. And a branch can close, with all its books pulped (**class unloading**), only when nobody holds a book stamped by it or a card for the branch itself.
+
+```mermaid
+flowchart BT
+    APP["application loader 'app'<br/>class path, unnamed module"] -->|"parent"| PLAT["platform loader 'platform'<br/>java.sql, …"]
+    PLAT -->|"parent"| BOOT["bootstrap loader (null)<br/>java.base, …"]
+    PA["plugin loader A<br/>parent-first"] -->|"1 ask parent first"| APP
+    PB["plugin loader B<br/>child-first"] -.->|"2 only for java.* and the shared API,<br/>or what it does not have"| APP
+```
+
+What to notice: an ordinary loader asks its parent before looking at its own classes, a child-first loader inverts that for everything except `java.*` and the API it shares with the host, and every class is stamped with the one loader that defined it.
+
 ### How it actually works
+
+**The built-in loaders.** Since Java 9 the JDK has three: the **bootstrap** loader defines the core Java SE and JDK modules, `java.base` among them, and is "represented by `null` in the `ClassLoader` API"; the **platform** loader, which replaced the extension loader, defines selected Java SE and JDK modules such as `java.sql`; and the **application** loader loads the class path and is "no longer an instance of `URLClassLoader`" but of an internal class [Doc: JEP 261, Class loaders](https://openjdk.org/jeps/261). In the lab, `String.class.getClassLoader()` is `null`, `java.sql.Connection`'s loader is `ClassLoader.getPlatformClassLoader()`, the two loaders are named `app` and `platform`, and the application loader's class is `jdk.internal.loader.ClassLoaders$AppClassLoader` [Lab: BuiltinLoadersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/BuiltinLoadersTest.java).
+
+**Parent delegation, as `ClassLoader.loadClass` implements it.** The inherited `loadClass(name, resolve)` takes a lock for the class name, then (1) calls `findLoadedClass(name)` and returns the class if this loader already has it, (2) otherwise asks the parent (or the bootstrap loader when the parent is `null`), and (3) only if that fails calls `findClass(name)`, the method a custom loader overrides [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java). Delegation is why a loader that also holds a copy of a class still returns the parent's: in the lab a parent-first plugin loader holding `Formatter` 2.0, below a host that holds 1.0, returns the host's 1.0 [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java). The JVMS asks every loader for the same consistency: "Given the same name, a good class loader should always return the same `Class` object" [Doc: JVMS 25 §5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3).
+
+**What Java 9 changed in the built-in delegation.** The built-in loaders first look for a *named module* that contains the class's package: "If a suitable module is defined to one of these loaders then that loader will load the class"; only otherwise does the application loader ask its parent and then search the class path [Doc: JEP 261, Class loaders](https://openjdk.org/jeps/261). The JDK's `BuiltinClassLoader.loadClassOrNull` does exactly this: it looks up the loaded module for the package and, if another built-in loader owns it, delegates straight to that loader [Src: JDK 25, jdk.internal.loader.BuiltinClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/loader/BuiltinClassLoader.java). In the lab, asking the application loader for `java.sql.Connection` returns the platform loader's class from module `java.sql` [Lab: BuiltinLoadersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/BuiltinLoadersTest.java). So a class path JAR cannot replace a class in a package that a JDK module owns.
+
+**The class path.** `--class-path`, `-classpath` or `-cp` lists "directories, JAR files, and ZIP archives to search for class files", separated by `;` on Windows and `:` elsewhere; the option overrides the `CLASSPATH` environment variable, and without either the class path is the current directory. An entry whose base name is `*` expands to every `.jar` file in that directory, but "the order of JAR files is unspecified" [Doc: java 25 man page, Standard Options for Java](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java). A directory entry is the root of a package tree (`com/acme/App.class` is found under it), and a JAR's manifest may add relative entries through its `Class-Path` attribute [Doc: JAR File Specification, Class-Path Attribute](https://docs.oracle.com/en/java/javase/25/docs/specs/jar/jar.html#class-path-attribute). Entries are searched in order: in the lab, a loader whose path is `formatter-1.0.jar` then `formatter-2.0.jar` loads 1.0, the reverse order loads 2.0, and `getResources("com/acme/util/Formatter.class")` returns both copies, which is how to detect the duplicate [Lab: ClasspathOrderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClasspathOrderTest.java). The module path, its resolution and its `requires`/`exports` checks are [07 §7](07-java-modern-language-features.md#7-the-module-system-jpms)'s.
+
+**Identity: the name and the defining loader.** "After creation, a class or interface is determined not by its name alone, but by a pair: its binary name … and its defining loader", and its run-time package is likewise the package name plus that loader [Doc: JVMS 25 §5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3). The *defining* loader is the one that called `defineClass`; a loader that merely delegated is an *initiating* loader. In the lab, the same `Widget` bytes defined by loaders `plugin-a` and `plugin-b` give two `Class` objects with one name; the second class's `isInstance` returns `false` for the first class's object, `Class.cast` fails with `Cannot cast Widget to Widget`, and a cast in bytecode (`checkcast`) fails with a message that names both loaders [Lab: ClassIdentityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassIdentityTest.java), built by HotSpot from the pattern `class %s cannot be cast to class %s (%s%s%s)` [Src: HotSpot jdk-25-ga, sharedRuntime.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/sharedRuntime.cpp). The JVM also records *loading constraints* when a class from one loader uses a type that another loader must resolve to the same class [Doc: JVMS 25 §5.3.4](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.4); breaking one throws `LinkageError: loader constraint violation: loader … wants to load class …` [Src: HotSpot jdk-25-ga, systemDictionary.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/systemDictionary.cpp).
+
+**Writing a loader: `findClass`, `defineClass`, locks.** A custom loader that only adds a place to find bytes overrides `findClass` and calls `defineClass`; it inherits delegation, the cache and the locking. `defineClass` refuses any class in a `java.*` package unless the caller is the platform loader, with `SecurityException: Prohibited package name: …` [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java) (asserted in [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java)), and defining one name twice in the same loader throws `LinkageError: … attempted duplicate class definition` [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java), which is why `loadClass` checks `findLoadedClass` first. The lock `loadClass` takes comes from `getClassLoadingLock(name)`: the loader object itself, unless the class registered with `registerAsParallelCapable()`, in which case it is one lock object per class name; `ClassLoader` is registered by default, but "its subclasses still need to register themselves" [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java). Both lab loaders register in a `static` block, and `isRegisteredAsParallelCapable()` is `true` for each [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java).
+
+**Child-first.** A plugin host or a web container that must let each application use its own library versions overrides `loadClass` to look in its own classes before the parent. Two kinds of classes must stay parent-first: `java.*`, which only the built-in loaders may define anyway, and the *shared API* the host and the plugin exchange objects through, because otherwise the plugin's copy of the interface is a different class from the host's and nothing the plugin returns can be cast to it. In the lab, a child-first loader returns its own `Formatter` 2.0 while the host keeps 1.0, the two classes have one name and are not the same `Class`, and a plugin class implementing the host's `Greeter` interface is an instance of the host's `Greeter`, because that package stays parent-first [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java).
+
+**The thread context class loader.** Code in a parent loader cannot see classes of a child loader by delegation, because delegation only goes upward. Library code that must find application classes it does not know (service providers, JNDI factories, framework configuration) therefore asks for a loader explicitly: every thread carries a *context class loader*, inherited from the thread that created it [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). `ServiceLoader.load(Class)` is implemented as `load(service, Thread.currentThread().getContextClassLoader())` [Src: JDK 25, java.util.ServiceLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ServiceLoader.java). In the lab, a provider declared in a plugin JAR's `META-INF/services` file is invisible while the context loader is the application loader and found once it is the plugin's loader; `ServiceLoader.load(Greeter.class, plugin)` finds it whatever the context loader is [Lab: ContextClassLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ContextClassLoaderTest.java). [Q08.19](#q08-19) is the bug this causes.
+
+**Module layers map modules to loaders.** A `ModuleLayer` built from a resolved `Configuration` assigns each module to a loader: `defineModulesWithOneLoader` puts all of the layer's modules in one new loader, `defineModulesWithManyLoaders` creates one loader per module [Src: JDK 25, java.lang.ModuleLayer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ModuleLayer.java). In the lab, with two modules `acme.api` and `acme.impl`, the first gives both the same loader (whose parent is the one passed in), the second gives two loaders, and `acme.impl`'s loader resolves `acme.api.Api` to the class defined by `acme.api`'s loader; two layers built from one configuration hold two different copies of `acme.impl.Impl` [Lab: ModuleLayerLoadersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ModuleLayerLoadersTest.java). Layers are how a module-based plugin system runs two versions of a module side by side.
+
+**Unloading.** "A class or interface may be unloaded if and only if its defining class loader may be reclaimed by the garbage collector", and classes of the bootstrap loader "may not be unloaded" [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7). A loader is reachable from every class it defined and every instance of those classes, so a single live object keeps its class, its loader, and every other class that loader defined in memory. In the lab, a plugin loader with no remaining references was collected after at most twenty `System.gc()` calls (polled with a `WeakReference`, bounded so that a failure is a test failure rather than a hang), while one object of the plugin's class held in a host-owned static list, or left in a host-owned `ThreadLocal` on the test thread, kept the loader alive until it was removed [Lab: ClassUnloadingTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassUnloadingTest.java). HotSpot logs unloading under the `class+unload` tag as `unloading class <name> <address>` [Src: HotSpot jdk-25-ga, instanceKlass.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceKlass.cpp), and a child JVM in the lab printed that line for its `Widget` once its loader was collected [Lab: ClassLoadingLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassLoadingLogTest.java).
+
 ### Code
+
+The approach: write the plugin loader as a small subclass of a parent-first loader, override only the delegation decision, and prove isolation with two versions of one class.
+
+1. `InMemoryClassLoader` overrides only `findClass` (bytes from a map, then `defineClass`), so it is an ordinary parent-first loader.
+2. `ChildFirstClassLoader` extends it and overrides `loadClass`: names under `java.` or a shared prefix go to `super.loadClass` (parent-first); every other name takes the per-name lock, checks `findLoadedClass`, then defines its own copy if it has one and asks the parent only if it does not.
+3. Both classes call `registerAsParallelCapable()` in a `static` block, so `getClassLoadingLock` returns one lock per class name instead of the loader itself.
+4. The test builds a host loader holding `Formatter` 1.0 and a child-first plugin loader holding 2.0, and asserts that each sees its own version.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/s05/ChildFirstClassLoader.java
+public final class ChildFirstClassLoader extends InMemoryClassLoader {
+
+    static {
+        registerAsParallelCapable();
+    }
+
+    private final List<String> parentFirstPrefixes;
+
+    public ChildFirstClassLoader(
+            String name, Map<String, byte[]> classFiles, ClassLoader parent, List<String> sharedPrefixes) {
+        super(name, classFiles, parent);
+        this.parentFirstPrefixes =
+                Stream.concat(Stream.of("java."), sharedPrefixes.stream()).toList();
+    }
+
+    @Override
+    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        if (isParentFirst(name)) {
+            return super.loadClass(name, resolve);
+        }
+        synchronized (getClassLoadingLock(name)) {
+            Class<?> loaded = findLoadedClass(name);
+            if (loaded == null) {
+                loaded = hasClassFile(name) ? findClass(name) : Class.forName(name, false, getParent());
+            }
+            if (resolve) {
+                resolveClass(loaded);
+            }
+            return loaded;
+        }
+    }
+
+    private boolean isParentFirst(String name) {
+        return parentFirstPrefixes.stream().anyMatch(name::startsWith);
+    }
+}
+```
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java
+    @Test
+    @DisplayName("M08 §5 · a child-first loader can load a second version of a class the parent already has")
+    void childFirst_loadsItsOwnVersion() throws Exception {
+        ClassLoader plugin = new ChildFirstClassLoader("plugin", Formatters.version("2.0"), host, List.of());
+
+        Class<?> pluginFormatter = plugin.loadClass(Formatters.NAME);
+        Class<?> hostFormatter = host.loadClass(Formatters.NAME);
+
+        assertThat(Formatters.versionOf(pluginFormatter)).isEqualTo("2.0");
+        assertThat(Formatters.versionOf(hostFormatter)).isEqualTo("1.0");
+        assertThat(pluginFormatter.getName()).isEqualTo(hostFormatter.getName());
+        assertThat(pluginFormatter).isNotSameAs(hostFormatter);
+    }
+```
+
+The leak test hands one plugin object to a host-owned registry and keeps only a `WeakReference` to the loader, created in a helper method so that no local variable of the test can keep the loader reachable. Garbage collection is not deterministic, so "collected" is polled with `System.gc()` under a bound, and "still reachable" holds because a strong path exists:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassUnloadingTest.java
+    @Test
+    @DisplayName("M08 §5 · one object in a host-owned static registry keeps the whole plugin loader alive")
+    void staticRegistry_pinsTheLoader() throws Exception {
+        WeakReference<ClassLoader> loader = deployPlugin(PluginRegistry::register);
+
+        assertThat(collectedWithinBound(loader)).isFalse();
+
+        PluginRegistry.unregisterAll();
+        assertThat(collectedWithinBound(loader)).isTrue();
+    }
+
+    // Loads the plugin in its own loader, hands one instance to the host, and keeps only a weak reference,
+    // so no local variable of the test method can keep the loader reachable.
+    private WeakReference<ClassLoader> deployPlugin(Consumer<Object> host) throws ReflectiveOperationException {
+        ClassLoader loader =
+                new InMemoryClassLoader("plugin", PLUGIN, getClass().getClassLoader());
+        host.accept(loader.loadClass("PluginListener").getDeclaredConstructor().newInstance());
+        return new WeakReference<>(loader, collected);
+    }
+```
+
+To see where every class came from, and when classes go away, run with `-Xlog:class+load=info,class+unload=info`. Lines from the lab's child JVM (JDK 25.0.5.1), asserted by [Lab: ClassLoadingLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassLoadingLogTest.java): `shared objects file` is the CDS archive ([§4](#4-class-loading-linking-and-initialization)), `file:` is a class path entry, and `__JVM_DefineClass__` marks a class defined from bytes by a custom loader [Src: HotSpot jdk-25-ga, jvm.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/prims/jvm.cpp).
+
+```text
+[0.011s][info][class,load] java.lang.Object source: shared objects file
+[0.024s][info][class,load] dev.interview.jvm.m08.s05.ClassLoadingLogProbe source: file:/…/labs/jvm/target/test-classes/
+[0.037s][info][class,load] Widget source: __JVM_DefineClass__
+[0.042s][info][class,unload] unloading class Widget 0x000000004a040c00
+```
+
 ### Failure modes and operations
+
+- **Class-loader leak on redeploy.** Each redeploy creates a new loader and new copies of every application class; if anything longer-lived than the old application still references one of its objects, classes or its loader, none of the old classes can be unloaded [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7), and class metadata grows until `OutOfMemoryError: Metaspace` ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), [Q08.18](#q08-18)). The usual roots: a static registry or cache in a parent loader (asserted in [Lab: ClassUnloadingTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassUnloadingTest.java)); a `ThreadLocal` value left on a pooled thread (same test; `ThreadLocal` itself is [11](11-concurrency-threads-and-jmm.md)'s); a JDBC driver registered in `DriverManager`, whose `registeredDrivers` list is a static field of a platform-loader class [Src: JDK 25, java.sql.DriverManager](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.sql/share/classes/java/sql/DriverManager.java); a thread the application started and never stopped, which references its `Runnable` and keeps the context class loader it inherited [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); and a shutdown hook, which `Runtime.addShutdownHook` keeps in a static map until it is removed or the JVM exits [Src: JDK 25, java.lang.ApplicationShutdownHooks](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ApplicationShutdownHooks.java).
+- **`ClassCastException: class X cannot be cast to class X`.** Two loaders defined the class, and an object crossed from one to the other: the shared type was loaded child-first, or the same JAR sits both in the host and in the plugin. The message names both loaders, which is the diagnosis [Lab: ClassIdentityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassIdentityTest.java).
+- **`LinkageError`.** `loader constraint violation` means two loaders disagree about which class a name used in a method or field signature is [Src: HotSpot jdk-25-ga, systemDictionary.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/systemDictionary.cpp), usually a library present both in a parent and a child-first loader; `attempted duplicate class definition` means a custom `loadClass` defined a name twice [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java). The fix in both cases is one owner per class: shared types parent-first, everything else in exactly one loader.
+- **Nothing found through `ServiceLoader` or a framework lookup.** Code called from a thread whose context class loader is not the plugin's sees no plugin providers [Lab: ContextClassLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ContextClassLoaderTest.java); [Q08.19](#q08-19).
+- **Under load: lock contention while loading.** A loader that does not register as parallel capable locks the loader object itself for every `loadClass` call [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java), so during a start-up or a traffic burst that loads many classes, all threads using that loader take turns. Registering gives one lock per class name. Each redeploy also pays the loading and linking of every class again, and the old copies stay in Metaspace until a collection unloads them [Lab: ClassLoadingLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassLoadingLogTest.java).
+- **Observability.** `-Xlog:class+load=info` shows each class with its source and `-Xlog:class+unload=info` each unloading [Lab: ClassLoadingLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassLoadingLogTest.java); `jcmd <pid> VM.classloaders` prints the loader hierarchy, `VM.classloader_stats` statistics per loader and `VM.metaspace` the Metaspace use [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). A leak shows as a growing number of loaders of the same type after each redeploy; a heap dump then gives the path from a GC root to the old loader ([10](10-jvm-performance-and-troubleshooting.md)).
+- **Configuration and deployment.** The class path is fixed at launch (`-cp`, `CLASSPATH`, the manifest's `Class-Path`) [Doc: java 25 man page, Standard Options for Java](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java); Metaspace is bounded with `-XX:MaxMetaspaceSize` ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)), which turns a slow leak into a clear `OutOfMemoryError: Metaspace` instead of unbounded native growth. In containers, prefer restarting the process over redeploying into a long-lived JVM, because a restart cannot leak a loader.
+
+> [!IMPORTANT]
+> **Production scenario: `NoSuchMethodError` in one environment only.** *As the interviewer frames it:* "We upgraded a client library. Every test passes, staging is fine, but production throws `NoSuchMethodError` on a method that exists in the new version. Same artifact, same Java version."
+> **Reasoning.** A method that exists at compile time and is missing at run time means the class was loaded from a different JAR than the one compiled against; the error appears at the first call because resolution is lazy and errors are thrown where the reference is used [Doc: JVMS 25 §5.4](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4). Two versions of the library end up on the production class path (a transitive dependency, a JAR copied into a shared `lib/` directory), and the first entry wins [Lab: ClasspathOrderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClasspathOrderTest.java); with a `lib/*` wildcard "the order of JAR files is unspecified" [Doc: java 25 man page, Standard Options for Java](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java), so a different directory listing on another host can pick the other version. Evidence: start once with `-Xlog:class+load=info` and read the `source:` of the class [Lab: ClassLoadingLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassLoadingLogTest.java), or call `getResources` for its `.class` path to list every copy [Lab: ClasspathOrderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClasspathOrderTest.java); `mvn dependency:tree` shows which dependency brought the old version. Fix: pin one version in dependency management and remove the stray JAR. Prevention: build one self-contained artifact rather than assembling the class path on the host, and fail the build on duplicate classes. This differs from [Q08.18](#q08-18): there the problem is too many copies of the application over time; here it is two versions of one library at the same time.
+
+> [!NOTE]
+> **Version notes.** Java 8: three loaders (bootstrap, extension, application), the last two `URLClassLoader`s, and the extension mechanism (`lib/ext`, `-Djava.ext.dirs`). · Java 9: the extension loader became the platform loader and the application loader an internal class, so code that casts `ClassLoader.getSystemClassLoader()` to `URLClassLoader` fails [Doc: JEP 261, Class loaders](https://openjdk.org/jeps/261) (in the lab its class is `jdk.internal.loader.ClassLoaders$AppClassLoader` [Lab: BuiltinLoadersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/BuiltinLoadersTest.java)); the extension mechanism was removed [Removed in Java 9] [Doc: JEP 220](https://openjdk.org/jeps/220), and on JDK 25 `-Djava.ext.dirs=…` stops the JVM with "is not supported. Use -classpath instead." [Lab: ClassLoadingLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassLoadingLogTest.java); `ClassLoader` gained names (`getName`, the `app` and `platform` loaders) [Lab: BuiltinLoadersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/BuiltinLoadersTest.java) and `ModuleLayer` [Src: JDK 25, java.lang.ModuleLayer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ModuleLayer.java). · Java 24: the Security Manager is permanently disabled [Doc: JEP 486](https://openjdk.org/jeps/486), so a class loader is not a security boundary (see the Security practice below).
+
+> [!NOTE]
+> **Framework vs language.** What the JDK guarantees: the three built-in loaders, parent delegation in `ClassLoader.loadClass`, identity by name and defining loader, and unloading only with the loader [Doc: JVMS 25 §5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3) [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7). What frameworks add, each as an ordinary `ClassLoader` subclass: Spring Boot's executable JAR starts the application in `org.springframework.boot.loader.launch.LaunchedClassLoader`, a parent-first `URLClassLoader` subclass over `BOOT-INF/classes` and `BOOT-INF/lib` [Src: spring-boot-loader 4.1.2, LaunchedClassLoader and JarLauncher](https://github.com/spring-projects/spring-boot/tree/v4.1.2/loader/spring-boot-loader/src/main/java/org/springframework/boot/loader/launch); and DevTools restarts the application in a fresh `RestartClassLoader`, which is child-first (it calls `findClass` before asking the parent) and [Src: spring-boot-devtools 4.1.2, RestartClassLoader](https://github.com/spring-projects/spring-boot/blob/v4.1.2/module/spring-boot-devtools/src/main/java/org/springframework/boot/devtools/restart/classloader/RestartClassLoader.java); the restart loader holds the project's own classes and "is thrown away and a new one is created" on each restart, while classes from third-party JARs stay in a *base* loader [Doc: Spring Boot 4.1.2 reference, Developer Tools, Restart vs Reload](https://github.com/spring-projects/spring-boot/blob/v4.1.2/documentation/spring-boot-docs/src/docs/antora/modules/reference/pages/using/devtools.adoc). DevTools itself is [20](20-spring-boot-autoconfiguration-and-config.md)'s; class-loader leaks apply to its restarts exactly as to an app server's redeploys.
+
 ### Best practices and anti-patterns
+
+- Override `findClass`, not `loadClass`, when a loader only adds a place to find bytes, because the inherited `loadClass` already does the cache check, the delegation and the per-name locking [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java); override `loadClass` only to change the delegation order, and then keep `getClassLoadingLock` and `findLoadedClass`, because defining a name twice throws `LinkageError` [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java).
+- Call `registerAsParallelCapable()` in every loader subclass that is safe for concurrent use, because without it the whole loader is one lock [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java).
+- In a child-first loader, keep `java.*` and the shared API parent-first, because objects cross the boundary only through types both sides load from the same loader [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java).
+- Pass the loader explicitly (`ServiceLoader.load(type, loader)`, `Class.forName(name, false, loader)`) in library code, and set the thread context class loader in a `try`/`finally` when calling into code that uses it, because the context loader is whatever the current thread happens to carry [Lab: ContextClassLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ContextClassLoaderTest.java).
+- Give every plugin or deployment an explicit shutdown that unregisters listeners, removes `ThreadLocal` values, deregisters JDBC drivers, stops its threads and removes its shutdown hooks, because any one of them keeps the whole loader and all its classes alive [Lab: ClassUnloadingTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassUnloadingTest.java) [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7); test it the way the lab does, with a `WeakReference` to the old loader.
+- Do not assemble the class path from a shared directory on the host, because duplicate JARs are silently ordered and wildcard order is unspecified [Doc: java 25 man page, Standard Options for Java](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java); ship one artifact with one version of each library.
+- **Security:** treat class loading as code execution: a loader that reads class files or JARs from a location an attacker can write, or from the network, runs the attacker's code with the application's full permissions, and since the Security Manager is permanently disabled [Doc: JEP 486](https://openjdk.org/jeps/486), separate loaders isolate class *names*, not privileges. Load plugins only from signed or checksummed artifacts in a directory the application cannot write, and run untrusted code in a separate process or container.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M08-05 -->
+
+- *"A class is identified by its fully qualified name."* It is identified by its binary name and its defining loader [Doc: JVMS 25 §5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3); the same bytes defined by two loaders are two classes, and casting between them fails [Lab: ClassIdentityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassIdentityTest.java). The myth holds in an application with one class path, where every class has the same loader and the name is enough.
+- *"Child-first loading lets a plugin replace `java.lang.String`."* `defineClass` refuses every `java.*` name outside the built-in loaders [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java) [Lab: CustomLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/CustomLoaderTest.java), and since Java 9 a class path entry cannot add classes to a package a JDK module owns, because the built-in loaders look such a package up in its module and never search the class path for it [Doc: JEP 261, Class loaders](https://openjdk.org/jeps/261) [Src: JDK 25, jdk.internal.loader.BuiltinClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/loader/BuiltinClassLoader.java). The worry comes from delegation being described as a security mechanism; the real protection is the `java.*` check and module ownership, not the order of lookup.
+- *"A class is unloaded when the program stops using it."* A class can be unloaded only when its defining loader is unreachable, never on its own, and never for bootstrap classes [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7); in the lab, one leftover object kept a whole plugin loader alive [Lab: ClassUnloadingTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassUnloadingTest.java). The idea comes from treating classes like ordinary objects, which are collected one by one.
+- *"The application class loader is a `URLClassLoader`, so I can add JARs to it at run time."* Once true: until Java 8. Now: it is an internal class and has no public `addURL` [Changed in Java 9: the application loader is no longer a `URLClassLoader`] [Doc: JEP 261, Class loaders](https://openjdk.org/jeps/261) [Lab: BuiltinLoadersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/BuiltinLoadersTest.java). Create a new `URLClassLoader` (or a `ModuleLayer`) for code added at run time.
+
+Questions that drill this section: [Q08.14](#q08-14), [Q08.15](#q08-15), [Q08.16](#q08-16), [Q08.17](#q08-17), [Q08.18](#q08-18), [Q08.19](#q08-19); exercise [Ex08.1](#ex08-1) (a plugin host with isolated, unloadable plugin loaders).
 
 ## 6. Bytecode basics: `javap`, the constant pool and the invoke instructions
 <!-- TASK: SEC-M08-06 -->
