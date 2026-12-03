@@ -343,15 +343,159 @@ java -Xmx32g -XX:+PrintFlagsFinal -version | grep -E ' (UseCompressedOops|UseCom
 Questions that drill this section: [Q08.05](#q08-05), [Q08.06](#q08-06), [Q08.07](#q08-07); exercise [Ex08.2](#ex08-2).
 
 ## 3. Allocation: TLABs, escape analysis and scalar replacement
-<!-- TASK: SEC-M08-03 -->
 ### The problem it solves
+
+A team reviews a request handler that builds a few small objects per call: a `Point`, an `Optional`, a key record for a map lookup. A senior engineer asks for an object pool "because allocation is expensive in Java and every `new` takes a lock on the heap". The pool goes in, the code gets harder to read, and the latency does not move: it may even get worse, because pooled objects live long, get shared between threads and need their own synchronization. Two facts would have saved the work. In HotSpot, most `new` expressions are a pointer increment in memory that belongs to the calling thread alone. And when the JIT can prove a temporary object never leaves the compiled code, it does not allocate it at all. This section explains both, and why the second one is real but not something to build a design on.
+
 ### Mental model
+
+Picture each thread with its own notepad torn off a shared pad. Writing a new note is just moving the pen down the page: no one else writes on this notepad, so no one has to wait. Only when the notepad is full does the thread go back to the shared pad, which others also use, for a fresh one. That notepad is a **thread-local allocation buffer (TLAB)**, and moving the pen is **bump-the-pointer** allocation.
+
+The second idea happens before any note is written. If the JIT compiler can see that a note will be read only inside the code it is compiling, never handed to anyone else, never pinned to the wall, it keeps the values in its head (in registers or on the stack frame) and writes no note at all. That is **escape analysis** deciding the object does not escape, and **scalar replacement** replacing the object with its fields.
+
+```mermaid
+flowchart TD
+    N["new Point(x, y)"] --> E{"C2-compiled code, and the object<br/>does not escape?"}
+    E -- "yes" --> S["Scalar replacement:<br/>fields kept as values, no object"]
+    E -- "no (interpreter, C1, or it escapes)" --> T{"Fits in the thread's TLAB?"}
+    T -- "yes (common case)" --> B["Bump top by the object's size<br/>(no synchronization)"]
+    T -- "no" --> W{"TLAB's free space small<br/>enough to discard?"}
+    W -- "yes" --> R["Retire the TLAB, get a new one<br/>from the shared heap, allocate in it"]
+    W -- "no" --> O["Allocate this object outside<br/>the TLAB, in the shared heap"]
+    B --> Z["Zero the fields, write the header"]
+    R --> Z
+    O --> Z
+```
+
+What to notice: the expensive branches (anything that touches the shared heap) are the rare ones, and the cheapest branch of all, at the top, allocates nothing.
+
 ### How it actually works
+
+**What the JVMS says: nothing.** The JVMS describes the heap as the area "from which memory for all class instances and arrays is allocated" and "assumes no particular type of automatic storage management system" [Doc: JVMS 25 §2.5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3). TLABs, escape analysis and scalar replacement are HotSpot's answers to "how do we make that fast". Every statement below is HotSpot, JDK 25.
+
+**The TLAB fast path.** A `ThreadLocalAllocBuffer` is "a descriptor for thread-local storage used by the threads for allocation", "thread-private at any time"; it holds a `_start`, a `_top` ("address after last allocation") and an `_end` [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.hpp). Allocating in it is the whole of `ThreadLocalAllocBuffer::allocate`: if `end - top` is at least the object's size, set `top = top + size` and return the old `top`; otherwise return null [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.inline.hpp). There is no lock and no atomic instruction, because no other thread allocates in that buffer. TLABs are on by default (`-XX:+UseTLAB`, "enabled by default") [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java), and in the lab a child JVM reports `UseTLAB` true with origin `default` [Lab: TlabFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/TlabFlagsTest.java).
+
+**The slow path.** When the object does not fit, HotSpot's `MemAllocator::mem_allocate` goes through three steps in order [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp):
+
+1. Try the TLAB (the fast path above).
+2. If the TLAB's remaining free space is larger than its *refill waste limit*, keep the TLAB ("the amount free in the tlab is too large to discard") and fall through to step 3. Otherwise retire it, ask the collector for a new TLAB ("Any size between minimal and new_tlab_size is accepted") and allocate the object at its start.
+3. Allocate the object outside any TLAB, directly in the shared heap through the collector's `mem_allocate`.
+
+The waste limit starts at the TLAB's desired size divided by `TLABRefillWasteFraction` [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.cpp), whose default is 64, described as "Maximum TLAB waste at a refill (internal fragmentation)" [Src: HotSpot jdk-25-ga, tlab_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/tlab_globals.hpp). So a large array that does not fit a mostly empty TLAB goes to the shared heap, while a small object that does not fit a nearly full one triggers a refill. TLAB sizes adapt per thread (`ResizeTLAB`, on by default; `TLABSize` 0 means "set ergonomically") [Src: HotSpot jdk-25-ga, tlab_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/tlab_globals.hpp), which is why tuning them by hand is rarely needed.
+
+**Zeroing and the header.** Wherever the memory came from, HotSpot then clears the object's body and writes its header: `mem_clear` fills the words after the header with zeros, and `finish` writes the mark word and, with a release store, the class pointer (or, with compact object headers, the mark word that carries the class) so that a concurrent collector never sees a half-built object [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp). The zeroing is what gives fields their default values (JLS §4.12.5, [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)), and the header is the one [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers) took apart. Allocation cost is therefore roughly proportional to the object's size, not a fixed toll per `new`.
+
+**Escape analysis in C2.** HotSpot's optimizing JIT compiler, C2 (the "server compiler"), runs escape analysis on each method it compiles: it can "analyze the scope of a new object's uses and decide whether to allocate the object on the Java heap", and it has been enabled by default since Java SE 6u23 [Doc: Java 25 HotSpot VM Guide, Escape Analysis](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html). It classifies every allocation in the compiled code into one of three states [Src: HotSpot jdk-25-ga, escape.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/escape.hpp):
+
+| State | Meaning (escape.hpp) | What C2 may do |
+|---|---|---|
+| `NoEscape` | "does not escape method or thread and it is not passed to call. It could be replaced with scalar." | remove the allocation (scalar replacement) and its locks |
+| `ArgEscape` | "does not escape method or thread but it is passed as argument to call or referenced by argument" | keep the allocation, remove its locks |
+| `GlobalEscape` | "escapes the method or thread" | nothing |
+
+The Oracle guide gives the examples of `GlobalEscape`: an object "stored in a static field, stored in a field of an escaped object, or returned as the result of the current method". It also states the uses: after escape analysis, C2 "eliminates the scalar replaceable object allocations and the associated locks", "also eliminates locks for objects that do not globally escape", and "does not replace a heap allocation with a stack allocation for objects that do not globally escape" [Doc: Java 25 HotSpot VM Guide, Escape Analysis](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html). So HotSpot has two of the three classic uses of escape analysis, scalar replacement and lock elision, and not the third, stack allocation. The flags are C2 product flags, all true by default: `DoEscapeAnalysis` ("Perform escape analysis"), `EliminateAllocations` ("Use escape analysis to eliminate allocations") and `EliminateLocks` [Src: HotSpot jdk-25-ga, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/c2_globals.hpp) [Lab: TlabFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/TlabFlagsTest.java).
+
+**Scalar replacement, measured.** In the lab, a loop that creates a `Point(long x, long y)` per iteration and only reads its fields allocates 0 bytes per iteration once C2 has compiled it. The same loop allocates 32 bytes per iteration, one whole `Point` ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s 12-byte header plus 16 bytes of fields, padded), with `-XX:-DoEscapeAnalysis`, when the JVM runs only C1 (`-XX:TieredStopAtLevel=1`), which does not do this optimization, and in the interpreter alone (`-Xint`) [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). The measurement uses `com.sun.management.ThreadMXBean.getCurrentThreadAllocatedBytes`, which "returns an approximation of the total amount of memory, in bytes, allocated in heap memory for the current thread" [Doc: Java 25 API, com.sun.management.ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/ThreadMXBean.html#getCurrentThreadAllocatedBytes()). The values were exactly 0 and 32 in 8 runs out of 8 on 2026-12-03 (JDK 25.0.5.1, Linux/x64, 4 CPUs); the test asserts the wider invariant "under 16" and "at least 28".
+
+**What defeats it.** Escape analysis works on one compiled method *after inlining*, so whatever the compiler cannot see makes the object escape:
+
+- **Storing it where others can read it.** A `Point` written to a static field before its fields are read is `GlobalEscape`: in the lab it costs 32 bytes per iteration with escape analysis on [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). Adding it to a collection, a field of a long-lived object or a log event that is queued does the same.
+- **Passing it to a call that is not inlined.** When `sumOf(point)` is inlined, the object is local again and the lab loop allocates nothing; with `-XX:CompileCommand=dontinline,...::sumOf` the call stays a real call, the object is an argument (`ArgEscape`) and every `Point` is allocated [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). Inlining decisions (method size, call-site profile, megamorphic calls) are [10](10-jvm-performance-and-troubleshooting.md)'s subject; here it is enough that they decide escape.
+- **Not being compiled by C2 yet.** The interpreter and C1 allocate every object [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java), so a cold or rarely run path allocates no matter how local its objects are.
+
+**Deoptimization brings objects back.** Compiled code can be thrown away while it runs (deoptimized), for example when an assumption the JIT made stops holding. The interpreter then needs real objects, so HotSpot re-creates the eliminated ones: "the actual reallocation of previously eliminated objects occurs in realloc_objects" [Src: HotSpot jdk-25-ga, deoptimization.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/deoptimization.cpp). Program behavior is unchanged; only the cost moves. When and why code deoptimizes is [10](10-jvm-performance-and-troubleshooting.md)'s.
+
 ### Code
+
+The approach: measure the bytes one thread allocates per loop iteration, in a child JVM per setting, after a warm-up long enough for C2 to compile the loop, and compare loops that differ only in where their temporary object goes.
+
+1. Write three loops that each create one `Point` per iteration: one only reads its fields, one also stores it in a static field, one passes it to a small method.
+2. Run each loop 50 times one million iterations to warm it up, then read `getCurrentThreadAllocatedBytes` before and after one more run and divide by the iteration count.
+3. Return a checksum of the loop's results and print it, so the JIT cannot discard the loops as dead code.
+4. Start a child JVM per case: default flags, `-XX:-DoEscapeAnalysis`, `-XX:TieredStopAtLevel=1`, `-Xint`, and a `dontinline` compile command for the callee.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/s03/LoopShape.java
+    private static long nonEscaping(int iterations) {
+        long total = 0;
+        for (int i = 0; i < iterations; i++) {
+            Point point = new Point(i, i + 1L);
+            total += point.sum();
+        }
+        return total;
+    }
+
+    private static long storedInStaticField(int iterations) {
+        long total = 0;
+        for (int i = 0; i < iterations; i++) {
+            Point point = new Point(i, i + 1L);
+            lastPublished = point;
+            total += point.sum();
+        }
+        return total;
+    }
+```
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/s03/AllocationMeter.java
+    public static Measurement measure(LoopShape shape, int iterations, int warmUpRounds) {
+        long checksum = 0;
+        for (int round = 0; round < warmUpRounds; round++) {
+            checksum += shape.run(iterations);
+        }
+        long before = THREADS.getCurrentThreadAllocatedBytes();
+        checksum += shape.run(iterations);
+        long after = THREADS.getCurrentThreadAllocatedBytes();
+        return new Measurement((double) (after - before) / iterations, checksum);
+    }
+```
+
+| Loop (JDK 25.0.5.1, Linux/x64) | Default | `-XX:-DoEscapeAnalysis` | `-XX:TieredStopAtLevel=1` | `-Xint` | callee not inlined |
+|---|---|---|---|---|---|
+| `Point` only read | 0 | 32 | 32 | 32 | n/a |
+| `Point` stored in a static field | 32 | n/a | n/a | n/a | n/a |
+| `Point` passed to `sumOf` | 0 | n/a | n/a | n/a | 32 |
+
+Bytes per iteration, one measurement per child JVM after warm-up [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). These are observations of one JIT on one machine; the test asserts only that each allocating case costs at least 28 bytes and each optimized case less than 16.
+
+To see the TLAB machinery of a running JVM, log its per-collection TLAB summary:
+
+```bash
+java -Xlog:gc+tlab=debug -jar app.jar
+# [0.104s][debug][gc,tlab] GC(1) TLAB totals: thrds: 1  refills: 196 max: 196 slow allocs: 0 max 0 waste:  0.1% ...
+```
+
+In the lab, each line reports the threads, the TLAB refills, the slow (outside-TLAB) allocations and the waste since the last collection [Lab: TlabFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/TlabFlagsTest.java).
+
 ### Failure modes and operations
+
+- **A benchmark that "proves" allocation is free.** A microbenchmark whose objects never escape measures scalar replacement, not allocation: the lab's non-escaping loop allocates 0 bytes per iteration after warm-up [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). In production the same object may be stored, logged or passed to a method that is not inlined, and then it is allocated. Measure allocation on the real call path, with allocated bytes per request, and benchmark with a harness that controls warm-up and dead-code elimination (JMH, [10](10-jvm-performance-and-troubleshooting.md)).
+- **A small refactor that raises the allocation rate.** Storing a temporary in a field "for logging", publishing it to a queue, or splitting a method so the call is no longer inlined turns a removed allocation into a real one; in the lab the same loop goes from 0 to 32 bytes per iteration when the `Point` is stored in a static field or its callee is not inlined [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). Nothing fails; the young generation fills faster and collections run more often ([09](09-jvm-garbage-collection.md)). Watch allocated bytes per request (`getThreadAllocatedBytes`, or JFR allocation profiling in [10](10-jvm-performance-and-troubleshooting.md)) across releases, not only CPU and latency.
+- **Under load,** allocation fast paths do not contend, because each thread bumps its own TLAB [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.inline.hpp); what grows with load is the allocation rate, which the collector must keep up with. With `-Xlog:gc+tlab=debug` [Lab: TlabFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/TlabFlagsTest.java), `slow allocs` counts objects allocated outside the TLAB because they did not fit a TLAB with too much free space to discard (typically large arrays), and `waste` the TLAB space given up at refills [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp); a rising `slow allocs` count points at large allocations on a hot path.
+- **Start-up and cold paths.** Escape analysis exists only in C2-compiled code, so the first seconds of a process and rarely executed paths allocate every object; with C1 only or with `-Xint`, the lab loop allocates every `Point` [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). Allocation measured during warm-up overstates the steady state, and the reverse holds for short-lived processes (batch jobs, functions, CLI tools).
+- **Deployment.** Changing the JIT changes this behavior: a flag such as `-XX:TieredStopAtLevel=1` (sometimes added to speed up start-up) removes C2 and with it scalar replacement [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). Check the final flags of the production JVM with `-XX:+PrintFlagsFinal` ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)) before reasoning about its allocation.
+
+> [!NOTE]
+> **Framework vs language** (here: the JVMS vs HotSpot). The JLS and the JVMS say that `new` creates an object on the heap with default field values ([Doc: JLS §4.12.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.12.5), [Doc: JVMS 25 §2.5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3)) and nothing about how fast or where in the heap. TLABs, the refill policy, escape analysis, scalar replacement and lock elision are HotSpot implementation choices [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp) [Doc: Java 25 HotSpot VM Guide, Escape Analysis](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html), invisible to a correct program: an object that was scalar-replaced behaves exactly as if it had been allocated, and is re-created if the code deoptimizes. Another JVM, or HotSpot with other flags, may allocate more or less; code must never depend on either.
+
 ### Best practices and anti-patterns
+
+- Write small, short-lived objects (value records, iterators, builders, `Optional`) where they make the code clearer, because their allocation is a thread-local pointer bump [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.inline.hpp) and C2 may remove it entirely [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java).
+- Do not pool cheap objects, because a pool turns short-lived objects into long-lived shared ones that need synchronization and defeat escape analysis by escaping into the pool; pool only what is expensive to create, such as connections ([22](22-jdbc-and-connection-pooling.md)) and threads.
+- Do not design a hot path that is only fast if escape analysis succeeds, because it depends on C2, on warm-up and on inlining decisions [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java); where allocation truly matters, reuse a buffer you own or use primitive arrays ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)), and confirm with a measurement.
+- Measure allocation in bytes per request or per operation with `getThreadAllocatedBytes` or a profiler, because the allocation rate, not the count of `new` in the source, is what the collector pays for [Doc: Java 25 API, com.sun.management.ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/ThreadMXBean.html#getCurrentThreadAllocatedBytes()).
+- Leave `UseTLAB`, `TLABSize`, `DoEscapeAnalysis` and `EliminateAllocations` at their defaults, because TLABs resize per thread ergonomically [Src: HotSpot jdk-25-ga, tlab_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/tlab_globals.hpp) and turning escape analysis off only adds allocation [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java); use `-XX:-DoEscapeAnalysis` only as a diagnostic, to see how much a path depends on it.
+- **Security:** size limits on untrusted input must not count on escape analysis, because it is skipped in the interpreter and C1 and when objects escape: an attacker can drive cold code paths whose temporaries are all allocated [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java), so bound the work per request ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s object-count rule) rather than relying on the JIT to remove it.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M08-03 -->
+
+- *"Every `new` takes a global lock on the heap."* The common case is a bump of `top` inside the thread's own TLAB, with no lock and no atomic instruction; only a refill or an allocation outside the TLAB touches the shared heap [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp). The belief comes from picturing the heap as one shared structure that every thread updates directly.
+- *"Java allocates objects on the stack, like C++, when they do not escape."* HotSpot "does not replace a heap allocation with a stack allocation"; it removes the object and keeps its fields as scalar values (scalar replacement) [Doc: Java 25 HotSpot VM Guide, Escape Analysis](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html). The myth comes from C++ locals that live in the frame, and from descriptions of escape analysis that call scalar replacement "stack allocation".
+- *"Escape analysis means local objects are free."* Only in C2-compiled code, after warm-up, and only when the object stays inside the compiled code after inlining; the interpreter and C1 allocate it [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). It comes from microbenchmarks that measure the steady state of one tiny loop.
+- *"Object pooling is faster than allocation."* For small objects, allocation is a pointer bump [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.inline.hpp) and the object may not be allocated at all; a pool adds synchronization and keeps objects alive. Pools pay off for resources whose creation is expensive, like database connections ([22](22-jdbc-and-connection-pooling.md)); the myth generalizes that case to every object.
+- *"Allocation costs the same whatever the size."* Each object's memory is zeroed and its header written [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp), so cost grows with size, and objects that do not fit the TLAB take the slow path. The idea comes from thinking only of the pointer bump.
+
+Questions that drill this section: [Q08.08](#q08-08), [Q08.09](#q08-09); exercise [Ex08.2](#ex08-2).
 
 ## 4. Class loading, linking and initialization
 <!-- TASK: SEC-M08-04 -->
