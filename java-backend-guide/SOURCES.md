@@ -1065,6 +1065,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 
 - https://docs.oracle.com/en/java/javase/16/docs/specs/man/java.html#obsolete-java-options
 - https://docs.oracle.com/en/java/javase/17/docs/specs/man/java.html#removed-java-options
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/Instrumentation.html#getObjectSize(java.lang.Object)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/package-summary.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/MemoryUsage.html
 - https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#global-and-local-references
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java
@@ -1072,9 +1074,11 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html
+- https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.12.5
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.3.4
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.1
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.2
@@ -1084,12 +1088,20 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.6
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.1
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/fieldLayoutBuilder.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/fieldLayoutBuilder.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/metaspace.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceMirrorKlass.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp
 - https://openjdk.org/jeps/122
 - https://openjdk.org/jeps/197
 - https://openjdk.org/jeps/387
 - https://openjdk.org/jeps/444
+- https://openjdk.org/jeps/450
+- https://openjdk.org/jeps/519
+- https://openjdk.org/jeps/534
+- https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753
 - https://www.oracle.com/java/technologies/javase/8-compatibility-guide.html
 
 ## 17 spring-transactions

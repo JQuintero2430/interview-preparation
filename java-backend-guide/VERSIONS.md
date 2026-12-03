@@ -162,6 +162,15 @@ Each JEP's Status and Release fields were read from its page on 2026-11-28 (SEC-
 
 Process JEPs: JEP 3 (JDK release process) and JEP 12 (preview features) are "Active"; JEP 11 defines incubator modules. Sources: https://openjdk.org/jeps/3 , https://openjdk.org/jeps/11 , https://openjdk.org/jeps/12 , and https://openjdk.org/jeps/<number> for each JEP in the table.
 
+### HotSpot object layout (from openjdk.org JEP pages and the JDK 25 release notes, checked 2026-12-03)
+
+| Feature | JEP / issue | JDK 21 | JDK 24 | JDK 25 (latest LTS) | JDK 27 (latest release) |
+|---|---|---|---|---|---|
+| Compact object headers (`-XX:+UseCompactObjectHeaders`) | 450 (Experimental, Closed/Delivered, release 24) -> 519 (product, Closed/Delivered, release 25; non-goal: making it the default) -> 534 (default layout, Closed/Delivered, release 27; old layout not removed) | n/a | experimental, off by default, needs `-XX:+UnlockExperimentalVMOptions` | product option, off by default (lab: `UseCompactObjectHeaders = false {default}` on 25.0.5.1) | on by default |
+| `-XX:UseCompressedClassPointers` option | JDK-8350753 (fix version 25) | product option | product option | deprecated ("will be removed in a future Java version"); lab: warning "Option UseCompressedClassPointers was deprecated in version 25.0" | not re-read |
+
+Sources: https://openjdk.org/jeps/450 , https://openjdk.org/jeps/519 , https://openjdk.org/jeps/534 , https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753 . Lab: `labs/jvm/.../m08/s02/CompressedPointerFlagsTest` (SEC-M08-02).
+
 ### Value-based classes and value objects (from openjdk.org JEP and release pages, checked 2026-11-08)
 
 | Feature | JEP / issue | JDK 21 | JDK 25 (latest LTS) | JDK 27 (latest release) | JDK 28 (in development) |

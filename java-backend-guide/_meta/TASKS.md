@@ -1969,11 +1969,11 @@ Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.
 - Done by: S20261202-1802-claudecode-cloud (main session; tests first, one red run: the tiered `ReservedCodeCacheSize` printed 240 MiB + 4 KiB, so the test reads whole MiB)
 
 ### SEC-M08-02 · M · §2 Object layout: headers, compressed pointers and compact object headers
-- Status: `todo` · Deps: none · needs: none
+- Status: `done` · Deps: none · needs: none
 - Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-02`), lab `m08/s02/**` (main and test), `support/AgentJar.java` (test; created here, read-only afterwards); `SOURCES.md`, `VERSIONS.md` (JEP 519 row)
 - Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §2) and §4 entry §2; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261203-0002-claudecode-cloud (main session)
 
 ### SEC-M08-03 · M · §3 Allocation: TLABs, escape analysis and scalar replacement
 - Status: `todo` · Deps: SEC-M08-01, -02 · needs: none

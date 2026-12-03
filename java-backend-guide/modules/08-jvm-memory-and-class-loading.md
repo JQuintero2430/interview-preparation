@@ -181,15 +181,166 @@ java -XX:+PrintFlagsFinal -version | grep -E ' (ThreadStackSize|MaxMetaspaceSize
 Questions that drill this section: [Q08.01](#q08-01), [Q08.02](#q08-02), [Q08.03](#q08-03), [Q08.04](#q08-04).
 
 ## 2. Object layout: headers, compressed pointers and compact object headers
-<!-- TASK: SEC-M08-02 -->
 ### The problem it solves
+
+A pricing service keeps ten million entries in memory. Each entry holds an id, a price, a currency code and a timestamp: about 30 bytes of data, so the team budgets 300 MB of heap. The heap histogram after warm-up shows several times that. Nobody leaked anything. Each entry is an object with a header, each boxed `Long` and `Double` inside it is another object with its own header, each reference costs bytes of its own, and every object is padded to a multiple of 8 bytes. A second team raises `-Xmx` from 30 GB to 34 GB to make room and finds the heap holds *fewer* objects than before, because past about 32 GB every reference doubles in size. Both teams estimated memory from the fields they wrote, not from the objects the JVM builds. This section shows what an object costs in HotSpot, byte by byte, so the arithmetic can be done before the histogram does it for you.
+
 ### Mental model
+
+Think of every object as a parcel. Before any content goes in, the parcel gets a shipping label (the **header**): who the parcel belongs to (its class), and a few stamps the warehouse uses (a hash code once someone asks for one, lock state, how many collections it has survived). Then the contents (the **fields**), packed big items first so small ones fill the gaps. Then the box is rounded up to the next standard size (**alignment padding**, 8 bytes by default). A reference is not the parcel; it is a slip of paper with the parcel's address, and HotSpot can write that address in 4 bytes instead of 8 as long as the warehouse is small enough (**compressed oops**). **Compact object headers** shrink the label itself, by writing the class onto the same stamp strip.
+
+```mermaid
+flowchart LR
+    subgraph Def["Default (JDK 25): new Object(), 16 bytes"]
+        D1["mark word<br/>8 bytes"] --> D2["class pointer<br/>4 bytes"] --> D3["padding<br/>4 bytes"]
+    end
+    subgraph Cmp["Compact headers: new Object(), 8 bytes"]
+        C1["mark word with class pointer inside<br/>8 bytes"]
+    end
+    subgraph Arr["Default: int[3], 32 bytes"]
+        A1["mark word<br/>8"] --> A2["class pointer<br/>4"] --> A3["length<br/>4"] --> A4["3 × int<br/>12"] --> A5["padding<br/>4"]
+    end
+```
+
+What to notice: the class pointer stops costing its own 4 bytes under compact headers, but an object only shrinks when the saving crosses an 8-byte boundary, which is why `new Object()` halves and many other objects do not change at all.
+
 ### How it actually works
+
+**What the JVMS says: nothing.** "The Java Virtual Machine does not mandate any particular internal structure for objects" [Doc: JVMS 25 §2.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7). Everything below is HotSpot on a 64-bit platform, the JVM of OpenJDK. The sizes come from `Instrumentation.getObjectSize`, which returns "an implementation-specific approximation of the amount of storage consumed by the specified object", useful "for comparison within an implementation but not between implementations" [Doc: Java 25 API, Instrumentation.getObjectSize](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/Instrumentation.html#getObjectSize(java.lang.Object)). It is a shallow size: the object itself, not the objects its fields refer to.
+
+**The header: mark word and class word.** HotSpot stores per-object metadata in a header that serves four subsystems: garbage collection (forwarding pointers and the object's age), the type system (the object's class, used for method dispatch, casts and reflection), locking, and the identity hash code once it has been computed. The header is a **mark word** "the size of a machine address" (8 bytes on 64-bit) followed by a **class word**, 8 bytes, or 4 with compressed class pointers, which are on by default, so a 64-bit header takes 12 or 16 bytes [Doc: JEP 450](https://openjdk.org/jeps/450). The mark word's bit layout at `jdk-25-ga` is, from the most significant bit: 22 unused bits, a 31-bit identity hash, 4 unused bits, a 4-bit GC age, a self-forwarding bit and 2 lock bits; the lock bits tell whether the object is unlocked, locked or has an inflated monitor [Src: HotSpot jdk-25-ga, markWord.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp). Locking and the monitor are [11](11-concurrency-threads-and-jmm.md)'s subject; how the age bits drive promotion is [09](09-jvm-garbage-collection.md)'s.
+
+**Fields, packed by size.** After the header come the fields. HotSpot does not keep declaration order: its layout builder allocates primitive fields "from the biggest to the smallest", places each one in "the smallest empty slot able to fit the field (satisfying both size and alignment requirements)", and allocates reference fields together in one block [Src: HotSpot jdk-25-ga, fieldLayoutBuilder.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/fieldLayoutBuilder.cpp). A field takes its type's size: 1 byte for `byte` and `boolean`, 2 for `char` and `short`, 4 for `int` and `float`, 8 for `long` and `double` [Src: HotSpot jdk-25-ga, fieldLayoutBuilder.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/fieldLayoutBuilder.hpp), and a reference takes 4 or 8 bytes depending on compressed oops (below). In the lab, a class declaring `byte`, `long`, `byte` takes 24 bytes in both header modes; in declaration order, with the `long` aligned to 8, it would need 32 [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). Finally the object is padded to `ObjectAlignmentInBytes`, which is 8 by default [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java).
+
+**Arrays add a length.** An array's header is followed by a 4-byte length and then the elements, so `int[0]` takes 16 bytes and `int[3]` takes 12 + 4 + 12 = 28, padded to 32 [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). A `boolean` is not a bit: the JVMS compiles `boolean` expressions to `int` operations and, "in Oracle's Java Virtual Machine implementation", encodes `boolean` arrays as byte arrays, "using 8 bits per boolean element" [Doc: JVMS 25 §2.3.4](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.3.4). In the lab a `boolean[64]` takes 80 bytes (16 + 64) and an object with one `boolean` field takes 16 [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java); a `java.util.BitSet` is the type that stores one bit per flag ([04 §10](04-java-collections-internals.md#10-choosing-a-collection-complexity-memory-and-workload)).
+
+**The arithmetic.** Put together, the shallow size of an object is the header plus its fields (or the array length plus its elements), rounded up to the alignment. The lab's `ObjectLayout` record does exactly that sum, and for every sample the lab measures (plain objects, wrappers, a record, classes with mixed fields, primitive and reference arrays) it predicts the size `getObjectSize` reports under all three settings below [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). It counts bytes, not positions; where each field sits is the layout builder's business.
+
+**Compressed oops: 4-byte references.** An *oop* ("ordinary object pointer") is HotSpot's name for a managed pointer to an object. Because objects are aligned on 8-byte boundaries, HotSpot can store a reference as a 32-bit offset counted in 8-byte units from the heap's base: "oops can be used to address up to four billion objects (not bytes), or a heap size of up to about 32 gigabytes", and decoding means scaling by 8 and adding the heap base [Doc: Java 25 HotSpot VM Guide, Compressed Ordinary Object Pointer](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html). The `java` man page states that compressed oops are on by default, that the default range "is 32 GB", and that the limit is `4GB * ObjectAlignmentInBytes`, so a larger alignment buys a larger compressed heap at the cost of more padding between objects [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). In the lab, `UseCompressedOops` is true at `-Xmx31g` and false at `-Xmx32g`; at `-Xmx48g` it is false with the default alignment and true with `-XX:ObjectAlignmentInBytes=16` [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java). Without compressed oops, every reference field and every element of an `Object[]` takes 8 bytes: an `Object[4]` grows from 32 to 48 bytes [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java).
+
+**Compressed class pointers.** The class word is compressed the same way, as a 32-bit offset into the compressed class space that [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory) described [Doc: JEP 450](https://openjdk.org/jeps/450). Java 25 deprecated the switch: "The option UseCompressedClassPointers is deprecated in Java SE 25 and will be removed in a future Java version", because the uncompressed mode "causes the JVM to use more memory" and "serves very little purpose today"; the default 1 GB class space "can hold up to about 1.5 million classes" [Doc: JDK 25 release notes, JDK-8350753](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753). In the lab, `-XX:-UseCompressedClassPointers` prints "Option UseCompressedClassPointers was deprecated in version 25.0" [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java).
+
+**Compact object headers.** `-XX:+UseCompactObjectHeaders` removes the class word by moving the class pointer, shrunk from 32 to 22 bits, into the mark word, which makes the whole header 64 bits. The hash keeps its size, four bits are reserved for Project Valhalla, and locking no longer overwrites the header with a pointer, so the class is always readable [Doc: JEP 450](https://openjdk.org/jeps/450). The mark-word comment at `jdk-25-ga` shows the same layout: `klass:22 hash:31` above the age and lock bits [Src: HotSpot jdk-25-ga, markWord.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp). The feature was experimental in Java 24 [Experimental in Java 24: -XX:+UnlockExperimentalVMOptions] [Doc: JEP 450](https://openjdk.org/jeps/450) and is a product feature in Java 25 that is still off by default: JEP 519's non-goal is "to make compact object headers be the default object-header layout" [Final since Java 25, JEP 519] [Doc: JEP 519](https://openjdk.org/jeps/519). The man page describes the gain as "4 bytes per object (on average)" [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). Per object the saving is never 4, though: padding to 8 means an object either shrinks by 8 or not at all. In the lab, `new Object()` goes from 16 to 8 bytes, a record of two `int`s from 24 to 16 and an `int[3]` from 32 to 24, while an `Integer` stays at 16 (12 + 4 is already 16; 8 + 4 pads back up to 16) [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). JEP 519 reports SPECjbb2015 using "22% less heap space and 8% less CPU time" in one setting [Doc: JEP 519](https://openjdk.org/jeps/519); that is a benchmark result on Oracle's setup, not a number to promise for a given service.
+
+**What boxing costs.** A `long` field takes 8 bytes inside its object. A `Long` field takes a 4-byte reference plus a separate 24-byte `Long` object (12 header + 8 value, padded): in the lab a class with one `long` field takes 24 bytes, while a class with one `Long` field takes 16 plus the 24 of the `Long`, 40 in all [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). The same arithmetic is why a `List<Integer>` costs far more than an `int[]`, and why [04 §10](04-java-collections-internals.md#10-choosing-a-collection-complexity-memory-and-workload) prefers primitive arrays for large numeric data. Value classes, which would let such objects be stored without identity or header, are not in any Java release this guide teaches ([02 §8](02-java-equality-immutability-records.md#8-value-based-classes-and-identity)).
+
+| Object (HotSpot, 64-bit, JDK 25.0.5.1) | Default | `-XX:+UseCompactObjectHeaders` | `-XX:-UseCompressedOops` |
+|---|---|---|---|
+| `new Object()` | 16 | 8 | 16 |
+| `Integer` | 16 | 16 | 16 |
+| `Long` | 24 | 16 | 24 |
+| record of two `int`s | 24 | 16 | 24 |
+| class with one `Long` field (shallow) | 16 | 16 | 24 |
+| class with fields `byte`, `long`, `byte` | 24 | 24 | 24 |
+| `int[0]` | 16 | 16 | 16 |
+| `int[3]` | 32 | 24 | 32 |
+| `byte[1]` | 24 | 16 | 24 |
+| `boolean[64]` | 80 | 80 | 80 |
+| `Object[4]` | 32 | 32 | 48 |
+
+Every cell is a lab measurement in bytes, made with `Instrumentation.getObjectSize` in a child JVM per column, and equals `ObjectLayout`'s prediction [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). They hold for this JDK and platform; read your own with the probe below before relying on them.
+
 ### Code
+
+The approach: estimate a class's shallow size from the rules above, then check the estimate against what the JVM itself reports, in a separate JVM per header and pointer setting so that one test run sees all three.
+
+1. Model a layout as three numbers: header bytes (12 by default, 8 with compact headers), reference bytes (4 with compressed oops, 8 without) and the alignment (8).
+2. An instance's size is the header plus the sum of its field sizes; an array's is the header plus a 4-byte length plus its elements; both are rounded up to the alignment.
+3. To measure, build a `-javaagent` jar whose manifest names an agent class with a `premain(String, Instrumentation)` method; the JVM calls it before `main` and hands over the `Instrumentation` instance [Doc: Java 25 API, java.lang.instrument](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/package-summary.html).
+4. Start one child JVM per setting with that agent and a probe class that prints `name=bytes` for each sample, and compare the printed sizes with the model.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/s02/ObjectLayout.java
+public record ObjectLayout(int headerBytes, int referenceBytes, int alignmentBytes) {
+
+    // Mark word (8 bytes) + compressed class pointer (4 bytes); compressed oops; ObjectAlignmentInBytes = 8.
+    public static final ObjectLayout DEFAULT = new ObjectLayout(12, 4, 8);
+
+    // -XX:+UseCompactObjectHeaders: the class pointer lives inside the 8-byte mark word.
+    public static final ObjectLayout COMPACT_HEADERS = new ObjectLayout(8, 4, 8);
+
+    // -XX:-UseCompressedOops, or a heap too large for them: every reference takes 8 bytes.
+    public static final ObjectLayout UNCOMPRESSED_OOPS = new ObjectLayout(12, 8, 8);
+
+    private static final int ARRAY_LENGTH_BYTES = 4;
+
+    public long instanceSize(FieldType... fields) {
+        long payload = Arrays.stream(fields).mapToLong(this::bytes).sum();
+        return alignUp(headerBytes + payload);
+    }
+
+    public long arraySize(FieldType component, int length) {
+        return alignUp(headerBytes + ARRAY_LENGTH_BYTES + (long) length * bytes(component));
+    }
+
+    private long bytes(FieldType type) {
+        return type == FieldType.REFERENCE ? referenceBytes : type.bytes();
+    }
+
+    private long alignUp(long size) {
+        return (size + alignmentBytes - 1) / alignmentBytes * alignmentBytes;
+    }
+}
+```
+
+The measuring side is test code. The agent jar holds nothing but its manifest: the JVM loads the agent class through the system class loader [Doc: Java 25 API, java.lang.instrument](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/package-summary.html), which finds it on the test class path, as the passing tests show.
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/support/AgentJar.java
+    public static Path write(Path directory) throws IOException {
+        Manifest manifest = new Manifest();
+        Attributes attributes = manifest.getMainAttributes();
+        attributes.put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        attributes.put(new Attributes.Name("Premain-Class"), SizeAgent.class.getName());
+        Path jar = directory.resolve("size-agent.jar");
+        try (OutputStream file = Files.newOutputStream(jar);
+                JarOutputStream ignored = new JarOutputStream(file, manifest)) {
+            // The manifest, written by the constructor, is the whole jar.
+        }
+        return jar;
+    }
+```
+
+`ObjectSizesTest` starts `ObjectSizeProbe` three times, with no flag, with `-XX:+UseCompactObjectHeaders` and with `-XX:-UseCompressedOops`, and checks every printed size against `ObjectLayout` [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java); `CompressedPointerFlagsTest` reads the flag values for the heap-size and deprecation claims [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java). To see whether a running JVM uses compressed oops and compact headers:
+
+```bash
+java -Xmx32g -XX:+PrintFlagsFinal -version | grep -E ' (UseCompressedOops|UseCompressedClassPointers|UseCompactObjectHeaders|ObjectAlignmentInBytes) '
+```
+
 ### Failure modes and operations
+
+- **A heap just above the compressed-oops limit holds less.** Past `4GB * ObjectAlignmentInBytes` (32 GB by default) [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java), HotSpot turns compressed oops off and every reference doubles: in the lab `UseCompressedOops` flips from true at `-Xmx31g` to false at `-Xmx32g`, and an `Object[4]` grows from 32 to 48 bytes [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java) [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). For a reference-heavy heap (maps, lists, object graphs), the extra 4 bytes per reference can eat the extra gigabytes, which is the second team's story above. The fix is to stay below the limit, scale out instead, or raise `ObjectAlignmentInBytes` and pay its padding, and to measure live data after the change rather than assume.
+- **Compact headers that are quietly not on.** The JVM switches compact headers off when they cannot work instead of refusing to start: in the lab, `-XX:+UseCompactObjectHeaders` with `-XX:-UseCompressedClassPointers` prints "Compact object headers require compressed class pointers. Disabling compact object headers." and starts with the flag false [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java). JEP 450 lists the other cases as delivered in Java 24: a heap larger than 8 TB with a collector other than ZGC, legacy stack locking, and JVMCI [Doc: JEP 450](https://openjdk.org/jeps/450). Check the final value with `-XX:+PrintFlagsFinal` or `HotSpotDiagnosticMXBean`, not the command line.
+- **Too many classes for the class space.** With compressed class pointers, classes live in the class space, 1 GB by default, about 1.5 million classes; the release notes call an application that loads far more than 100,000 classes "very likely a pathological situation, such as a class loader leak" [Doc: JDK 25 release notes, JDK-8350753](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753). The symptom is `OutOfMemoryError: Compressed class space` ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)); the cause is usually [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s leak, not a need for `-XX:-UseCompressedClassPointers`, which Java 25 deprecated.
+- **Under load,** per-object overhead turns into collector work: more bytes per entry means the heap fills sooner, so collections run more often and copy more ([09](09-jvm-garbage-collection.md)). It shows in a class histogram as large instance counts of small types such as `java.lang.Long` (`jcmd <pid> GC.class_histogram`, [04 §10](04-java-collections-internals.md#10-choosing-a-collection-complexity-memory-and-workload)); measuring live sets and heap dumps is [10](10-jvm-performance-and-troubleshooting.md)'s.
+- **Deployment.** Turning compact headers on is a JVM flag, so it rolls out like any flag change, one instance group at a time, comparing the live heap after a full collection before and after. It changes no application behavior: the JVMS leaves layout to the implementation [Doc: JVMS 25 §2.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7), and JEP 450 requires the old layout and sizes to be kept exactly when the feature is off [Doc: JEP 450](https://openjdk.org/jeps/450).
+
+> [!NOTE]
+> **Version notes.** Java 24: compact object headers [Experimental in Java 24: -XX:+UnlockExperimentalVMOptions] [Doc: JEP 450](https://openjdk.org/jeps/450). Java 25 (default): compact object headers are a product option, off by default [Final since Java 25, JEP 519] [Doc: JEP 519](https://openjdk.org/jeps/519); `UseCompressedClassPointers` is deprecated [Deprecated since Java 25 — use the default compressed class pointers, with -XX:CompressedClassSpaceSize if the class space is too small] [Doc: JDK 25 release notes, JDK-8350753](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753). Java 27: compact object headers become the default layout, with the old layout kept [Doc: JEP 534](https://openjdk.org/jeps/534).
+
+> [!NOTE]
+> **Framework vs language** (here: the JVMS vs HotSpot). The JVMS mandates no internal structure for objects [Doc: JVMS 25 §2.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7) and only says how `boolean` arrays are encoded in Oracle's implementation [Doc: JVMS 25 §2.3.4](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.3.4). Headers, mark words, compressed oops and class pointers, field packing, `ObjectAlignmentInBytes` and compact headers are HotSpot's [Src: HotSpot jdk-25-ga, markWord.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp), and `Instrumentation.getObjectSize` is "implementation-specific" [Doc: Java 25 API, Instrumentation.getObjectSize](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/Instrumentation.html#getObjectSize(java.lang.Object)). Code can rely on no size; capacity plans rely on measured sizes for the JVM and flags in production.
+
 ### Best practices and anti-patterns
+
+- Estimate memory per object, not per field: header, fields, padding, and every boxed value as its own object, because the histogram counts objects, and the lab's measured `Long` field costs 40 bytes where a `long` field costs 8 inside a 24-byte object [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java).
+- Use primitive fields and primitive arrays for large numeric data in hot caches, because each boxed element is an object with a header and a reference to it ([04 §10](04-java-collections-internals.md#10-choosing-a-collection-complexity-memory-and-workload); Ex08.2 redesigns such an entry).
+- Keep `-Xmx` below 32 GB unless measurement shows a larger heap actually holds more, because above the limit every reference costs 8 bytes instead of 4 [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java).
+- Try `-XX:+UseCompactObjectHeaders` on Java 25 in a canary for heaps of many small objects, and keep it only if live data and CPU improve for your workload, because it is a product feature but off by default [Doc: JEP 519](https://openjdk.org/jeps/519) and its per-object saving is 0 or 8 bytes depending on the shape [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java).
+- Remove `-XX:-UseCompressedClassPointers` and `-XX:+UseCompressedClassPointers` from start scripts, because the option is deprecated in Java 25, the `+` form is the default and the `-` form costs memory and disables compact headers [Doc: JDK 25 release notes, JDK-8350753](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753) [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java).
+- Do not reorder fields by hand to save bytes, because HotSpot already packs them by size whatever the declaration order [Src: HotSpot jdk-25-ga, fieldLayoutBuilder.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/fieldLayoutBuilder.cpp).
+- **Security:** bound untrusted input by the object count it creates, not by its byte length, because a small payload can expand many times on the heap: a JSON array of numbers parsed into a `List<Long>` costs at least a 4-byte reference plus a 24-byte `Long` per element outside the small-value cache, in the lab's default layout [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java), while `1,` is two bytes of input.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M08-02 -->
+
+- *"An object's size is the sum of its fields."* It is the header, plus the fields, plus padding to 8 bytes, and a boxed field adds a whole object: `new Object()` with no fields takes 16 bytes by default [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). The myth comes from C structs, whose size is close to the sum of their members.
+- *"A `boolean` takes one bit."* A `boolean` field or array element takes a byte in HotSpot; `boolean[]` is encoded as a byte array [Doc: JVMS 25 §2.3.4](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.3.4) [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). The idea comes from the value having two states; `BitSet` is the type that packs bits.
+- *"Compressed oops limit the heap to 4 GB."* 32-bit offsets count 8-byte units, so they reach about 32 GB by default, and more with a larger `ObjectAlignmentInBytes` [Doc: Java 25 HotSpot VM Guide, Compressed Ordinary Object Pointer](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html) [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java). The myth comes from 32-bit pointers on 32-bit JVMs, which do stop at 4 GB of address space.
+- *"Compact object headers are on by default in Java 25."* They are a product feature in 25 but off by default; JEP 519 explicitly does not make them the default [Doc: JEP 519](https://openjdk.org/jeps/519), and the lab's child JVM reports `UseCompactObjectHeaders` false [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java). The confusion comes from "no longer experimental" being read as "enabled", and from Java 27, where they are the default [Doc: JEP 534](https://openjdk.org/jeps/534).
+- *"Compact headers save 4 bytes on every object."* They save 4 bytes of header, which the 8-byte padding turns into 8 bytes or nothing per object: an `Integer` stays at 16 [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). The "4 bytes per object" in the man page is an average over a heap [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java).
+- *"Fields are laid out in the order they are declared."* HotSpot sorts primitives from biggest to smallest and fills gaps [Src: HotSpot jdk-25-ga, fieldLayoutBuilder.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/fieldLayoutBuilder.cpp). Since the JVMS mandates no internal structure for objects [Doc: JVMS 25 §2.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7), no program may depend on any order. The belief comes from C, where the standard keeps member order.
+
+Questions that drill this section: [Q08.05](#q08-05), [Q08.06](#q08-06), [Q08.07](#q08-07); exercise [Ex08.2](#ex08-2).
 
 ## 3. Allocation: TLABs, escape analysis and scalar replacement
 <!-- TASK: SEC-M08-03 -->
