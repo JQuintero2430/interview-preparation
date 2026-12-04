@@ -1218,6 +1218,11 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/442
 - https://openjdk.org/jeps/454
 - https://openjdk.org/jeps/472
+- https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Long.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Reference.java
+- https://openjdk.org/jeps/374
+- https://www.oracle.com/java/technologies/javase/jdk7-relnotes.html
 
 ## 17 spring-transactions
 

@@ -1538,28 +1538,342 @@ Questions that drill this section: [Q08.25](#q08-25), [Q08.26](#q08-26).
 
 ## Question bank
 
-<!-- TASK: QB-M08-01 -->
 <a id="q08-01"></a>
 ### Q08.01 · Concept · The JVM's run-time data areas: which are per thread, which are shared, and what lives in each
+<!-- ledger: honeywell-optum-md-01-33 -->
+
+An interviewer asks: "Name the memory areas of a running JVM. Which does each thread get for itself, and which do all threads share? And where are a `static` field, a `final` field and a `static final` constant stored?" A candidate answers: "Heap, stack and PermGen. `static` and `static final` variables go to PermGen, `final` variables go to a constant area, and everything else is on the heap." Answer the question, and correct the candidate.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Per thread: a pc register, a JVM stack of frames (one per method call in progress, holding its locals and operand stack) and a native method stack. Shared: the heap (every object and array) and the method area (per-class structures, including each class's run-time constant pool). That is what the JVMS requires of every JVM. HotSpot implements the method area as Metaspace, in native memory, and adds the code cache and other native memory. PermGen has not existed since Java 8. A `static` field, `final` or not, is stored with its class: in HotSpot, inside the class's `java.lang.Class` object on the heap. An instance field, `final` or not, is stored inside its object on the heap. `final` changes whether a variable can be reassigned, never where it lives. A `static final` constant variable is also copied, at compile time, into the class files that read it.
+
+**Full explanation.** The JVMS splits the run-time data areas by lifetime: some "are created on Java Virtual Machine start-up and are destroyed only when the Java Virtual Machine terminates", and "per-thread data areas are created when a thread is created and destroyed when the thread terminates" [Doc: JVMS 25 §2.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5). [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory) walks through each area; the map is:
+
+| Area | Per thread or shared | What lives there |
+|---|---|---|
+| pc register | per thread | address of the JVM instruction being executed (undefined in a `native` method) |
+| JVM stack | per thread | frames: local variables, operand stack, a link to the class's run-time constant pool |
+| Native method stack | per thread | C frames of native code ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)) |
+| Heap | shared | all class instances and arrays |
+| Method area | shared | per-class structures: run-time constant pool, field and method data, method code |
+
+The table restates JVMS §2.5.1 to §2.5.6 [Doc: JVMS 25 §2.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5). The JVMS fixes *which* areas exist, not *where* they are: the method area is "logically part of the heap", but its location is not mandated [Doc: JVMS 25 §2.5.4](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.4). HotSpot puts class metadata in Metaspace, in native memory, since Java 8 [Doc: JEP 122](https://openjdk.org/jeps/122), and adds areas the JVMS does not name: the compressed class space, the code cache for JIT-compiled code, and native memory for the collector, the compilers and libraries [Lab: RuntimeDataAreasTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s01/RuntimeDataAreasTest.java). [Q08.04](#q08-04) lists those with their flags.
+
+Correcting the candidate, claim by claim:
+- **"Heap, stack and PermGen."** PermGen was HotSpot's, not the JVMS's, and JEP 122 removed it in Java 8 [Doc: JEP 122](https://openjdk.org/jeps/122); [Q08.03](#q08-03) is the history. The list also misses the per-thread pc register and native method stack, the method area, and HotSpot's code cache.
+- **"`static` variables go to PermGen."** JEP 122 moved "class statics" from PermGen to the Java heap [Doc: JEP 122](https://openjdk.org/jeps/122). In HotSpot they live in the class's `java.lang.Class` object, its *mirror*: `InstanceMirrorKlass` describes `Class` instances as special "because they contain the static fields of the class in addition to the normal fields of Class" [Src: HotSpot jdk-25-ga, instanceMirrorKlass.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceMirrorKlass.hpp). So a static field lives as long as its class, and a class can be unloaded only when its defining loader can be reclaimed [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7), which is how a static cache in a redeployed web application keeps a whole loader alive ([Q08.18](#q08-18)).
+- **"`final` variables go to a constant area."** `final` is a rule about assignment that the compiler checks. A `final` instance field is stored in its object like any other field, and a `final` local in its frame like any other local [Doc: JVMS 25 §2.6.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.1) [Doc: JVMS 25 §2.5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3).
+- **"`static final` goes to PermGen."** It is a static field, so it lives in the mirror on the heap. If it is a *constant variable* (a `final` primitive or `String` initialized with a constant expression), the compiler also gives it a `ConstantValue` attribute and copies its value into every class that reads it; in the lab, the reader's bytecode holds the value, and reading the constant does not even initialize the declaring class [Lab: LinkingTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/LinkingTest.java) [Lab: InitializationTriggersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/InitializationTriggersTest.java). That copy, in each reader's class file and so in its constant pool, is the grain of truth behind "a constant area" ([§4](#4-class-loading-linking-and-initialization)).
+
+**Follow-ups an interviewer will ask.**
+- *Where do string literals live?* In the string pool, whose `String` objects are on the heap; HotSpot moved interned strings out of PermGen in JDK 7 [Doc: JDK 7 release notes](https://www.oracle.com/java/technologies/javase/jdk7-relnotes.html). The pool's rules are [06 §6](06-java-exceptions-strings-io.md#6-strings-the-pool-compact-strings-concatenation-and-the-string-api) and [Q06.16](06-java-exceptions-strings-io.md#q06-16).
+- *Is a virtual thread's stack on the JVM stack?* No: "the stacks of virtual threads are stored in Java's garbage-collected heap as stack chunk objects" [Doc: JEP 444](https://openjdk.org/jeps/444), while the carrier platform thread keeps its own native stack ([14](14-concurrency-virtual-threads.md)).
+- *Which areas can throw `OutOfMemoryError`?* All shared ones and the stacks: the heap (`Java heap space`), Metaspace and the class space (`Metaspace`, `Compressed class space`), direct buffers (`Direct buffer memory`), and a stack that cannot be created for a new thread; a stack that grows past its limit throws `StackOverflowError` instead [Doc: JVMS 25 §2.5.2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.2) [Src: HotSpot jdk-25-ga, metaspace.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/metaspace.cpp). The messages are listed in [06 §4](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors).
+- *Are the areas the same on every JVM?* The five JVMS areas are; their names, layout and flags are not. Metaspace, the class space and the segmented code cache are HotSpot's, the JVM of OpenJDK and of most vendor builds ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), "Framework vs language").
+
+**Trap to avoid.** Answering with a Java 7 picture. "Statics in PermGen" and "`final` decides where a variable lives" are both wrong on every JVM a team runs today; say "class metadata in Metaspace, statics in the `Class` object on the heap", and keep `final` out of the memory answer.
+
+</details>
 
 <a id="q08-02"></a>
 ### Q08.02 · Difference · Stack vs heap: where locals, parameters, objects, fields and static fields live, and how long each lives
+<!-- ledger: core-java-240-06-21, core-java-240-06-09, core-java-240-06-11, core-java-pdf-03-15 -->
+
+Given these members of a class `FrameAndHeap`, say for each of `first`, `second`, `names`, the `ArrayList`, the strings it holds, and the field `calls` where it is stored and when it stops existing. Then answer the follow-on claims a candidate made: "local variables are created when the method is created", "a local's object dies when the method returns", "instance variables don't need initializing, but they are on the stack while the method runs", and "the stack is garbage collected, just faster".
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/s01/FrameAndHeap.java
+    private int calls; // an instance field: stored inside this object, on the heap, with a default value of 0
+
+    public List<String> collect(String first, String second) {
+        calls++;
+        List<String> names = new ArrayList<>();
+        names.add(first);
+        names.add(second);
+        return names;
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `first`, `second` and `names` are slots in the frame of this call to `collect`: the frame is created when the method is *invoked* and popped when the call completes, normally or with an exception. They hold references, not objects. The `ArrayList` and the strings are objects, so they are on the heap, and they live as long as something reachable refers to them: the list outlives the frame because `collect` returns it. `calls` is an instance field, so it is stored inside the `FrameAndHeap` object on the heap, starts at 0 by default, and lives as long as that object. A static field would be stored with its class and live until the class is unloaded. The rule is "local or parameter → frame; object or any field, whatever its type → heap", and frames are popped, never garbage collected.
+
+**Full explanation.** The JVMS gives each thread a stack of frames: "a new frame is created each time a method is invoked" and "destroyed when its method invocation completes, whether that completion is normal or abrupt" [Doc: JVMS 25 §2.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6). A frame's local-variable array holds the parameters and locals, one slot for an `int`, `float` or `reference`, two for a `long` or `double` [Doc: JVMS 25 §2.6.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.1), and the heap is the area "from which memory for all class instances and arrays is allocated" [Doc: JVMS 25 §2.5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3). [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory) has the full picture. Side by side:
+
+| | Stored in | Created | Ends | Initial value |
+|---|---|---|---|---|
+| Parameter (`first`, `second`) | the frame | when the method is invoked, with the argument's value | when the call completes | the argument |
+| Local variable (`names`) | the frame | when the method is invoked (its slot) | when the call completes | none: must be assigned before use |
+| Object or array (the `ArrayList`) | the heap | by `new` (or a literal, for strings) | when no longer reachable, then reclaimed by the collector | fields zeroed |
+| Instance field (`calls`) | inside its object, on the heap | with the object | with the object | default value (0, `false`, `null`) |
+| Static field | with its class (HotSpot: the `Class` object, on the heap) | when the class is prepared (linking) | when the class is unloaded | default value, then its initializer |
+
+The rows come from JVMS §2.6 and §2.5.3 above, the default-value rules of JLS §4.12.5 (fields and array components get a default "when it is created", a local "must be explicitly given a value before it is used") [Doc: JLS 25 §4.12.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.12.5), preparation, which creates the static fields and sets them to their default values [Doc: JVMS 25 §5.4.2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.2), and class unloading in JLS §12.7 [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7). The static-field row is HotSpot's layout [Src: HotSpot jdk-25-ga, instanceMirrorKlass.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceMirrorKlass.hpp). In the lab, two calls to `collect` return two different lists, the first keeping its contents after its frame is gone, and `calls` counts both calls; a method that reads an unassigned local does not compile (`compiler.err.var.might.not.have.been.initialized`), while a new object's `int` field reads 0 [Lab: RuntimeDataAreasTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s01/RuntimeDataAreasTest.java).
+
+The candidate's claims:
+- **"Locals are created when the method is created."** A method is declared once; its locals exist per *invocation*, in that invocation's frame. A recursive method has one set of locals per active call, which is why deep recursion exhausts the stack.
+- **"A local's object dies when the method returns."** The *reference* in the frame is gone; the object lives on while anything reachable still refers to it, here the caller holding the returned list. An object no one refers to after the return becomes unreachable and is reclaimed at some later collection, not at the return [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1).
+- **"Instance variables are on the stack while the method runs."** They never move: `calls` stays inside its object. The frame holds `this`, a reference to that object: "on instance method invocation, local variable 0 is always used to pass a reference to the object on which the instance method is being invoked" [Doc: JVMS 25 §2.6.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.1). And "don't need initializing" holds only for fields: they get a default value, while a local must be assigned before it is read [Doc: JLS 25 §4.12.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.12.5).
+- **"The stack is garbage collected."** Frames are popped when their call completes [Doc: JVMS 25 §2.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6). The collector only reads live frames, as the roots it traces from ([09](09-jvm-garbage-collection.md)).
+
+**Follow-ups an interviewer will ask.**
+- *Can the JIT put an object on the stack?* Not in the language. HotSpot's server compiler uses escape analysis to "analyze the scope of a new object's uses and decide whether to allocate the object on the Java heap" [Doc: Java 25 HotSpot VM Guide, Escape Analysis](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html); an object that does not escape can be replaced by its fields in registers or frame slots (scalar replacement). It is an optimization of compiled code, invisible to the program and not something to rely on; [§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement) and [Q08.09](#q08-09) show what defeats it.
+- *Can an object die before the method that holds it returns?* Yes. The JLS allows "optimizing transformations" that make fewer objects reachable "than those which would naively be considered reachable", for example by treating a variable that will no longer be used as `null` [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). That matters for cleaners and finalizers, and is why `Reference.reachabilityFence` exists (`@since 9`) [Src: JDK 25, java.lang.ref.Reference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Reference.java); reference types are [09](09-jvm-garbage-collection.md)'s.
+- *Why are locals thread-safe and fields not?* A frame "is local to that thread and cannot be referenced by any other thread" [Doc: JVMS 25 §2.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6), while the heap is shared. A local *reference* is still only a pointer: if the object it points at is shared, the object needs the synchronization rules of [11](11-concurrency-threads-and-jmm.md).
+- *What is the difference between a field and a local, beyond where they live?* Scope and initialization: a field is visible to all the class's methods and gets a default value; a local is visible only in its block and must be definitely assigned before it is read [Doc: JLS 25 §4.12.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.12.5). The language-level comparison is [01 §4](01-java-oop-fundamentals.md#4-classes-objects-references-and-pass-by-value).
+
+**Trap to avoid.** "Primitives on the stack, objects on the heap." The deciding question is *local or field*, not *primitive or object*: an `int` field is on the heap inside its object, and a local `String` variable is in the frame while its `String` object is on the heap.
+
+</details>
 
 <a id="q08-03"></a>
 ### Q08.03 · Difference · PermGen vs Metaspace: what moved where in Java 7 and 8, why, and what can still run out
+<!-- ledger: honeywell-optum-md-01-33 -->
+
+"PermGen was replaced by Metaspace in Java 8, so we can't get class-loading out-of-memory errors any more." Is that right? Explain what PermGen held, what moved where in Java 7 and in Java 8, why HotSpot made the change, and which memory errors a service on Java 25 can still hit when it loads many classes.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** No. PermGen was a fixed-size part of HotSpot's Java heap, bounded by `-XX:MaxPermSize`, that held class metadata, interned strings and class statics. JDK 7 moved interned strings to the main heap. JDK 8 (JEP 122) removed PermGen: class metadata went to native memory, called Metaspace, and the class statics went to the heap. The reason was that nobody could size PermGen correctly: metadata is now limited by available native memory instead of a fixed flag. What can still run out: Metaspace (`OutOfMemoryError: Metaspace`) when a `-XX:MaxMetaspaceSize` cap is reached or the process runs out of native memory, the compressed class space (`OutOfMemoryError: Compressed class space`, 1 GiB by default), and the heap, which now also carries the interned strings and statics. The usual cause of all three is the same: classes or class loaders that are never released.
+
+**Full explanation.** JEP 122 describes the old design: class metadata "is currently stored in a portion of the Java heap referred to as the permanent generation", together with "interned Strings and class static variables", and the permanent generation "must have enough room for all the class meta-data, interned Strings and class statics used by the Java application" [Doc: JEP 122](https://openjdk.org/jeps/122). The move happened in two steps:
+
+| | Up to JDK 6 | JDK 7 | JDK 8 and later |
+|---|---|---|---|
+| Class metadata | PermGen | PermGen | Metaspace (native memory) |
+| Interned strings | PermGen | main Java heap | main Java heap |
+| Class static variables | PermGen | PermGen | Java heap (in the `Class` object) |
+| Bounded by | `-XX:MaxPermSize` | `-XX:MaxPermSize` (smaller need) | `-XX:MaxMetaspaceSize`, unlimited by default |
+
+The JDK 7 column comes from its release notes: "interned strings are no longer allocated in the permanent generation of the Java heap, but are instead allocated in the main part of the Java heap", which "may require heap sizes to be adjusted" [Doc: JDK 7 release notes](https://www.oracle.com/java/technologies/javase/jdk7-relnotes.html). The JDK 8 column is JEP 122's proposal, "allocate class meta-data in native memory and move interned Strings and class statics to the Java heap" [Doc: JEP 122](https://openjdk.org/jeps/122), and the default comes from the `java` man page: `MaxMetaspaceSize` sets "the maximum amount of native memory that can be allocated for class metadata. By default, the size isn't limited" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). The static-variable cell is HotSpot's `Class` mirror [Src: HotSpot jdk-25-ga, instanceMirrorKlass.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceMirrorKlass.hpp).
+
+*Why.* The JEP's motivation is convergence with JRockit, whose users "do not need to configure the permanent generation", and its design goal is that metadata allocation "would be limited by the amount of available native memory rather than fixed by the value of `-XX:MaxPermSize`" [Doc: JEP 122](https://openjdk.org/jeps/122). Metaspace is allocated in blocks, each "associated with a class loader", and freed "when the class loader dies by freeing all the blocks associated with the class loader" [Doc: JEP 122](https://openjdk.org/jeps/122). That design ties Metaspace to loaders, which is what [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s leaks exploit. Java 16's Elastic Metaspace returns unused Metaspace to the operating system more promptly [Doc: JEP 387](https://openjdk.org/jeps/387).
+
+*What still runs out.* Metaspace removed the *fixed* limit, not the limit:
+- **`OutOfMemoryError: Metaspace`**: a cap someone set with `-XX:MaxMetaspaceSize` is reached, or native memory is exhausted first. HotSpot names the area in the message [Src: HotSpot jdk-25-ga, metaspace.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/metaspace.cpp).
+- **`OutOfMemoryError: Compressed class space`**: with compressed class pointers, the class structures objects point to live in a separate reserved region, 1 GiB by default in the lab's JDK 25 [Lab: HotSpotMemoryFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s01/HotSpotMemoryFlagsTest.java), which the JDK 25 release notes put at "about 1.5 million classes" [Doc: JDK 25 release notes, JDK-8350753](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753).
+- **`OutOfMemoryError: Java heap space`** from interned strings or large static collections, since both now live on the heap (JDK 7 release notes and JEP 122 above).
+- **A container killed by the kernel**: with no cap, a Metaspace leak grows until the process exceeds its memory limit, with no Java error at all ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), [Q08.04](#q08-04)).
+
+**Follow-ups an interviewer will ask.**
+- *What does `-XX:MetaspaceSize` do? Is it the initial size?* Not exactly: it "sets the size of the allocated class metadata space that triggers a garbage collection the first time it's exceeded", and that threshold then moves up or down with the amount of metadata used [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). Class metadata is freed only when a collection finds its loader unreachable, so this is the knob for when that check first happens.
+- *What happens to `-XX:MaxPermSize` on a current JDK?* JDK 8 ignored it with a warning, JDK 16 still accepted it as obsolete, and JDK 17 removed it, so a JDK 25 JVM refuses to start with "Unrecognized VM option 'MaxPermSize=256m'" [Doc: JDK 8 compatibility guide](https://www.oracle.com/java/technologies/javase/8-compatibility-guide.html) [Doc: java 17 man page, removed options](https://docs.oracle.com/en/java/javase/17/docs/specs/man/java.html#removed-java-options) [Lab: HotSpotMemoryFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s01/HotSpotMemoryFlagsTest.java). [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)'s Production scenario is that upgrade.
+- *Should we set `MaxMetaspaceSize`?* Only from measured use plus headroom, as a tripwire: unlimited means a leak shows up as a killed container instead of a Java error with a name, while a cap too low turns normal class loading into `OutOfMemoryError: Metaspace` ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), Best practices).
+- *Metaspace grows after every redeploy. What is it?* A class-loader leak: something outside the application's loader still references one of its classes or objects, so none of its classes can be unloaded ([Q08.18](#q08-18)).
+
+**Trap to avoid.** Saying "Metaspace is unlimited, so it cannot fail". Unlimited by flag still means limited by the machine or the container, and a leak with no cap fails later and less clearly.
+
+</details>
 
 <a id="q08-04"></a>
 ### Q08.04 · Concept · Beyond the heap: the native memory a JVM process uses, and the flag that bounds each area
+<!-- ledger: architect-md-04-15 -->
+
+A service runs with `-Xmx2g` in a container with a 3 GB limit. The heap graph is flat at 1.4 GB, yet the process's resident memory keeps creeping up, and the pod is eventually killed by the kernel. The interviewer asks: "What else besides the heap uses memory in a JVM process? Which flag, if any, bounds each part? And how would you see the breakdown?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The heap is one area of several. A HotSpot process also uses Metaspace and the compressed class space for classes, the code cache for JIT-compiled code, one stack per platform thread, direct and mapped byte buffers, the garbage collector's own structures, the JIT compilers' working memory, symbol tables, and whatever native libraries allocate. Some have a flag (`-XX:MaxMetaspaceSize`, `-XX:CompressedClassSpaceSize`, `-XX:ReservedCodeCacheSize`, `-Xss`, `-XX:MaxDirectMemorySize`); the GC and compiler overhead, the thread count and native libraries have none. Native Memory Tracking (`-XX:NativeMemoryTracking=summary`) breaks the JVM's own share down by category. A flat heap with growing resident memory points at one of the non-heap areas, not at `-Xmx`.
+
+**Full explanation.** The areas and their bounds are [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)'s table; the answer to "which flag" is:
+
+| Area | What grows it | Bound (HotSpot, JDK 25) |
+|---|---|---|
+| Java heap | objects and arrays | `-Xmx` |
+| Metaspace | loaded classes, per class loader | `-XX:MaxMetaspaceSize` (unlimited by default) |
+| Compressed class space | loaded classes | `-XX:CompressedClassSpaceSize` (1 GiB by default) |
+| Code cache | JIT-compiled methods | `-XX:ReservedCodeCacheSize` (240 MB with tiered compilation) |
+| Thread stacks | number of platform threads × stack size | `-Xss` per thread; no flag for the count |
+| Direct byte buffers | `ByteBuffer.allocateDirect` | `-XX:MaxDirectMemorySize` (chosen by the JVM when unset) |
+| GC and compiler structures | heap size, collector, compilation activity | no direct flag |
+| Native libraries, JNI and FFM | the library's own allocations, `Arena` segments | none in the JVM ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)) |
+
+The flags and defaults are the `java` man page's [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java) and the lab's flag readings [Lab: HotSpotMemoryFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s01/HotSpotMemoryFlagsTest.java). For direct buffers, the man page says that if `MaxDirectMemorySize` is "not set, the flag is ignored and the JVM chooses the size for NIO direct-buffer allocations automatically" [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). Memory from an FFM `Arena` is not counted against that limit, as §8's lab shows ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)).
+
+*Seeing the breakdown.* Two views, one from inside Java and one from the JVM:
+1. The `java.lang.management` memory pools and buffer pools, which a metrics exporter can publish: in the lab, the non-heap pools are `Metaspace`, `Compressed Class Space` and the three `CodeHeap` segments, and the `direct` and `mapped` buffer pools are reported apart [Lab: RuntimeDataAreasTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s01/RuntimeDataAreasTest.java).
+2. Native Memory Tracking, whose `summary` mode "tracks memory usage only by JVM subsystems, such as Java heap, class, code, and thread" [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). In the lab, the summary a JDK 25 child JVM prints at exit includes the categories `Java Heap`, `Class`, `Metaspace`, `Thread`, `Code`, `GC`, `Compiler`, `Symbol` and `Internal`, each with reserved and committed bytes [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+
+NMT counts only what the JVM itself allocates: it "doesn't track memory allocations by non-JVM code" [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77). A native library calling `malloc` directly does not appear in it, so a resident size well above NMT's committed total points at native code or at the C allocator, which is where [10](10-jvm-performance-and-troubleshooting.md)'s diagnosis continues. Resident memory can also stay high after the JVM frees memory, because the allocator keeps it; JDK 25 offers `-XX:TrimNativeHeapInterval`, which trims the glibc native heap at an interval and "is only supported on Linux with GNU C Library (glibc)" [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java).
+
+**Code.** NMT has to be switched on at start-up; then `jcmd` reads it from the running process, whose `VM.native_memory summary` option reports "total reserved and committed memory, along with memory usage summary by each subsystem" [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) (the baseline-and-diff workflow is [10](10-jvm-performance-and-troubleshooting.md)'s):
+
+```bash
+java -XX:NativeMemoryTracking=summary -jar app.jar
+jcmd <pid> VM.native_memory summary
+```
+
+**Follow-ups an interviewer will ask.**
+- *Which areas grow with the number of threads?* The stacks, one reservation per platform thread (`ThreadStackSize`, 1024 KB on Linux/x64 by default) [Lab: HotSpotMemoryFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s01/HotSpotMemoryFlagsTest.java), and the `Thread` category in NMT. Virtual threads keep their stacks on the heap instead [Doc: JEP 444](https://openjdk.org/jeps/444).
+- *Does `-Xmx` plus the flags above give the container size?* No. Several areas have no flag (GC structures, compiler memory, native libraries), and the reservations are maximums, not use; size from measured committed memory, which is [10](10-jvm-performance-and-troubleshooting.md)'s method.
+- *Can a `ThreadLocal` leak show up outside the heap?* The values of a `ThreadLocal` are heap objects held from the thread, in its `threadLocals` map [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), so they show in a heap dump, not in NMT; what grows natively is thread count, if threads are created without bound. The heap-side diagnosis is [10](10-jvm-performance-and-troubleshooting.md)'s.
+- *What does NMT cost?* It is off by default [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). The Troubleshooting Guide states that enabling it "will result in a 5-10 percent JVM performance drop" and adds "2 machine words to all malloc memory as a malloc header" [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77). Treat that as Oracle's estimate: turn it on in a canary or a reproduction, and measure on your workload.
+
+**Trap to avoid.** Raising `-Xmx` because the pod was killed. If the heap graph was flat, a bigger heap leaves even less room for the area that is actually growing.
+
+</details>
 
 <a id="q08-05"></a>
 ### Q08.05 · Concept · What is in an object header (mark word, class pointer), what it is used for, and what compact object headers change
 
+An interviewer asks: "Every Java object starts with a header. What is in it on HotSpot, which parts of the JVM use each piece, and what does Java 25's `-XX:+UseCompactObjectHeaders` change about it?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** By default a 64-bit HotSpot header is a mark word of 8 bytes plus a class word of 4 bytes (a compressed class pointer), 12 bytes in all; an array adds a 4-byte length. The mark word holds the identity hash code once it has been computed, the object's GC age, a self-forwarding bit and the lock bits; when an object's monitor is inflated, the lock bits say so. The class word says what the object is, for method dispatch, casts and reflection. Compact object headers fold a smaller, 22-bit class pointer into the mark word, so the whole header is 8 bytes. To make that work, locking must never overwrite the header, and the GC marks self-forwarded objects with a bit instead of a pointer. It is a product feature in Java 25 but off by default.
+
+**Full explanation.** The JVMS mandates no object layout at all [Doc: JVMS 25 §2.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7); this is HotSpot's, and [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers) measures it. JEP 450 lists what the header serves: garbage collection ("storing forwarding pointers and tracking object ages"), the type system ("identifying an object's class, which is used for method invocation, reflection, type checks"), locking, and hash codes ("storing an object's stable identity hash code, once computed") [Doc: JEP 450](https://openjdk.org/jeps/450). Piece by piece, in the default layout:
+
+| Piece | Size | Used by | What it holds |
+|---|---|---|---|
+| Mark word | 8 bytes ("the size of a machine address") | GC, locking, `hashCode` | from the top: unused bits, a 31-bit identity hash, unused bits, a 4-bit age, a self-forwarding bit, 2 lock bits |
+| Class word | 4 bytes compressed (default), 8 uncompressed | type system | pointer to the class's metadata in the compressed class space |
+| Array length (arrays only) | 4 bytes | bounds checks, `length` | the element count |
+
+The mark-word bits are from `markWord.hpp` at `jdk-25-ga` [Src: HotSpot jdk-25-ga, markWord.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp); the sizes are JEP 450's [Doc: JEP 450](https://openjdk.org/jeps/450) and the lab's (`int[0]` takes 16 bytes: 12 of header and 4 of length) [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java).
+
+*How each user reads it.*
+- **Locking.** An uncontended `synchronized` flips the tag bits from `01` (unlocked) to `00` (lightweight-locked); contention or `wait`/`notify` moves the object to `10` (monitor-locked) with a separate monitor structure [Doc: JEP 450](https://openjdk.org/jeps/450). How monitors behave is [11](11-concurrency-threads-and-jmm.md)'s subject.
+- **GC age.** The age counts the young collections the object has survived; four bits cap it at 15, which is why the `java` man page says of `-XX:MaxTenuringThreshold` that "the largest value is 15" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). Promotion is [09](09-jvm-garbage-collection.md)'s subject.
+- **Identity hash.** `Object.hashCode()` (when not overridden) and `System.identityHashCode` compute the value on first use and store it in the header, so it stays stable when a collector moves the object [Doc: JEP 450](https://openjdk.org/jeps/450).
+- **Class word.** It is never overwritten, so "an object's type information is always available" without coordinating with locking or GC [Doc: JEP 450](https://openjdk.org/jeps/450).
+
+*What compact headers change.* JEP 450 "subsum[es] the class pointer, in compressed form, into the mark word": the header becomes 64 bits holding a 22-bit compressed class pointer, the unchanged 31-bit hash, four bits "reserved for future use by Project Valhalla", the age, a self-forwarded tag and the lock bits [Doc: JEP 450](https://openjdk.org/jeps/450). Three things had to change for the class pointer to be always readable inside the mark word [Doc: JEP 450](https://openjdk.org/jeps/450):
+1. **Locking** no longer overwrites the mark word with a pointer. The legacy stack-locking scheme copied the header to the locking thread's stack and replaced it with a pointer to the copy, so compact headers are "not compatible with legacy locking".
+2. **GC forwarding.** A collector that fails to copy an object marks it self-forwarded by "setting the third bit of the object header rather than by overwriting the entire header", and sliding collections encode forwarding in the lower 42 bits, which addresses up to 8 TB; with a larger heap and a collector other than ZGC, compact headers are disabled.
+3. **Class pointers** shrink from 32 to 22 bits, and compact headers require compressed class pointers: in the lab, combining them with `-XX:-UseCompressedClassPointers` prints "Compact object headers require compressed class pointers. Disabling compact object headers." [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java).
+
+Status: experimental in Java 24 [Experimental in Java 24: -XX:+UnlockExperimentalVMOptions] [Doc: JEP 450](https://openjdk.org/jeps/450), a product feature in Java 25 whose non-goal is "to make compact object headers be the default object-header layout" [Final since Java 25, JEP 519] [Doc: JEP 519](https://openjdk.org/jeps/519); the lab's JDK 25 reports `UseCompactObjectHeaders` false by default [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java). What the change saves per object is [Q08.06](#q08-06); whether to turn it on is [Q08.07](#q08-07).
+
+**Follow-ups an interviewer will ask.**
+- *Where did biased locking go?* It used header bits to bias a lock towards one thread. JEP 374 disabled it by default and deprecated its options in Java 15, because the gains "are far less evident today" and it added "a lot of complex code" [Doc: JEP 374](https://openjdk.org/jeps/374). In the lab, JDK 25 does not recognize the flag at all: `-XX:+UseBiasedLocking` stops the JVM with "Unrecognized VM option 'UseBiasedLocking'" [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). Remove it from old start scripts like the PermGen flags ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)).
+- *Does the header change with an object's state?* The class word never does. The mark word does: its lock bits change on every lock transition, its age on every young collection the object survives, and its hash bits the first time an identity hash is requested [Doc: JEP 450](https://openjdk.org/jeps/450). None of this changes the object's size.
+- *Why not make headers 32 bits?* JEP 450 lists 32-bit headers as the "ultimate goal", but they would need "on-demand side storage for identity hash codes" and much more work [Doc: JEP 450](https://openjdk.org/jeps/450).
+- *Can Java code read the header?* Not through any standard API: the JVMS hides object layout [Doc: JVMS 25 §2.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7). Tools read it through JVM internals; standard code sees only sizes, through `Instrumentation.getObjectSize` ([Q08.06](#q08-06)).
+
+**Trap to avoid.** Describing the header as "the object's class plus its lock" and stopping there. The interviewer is looking for the four users (type, locking, GC age and forwarding, identity hash) and for why compact headers needed changes to locking and to the collectors, not just a smaller number.
+
+</details>
+
 <a id="q08-06"></a>
 ### Q08.06 · Output · How many bytes do `new Object()`, a `Long`, an `int[3]` and a record of two `int`s take, with and without compact object headers?
 
+`Q08_06` is started twice on JDK 25 (HotSpot, 64-bit), each time with `-javaagent` naming it as the agent, so that `premain` receives the `Instrumentation` instance before `main` runs: once with no other option, once with `-XX:+UseCompactObjectHeaders`. What does each run print?
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_06.java
+    record TwoInts(int first, int second) {}
+
+    public static void premain(String arguments, Instrumentation instrumentation) {
+        Q08_06.instrumentation = instrumentation;
+    }
+
+    static long sizeOf(Object object) {
+        Instrumentation current = instrumentation;
+        if (current == null) {
+            throw new IllegalStateException("start the JVM with -javaagent naming " + Q08_06.class.getName());
+        }
+        return current.getObjectSize(object);
+    }
+
+    public static void main(String[] args) {
+        System.out.println("new Object(): " + sizeOf(new Object()));
+        System.out.println("Long: " + sizeOf(Long.valueOf(1_000_000L)));
+        System.out.println("int[3]: " + sizeOf(new int[3]));
+        System.out.println("TwoInts: " + sizeOf(new TwoInts(1, 2)));
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Default headers:
+
+```text
+new Object(): 16
+Long: 24
+int[3]: 32
+TwoInts: 24
+```
+
+With `-XX:+UseCompactObjectHeaders`:
+
+```text
+new Object(): 8
+Long: 16
+int[3]: 24
+TwoInts: 16
+```
+
+Each size is header + payload, rounded up to 8 bytes. The header is 12 bytes by default and 8 with compact headers, so `new Object()` goes from 12 → 16 to exactly 8, a `Long` from 12 + 8 = 20 → 24 to 16, an `int[3]` from 12 + 4 (length) + 12 = 28 → 32 to 24, and the record from 12 + 8 = 20 → 24 to 16.
+
+**Full explanation.** `Instrumentation.getObjectSize` returns "an implementation-specific approximation of the amount of storage consumed by the specified object" [Doc: Java 25 API, Instrumentation.getObjectSize](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/Instrumentation.html#getObjectSize(java.lang.Object)), and it is shallow: the object itself, not what its fields point to. The only standard way to get an `Instrumentation` is an agent: the JVM calls the `premain` of the class named in the jar's `Premain-Class` attribute before `main` [Doc: Java 25 API, java.lang.instrument](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/package-summary.html). The arithmetic, with [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s rules (header, fields packed by size, padding to `ObjectAlignmentInBytes`, 8 by default):
+
+| Object | Payload | Default: 12-byte header | Compact: 8-byte header |
+|---|---|---|---|
+| `new Object()` | none | 12 → padded to 16 | 8, no padding |
+| `Long` | one `long`, 8 bytes | 20 → 24 | 16 |
+| `int[3]` | 4-byte length + 3 × 4 bytes | 28 → 32 | 24 |
+| record `TwoInts` | two `int`s, 8 bytes | 20 → 24 | 16 |
+
+The lab runs `Q08_06` in two child JVMs with a manifest-only agent jar and asserts the eight lines exactly [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java); the same sizes appear in §2's wider measurement, which also checks them against the `ObjectLayout` model [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). A record is an ordinary final class as far as layout goes, so `TwoInts` costs what a class with two `int` fields costs. Each of the four shrinks by exactly 8 bytes because each default size had 4 or more bytes of padding or header to give back; the 4 bytes saved in the header either cross an 8-byte boundary or do nothing.
+
+**Follow-ups an interviewer will ask.**
+- *Does every object shrink with compact headers?* No. An `Integer` is 12 + 4 = 16 by default and 8 + 4 = 12 → 16 with compact headers: no change; the same holds for `int[0]` and `boolean[64]` [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). That is why the man page speaks of "4 bytes per object (on average)" [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java): per object the saving is 0 or 8.
+- *And with `-XX:-UseCompressedOops`?* These four do not change, because none has a reference field; an `Object[4]` grows from 32 to 48 bytes and a class with one `Long` field from 16 to 24 [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java) ([Q08.07](#q08-07)).
+- *So a `Long` field costs 24 bytes?* It costs a 4-byte reference in its owner plus a separate 24-byte `Long` object, unless the value comes from the `Long.valueOf` cache, which "will always cache values in the range -128 to 127" [Src: JDK 25, java.lang.Long](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Long.java), where many fields share one object. In the lab a class with one `long` field takes 24 bytes; a class with one `Long` field takes 16 plus the `Long`'s 24 [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). The cache itself is [01 §13](01-java-oop-fundamentals.md#13-wrappers-autoboxing-and-the-integer-cache)'s.
+- *Will another JVM print the same numbers?* Not necessarily: the result is "useful for comparison within an implementation but not between implementations" [Doc: Java 25 API, Instrumentation.getObjectSize](https://docs.oracle.com/en/java/javase/25/docs/api/java.instrument/java/lang/instrument/Instrumentation.html#getObjectSize(java.lang.Object)), and the JVMS mandates no layout [Doc: JVMS 25 §2.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7).
+
+**Trap to avoid.** Answering "8 bytes for a `Long`" (the size of a `long`) or "4 bytes saved per object". The value is a fraction of the object; the header and padding decide the rest.
+
+</details>
+
 <a id="q08-07"></a>
 ### Q08.07 · Trade-off · Compressed oops and compact object headers: what each saves, what each costs, and the heap size where compressed oops switch off
-<!-- /TASK: QB-M08-01 -->
+
+A team runs a cache-heavy service with `-Xmx28g` and plans two changes: raise the heap to 40 GB "for headroom", and turn on `-XX:+UseCompactObjectHeaders` on Java 25. The interviewer asks: "What does each of these features do for memory, what does each cost, where does compressed oops stop working, and would you make either change?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Compressed oops store references as 32-bit offsets scaled by 8, so every reference field and every `Object[]` element takes 4 bytes instead of 8; the price is a shift (and sometimes a base add) on each decode, and a ceiling of `4GB * ObjectAlignmentInBytes`, 32 GB by default. At `-Xmx32g` HotSpot switches them off and every reference doubles, so a 40 GB heap may hold *less* than a 31 GB one for a reference-heavy cache. Compact object headers save 4 bytes of header, which turns into 8 or 0 bytes per object; the price is a slightly more complex class-pointer decode, locking and GC forwarding, a few cases where the JVM disables them, and the fact that they are not yet the default. Advice: do not cross 32 GB without measuring live data on both sides (prefer staying at 31 GB, or scaling out), and try compact headers in a canary, keeping them if live heap and CPU improve.
+
+**Full explanation.** Both features shrink metadata, not data, and both are HotSpot-specific ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)).
+
+| Criterion | Compressed oops | Compact object headers | Larger `ObjectAlignmentInBytes` (e.g. 16) |
+|---|---|---|---|
+| What it shrinks | each reference: 8 → 4 bytes | each header: 12 → 8 bytes | nothing; it extends compressed oops to bigger heaps |
+| Saving per object | 4 bytes per reference field or array slot | 0 or 8 bytes, after padding | negative: more padding per object |
+| Run-time cost | decode on each reference load: none, a shift, or a shift and a base add (mode by heap size) | class-pointer decode, the newer locking and GC-forwarding schemes | none beyond the padding |
+| Default on JDK 25 | on, up to the limit | off | 8 |
+| Limit or condition | `4GB * ObjectAlignmentInBytes` (32 GB at 8) | needs compressed class pointers; off for heaps over 8 TB without ZGC, and with JVMCI | must be a power of two from 8 to 256 |
+
+Sources for the table: the HotSpot VM guide explains compressed oops as "32-bit object offsets from the 64-bit Java heap base address", reaching "about 32 gigabytes", decoded by scaling by 8 and adding the base [Doc: Java 25 HotSpot VM Guide, Compressed Ordinary Object Pointer](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html); the man page gives the default range of 32 GB, the `4GB * ObjectAlignmentInBytes` formula, the 8-to-256 range of the alignment, and says that representing references as 32-bit offsets "typically increases performance when running the application with Java heap sizes smaller than the compressed oops pointer range" [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). The compact-header column is JEP 450's: decoding the class pointer needs "some simple arithmetic" whose cost "is low compared to the cost of the memory accesses involved in a GC walk", the risks name "performance costs for indirectly accessing the class pointer, using the alternative stack locking scheme, and employing the alternative GC sliding forwarding machinery", and the disabling conditions are those of [Q08.05](#q08-05) [Doc: JEP 450](https://openjdk.org/jeps/450).
+
+*The decode modes, observed.* The VM guide says that with zero-based compressed oops the base add disappears and that "for heap sizes less than 4 gigabytes" the JVM can also avoid the scaling [Doc: Java 25 HotSpot VM Guide, Zero-Based Compressed Ordinary Object Pointers](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html). In the lab, `-Xlog:gc+heap+coops=debug` on JDK 25 (Linux/x64) reports mode `32-bit` at `-Xmx1g`, `Zero based` at `-Xmx8g`, a `Non-zero` base at `-Xmx31g`, and no compressed-oops mode at all at `-Xmx32g` [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java); the switch itself is §2's flag test, true at `-Xmx31g` and false at `-Xmx32g`, and true again at `-Xmx48g` with `-XX:ObjectAlignmentInBytes=16` [Lab: CompressedPointerFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/CompressedPointerFlagsTest.java). Where the heap lands in the address space depends on the operating system, so the mode for a given size can differ on another machine; read it with that log tag.
+
+*What compact headers buy.* JEP 519 reports SPECjbb2015 using "22% less heap space and 8% less CPU time" in one setting and 15% fewer collections in another [Doc: JEP 519](https://openjdk.org/jeps/519). Those are Oracle's benchmark settings, not a promise: per object the lab shows savings of 8 bytes for `new Object()`, `Long`, `int[3]` and a two-`int` record, and none for `Integer` [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java), so the gain depends on how many of a heap's objects sit just above an 8-byte boundary.
+
+*When each wins.*
+- **Stay under 32 GB with compressed oops** when the heap is reference-heavy (maps, lists, object graphs): crossing the limit adds 4 bytes to every reference, and §2's lab shows an `Object[4]` growing from 32 to 48 bytes [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). For the team above, 40 GB with 8-byte references may hold about what 31 GB held with 4-byte ones; measure the live set after a full collection on both sizes before deciding.
+- **Go above 32 GB** when the data is mostly large primitive arrays or byte buffers, where references are few and the extra heap is real, or raise `ObjectAlignmentInBytes` to 16 to keep compressed oops up to 64 GB and pay extra padding on every object (measure; [Ex08.2](#ex08-2) practices the arithmetic).
+- **Turn on compact headers** for heaps of many small objects, after a canary shows lower live heap and no CPU regression; keep the flag out where JVMCI is used or heaps exceed 8 TB without ZGC, since the JVM would silently switch it off [Doc: JEP 450](https://openjdk.org/jeps/450). Java 27 makes them the default layout [Doc: JEP 534](https://openjdk.org/jeps/534), so adopting them on 25 is also an early test of the future default.
+
+**Follow-ups an interviewer will ask.**
+- *How do you check what a running JVM really uses?* Read final flag values, not the command line: `-XX:+PrintFlagsFinal` or `HotSpotDiagnosticMXBean` for `UseCompressedOops` and `UseCompactObjectHeaders`, and `-Xlog:gc+heap+coops=debug` for the mode ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)) [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+- *Do compact headers and compressed oops combine?* Yes; they shrink different things, and the lab's compact-header sizes are measured with compressed oops on [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). What compact headers do need is compressed *class* pointers ([Q08.05](#q08-05)).
+- *Why not just turn compressed oops off for "faster" pointers?* Because the decode is cheap and the memory is not: the VM guide notes that "bandwidth and cache are in short supply", which is the reason compressed oops exist [Doc: Java 25 HotSpot VM Guide, Compressed Ordinary Object Pointer](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html). Turn them off only to test a hypothesis, with a measurement.
+- *Do these change program behavior?* No. Layout is invisible to Java code [Doc: JVMS 25 §2.7](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.7), and JEP 450 requires the original layout and sizes to be kept exactly when the feature is off [Doc: JEP 450](https://openjdk.org/jeps/450). What changes is footprint, GC frequency and CPU, which is what the canary measures.
+
+**Trap to avoid.** "More heap is always more room." Past `4GB * ObjectAlignmentInBytes` the same objects need more bytes, so a larger `-Xmx` can hold fewer of them; give the 32 GB threshold and say how you would measure the live set before and after.
+
+</details>
 
 <!-- TASK: QB-M08-02 -->
 <a id="q08-08"></a>

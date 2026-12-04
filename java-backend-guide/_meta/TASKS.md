@@ -2018,11 +2018,11 @@ Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.
 - Done by: S20261204-1201-claudecode-cloud (main session; lab written before the prose, first run 23/23 green, so no red run; argLine chosen over asserting the warning in every test, M08 §1 "Native access")
 
 ### QB-M08-01 · M · Q08.01–Q08.07
-- Status: `todo` · Deps: SEC-M08-01, -02 · needs: none
+- Status: `done` · Deps: SEC-M08-01, -02 · needs: none
 - Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `QB-M08-01`), lab `m08/outputs/**` (main `Q08_mm` classes and their tests), `SOURCES.md`
 - Inputs: [M08](modules/M08.md) §5 rows Q08.01–Q08.07; `support.AgentJar` for Q08.06 and §3; STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
 - Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M08 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261204-1801-claudecode-cloud (main session; lab first: `Q08_06` with its own `premain` and a manifest-only agent jar written by the test, plus child-JVM checks for Q08.04 (NMT categories), Q08.05 (`UseBiasedLocking` rejected) and Q08.07 (compressed-oops mode per heap size); first run 4/4 green, 3 of 3 runs green)
 
 ### QB-M08-02 · M · Q08.08–Q08.13
 - Status: `todo` · Deps: SEC-M08-03, -04 · needs: none
