@@ -171,6 +171,18 @@ Process JEPs: JEP 3 (JDK release process) and JEP 12 (preview features) are "Act
 
 Sources: https://openjdk.org/jeps/450 , https://openjdk.org/jeps/519 , https://openjdk.org/jeps/534 , https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753 . Lab: `labs/jvm/.../m08/s02/CompressedPointerFlagsTest` (SEC-M08-02).
 
+### Native interop JEPs (from openjdk.org JEP pages, checked 2026-12-04)
+
+Each JEP's Status and Release fields were read from its page on 2026-12-04 (SEC-M08-08).
+
+| Feature | JEPs: incubator or preview rounds (release) | Final JEP (release) | JDK 21 | JDK 25 (latest LTS) |
+|---|---|---|---|---|
+| Foreign Function & Memory API (`java.lang.foreign`) | 370 (14), 383 (15), 393 (16) memory access and 389 (16) linker, incubators; 412 (17), 419 (18) incubators; 424 (19), 434 (20), 442 (21) previews | 454 (22) | preview (3rd, JEP 442), needs `--enable-preview` | final; restricted methods warn without `--enable-native-access` (lab: `m08/s08/NativeAccessTest`) |
+| Native access restrictions for JNI (`--illegal-native-access`) | none | 472 "Prepare to Restrict the Use of JNI" (24) | n/a: JNI unrestricted | `warn` is the default (`allow`, `warn`, `deny`; `java` man page 25 says `deny` becomes the default in a future release) |
+| `sun.misc.Unsafe` memory-access methods | none | 471 deprecated for removal (23); 498 warning on first use (24) | usable, no warning | deprecated for removal, warns on first use (`--sun-misc-unsafe-memory-access=warn`; observed 2026-12-04 on 25.0.5.1: `WARNING: A terminally deprecated method in sun.misc.Unsafe has been called`) |
+
+Sources: https://openjdk.org/jeps/370 , https://openjdk.org/jeps/383 , https://openjdk.org/jeps/389 , https://openjdk.org/jeps/393 , https://openjdk.org/jeps/412 , https://openjdk.org/jeps/419 , https://openjdk.org/jeps/424 , https://openjdk.org/jeps/434 , https://openjdk.org/jeps/442 , https://openjdk.org/jeps/454 , https://openjdk.org/jeps/471 , https://openjdk.org/jeps/472 , https://openjdk.org/jeps/498 , https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java .
+
 ### Value-based classes and value objects (from openjdk.org JEP and release pages, checked 2026-11-08)
 
 | Feature | JEP / issue | JDK 21 | JDK 25 (latest LTS) | JDK 27 (latest release) | JDK 28 (in development) |

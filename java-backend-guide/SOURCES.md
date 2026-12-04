@@ -1201,6 +1201,23 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/371
 - https://openjdk.org/jeps/396
 - https://openjdk.org/jeps/403
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html#close()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/SegmentAllocator.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/package-summary.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#accessing-java-objects
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#accessing-primitive-arrays
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#compiling-loading-and-linking-native-methods
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#exceptions-and-error-codes
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#native-method-arguments
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#resolving-native-method-names
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/Bits.java
+- https://github.com/openjdk/jextract/blob/master/README.md
+- https://openjdk.org/jeps/412
+- https://openjdk.org/jeps/424
+- https://openjdk.org/jeps/442
+- https://openjdk.org/jeps/454
+- https://openjdk.org/jeps/472
 
 ## 17 spring-transactions
 

@@ -21,4 +21,19 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <!-- Section 08 §8 calls C functions through the FFM API in the test JVM. Native access is enabled for class-path
+         code, as an application would enable it, so restricted methods run without the once-per-module warning;
+         NativeAccessTest asserts the warning itself in child JVMs, which do not inherit this argLine. -->
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <argLine>--enable-native-access=ALL-UNNAMED</argLine>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
 </project>
