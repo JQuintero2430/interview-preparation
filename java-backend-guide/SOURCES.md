@@ -1179,6 +1179,28 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/457
 - https://openjdk.org/jeps/466
 - https://openjdk.org/jeps/484
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getDeclaredMethods()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getRecordComponents()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandle.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.Lookup.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.html#privateLookupIn(java.lang.Class,java.lang.invoke.MethodHandles.Lookup)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#trySetAccessible()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/Method.html#invoke(java.lang.Object,java.lang.Object...)
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.12.3
+- https://github.com/mapstruct/mapstruct/blob/1.6.3/readme.md
+- https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/jdk/internal/reflect/ReflectionFactory.java
+- https://github.com/openjdk/jdk/blob/jdk-22-ga/src/java.base/share/classes/jdk/internal/reflect/ReflectionFactory.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-beans/src/main/java/org/springframework/beans/BeanUtils.java
+- https://openjdk.org/jeps/193
+- https://openjdk.org/jeps/416
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/AccessibleObject.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Method.java
+- https://openjdk.org/jeps/371
+- https://openjdk.org/jeps/396
+- https://openjdk.org/jeps/403
 
 ## 17 spring-transactions
 

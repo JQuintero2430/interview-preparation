@@ -1130,15 +1130,211 @@ The source of `Checkout` compiles against both versions (an `int` widens to the 
 Questions that drill this section: [Q08.20](#q08-20), [Q08.21](#q08-21); [Ex08.3](#ex08-3) works with method types and descriptors.
 
 ## 7. Reflection, `MethodHandle`s and their cost
-<!-- TASK: SEC-M08-07 -->
 ### The problem it solves
+
+An export service turns any domain object into a CSV row. Its author did not want to write a mapper per type, so the exporter takes the object, calls `getClass().getDeclaredMethods()`, keeps the getters, and calls each one with `Method.invoke`. It worked in tests. In production three things went wrong. When a getter threw, the log said only `java.lang.reflect.InvocationTargetException` with no message, and the real exception was one `getCause()` away, where nobody looked. After a JDK upgrade, a call to `setAccessible(true)` on a field of a JDK class started throwing `InaccessibleObjectException` at start-up. And once traffic grew, the CPU profile showed the export spending its time in `getDeclaredMethods` and its array copies, not in the getters. None of these is visible in the source, because reflection moves the compiler's work (finding the method, checking access, matching argument types, propagating exceptions) to run time, and does part of it on every call. Frameworks cannot avoid that: a dependency-injection container, a test runner or a JSON mapper must call code that did not exist when the framework was compiled. This section is about how that run-time path works, which parts happen once and which happen on every call, and how method handles let you pay the lookup and the access check once.
+
 ### Mental model
+
+Reflection is visiting someone in an office building by asking at reception every time. The receptionist looks the person up by name (the lookup), checks your badge (the access check), puts your message in an envelope (the `Object[]` of boxed arguments), and if the person you visit throws something at you, you receive a note saying "your visit raised an exception" with the real thing attached (`InvocationTargetException`). A method handle is a direct line you are given once, after reception has checked your badge: the line is typed (it only accepts the exact call it was issued for), anyone you hand it to can use it without a further check, and whatever the other side throws reaches you as is. A method handle kept in a `static final` field is a line the JIT can wire into the calling code. Hidden classes are the rooms a framework builds for itself at run time: they have no entry in the building directory, so only the holder of their key can reach them.
+
 ### How it actually works
+
+**The `Class` object is the entry point.** Every loaded type is represented by one `java.lang.Class` object per defining loader ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)), and every reflective operation starts from it. There are three ways to get one: `obj.getClass()` for an object's run-time class, a class literal (`Invoice.class`) checked by the compiler, and `Class.forName(name)` for a name known only at run time. In the lab all three return the same object [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java). `Class.forName(String)` also initializes the class, unlike a class literal ([§4](#4-class-loading-linking-and-initialization)).
+
+**Introspection.** From the `Class` object you can list members: `getMethods()` returns the public methods, inherited ones included, and `getDeclaredMethods()` returns every method the class itself declares, private ones included but inherited ones excluded [Doc: Java 25 API, Class.getDeclaredMethods](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getDeclaredMethods()). Each `Method` reports its modifiers, parameter types and return type, and its generic types too, read from the `Signature` attribute that erasure leaves in the class file ([Q03.14](03-java-generics.md#q03-14)): in the lab `tags()` has the return type `java.util.List` and the generic return type `java.util.List<java.lang.String>`. A record's components, in declaration order, come from `getRecordComponents()` [Doc: Java 25 API, Class.getRecordComponents](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getRecordComponents()); in the lab `Line(String sku, int quantity)` reports `sku` and `quantity`, the second of type `int` [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java).
+
+**Every lookup returns copies.** The JDK caches a class's reflective members in a `ReflectionData` object held through a `SoftReference` from the `Class` object, and rebuilds it when the reference has been cleared or the class has been redefined; but `getDeclaredMethods()` returns `copyMethods(...)` of that cache, a new array holding a new `Method` object for each element, and `getMethod` and `getDeclaredMethod` return a copy too [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java). In the lab two calls to `getDeclaredMethods()` return different arrays with equal contents, two `getDeclaredMethod("auditTag")` calls return equal but distinct objects, and `setAccessible(true)` on one of them leaves the other inaccessible [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java). Each lookup therefore allocates, and the accessibility flag belongs to the `Method` object you hold, not to the method.
+
+**Calling through `Method.invoke`.** `invoke(target, args...)` takes the arguments as an `Object[]`: "individual parameters are automatically unwrapped to match primitive formal parameters", both kinds are "subject to method invocation conversions", a primitive result "is first appropriately wrapped in an object", an exception thrown by the method is wrapped in `InvocationTargetException`, and invoking a static method initializes its class [Doc: Java 25 API, Method.invoke](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/Method.html#invoke(java.lang.Object,java.lang.Object...)). In the lab `addLine(int, long)` called with `2` and `150` returns a `Long` of `300` (the boxed `Integer` 150 is unboxed and widened to `long`), and a wrong argument fails only at the call: a `String` gives `IllegalArgumentException: argument type mismatch`, a missing argument `wrong number of arguments: 1 expected: 2`, and `null` for the `int` parameter an `IllegalArgumentException` [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java). When the target throws `IllegalStateException`, `invoke` throws an `InvocationTargetException` whose own message is `null` and whose cause is the original exception [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java).
+
+**Access is checked on every call.** Finding a private method succeeds; calling it is what is checked. `Method.invoke` runs `checkAccess` against the caller class on each call unless the object's `override` flag (set by `setAccessible(true)`) is on; `AccessibleObject` caches the last caller that passed so that a repeat call by the same class takes a quick path [Src: JDK 25, java.lang.reflect.Method](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Method.java) [Src: JDK 25, java.lang.reflect.AccessibleObject](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/AccessibleObject.java). In the lab `getDeclaredMethod("auditTag")` works from the test class, `invoke` throws `IllegalAccessException: class dev.interview.jvm.m08.s07.AccessChecksTest cannot access a member of class dev.interview.jvm.m08.s07.Invoice with modifiers "private"`, and after `setAccessible(true)` the same call returns `audit:acme` [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java).
+
+**Modules bound `setAccessible`.** `setAccessible(true)` succeeds only where the caller could have access anyway or the target's package is *open* to the caller's module; "all packages in unnamed and open modules are open to all modules", so on the class path it always works for class-path classes [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)). For JDK classes it does not: in the lab, `String`'s private `value` field throws `InaccessibleObjectException: Unable to make field private final byte[] java.lang.String.value accessible: module java.base does not "opens java.lang" to unnamed module @…`, and `trySetAccessible()` returns `false` instead of throwing [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java) [Doc: Java 25 API, AccessibleObject.trySetAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#trySetAccessible()). What `exports` and `opens` mean and how `--add-opens` works are [07 §7](07-java-modern-language-features.md#7-the-module-system-jpms)'s, with [Q07.17](07-java-modern-language-features.md#q07-17). Even an accessible field may refuse a write: `setAccessible` "cannot be used to enable write access to a non-modifiable final field", and those are static final fields, final fields of hidden classes, and final fields of records [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)). In the lab the final `customer` field of the ordinary class `Invoice` can be rewritten after `setAccessible(true)`, while the record `Line`'s `sku` can be read but `set` throws `IllegalAccessException` [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java).
+
+**Method handles: the access check moves to lookup time.** A `java.lang.invoke.MethodHandle` is a typed, directly executable reference to a method, constructor or field. You obtain one from a `MethodHandles.Lookup`, an object that carries the access rights of the class that created it (`MethodHandles.lookup()`), through `findVirtual`, `findStatic`, `findConstructor`, `findGetter`, or `unreflect` for an existing `Method`; each takes a `MethodType`, the parameter and return types. The Javadoc states the difference from reflection directly: "Access checks are applied in the factory methods of `Lookup`, when a method handle is created. This is a key difference from the Core Reflection API, since `Method.invoke` performs access checking against every caller, on every call" [Doc: Java 25 API, MethodHandles.Lookup](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.Lookup.html). In the lab the test's own lookup cannot find `Invoice`'s private `auditTag` (it throws `IllegalAccessException` with the misleading message `no such method: dev.interview.jvm.m08.s07.Invoice.auditTag()String/invokeVirtual`), but a handle created by `InvoiceHandles`, which had access, can be invoked by the test with no further check [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java). A handle is therefore a capability: whoever holds it can call the method. `unreflect` keeps reflection's rule: it fails on the private `Method` until that `Method`'s accessible flag is set [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java).
+
+**`privateLookupIn`: private access without `setAccessible`.** `MethodHandles.privateLookupIn(target, caller)` returns a lookup with private access to `target`. If both classes are in the same module, the result has full privilege access; across modules, the caller's module must read the target's and the target's package must be open to it, the same rule as for `setAccessible` [Doc: Java 25 API, MethodHandles.privateLookupIn](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.html#privateLookupIn(java.lang.Class,java.lang.invoke.MethodHandles.Lookup)). In the lab `privateLookupIn(Invoice.class, …)` has full privilege access and finds `auditTag`, while `privateLookupIn(String.class, …)` throws `IllegalAccessException: module java.base does not open java.lang to unnamed module @…` [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java). This is how a framework should reach private members of application classes: the application opens its package to the framework, and the framework never touches the JDK's internals.
+
+**`invokeExact`, `invoke` and signature polymorphism.** `invokeExact` and `invoke` are *signature polymorphic*: a call to them compiles whatever the arguments, and "the symbolic type descriptor is derived from the actual argument and return types, not from the method declaration" [Doc: Java 25 API, MethodHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandle.html). The return type comes from the context: the type of a cast around the call, `void` if the call is an expression statement, and otherwise `Object` [Doc: JLS 25 §15.12.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.12.3). With `invokeExact` that descriptor "must exactly match the method type" of the handle; `invoke` first adapts the handle with `asType`, which can box, unbox and widen [Doc: Java 25 API, MethodHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandle.html). In the lab the handle for `addLine` has type `(Invoice,int,long)long`: `(long) addLine.invokeExact(invoice, 2, 150L)` works; the same call assigned to `Object` throws `WrongMethodTypeException: handle's method type (Invoice,int,long)long but found (Invoice,int,long)Object`; passing the `int` literal `150` gives `… but found (Invoice,int,int)long`; and `addLine.invoke(invoice, 2, 150)` succeeds and returns a boxed `Long` [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java). "Anything thrown by the underlying method propagates unchanged through the method handle call" [Doc: Java 25 API, MethodHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandle.html): in the lab `cancel` throws its `IllegalStateException` directly, with no wrapper [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java).
+
+**`VarHandle`.** A `VarHandle` "is a dynamically strongly typed reference to a variable", such as a field or an array element, supporting "plain read/write access, volatile read/write access, and compare-and-set" [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html), added in Java 9 [Doc: JEP 193](https://openjdk.org/jeps/193). It is the method-handle counterpart of `Field`, defined as the standard way to perform the equivalents of `java.util.concurrent.atomic` and `sun.misc.Unsafe` operations on fields and array elements [Doc: JEP 193](https://openjdk.org/jeps/193); its memory-ordering modes are [11](11-concurrency-threads-and-jmm.md)'s and [12](12-concurrency-locks-atomics-collections.md)'s.
+
+**Core reflection runs on method handles (JEP 416).** Until Java 17, `Method.invoke` used native code in HotSpot for the first invocations of a `Method` and then generated a bytecode stub for it, and `Field` used `sun.misc.Unsafe`; since Java 18 all three operations run "direct invocations of the method handles", with the native path used only during early VM start-up [Doc: JEP 416](https://openjdk.org/jeps/416). In the lab the stack trace of an exception thrown through `Method.invoke` contains `jdk.internal.reflect.DirectMethodHandleAccessor` and no `NativeMethodAccessorImpl` or `GeneratedMethodAccessor` frame [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java). JEP 416 gave a fallback property, `-Djdk.reflect.useDirectMethodHandle=false`; it is read in the JDK 21 source and gone from the JDK 22 source, so on Java 25 it has no effect [Src: JDK 21, ReflectionFactory](https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/jdk/internal/reflect/ReflectionFactory.java) [Src: JDK 22, ReflectionFactory](https://github.com/openjdk/jdk/blob/jdk-22-ga/src/java.base/share/classes/jdk/internal/reflect/ReflectionFactory.java). The JEP also states the performance rule this section keeps returning to: "for optimal performance, `Method`, `Constructor`, and `Field` instances should be held in `static final` fields so that they can be constant-folded by the JIT"; it reports the new implementation faster than the old one in that case and slower when the reflective object sits in a non-final field or an array, most of all for field access [Doc: JEP 416](https://openjdk.org/jeps/416). How the JIT folds constants and inlines through a handle is [10](10-jvm-performance-and-troubleshooting.md)'s.
+
+**Hidden classes: defining classes at run time.** Frameworks that generate code at run time need somewhere to put it. A hidden class is created by `Lookup.defineHiddenClass(bytes, …)`, is "not discoverable by the JVM during bytecode linkage, nor by programs making explicit use of class loaders", and "can be unloaded when it is no longer reachable" unless defined with the `STRONG` option [Doc: JEP 371](https://openjdk.org/jeps/371) [Final since Java 15, JEP 371]. It is not anonymous: its name is the name in the bytes plus `/` and a suffix the JVM chooses [Doc: JEP 371](https://openjdk.org/jeps/371). In the lab a class built with the Class-File API ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)) as `dev.interview.jvm.m08.s07.Generated` is defined twice: each definition is a distinct class named `dev.interview.jvm.m08.s07.Generated/…`, `isHidden()` is `true`, `Class.forName` finds neither the plain nor the hidden name, and its method is reached only through the returned `Lookup` [Lab: HiddenClassTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/HiddenClassTest.java). The class behind a lambda is hidden as well [Lab: HiddenClassTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/HiddenClassTest.java); what `LambdaMetafactory` puts in it is [05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final)'s.
+
+**The four ways to call a method you did not compile against**, compared on what happens when (cells are qualitative; the basis is the lab and the documentation cited above):
+
+| | Direct call | `Method.invoke` | `MethodHandle` in a `static final` field, `invokeExact` | Code generated at build time |
+|---|---|---|---|---|
+| Member found | `javac` and class-file resolution ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)) | at run time, by name, on each lookup (a copy each time) | once, when the handle is created | `javac` |
+| Access checked | `javac` and linking | on every call, per caller class | once, at lookup | `javac` and linking |
+| Argument and result types | checked by `javac` | `Object[]` in, `Object` out: boxing, conversions, `IllegalArgumentException` at run time | exact type, checked at the call (`WrongMethodTypeException`) | checked by `javac` |
+| Exception from the target | propagates | wrapped in `InvocationTargetException` | propagates | propagates |
+| JIT | ordinary call | can be folded only if the `Method` is a constant (JEP 416) | constant handle, can be folded (JEP 416) | ordinary call |
+
+**How frameworks use them.** Spring creates a bean by calling its constructor reflectively (`BeanUtils.instantiateClass` calls `ReflectionUtils.makeAccessible` and `Constructor.newInstance`) [Src: spring-beans 7.0.10, BeanUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-beans/src/main/java/org/springframework/beans/BeanUtils.java); its instantiation and injection are [15](15-spring-ioc-and-bean-lifecycle.md)'s and its generated proxies [16](16-spring-aop-and-proxies.md)'s. The last column of the table is the other route: MapStruct is an annotation processor that generates the mapper's implementation at compile time, using "plain Java method invocations … i.e. no reflection is involved" [Src: MapStruct 1.6.3, readme](https://github.com/mapstruct/mapstruct/blob/1.6.3/readme.md); mapping design is [23](23-jpa-hibernate-fundamentals.md)'s and [51](51-design-principles-and-patterns.md)'s.
+
 ### Code
+
+The approach: call the same method three ways and compare what each one checks, converts and throws; then define a class at run time.
+
+1. Keep method handles in `static final` fields of a holder class, so the lookup and its access check happen once, when the holder is initialized.
+2. Call `addLine(int, long)` through `Method.invoke` and through the handle, and compare the result types and the exceptions.
+3. Generate a class's bytes and define it as a hidden class, then reach it only through the returned `Lookup`.
+
+The holder for step 1. `AUDIT_TAG` reaches a private method of `Invoice` through `privateLookupIn`, which works because both classes are in the same (unnamed) module:
+
+```java
+package dev.interview.jvm.m08.s07;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+
+// Method handles for Invoice, looked up once and kept in static final fields: the access check happens here, when
+// each handle is created, and a handle in a static final field is a constant the JIT can fold (JEP 416).
+public final class InvoiceHandles {
+
+    public static final MethodHandle ADD_LINE =
+            find(MethodHandles.lookup(), "addLine", MethodType.methodType(long.class, int.class, long.class));
+
+    // InvoiceHandles and Invoice are in the same module, so privateLookupIn returns a lookup with private access to
+    // Invoice; no setAccessible is involved.
+    public static final MethodHandle AUDIT_TAG =
+            find(privateLookupInInvoice(), "auditTag", MethodType.methodType(String.class));
+
+    private InvoiceHandles() {}
+
+    public static long addLine(Invoice invoice, int quantity, long unitCents) throws Throwable {
+        return (long) ADD_LINE.invokeExact(invoice, quantity, unitCents);
+    }
+
+    private static MethodHandles.Lookup privateLookupInInvoice() {
+        try {
+            return MethodHandles.privateLookupIn(Invoice.class, MethodHandles.lookup());
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static MethodHandle find(MethodHandles.Lookup lookup, String name, MethodType type) {
+        try {
+            return lookup.findVirtual(Invoice.class, name, type);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/s07/InvoiceHandles.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/s07/InvoiceHandles.java)</sub>
+
+Step 2 through reflection: the primitive result comes back boxed, and the target's exception comes back wrapped:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java
+    void invoke_boxesArgumentsAndResult() throws ReflectiveOperationException {
+        Method addLine = Invoice.class.getMethod("addLine", int.class, long.class);
+
+        Object result = addLine.invoke(new Invoice("acme"), 2, 150);
+
+        assertThat(result).isInstanceOf(Long.class).isEqualTo(300L);
+        assertThat(addLine.getParameterTypes()).containsExactly(int.class, long.class);
+    }
+    void invoke_wrapsTargetException() throws NoSuchMethodException {
+        Method cancel = Invoice.class.getMethod("cancel");
+
+        assertThatThrownBy(() -> cancel.invoke(new Invoice("acme")))
+                .isInstanceOf(InvocationTargetException.class)
+                .hasMessage(null)
+                .cause()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("invoice for acme is already paid");
+    }
+```
+
+Step 2 through the handle: the cast in front of `invokeExact` is part of the call's type, so leaving it out, or passing an `int` where the handle takes a `long`, fails the exact match:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java
+    void invokeExact_requiresExactType() throws Throwable {
+        MethodHandle addLine = InvoiceHandles.ADD_LINE;
+        Invoice invoice = new Invoice("acme");
+
+        long total = (long) addLine.invokeExact(invoice, 2, 150L);
+        assertThat(total).isEqualTo(300L);
+        assertThat(addLine.type().toString()).isEqualTo("(Invoice,int,long)long");
+
+        assertThatThrownBy(() -> {
+                    Object boxed = addLine.invokeExact(invoice, 2, 150L);
+                })
+                .isInstanceOf(WrongMethodTypeException.class)
+                .hasMessage("handle's method type (Invoice,int,long)long but found (Invoice,int,long)Object");
+        assertThatThrownBy(() -> {
+                    long widened = (long) addLine.invokeExact(invoice, 2, 150);
+                })
+                .isInstanceOf(WrongMethodTypeException.class)
+                .hasMessage("handle's method type (Invoice,int,long)long but found (Invoice,int,int)long");
+
+        Object adapted = addLine.invoke(invoice, 2, 150);
+        assertThat(adapted).isEqualTo(600L);
+    }
+```
+
+The last call returns `600` because `addLine` accumulates on the same invoice. Step 3, the hidden class; the bytes are a class with one static method that returns a constant:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/s07/HiddenClassFactory.java
+    public static MethodHandles.Lookup define(String greeting) throws IllegalAccessException {
+        int flags = AccessFlag.PUBLIC.mask() | AccessFlag.STATIC.mask();
+        byte[] bytes = ClassFile.of()
+                .build(
+                        ClassDesc.of(NAME),
+                        clazz -> clazz.withMethodBody(
+                                "greeting",
+                                RETURNS_STRING,
+                                flags,
+                                code -> code.ldc(greeting).areturn()));
+        return MethodHandles.lookup().defineHiddenClass(bytes, true);
+    }
+```
+
+The returned `Lookup`'s `lookupClass()` is the hidden class, and `findStatic` on it is the only way in [Lab: HiddenClassTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/HiddenClassTest.java).
+
 ### Failure modes and operations
+
+- **The real exception hidden behind `InvocationTargetException`.** Its own message is `null` and the target's exception is its cause [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java), so a log line that prints only `e.getMessage()` or the top of the trace shows nothing useful. Unwrap with `getCause()` where you call `invoke`, and rethrow the cause (or wrap it in your own exception that keeps it as the cause). Method handles do not wrap [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java).
+- **Errors that the compiler would have caught arrive at run time.** A renamed method gives `NoSuchMethodException` at the lookup; a wrong argument gives `IllegalArgumentException` (`argument type mismatch`, `wrong number of arguments`) at the call [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java); a handle called with the wrong static type gives `WrongMethodTypeException` [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java). Every reflective path needs a test that runs it, because nothing else checks it before production.
+- **Access failures.** `IllegalAccessException` from `Method.invoke` on a member the caller cannot access [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java); from a `Lookup`, the same exception with a message that says `no such method` [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java), so read the exception type, not only the message. `InaccessibleObjectException` from `setAccessible` on a package that is not open, typically after a JDK upgrade or when a library moves into a named module: the message names the module, the package and the caller's module [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java); diagnosing it and choosing between `opens` and `--add-opens` is [07 §7](07-java-modern-language-features.md#7-the-module-system-jpms)'s ([Q07.17](07-java-modern-language-features.md#q07-17)).
+- **Deeper stacks.** Since JEP 416 a reflective call runs through several Java frames, which "may require more stack space"; the JEP warns this "may result in a `StackOverflowError` or, if a `StackOverflowError` is thrown while initializing a class, then a `NoClassDefFoundError`" [Doc: JEP 416](https://openjdk.org/jeps/416). Deeply recursive code that recurses through reflection (serializers walking object graphs, interpreters) hits the thread's stack limit sooner than it did on Java 17; stack sizing is [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)'s.
+- **Under load: lookups in the hot path.** Each `getDeclaredMethods()` or `getMethod` call allocates a new array or `Method` copy, and the cache behind them is softly reachable, so under memory pressure the collector may clear it and the next lookup rebuilds it [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java); `Method.invoke` adds the access check (fast for a repeat caller) and the boxing of every primitive argument and result [Src: JDK 25, java.lang.reflect.AccessibleObject](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/AccessibleObject.java) [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java). The cost scales with calls, not with the work done, so it grows with traffic: look up once per type and cache the result (in a `static final` field or a `ClassValue`, which [Ex08.3](#ex08-3) uses), and measure with a profiler and JMH ([10](10-jvm-performance-and-troubleshooting.md)) before and after. [Q08.24](#q08-24) is this incident in full.
+- **Memory: generated classes.** Proxies, lambdas and framework-generated accessors are classes, and their metadata lives in Metaspace ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)). A hidden class defined without `STRONG` can be unloaded once it is unreachable, while a normal class lives as long as its loader [Doc: JEP 371](https://openjdk.org/jeps/371); a framework that defines a normal class per request, or caches generated classes keyed by a type from a plugin loader, grows Metaspace or pins the loader ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)).
+- **Configuration and observability.** Nothing in reflection is tuned by a flag on Java 25: the pre-18 accessor switch is gone [Src: JDK 22, ReflectionFactory](https://github.com/openjdk/jdk/blob/jdk-22-ga/src/java.base/share/classes/jdk/internal/reflect/ReflectionFactory.java), and access is configured through the module system (`opens` in `module-info.java`, or `--add-opens` on the command line as a stopgap, [07 §7](07-java-modern-language-features.md#7-the-module-system-jpms)). In a CPU profile, reflective calls show as `DirectMethodHandleAccessor` frames [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java) and repeated lookups as `Class.getDeclaredMethods` and its copies; profiling itself is [10](10-jvm-performance-and-troubleshooting.md)'s.
+
+> [!NOTE]
+> **Version notes.** Java 7: method handles and `java.lang.invoke` (JSR 292) [Doc: JSR 292](https://jcp.org/en/jsr/detail?id=292). · Java 9: `VarHandle` [Doc: JEP 193](https://openjdk.org/jeps/193); `AccessibleObject.trySetAccessible` and `MethodHandles.privateLookupIn` (`@since 9`) [Src: JDK 25, java.lang.reflect.AccessibleObject](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/AccessibleObject.java) [Src: JDK 25, java.lang.invoke.MethodHandles](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandles.java); `setAccessible` becomes bounded by modules [Doc: JEP 261](https://openjdk.org/jeps/261), with the JDK 8-era internals left open to class-path code by default ("relaxed strong encapsulation") until Java 16 made strong encapsulation the default [Doc: JEP 396](https://openjdk.org/jeps/396) and Java 17 made `--illegal-access` obsolete [Doc: JEP 403](https://openjdk.org/jeps/403) ([07 §7](07-java-modern-language-features.md#7-the-module-system-jpms)). · Java 15: hidden classes [Final since Java 15, JEP 371] [Doc: JEP 371](https://openjdk.org/jeps/371). · Java 16: `Class.getRecordComponents` (`@since 16`) [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java). · Java 18: [Changed in Java 18: `Method`, `Constructor` and `Field` run on method handles instead of native code, generated stubs and `Unsafe`] [Doc: JEP 416](https://openjdk.org/jeps/416). · Java 22: `-Djdk.reflect.useDirectMethodHandle=false`, the fallback to the old implementation, no longer exists [Src: JDK 22, ReflectionFactory](https://github.com/openjdk/jdk/blob/jdk-22-ga/src/java.base/share/classes/jdk/internal/reflect/ReflectionFactory.java).
+
 ### Best practices and anti-patterns
+
+- Look up `Method`, `Field` and `MethodHandle` objects once per type and cache them, because every lookup allocates a copy [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java) [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java); key per-type caches with `ClassValue` rather than a `Map<Class<?>, …>` so that the cache does not keep a plugin's classes alive ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks), [Ex08.3](#ex08-3)).
+- For a reflective call on a hot path, keep a `MethodHandle` in a `static final` field and call it with `invokeExact` and a cast, because a constant handle can be folded by the JIT and its call keeps primitive types without boxing [Doc: JEP 416](https://openjdk.org/jeps/416) [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java).
+- Unwrap `InvocationTargetException` at the point of the call and rethrow or log its cause, because the wrapper's message is `null` and hides the real failure [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java).
+- Get private access through `privateLookupIn` with a package the owning module opens to you, not through `setAccessible` on another module's internals or `--add-opens`, because the open package is a declared, reviewable contract and the internals change between releases ([07 §7](07-java-modern-language-features.md#7-the-module-system-jpms)) [Doc: Java 25 API, MethodHandles.privateLookupIn](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.html#privateLookupIn(java.lang.Class,java.lang.invoke.MethodHandles.Lookup)).
+- Use `trySetAccessible` when access is optional (a library that can fall back to public API), because it returns `false` instead of throwing [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java).
+- Do not write `final` fields through reflection, because it works only on some of them (not static, record or hidden-class fields) [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)) [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java), and code that worked for a class breaks when the type becomes a record. Construct a new object instead.
+- When you control both types, prefer code generated at build time (an annotation processor such as MapStruct) to run-time reflection for mapping, because the compiler then checks names and types and the generated code is plain method calls [Src: MapStruct 1.6.3, readme](https://github.com/mapstruct/mapstruct/blob/1.6.3/readme.md).
+- **Security:** never pass a class or method name taken from a request, a file or a message to `Class.forName`, `getMethod` or a `Lookup` without an allow-list, because it lets the sender choose which code runs and which classes get initialized ([§4](#4-class-loading-linking-and-initialization)); deserialization gadget chains exploit exactly this ([06 §9](06-java-exceptions-strings-io.md#9-java-serialization-and-its-risks)). Treat a `Lookup` with private access as a capability and never hand it to code you do not trust, because it can create handles to every private member of its class and, from `privateLookupIn`, define classes in that class's package [Doc: Java 25 API, MethodHandles.privateLookupIn](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.html#privateLookupIn(java.lang.Class,java.lang.invoke.MethodHandles.Lookup)).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M08-07 -->
+
+- *"Reflection is slow."* The lookup and the call are different costs: finding a member allocates copies and should happen once [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java), while a cached `Method` or a constant `MethodHandle` is a call the JIT can optimize, and JEP 416 reports reflective calls on constant `Method` objects faster than the old implementation [Doc: JEP 416](https://openjdk.org/jeps/416). Whether it matters for your code is a measurement ([10](10-jvm-performance-and-troubleshooting.md)), not a rule. The myth comes from code that repeats the lookup on every call, and from the pre-Java 18 implementation, whose first calls went through native code.
+- *"`setAccessible(true)` gives access to anything."* Once true: until Java 8 for any class (unless a Security Manager forbade it), and from Java 9 to 15 for the JDK internals that existed in Java 8, which the default "relaxed strong encapsulation" left open with a warning. Now: it throws `InaccessibleObjectException` for a package that is not open to the caller [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java) [Changed in Java 16: JDK internals are strongly encapsulated by default] [Doc: JEP 396](https://openjdk.org/jeps/396) [Doc: JEP 403](https://openjdk.org/jeps/403), and even when it succeeds it cannot make static, record or hidden-class `final` fields writable [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)). The myth comes from two decades of frameworks that relied on it before modules existed.
+- *"A `MethodHandle` is just a faster `Method`."* The two have different contracts: a handle is access-checked once, at lookup, and can then be used by anyone who holds it; it is typed, so `invokeExact` with the wrong static type throws `WrongMethodTypeException` instead of converting; and it does not wrap exceptions [Doc: Java 25 API, MethodHandles.Lookup](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.Lookup.html) [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java). The myth comes from tutorials that present handles only as a performance tool.
+- *"If the arguments match, `invokeExact` works."* The return type is part of the match, and it comes from the call's context: inside an expression lambda such as `() -> handle.invokeExact(invoice)` the call is not an expression statement, so its return type is `Object`, and a `void` handle fails with `handle's method type (Invoice)void but found (Invoice)Object`; the same call in a block lambda (`{ handle.invokeExact(invoice); }`) works [Doc: JLS 25 §15.12.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.12.3) [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java). The trap exists because for every other method the return type comes from the declaration.
+- *"Hidden classes are anonymous classes."* A hidden class "is not anonymous. It has a name", the bytes' name plus `/` and a JVM-chosen suffix, visible in stack traces and diagnostics; what it lacks is a binary name that other classes or `Class.forName` could use [Doc: JEP 371](https://openjdk.org/jeps/371) [Lab: HiddenClassTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/HiddenClassTest.java). The confusion comes from the API it replaced, the non-standard `Unsafe::defineAnonymousClass`, and from Java's anonymous inner classes, which are ordinary named classes such as `Outer$1`.
+
+Questions that drill this section: [Q08.22](#q08-22), [Q08.23](#q08-23), [Q08.24](#q08-24); [Ex08.3](#ex08-3) builds a property copier with both reflection and method handles.
 
 ## 8. Native code and memory: JNI and the Foreign Function & Memory API
 <!-- TASK: SEC-M08-08 -->
