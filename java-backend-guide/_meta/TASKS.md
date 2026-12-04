@@ -1997,11 +1997,11 @@ Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.
 - Done by: S20261203-1801-claudecode-cloud (main session; tests first: red runs fixed a packaged-source key in the test helpers and a child-JVM pipe overflow from `-Xlog:class+load`, now logged to a file)
 
 ### SEC-M08-06 · M · §6 Bytecode basics: `javap`, the constant pool and the invoke instructions
-- Status: `todo` · Deps: SEC-M08-01 · needs: none
+- Status: `done` · Deps: SEC-M08-01 · needs: none
 - Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `SEC-M08-06`), lab `m08/s06/**` (main and test), `SOURCES.md`
 - Inputs: [M08](modules/M08.md) §1 (lab design), §2 (boundaries), §3 (ledger rows homed in §6) and §4 entry §6; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the JLS, the man pages and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M08 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M08 §2 linked, not re-taught; every named test exists and passes; links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261204-0001-claudecode-cloud (main session; tests first: red runs corrected the interface-evolution setup (one loader for `Plugin`, `Legacy` and `Host`), the `BootstrapMethodError` message (`bootstrap method initialization exception`, from `BootstrapMethodInvoker`) and the rethrown copy, which has no cause)
 
 ### SEC-M08-07 · M · §7 Reflection, `MethodHandle`s and their cost
 - Status: `todo` · Deps: SEC-M08-04, -06 · needs: none

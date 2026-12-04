@@ -1152,6 +1152,33 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/534
 - https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8350753
 - https://www.oracle.com/java/technologies/javase/8-compatibility-guide.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/javap.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.12
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.15
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.5.4
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.5.7
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.3
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.23
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.3
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokedynamic
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokeinterface
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokespecial
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokestatic
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokevirtual
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/interpreter/linkResolver.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/cpCache.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/BootstrapMethodInvoker.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/CallSite.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.instrument/share/classes/java/lang/instrument/ClassFileTransformer.java
+- https://jcp.org/en/jsr/detail?id=292
+- https://openjdk.org/jeps/280
+- https://openjdk.org/jeps/309
+- https://openjdk.org/jeps/457
+- https://openjdk.org/jeps/466
+- https://openjdk.org/jeps/484
 
 ## 17 spring-transactions
 

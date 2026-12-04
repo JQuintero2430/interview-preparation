@@ -859,15 +859,275 @@ To see where every class came from, and when classes go away, run with `-Xlog:cl
 Questions that drill this section: [Q08.14](#q08-14), [Q08.15](#q08-15), [Q08.16](#q08-16), [Q08.17](#q08-17), [Q08.18](#q08-18), [Q08.19](#q08-19); exercise [Ex08.1](#ex08-1) (a plugin host with isolated, unloadable plugin loaders).
 
 ## 6. Bytecode basics: `javap`, the constant pool and the invoke instructions
-<!-- TASK: SEC-M08-06 -->
 ### The problem it solves
+
+A pricing library changes `Prices.total()` from returning `int` to returning `long`, because totals started to overflow. The library team runs its tests, publishes the JAR, and the checkout service picks it up at the next deployment without being recompiled. The first checkout after the deployment fails with `java.lang.NoSuchMethodError: 'int Prices.total()'`. The developer on call opens the new library's source, finds `public static long total()` right there, and cannot see what is missing: the method exists, has the same name and takes the same (zero) arguments. In the same incident, the stack trace of a second error points at a frame called `lambda$parser$0`, a method that appears nowhere in the source. Both puzzles disappear once you read what the compiled code actually says: the checkout class does not call "`total`", it calls "`total` with descriptor `()I`" (no arguments, returns `int`), and the library no longer has that method; and the lambda's body was compiled into a private method with a generated name. This section is about reading that compiled form: the constant pool that holds every name a class uses, the descriptors that make a method reference exact, the stack machine that runs a method body, and the five instructions that call methods.
+
 ### Mental model
+
+Think of a class file as a recipe written for a cook who only has a stack of plates. Every instruction either puts a value on top of the stack, takes values off the top, combines them and puts the result back, or moves a value between the stack and a row of numbered drawers (the local variables). The recipe never names another recipe by its page number; it points into an index at the front of the book, where each entry says "the recipe called `total`, in the book `Prices`, that takes nothing and gives back an `int`". When the cook first reaches that line, someone looks the entry up and pins the page (resolution, [§4](#4-class-loading-linking-and-initialization)); if the book now has only a `total` that gives back a `long`, the lookup fails, however close the match. `invokedynamic` is the one line that says "the first time you get here, phone this number and ask which recipe to use": the answer is pinned to that line, and later visits go straight to the recipe.
+
+```mermaid
+sequenceDiagram
+    participant S as "invokedynamic call site"
+    participant JVM
+    participant B as "bootstrap method"
+    participant T as "target MethodHandle"
+    Note over S,T: first execution
+    S->>JVM: resolve this call site
+    JVM->>B: invoke (Lookup, name, MethodType, static args)
+    B-->>JVM: CallSite (holds the target)
+    JVM->>S: bind the CallSite to this instruction
+    S->>T: invoke target
+    Note over S,T: every later execution
+    S->>T: invoke target directly (no bootstrap)
+```
+
+What to notice: the bootstrap method runs once per call site, not once per call; everything it decided is captured in the `CallSite` that the JVM binds to that one instruction.
+
 ### How it actually works
+
+**What a class file contains.** A class file is a single `ClassFile` structure: a magic number, the minor and major version (which [01 §1](01-java-oop-fundamentals.md#1-how-java-runs) and [Q01.03](01-java-oop-fundamentals.md#q01-03) cover), the constant pool, the access flags, `this_class` and `super_class`, the interfaces, the fields, the methods, and the class's attributes [Doc: JVMS 25 §4.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1). Each method that has a body carries a `Code` attribute holding its bytecode together with `max_stack`, the deepest the operand stack ever gets in that method, and `max_locals`, the size of its local variable array; the bytecode itself (`code_length`) must be shorter than 65536 bytes [Doc: JVMS 25 §4.7.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.3).
+
+**The constant pool and symbolic references.** Every class, method, field, string and numeric constant a class mentions is an entry in its constant pool: `CONSTANT_Class`, `CONSTANT_Methodref`, `CONSTANT_InterfaceMethodref`, `CONSTANT_Fieldref`, `CONSTANT_NameAndType`, `CONSTANT_Utf8` and so on [Doc: JVMS 25 §4.4](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4). A call instruction carries only a two-byte index into that pool, and the entry it points to is a *symbolic reference*: a class name, a method name and a descriptor, never an address [Doc: JVMS 25 §6.5 invokevirtual](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokevirtual). In the lab, the pool of a class that calls `size()` through an `ArrayList` and through a `List` holds `java/util/ArrayList.size:()I` as a `Methodref` and `java/util/List.size:()I` as an `InterfaceMethodref` [Lab: ConstantPoolTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/ConstantPoolTest.java). The JVM turns a symbolic reference into a direct one when it resolves it, lazily in HotSpot ([§4](#4-class-loading-linking-and-initialization)); that is the moment a missing method surfaces. The pool kinds for method handles, method types and `invokedynamic` arrived with class-file version 51.0 (Java 7), and `CONSTANT_Dynamic` with 55.0 (Java 11) [Doc: JVMS 25 §4.4, Table 4.4-B](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4).
+
+**Descriptors.** A field descriptor is one character per primitive type (`B` byte, `C` char, `D` double, `F` float, `I` int, `J` long, `S` short, `Z` boolean), `L<binary name>;` for a class type and a leading `[` per array dimension; a method descriptor is the parameter descriptors in parentheses followed by the return descriptor, `V` for `void` [Doc: JVMS 25 §4.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.3). In the lab, `int perimeter(int, int)` is `(II)I`, `long scaled(long, int)` is `(JI)J`, `int interfaceCall(List<String>)` is `(Ljava/util/List;)I`, and a static factory returning `CallSites` is `()Ldev/interview/jvm/m08/s06/CallSites;` [Lab: ConstantPoolTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/ConstantPoolTest.java). Two facts follow. The return type is part of the descriptor, so a method reference names its return type as well as its parameters. And type arguments are not: `List<String>` is just `Ljava/util/List;`, because the generic form lives in a separate `Signature` attribute that only the compiler and reflection read ([Q03.14](03-java-generics.md#q03-14)).
+
+**A frame is a stack machine.** Each method invocation gets a frame with a local variable array and an operand stack; instructions take their operands from the stack and push their results back on it [Doc: JVMS 25 §2.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6). Parameters arrive in the first local variables: in an instance method, "local variable 0 is always used to pass a reference to the object on which the instance method is being invoked" (`this`), and the parameters follow from slot 1; a `long` or a `double` "occupies two consecutive local variables" [Doc: JVMS 25 §2.6.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.1). These are the same frames whose memory [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory) placed on the thread stack. Walk through `perimeter(width, height)`, whose body is `int sum = width + height; return sum * 2;`; javac compiled it to these eight instructions [Lab: FrameLayoutTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/FrameLayoutTest.java):
+
+| Offset | Instruction | Operand stack after it (top on the right) | Locals |
+|---|---|---|---|
+| 0 | `iload_0` | `width` | 0 = width, 1 = height |
+| 1 | `iload_1` | `width, height` | |
+| 2 | `iadd` | `width+height` | |
+| 3 | `istore_2` | (empty) | 2 = sum |
+| 4 | `iload_2` | `sum` | |
+| 5 | `iconst_2` | `sum, 2` | |
+| 6 | `imul` | `sum*2` | |
+| 7 | `ireturn` | (returned to the caller) | |
+
+The stack is never deeper than two values and the method uses three slots, so javac wrote `max_stack` 2 and `max_locals` 3. For `scaled(long value, int factor)` the lab reads `max_locals` 5: `value` takes slots 0 and 1, `factor` slot 2 and the `long` result slots 3 and 4; and `max_stack` 4, because two `long`s are on the stack before `lmul` [Lab: FrameLayoutTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/FrameLayoutTest.java). In an instance method the first instruction that touches the object is `aload_0`, the load of `this` [Lab: FrameLayoutTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/FrameLayoutTest.java). This stack machine is the contract between `javac` and the JVM; what the JIT compiler turns it into is [10](10-jvm-performance-and-troubleshooting.md)'s.
+
+**Reading it with `javap`.** `javap` "disassembles one or more class files": `-c` prints the instructions, `-v` (`-verbose`) prints additional information about the class, `-p` (`-private`) shows all members including private ones, `-s` prints the descriptors, `-l` the line and local variable tables, and `-constants` the values of `static final` constants [Doc: javap 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javap.html). In the lab, `-v` adds the constant pool, a `stack=… locals=… args_size=…` line per method and the `BootstrapMethods` attribute [Lab: JavapOutputTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/JavapOutputTest.java). Each call is printed with its constant-pool index and, as a comment, the symbolic reference it names, for example `invokevirtual #20 // Method java/util/ArrayList.size:()I` [Lab: JavapOutputTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/JavapOutputTest.java).
+
+**The five invoke instructions.** Which instruction a call compiles to depends on how the call is written, not on the method that finally runs [Doc: JVMS 25 §6.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokevirtual). In the lab javac 25 emitted [Lab: InvokeInstructionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeInstructionsTest.java):
+
+| Instruction | What javac uses it for | How the method that runs is chosen |
+|---|---|---|
+| `invokestatic` | `String.valueOf(value)`: static methods | The resolved method itself; the class that declares it is initialized first if it is not yet ([§4](#4-class-loading-linking-and-initialization)) [Doc: JVMS 25 §6.5 invokestatic](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokestatic) |
+| `invokespecial` | `new CallSites()` (`<init>`, after `new` and `dup`), the implicit `super()` in a constructor, `super.describe()` | No dispatch on the receiver: the resolved method, or for `super.` calls the first match upward from the direct superclass [Doc: JVMS 25 §6.5 invokespecial](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokespecial) |
+| `invokevirtual` | `items.size()` on an `ArrayList`; since Java 11 also calls to private methods of the same class | Selected from the receiver's run-time class [Doc: JVMS 25 §6.5 invokevirtual](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokevirtual) |
+| `invokeinterface` | `items.size()` on a `List` | Selected from the receiver's run-time class; an abstract selection throws `AbstractMethodError` [Doc: JVMS 25 §6.5 invokeinterface](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokeinterface) |
+| `invokedynamic` | lambdas, string concatenation, pattern `switch` | Whatever target the call site's bootstrap method returned when the site was linked [Doc: JVMS 25 §6.5 invokedynamic](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokedynamic) |
+
+How `invokevirtual` and `invokeinterface` select a method from the receiver's class (JVMS §5.4.6), and how HotSpot implements that with vtables and itables, is [01 §8](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch)'s, with [Q01.21](01-java-oop-fundamentals.md#q01-21). The private-method row is the one that changed: nest-based access control lets javac use `invokevirtual` "for private non-interface, nestmate instance methods" instead of `invokespecial` [Doc: JEP 181](https://openjdk.org/jeps/181). In the lab, the same `private int step()` call compiles to `invokespecial Counter.step()I` with `--release 10` and to `invokevirtual Counter.step()I` by default [Lab: InvokeInstructionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeInstructionsTest.java); the private method is still never overridden ([01 §8](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch)).
+
+**`invokedynamic`: a call site linked by user code.** The constant-pool entry of an `invokedynamic` instruction is a dynamically-computed call site: a name, a method descriptor, and a bootstrap method with its static arguments, listed in the class's `BootstrapMethods` attribute [Doc: JVMS 25 §4.7.23](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.23). The first time the instruction runs, the JVM resolves the reference by invoking the bootstrap method with a `MethodHandles.Lookup` for the caller, the name, the `MethodType` and the static arguments; the bootstrap method returns a `java.lang.invoke.CallSite`, [Doc: JVMS 25 §5.4.3.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6). The `CallSite` "is considered 'bound' to this specific `invokedynamic` instruction", and each execution invokes its target method handle as if by `invokeExact` [Doc: JVMS 25 §6.5 invokedynamic](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokedynamic). "Subsequent attempts to resolve the symbolic reference always succeed trivially and result in the same entity produced by the initial resolution" [Doc: JVMS 25 §5.4.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3). The lab generates a class with two call sites whose bootstrap method counts its calls: three executions of the first site ran the bootstrap method once, and the second site ran it once more [Lab: InvokeDynamicLinkageTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeDynamicLinkageTest.java). If several threads reach an unlinked site at once, the bootstrap method "may be invoked concurrently", and the JVM "chooses the result of one invocation and installs it visibly to all threads" [Doc: JVMS 25 §5.4.3.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6). A `ConstantCallSite` binds the instruction permanently; a `MutableCallSite` or `VolatileCallSite` can later be relinked to another target of the same type [Src: JDK 25, java.lang.invoke.CallSite](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/CallSite.java).
+
+javac uses `invokedynamic` wherever the best translation should be chosen by the JDK at run time rather than frozen into the class file. In the lab, a lambda links through `LambdaMetafactory.metafactory`, `name + "=" + count` through `StringConcatFactory.makeConcatWithConstants`, and a pattern `switch` through `SwitchBootstraps.typeSwitch`, and `javap -v` lists all three in the `BootstrapMethods` attribute [Lab: InvokeInstructionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeInstructionsTest.java) [Lab: JavapOutputTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/JavapOutputTest.java). What each of those bootstrap methods builds belongs to its own module: lambdas to [05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final) and [Q05.05](05-java-lambdas-streams-optional.md#q05-05), concatenation to [Q06.17](06-java-exceptions-strings-io.md#q06-17), pattern `switch` to [07 §5](07-java-modern-language-features.md#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness). The method handles a bootstrap method returns are [§7](#7-reflection-methodhandles-and-their-cost)'s.
+
+**Binary compatibility: callers link against descriptors.** Because a call names its target by class, name and descriptor, "changing the result type of a method … has the combined effect of deleting the old method and adding a new method with the new result type" [Doc: JLS 25 §13.4.15](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.15). In the lab, `Checkout` compiled against `int total()` refers to `Prices.total:()I`, the same source compiled against `long total()` refers to `Prices.total:()J`, and running the first `Checkout` with the second `Prices` throws `NoSuchMethodError` with the message `'int Prices.total()'` [Lab: BinaryCompatibilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BinaryCompatibilityTest.java). Interfaces have a subtler rule: "adding an `abstract`, `private`, or `static` method to an interface does not break compatibility with pre-existing binaries" [Doc: JLS 25 §13.5.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.5.4), so an old implementation still loads and links; it fails only when the new method is called on it, because `invokeinterface` throws `AbstractMethodError` when the selected method is abstract [Doc: JVMS 25 §6.5 invokeinterface](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokeinterface). In the lab the message is `Receiver class Legacy does not define or inherit an implementation of the resolved method 'abstract java.lang.String version()' of interface Plugin.`, and the same old class returns the default's value once the new method is a `default` method [Lab: BinaryCompatibilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BinaryCompatibilityTest.java), which is binary compatible [Doc: JLS 25 §13.5.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.5.7).
+
+**Methods the source never declared.** javac adds methods of its own, marked `ACC_SYNTHETIC`. A lambda's body becomes a private static method named after the enclosing method: in the lab, `parser`'s lambda is `lambda$parser$0` with descriptor `(Ljava/lang/String;)Ljava/lang/Integer;` (the captured `text` became a parameter), and a `NumberFormatException` thrown inside the lambda has that name in its stack trace [Lab: InvokeInstructionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeInstructionsTest.java). A record implementing `Comparable<Version>` gets a second `compareTo`, the bridge `compareTo(Object)` flagged `ACC_BRIDGE` and `ACC_SYNTHETIC`, whose body is `aload_0, aload_1, checkcast, invokevirtual, ireturn`: it casts and calls the real method [Lab: BridgeMethodTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BridgeMethodTest.java). Why erasure needs bridges is [03 §5](03-java-generics.md#5-type-erasure-and-bridge-methods)'s.
+
+**Reading and writing class files in code: the Class-File API.** `java.lang.classfile` is a standard API "for parsing, generating, and transforming Java class files" [Final since Java 24, JEP 484] [Doc: JEP 484](https://openjdk.org/jeps/484), previewed in Java 22 ([JEP 457](https://openjdk.org/jeps/457)) and 23 ([JEP 466](https://openjdk.org/jeps/466)). Its reason to exist is version skew: frameworks bundle libraries such as ASM, and because the class-file format now changes with the six-month release cadence, "the ASM version for JDK N cannot finalize until after JDK N finalizes" [Doc: JEP 484](https://openjdk.org/jeps/484); an API shipped inside the JDK always reads the JDK's own class-file version. Every bytecode fact in this section's lab is read with it (`ClassFile.of().parse(bytes)`, then the methods, their instructions and the constant pool), and the `invokedynamic` class above is written with it, because the Java language has no syntax for an arbitrary `invokedynamic` [Lab: InvokeDynamicLinkageTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeDynamicLinkageTest.java).
+
 ### Code
+
+The approach: never guess what a class file says; compile a small class, read its bytecode, and assert it. Three experiments cover the section.
+
+1. Disassemble a two-method class with `javap -c -v -p` and match each instruction to the stack walk-through above.
+2. Write a class with two `invokedynamic` call sites using the Class-File API, point them at a bootstrap method that counts its calls, and run each site several times.
+3. Compile a caller against one version of a library, run it against another, and read the error.
+
+The class for experiment 1:
+
+```java
+package dev.interview.jvm.m08.s06;
+
+// Two small methods whose bytecode §6 walks through: the operand stack, the local variable slots, and a long that
+// takes two slots.
+public final class StackMachine {
+
+    private StackMachine() {}
+
+    public static int perimeter(int width, int height) {
+        int sum = width + height;
+        return sum * 2;
+    }
+
+    public static long scaled(long value, int factor) {
+        long result = value * factor;
+        return result;
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/s06/StackMachine.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/s06/StackMachine.java)</sub>
+
+`javap -c -v -p -cp labs/jvm/target/classes dev.interview.jvm.m08.s06.StackMachine` on JDK 25.0.5.1, shortened (`…`); the lines shown are the ones [Lab: JavapOutputTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/JavapOutputTest.java) asserts or that the text discusses. The class was compiled with `-parameters`, which is why the parameter names appear in the pool:
+
+```text
+  major version: 69
+Constant pool:
+   #1 = Methodref          #2.#3          // java/lang/Object."<init>":()V
+   …
+  #14 = Utf8               perimeter
+  #15 = Utf8               (II)I
+   …
+  public static int perimeter(int, int);
+    descriptor: (II)I
+    flags: (0x0009) ACC_PUBLIC, ACC_STATIC
+    Code:
+      stack=2, locals=3, args_size=2
+         0: iload_0
+         1: iload_1
+         2: iadd
+         3: istore_2
+         4: iload_2
+         5: iconst_2
+         6: imul
+         7: ireturn
+  …
+  public static long scaled(long, int);
+    descriptor: (JI)J
+    flags: (0x0009) ACC_PUBLIC, ACC_STATIC
+    Code:
+      stack=4, locals=5, args_size=2
+         0: lload_0
+         1: iload_2
+         2: i2l
+         3: lmul
+         4: lstore_3
+         5: lload_3
+         6: lreturn
+```
+
+For experiment 2, the bootstrap method has the shape the JVM calls (a `Lookup`, the call site's name and its `MethodType`) and returns a `ConstantCallSite` around the target:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/s06/CountingBootstrap.java
+    public static CallSite bootstrap(MethodHandles.Lookup caller, String name, MethodType type)
+            throws ReflectiveOperationException {
+        LINKS.incrementAndGet();
+        MethodHandle target = MethodHandles.lookup().findStatic(CountingBootstrap.class, "greeting", type);
+        return new ConstantCallSite(target);
+    }
+```
+
+The writer builds a class whose methods `first()` and `second()` each contain one `invokedynamic` naming that bootstrap method, followed by `areturn`:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/s06/IndyClassWriter.java
+    public static byte[] write(String className, String bootstrapName) {
+        DirectMethodHandleDesc bootstrap = MethodHandleDesc.ofMethod(
+                DirectMethodHandleDesc.Kind.STATIC, BOOTSTRAP_OWNER, bootstrapName, BOOTSTRAP_TYPE);
+        return ClassFile.of().build(ClassDesc.of(className), clazz -> {
+            withCallSite(clazz, "first", bootstrap);
+            withCallSite(clazz, "second", bootstrap);
+        });
+    }
+
+    private static void withCallSite(ClassBuilder clazz, String methodName, DirectMethodHandleDesc bootstrap) {
+        int flags = AccessFlag.PUBLIC.mask() | AccessFlag.STATIC.mask();
+        clazz.withMethodBody(
+                methodName,
+                RETURNS_STRING,
+                flags,
+                code -> code.invokedynamic(DynamicCallSiteDesc.of(bootstrap, "greeting", RETURNS_STRING))
+                        .areturn());
+    }
+```
+
+The test loads the generated class in a fresh loader ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s `InMemoryClassLoader`) and counts bootstrap calls. The counter is a delta, so the test does not depend on what other tests linked before it:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeDynamicLinkageTest.java
+    void callSite_isLinkedOncePerSite() throws Exception {
+        Class<?> generated = generate("bootstrap");
+        Method first = generated.getMethod("first");
+        Method second = generated.getMethod("second");
+        int before = CountingBootstrap.links();
+
+        for (int i = 0; i < 3; i++) {
+            assertThat(first.invoke(null)).isEqualTo("linked");
+        }
+        int afterFirst = CountingBootstrap.links();
+        assertThat(second.invoke(null)).isEqualTo("linked");
+
+        assertThat(afterFirst - before).isEqualTo(1);
+        assertThat(CountingBootstrap.links() - before).isEqualTo(2);
+    }
+```
+
+For experiment 3, the test compiles `Checkout` against `Prices` version 1, takes `Prices` from a build of version 2, and runs the mix in a fresh loader, as a deployment that upgraded only the library JAR would:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BinaryCompatibilityTest.java
+    private static final String PRICES_V1 = """
+            public class Prices {
+                public static int total() { return 10; }
+            }
+            """;
+    private static final String PRICES_V2 = """
+            public class Prices {
+                public static long total() { return 10L; }
+            }
+            """;
+    private static final String CHECKOUT = """
+            public class Checkout {
+                public static long run() { return Prices.total(); }
+            }
+            """;
+
+    @Test
+    @DisplayName("M08 §6 · calling a method whose return type changed throws NoSuchMethodError")
+    void changedReturnType_throwsNoSuchMethodError() throws Exception {
+        Map<String, byte[]> deployed = merge(compile(PRICES_V1, CHECKOUT), "Checkout", compile(PRICES_V2), "Prices");
+        Class<?> checkout = load(deployed, "Checkout");
+
+        assertThatThrownBy(() -> checkout.getMethod("run").invoke(null))
+                .cause()
+                .isInstanceOf(NoSuchMethodError.class)
+                .hasMessage("'int Prices.total()'");
+    }
+```
+
+The source of `Checkout` compiles against both versions (an `int` widens to the `long` that `run` returns), which is exactly why the incident in "The problem it solves" looks impossible from the source.
+
 ### Failure modes and operations
+
+- **`NoSuchMethodError` after recompiling only one side.** The caller's descriptor no longer matches any method of the class it runs against, because a return or parameter type changed or the method was deleted [Doc: JLS 25 §13.4.12](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.12) [Doc: JLS 25 §13.4.15](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.15) [Lab: BinaryCompatibilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BinaryCompatibilityTest.java). It surfaces at the first execution of the call, because resolution is lazy in HotSpot ([§4](#4-class-loading-linking-and-initialization)), so a rarely used code path can fail days after the deployment. Evidence: the message is the missing descriptor in readable form (`'int Prices.total()'`); `javap -c -p` on the caller shows the reference it holds, and `javap -s -p` on the library class shows the descriptors it offers. Which JAR the class came from is [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s production scenario.
+- **`AbstractMethodError`.** An implementation compiled against an older interface is called through a method the interface gained later as `abstract` [Lab: BinaryCompatibilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BinaryCompatibilityTest.java). It links and loads fine, so it passes start-up checks and fails on the first call [Doc: JLS 25 §13.5.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.5.4). Adding the method as `default` instead keeps old implementations working; a `default` method can still cause `IncompatibleClassChangeError` when a class inherits the same default method from two unrelated interfaces [Doc: JLS 25 §13.5.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.5.7).
+- **`BootstrapMethodError`.** A bootstrap method that throws an exception that is not an `Error` makes resolution fail "with a `BootstrapMethodError` whose cause is the thrown exception" [Doc: JVMS 25 §5.4.3.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6); the JDK's wrapper uses the message `bootstrap method initialization exception` [Src: JDK 25, java.lang.invoke.BootstrapMethodInvoker](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/BootstrapMethodInvoker.java). Because the error is a `LinkageError`, the call site keeps failing with it and the bootstrap method never runs again [Doc: JVMS 25 §5.4.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3). HotSpot records only the error's class and message for the site, so in the lab the second failure is a `BootstrapMethodError` with no cause [Lab: InvokeDynamicLinkageTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeDynamicLinkageTest.java) [Src: HotSpot jdk-25-ga, cpCache.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/cpCache.cpp): the root cause is in the *first* stack trace only, so make sure first occurrences are logged. Errors that are not linkage errors, such as an `OutOfMemoryError` inside the bootstrap method, are not recorded and the next execution tries again [Src: HotSpot jdk-25-ga, linkResolver.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/interpreter/linkResolver.cpp).
+- **`code too large`.** A method's bytecode must stay under 65536 bytes [Doc: JVMS 25 §4.7.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.3), and a static initializer counts as a method. In the lab, a class whose `static final int[]` initializer lists 20,000 values fails to compile with `compiler.err.limit.code` [Lab: InvokeInstructionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeInstructionsTest.java); code generators (lookup tables, template engines, large `switch` statements) hit it first. Move the data into a resource file read at start-up.
+- **Bytecode tools lagging the JDK.** A framework or agent that reads or writes class files with a bundled library must know the newest class-file version; JEP 484 names this delay as the reason the Class-File API exists [Doc: JEP 484](https://openjdk.org/jeps/484). After a JDK upgrade or a higher `--release`, check that every bytecode-processing dependency (agents, mocking and proxy libraries, coverage tools) supports the new version before rolling out.
+- **What runs may not be what `javap` shows.** A Java agent's `ClassFileTransformer` is "invoked before the class is defined by the Java virtual machine" and can replace the bytes [Src: JDK 25, java.lang.instrument.ClassFileTransformer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.instrument/share/classes/java/lang/instrument/ClassFileTransformer.java), so `javap` on the JAR shows the bytecode before transformation; the classes behind lambdas are hidden classes generated at run time, with no file at all ([05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final)).
+- **Under load.** Linking an `invokedynamic` site is a one-time cost at its first execution [Lab: InvokeDynamicLinkageTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeDynamicLinkageTest.java), so it shows up during start-up and warm-up, not in steady-state traffic. When many threads hit a new site together, each may run the bootstrap method and all but one result are discarded [Doc: JVMS 25 §5.4.3.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6); a custom bootstrap method must therefore be thread-safe and free of side effects that must happen once. Start-up cost and the ahead-of-time cache are [10](10-jvm-performance-and-troubleshooting.md)'s.
+- **Configuration and deployment.** Build with `--release` equal to the oldest runtime you deploy ([01 §1](01-java-oop-fundamentals.md#1-how-java-runs)), rebuild every consumer when a library's public signatures change, and deploy a library and its callers from one build where you can: binary compatibility is a property of the pair of class files, and only a build of both sides together checks it.
+
+> [!NOTE]
+> **Version notes.** Java 7: `invokedynamic` and the `MethodHandle`, `MethodType` and `InvokeDynamic` constant-pool entries (class-file version 51.0) [Doc: JVMS 25 §4.4, Table 4.4-B](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4), specified by JSR 292 [Doc: JSR 292](https://jcp.org/en/jsr/detail?id=292). · Java 8: lambdas compile to `invokedynamic` ([05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final)). · Java 9: string concatenation compiles to `invokedynamic` [Doc: JEP 280](https://openjdk.org/jeps/280) ([Q06.17](06-java-exceptions-strings-io.md#q06-17)). · Java 11: [Changed in Java 11: private methods of a class are called with `invokevirtual`, not `invokespecial`] [Doc: JEP 181](https://openjdk.org/jeps/181) [Lab: InvokeInstructionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeInstructionsTest.java); dynamic constants, `CONSTANT_Dynamic`, loaded through a bootstrap method "just as linking an `invokedynamic` call site delegates linkage to a bootstrap method" (class-file version 55.0) [Doc: JEP 309](https://openjdk.org/jeps/309). · Java 21: pattern `switch` links through `SwitchBootstraps` ([07 §5](07-java-modern-language-features.md#5-pattern-matching-for-switch-guards-dominance-null-and-exhaustiveness)). · Java 24: the Class-File API is final [Final since Java 24, JEP 484] [Doc: JEP 484](https://openjdk.org/jeps/484), after previews in Java 22 and 23; before it, reading bytecode in code meant ASM, BCEL or Javassist.
+
 ### Best practices and anti-patterns
+
+- When you see `NoSuchMethodError` or `AbstractMethodError`, compare descriptors with `javap -c -p` on the caller and `javap -s -p` on the class it runs against before reading any source, because the JVM matches the class file's descriptor, not the source's method name [Lab: BinaryCompatibilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BinaryCompatibilityTest.java).
+- In a published library, never change the parameter or return types of a public method in place; add a new method and deprecate the old one, because a changed descriptor deletes the old method for every caller that was not rebuilt [Doc: JLS 25 §13.4.15](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.15).
+- Add methods to a published interface as `default` methods, because an `abstract` addition compiles and links against old implementations and then fails at the first call with `AbstractMethodError` [Lab: BinaryCompatibilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BinaryCompatibilityTest.java).
+- Read or generate bytecode with `java.lang.classfile` in new code on Java 24 and later, and test what `javac` emits with it instead of parsing `javap` text, because the API tracks the JDK's own class-file version [Doc: JEP 484](https://openjdk.org/jeps/484) and its model is typed (this section's tests use it throughout).
+- Write a bootstrap method so that running it twice is harmless, because concurrent first executions may each run it and only one result is kept [Doc: JVMS 25 §5.4.3.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6).
+- Keep generated methods and static initializers small, and keep large tables in resources, because a method body is limited to 65535 bytes [Doc: JVMS 25 §4.7.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.3).
+- Do not reshape source code to avoid lambdas or `invokedynamic` for speed, because each call site is linked once [Lab: InvokeDynamicLinkageTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeDynamicLinkageTest.java) and any remaining cost is a measurement question for [10](10-jvm-performance-and-troubleshooting.md).
+- **Security:** treat generated bytecode as code you are executing: a class or a bootstrap method built from untrusted input runs with the application's full permissions, and the Security Manager that could once restrict it is permanently disabled [Doc: JEP 486](https://openjdk.org/jeps/486). Generate classes only from templates you control, never splice untrusted strings into class names, method names or descriptors, and leave bytecode verification ([§4](#4-class-loading-linking-and-initialization)) to the JVM rather than working around `VerifyError`.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M08-06 -->
+
+- *"`javap` decompiles a class back to Java."* It disassembles: the man page's own description is "disassemble one or more class files" [Doc: javap 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javap.html), and the output is instructions and constant-pool entries [Lab: JavapOutputTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/JavapOutputTest.java). The myth comes from IDEs, which show decompiled Java for a class without source and put it next to `javap` in the same menu.
+- *"A method is identified by its name and parameter types, so changing only the return type is safe."* That is the rule for overloading in source; the class file's method reference includes the return type, and changing it breaks every caller that is not recompiled [Doc: JLS 25 §13.4.15](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.15) [Lab: BinaryCompatibilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/BinaryCompatibilityTest.java). The myth exists because inside one build everything is recompiled together and the change looks free.
+- *"`invokedynamic` is slow because the call is decided at run time on every call."* The bootstrap method runs once per call site; later executions invoke the bound target directly [Doc: JVMS 25 §5.4.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3) [Lab: InvokeDynamicLinkageTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeDynamicLinkageTest.java). What that call costs once the JIT has compiled it is a measurement question for [10](10-jvm-performance-and-troubleshooting.md), not something the opcode tells you. The myth comes from the word "dynamic" and from reflection, which does look things up by name.
+- *"`invokeinterface` is always slower than `invokevirtual`."* The instruction names the lookup rule (an interface method vs a class method), not its cost; HotSpot implements both with method tables ([01 §8](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch)), and what either costs after JIT compilation is a measurement question for [10](10-jvm-performance-and-troubleshooting.md), with no general answer. The myth comes from reading the selection rule as a cost: for an interface method it may also search superinterfaces ([01 §8](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch)), which sounds slower than following one superclass chain.
+- *"Calls to private methods compile to `invokespecial`."* Once true: until Java 10. Now: javac 25 emits `invokevirtual` for a private method of the same class, and still emits `invokespecial` when compiling with `--release 10` [Changed in Java 11: private methods of a class are called with `invokevirtual`] [Doc: JEP 181](https://openjdk.org/jeps/181) [Lab: InvokeInstructionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s06/InvokeInstructionsTest.java). Older books and many answers predate nestmates; the method is still selected directly, never overridden ([01 §8](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch)).
+
+Questions that drill this section: [Q08.20](#q08-20), [Q08.21](#q08-21); [Ex08.3](#ex08-3) works with method types and descriptors.
 
 ## 7. Reflection, `MethodHandle`s and their cost
 <!-- TASK: SEC-M08-07 -->
