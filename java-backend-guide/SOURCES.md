@@ -1259,6 +1259,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Parameter.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/loader/NativeLibraries.java
 - https://openjdk.org/jeps/313
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jar/jar.html#jar-manifest
 
 ## 17 spring-transactions
 

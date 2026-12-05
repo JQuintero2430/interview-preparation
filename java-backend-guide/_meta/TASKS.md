@@ -2046,11 +2046,11 @@ Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.
 - Done by: S20261205-1201-claudecode-cloud (main session; lab written before the prose: `Q08_20`, `Q08_21`, `Q08_24`, `Q08_26` plus 9 new `Q08OutputsTest` tests, first run green, so no red run; 3 of 3 runs green, including the allocation-per-row comparison)
 
 ### EX-M08-01 · M · Ex08.1 · A plugin host with isolated, unloadable plugin loaders
-- Status: `todo` · Deps: SEC-M08-04, -05 · needs: none
+- Status: `done` · Deps: SEC-M08-04, -05 · needs: none
 - Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `EX-M08-01`), lab `m08/ex1/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
 - Inputs: [M08](modules/M08.md) §6 row Ex08.1; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses (§5, §4).
 - Acceptance: QUALITY-BAR E1 anatomy; every M08 §6 criterion has a test `@DisplayName("Ex08.1 · …")` and every such test maps to a criterion (E2); the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261205-1801-claudecode-cloud (main session; tests written first and red at compile time (`PluginHost`, `PluginClassLoader` missing), then the solution; 30/30 green on the first run; the three GC-collection checks passed in 4 of 4 runs)
 
 ### EX-M08-02 · M · Ex08.2 · Shrink a hot cache entry
 - Status: `todo` · Deps: SEC-M08-02, -03 · needs: none

@@ -3072,10 +3072,247 @@ In the lab, `sort(new int[] {5, 3, 9, 1, 3})` returns `[1, 3, 3, 5, 9]` and leav
 
 ## Hands-on exercises
 
-<!-- TASK: EX-M08-01 -->
 <a id="ex08-1"></a>
 ### Exercise 08.1 · A plugin host with isolated, unloadable plugin loaders
-<!-- /TASK: EX-M08-01 -->
+
+**Problem.** A text-processing service lets teams drop plugin JARs into a running host. Each plugin implements one shared interface, `Plugin`, and brings its own libraries, and two teams already ship different versions of the same helper class, `com.acme.util.Formatter` (`v1` prefixes its output with `v1:`, `v2` with `v2:`). With every JAR on one class path only one `Formatter` can exist ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)), and the host must also be able to unload or redeploy a plugin without restarting, which a class path cannot do. Write `PluginHost`, which loads each plugin JAR through its own `PluginClassLoader`, hands back the plugin as a `Plugin`, and can unload it so that its classes can be garbage collected. A plugin JAR names its entry class in a manifest attribute, `Plugin-Class: com.acme.upper.UpperPlugin`; the JAR specification lets applications add such attributes, which the JDK ignores [Doc: JAR File Specification, JAR Manifest](https://docs.oracle.com/en/java/javase/25/docs/specs/jar/jar.html#jar-manifest). The shared API is given:
+
+```java
+package dev.interview.jvm.m08.ex1.api;
+
+// The contract the host and every plugin share. It is loaded once, by the host's loader: each plugin loader
+// delegates this package to the host, so an object a plugin returns is an instance of this very interface.
+public interface Plugin {
+
+    String transform(String input);
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex1/api/Plugin.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex1/api/Plugin.java)</sub>
+
+**Constraints.** JDK only: `URLClassLoader`, `java.util.jar` and reflection, no framework and no `ModuleLayer`. `PluginClassLoader` is a `URLClassLoader` over one plugin JAR, and it changes *where* classes come from, never *how* the inherited `loadClass` locks and caches: it overrides `findClass` and nothing else of the loading path, and contains no `synchronized`. The host keeps exactly one reference per loaded plugin. The tests build every plugin JAR themselves: they compile the plugin sources in memory with `InMemoryCompiler` against the API and pack them with `java.util.jar` into a `@TempDir` ([PluginJars](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex1/PluginJars.java)), so nothing plugin-specific sits on the test class path.
+
+**Acceptance criteria.**
+- [ ] (1) Two plugins bundle different versions of `com.acme.util.Formatter`, and each sees its own: `java.*` and the shared API package `dev.interview.jvm.m08.ex1.api` are parent-first, everything else is child-first.
+- [ ] (2) A plugin object is an instance of the host's `Plugin` (the API is loaded once, by the host's loader), and the two `Formatter` classes are different `Class` objects with the same name.
+- [ ] (3) `PluginClassLoader` overrides `findClass` (its delegation hook) and never copies `loadClass`'s locking: it calls `registerAsParallelCapable()`, so `isRegisteredAsParallelCapable()` is `true`, and two threads that load the same class from it at the same moment get the same `Class`.
+- [ ] (4) `unload(id)` closes the loader and removes every host-side reference: a `WeakReference` to the loader is cleared after bounded `System.gc()` polling, and redeploying an id releases the previous version's loader the same way.
+- [ ] (5) Loading a plugin whose static initializer throws reports the plugin id and the original cause, and the other plugins, including the version a failed redeploy would have replaced, keep working.
+
+<details><summary>Hint 1</summary>
+
+The inherited `loadClass` already does three things in order under a per-name lock: the cache check, the parent, then `findClass` ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)). So the delegation order is decided by two choices: *which loader is the parent*, and *what `findClass` does*. If the parent were the host's loader, the host's `Formatter` would always win. Which built-in loader can serve `java.*` and nothing of the host? And then, inside `findClass`, in which order should the API package, the plugin's JAR and the host be asked?
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+For (4), list every place where the host could keep a plugin object, a plugin class or the loader, and make sure there is exactly one. A test cannot see "collected" directly: keep only a `WeakReference` to the loader, created in a helper method so that no local variable of the test method holds the plugin, and poll it with `System.gc()` under a bound, the way [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s `ClassUnloadingTest` does. For (5), `Class.forName(name, true, loader)` runs the static initializer; what does the JVM wrap the initializer's exception in?
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Put the whole policy into two decisions and let the JDK do the rest: the parent is the platform loader, so the inherited `loadClass` serves the JDK parent-first; `findClass`, which the inherited `loadClass` calls only after the parent has failed, decides between the host and the plugin. The host then owns each plugin through a single map entry, so unloading is "remove the entry, close the loader".
+
+1. **The parent.** `ClassLoader.getPlatformClassLoader()` delegates to the bootstrap loader and defines the other Java SE and JDK modules [Doc: JEP 261, Class loaders](https://openjdk.org/jeps/261), so with it as the parent, `java.lang.String` and every other JDK class come from the JDK, first, under the inherited lock and cache check [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java). The host's own classes are not in the parent chain at all, so the plugin's `Formatter` cannot be shadowed by a host copy.
+2. **`findClass` as the delegation hook.** It receives every name the JDK does not have. A name in the shared API package goes to the host's loader (the loader of `Plugin` itself), so there is one `Plugin` class for host and plugins. Any other name is looked up in the plugin's JAR first (`super.findClass`, `URLClassLoader`'s search of its URLs [Src: JDK 25, java.net.URLClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java)), and the host is the fallback for what the JAR does not contain. That is child-first for everything except the JDK and the API, written without touching `loadClass`.
+3. **Parallel capable.** `URLClassLoader` registers itself, but registration is per class, and "its subclasses still need to register themselves" [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java); a `static` block in `PluginClassLoader` does it, so `getClassLoadingLock` gives one lock per class name instead of the whole loader.
+4. **Loading.** Everything that can fail happens before the host stores anything: read `Plugin-Class` from the manifest (`PluginJar`), run `Class.forName(entryClass, true, loader)`, which initializes the class [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java), check the type with `asSubclass(Plugin.class)` and call the no-argument constructor. On any failure, close the new loader and throw `PluginLoadException` with the id and the unwrapped cause: an initializer's exception reaches the caller wrapped in `ExceptionInInitializerError` [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2), a constructor's in `InvocationTargetException`.
+5. **Owning and releasing.** One `ConcurrentHashMap<String, LoadedPlugin>`; `load` puts the new entry only after loading succeeded and closes the entry it replaced, `unload` removes the entry and closes its loader. `close()` stops the loader from loading "new classes or resources" and closes the JAR files it opened [Src: JDK 25, java.net.URLClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java); collection then needs only that nothing else points at the loader, its classes or their objects [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7).
+
+```java
+package dev.interview.jvm.m08.ex1;
+
+import dev.interview.jvm.m08.ex1.api.Plugin;
+import java.net.MalformedURLException;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Path;
+
+// One loader per plugin JAR. The parent is the platform loader, so the inherited loadClass (per-name lock,
+// findLoadedClass, parent first) serves java.* and the other JDK classes. Everything else reaches findClass,
+// the delegation hook: the shared API comes from the host, the plugin's own classes come first, and the host
+// is the fallback for anything the JAR does not contain.
+public final class PluginClassLoader extends URLClassLoader {
+
+    static {
+        registerAsParallelCapable();
+    }
+
+    private static final String SHARED_API = Plugin.class.getPackageName() + ".";
+
+    private final ClassLoader host = Plugin.class.getClassLoader();
+
+    public PluginClassLoader(String pluginId, Path jar) {
+        super("plugin-" + pluginId, new URL[] {toUrl(jar)}, ClassLoader.getPlatformClassLoader());
+    }
+
+    @Override
+    protected Class<?> findClass(String name) throws ClassNotFoundException {
+        if (name.startsWith(SHARED_API)) {
+            return host.loadClass(name);
+        }
+        try {
+            return super.findClass(name);
+        } catch (ClassNotFoundException notInPlugin) {
+            return host.loadClass(name);
+        }
+    }
+
+    private static URL toUrl(Path jar) {
+        try {
+            return jar.toUri().toURL();
+        } catch (MalformedURLException e) {
+            throw new IllegalArgumentException(e);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex1/PluginClassLoader.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex1/PluginClassLoader.java)</sub>
+
+```java
+package dev.interview.jvm.m08.ex1;
+
+import dev.interview.jvm.m08.ex1.api.Plugin;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.lang.reflect.InvocationTargetException;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+// Loads each plugin JAR in its own PluginClassLoader and keeps exactly one reference per plugin: the entry in
+// `plugins`. Removing that entry and closing the loader is all unloading has to do, because nothing else in
+// the host points at a plugin object, class or loader.
+public final class PluginHost {
+
+    private final Map<String, LoadedPlugin> plugins = new ConcurrentHashMap<>();
+
+    // Loads (or redeploys) a plugin. The new version replaces the old one only once it has loaded, so a
+    // failed redeploy leaves the running version in place; the replaced version's loader is then closed.
+    public Plugin load(String id, Path jar) {
+        LoadedPlugin loaded = loadIsolated(id, jar);
+        Optional.ofNullable(plugins.put(id, loaded)).ifPresent(LoadedPlugin::close);
+        return loaded.plugin();
+    }
+
+    public Plugin plugin(String id) {
+        return Optional.ofNullable(plugins.get(id))
+                .map(LoadedPlugin::plugin)
+                .orElseThrow(() -> new NoSuchElementException("no plugin '" + id + "'"));
+    }
+
+    public Set<String> ids() {
+        return Set.copyOf(plugins.keySet());
+    }
+
+    public void unload(String id) {
+        Optional.ofNullable(plugins.remove(id)).ifPresent(LoadedPlugin::close);
+    }
+
+    // Everything that can fail happens here, before the host keeps any reference: on failure the new loader is
+    // closed and dropped, and the report carries the plugin id and the original problem.
+    private static LoadedPlugin loadIsolated(String id, Path jar) {
+        PluginClassLoader loader = new PluginClassLoader(id, jar);
+        try {
+            return new LoadedPlugin(instantiate(loader, PluginJar.entryClass(jar)), loader);
+        } catch (IOException | ReflectiveOperationException | LinkageError | RuntimeException e) {
+            PluginLoadException failure = new PluginLoadException(id, reason(e));
+            closeAfterFailure(loader, failure);
+            throw failure;
+        }
+    }
+
+    // Class.forName with initialize = true runs the static initializer here, inside the host's error handling,
+    // instead of at the plugin's first call.
+    private static Plugin instantiate(ClassLoader loader, String entryClass) throws ReflectiveOperationException {
+        Class<?> type = Class.forName(entryClass, true, loader);
+        return type.asSubclass(Plugin.class).getDeclaredConstructor().newInstance();
+    }
+
+    // The JVM wraps an initializer's exception in ExceptionInInitializerError and reflection wraps a
+    // constructor's in InvocationTargetException; the report names the original problem.
+    private static Throwable reason(Throwable failure) {
+        return switch (failure) {
+            case ExceptionInInitializerError e when e.getCause() != null -> e.getCause();
+            case InvocationTargetException e when e.getCause() != null -> e.getCause();
+            default -> failure;
+        };
+    }
+
+    private static void close(PluginClassLoader loader) {
+        try {
+            loader.close();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static void closeAfterFailure(PluginClassLoader loader, PluginLoadException failure) {
+        try {
+            loader.close();
+        } catch (IOException e) {
+            failure.addSuppressed(e);
+        }
+    }
+
+    private record LoadedPlugin(Plugin plugin, PluginClassLoader loader) {
+
+        void close() {
+            PluginHost.close(loader);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex1/PluginHost.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex1/PluginHost.java)</sub>
+
+`PluginJar.entryClass` reads the manifest with `JarFile` in try-with-resources ([PluginJar.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex1/PluginJar.java)), and `PluginLoadException` keeps the id and puts it in the message ([PluginLoadException.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex1/PluginLoadException.java)). Returning another loader's class from `findClass` is legal: the plugin loader is then only an *initiating* loader of `Plugin`, its *defining* loader stays the host's [Doc: JVMS 25 §5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3), which is exactly what criterion (2) needs.
+
+The collection test keeps only a weak reference, made in a helper so that no local variable of the test method holds the plugin:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/ex1/PluginHostTest.java
+    @Test
+    @DisplayName("Ex08.1 · (4) while loaded the host pins the loader; after unload it is garbage collected")
+    void unloadedLoaderIsCollected() throws Exception {
+        WeakReference<ClassLoader> loader = loadAndUse("upper", PluginJars.upper(dir));
+
+        assertThat(collectedWithinBound(loader)).isFalse();
+
+        host.unload("upper");
+        assertThat(collectedWithinBound(loader)).isTrue();
+    }
+
+    // Loads and calls the plugin, so its helper class is loaded too, and returns only a weak reference to the
+    // loader: no local variable of the calling test can keep it reachable.
+    private WeakReference<ClassLoader> loadAndUse(String id, Path jar) {
+        Plugin plugin = host.load(id, jar);
+        assertThat(plugin.transform("x")).isNotBlank();
+        return new WeakReference<>(plugin.getClass().getClassLoader(), collected);
+    }
+```
+
+**How each criterion is met** [Lab: PluginHostTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex1/PluginHostTest.java) [Lab: PluginClassLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex1/PluginClassLoaderTest.java). Every test builds its JARs with `PluginJars` in a `@TempDir`, and an `@AfterEach` unloads whatever a test left loaded.
+- (1) `Ex08.1 · (1) two plugins bundle different versions of Formatter and each sees its own`: `upper` (bundling `v1`) turns `abc` into `v1:ABC` and `reverse` (bundling `v2`) into `v2:cba`, in one host at the same time. `Ex08.1 · (1) java.* and the shared API package are parent-first, everything else child-first`: through the plugin loader, `java.lang.String` is the JDK's `String.class`, `dev.interview.jvm.m08.ex1.api.Plugin` is the host's `Plugin.class`, and `Formatter` and `UpperPlugin` are defined by the plugin loader itself.
+- (2) `Ex08.1 · (2) a plugin is an instance of the host's Plugin; the two Formatters are different classes`: both plugin objects pass `isInstanceOf(Plugin.class)` and `UpperPlugin`'s only interface is the host's `Plugin`; the two `Formatter` classes have the same name, are not the same `Class`, and are defined by loaders named `plugin-upper` and `plugin-reverse`, the names that a `ClassCastException` between them would print ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)).
+- (3) `Ex08.1 · (3) PluginClassLoader overrides findClass only and is registered as parallel capable`: by reflection, the class declares `findClass` and no `loadClass`, and `isRegisteredAsParallelCapable()` is `true`. `Ex08.1 · (3) two threads loading the same class at once get the same Class object`: a `CyclicBarrier` releases two pool threads into `loadClass("com.acme.util.Formatter")` on a fresh loader; both get the same `Class`, defined by that loader, in each of 20 repetitions. The test asserts the invariant, never an interleaving (STYLE-GUIDE §7.5); without the inherited per-name lock and cache check, a second `defineClass` of the same name would fail with `LinkageError` ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)).
+- (4) `Ex08.1 · (4) unload forgets the plugin and closes its loader`: after `unload("upper")`, `ids()` is empty, `plugin("upper")` throws `NoSuchElementException` "no plugin 'upper'", and the old loader, which still answered `getResource` for `UpperPlugin.class` before, returns `null`, as a closed `URLClassLoader` must [Src: JDK 25, java.net.URLClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java). `Ex08.1 · (4) while loaded the host pins the loader; after unload it is garbage collected`: while the plugin is registered, twenty `System.gc()` calls do not clear the weak reference; after `unload` they do. `Ex08.1 · (4) redeploying an id releases the previous version's loader`: loading `reverse.jar` under the id `text`, which held `upper.jar`, serves `v2:cba` and lets the first loader be collected. [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s lab had already found this kind of assertion reliable, and in this task all three collection checks passed in each of the four runs, so the criterion asserts collection itself rather than only the host's empty map.
+- (5) `Ex08.1 · (5) a plugin whose initializer throws is reported with its id and cause; others keep working`: loading `broken`, whose `static final` field calls a method that throws `IllegalStateException("licence key missing")`, throws `PluginLoadException` with `pluginId()` `broken`, the message `plugin 'broken' failed to load: java.lang.IllegalStateException: licence key missing` and that `IllegalStateException` as its cause; `upper` still answers and `ids()` is `[upper]`. `Ex08.1 · (5) a failed redeploy keeps the version that was running`: loading `broken.jar` under the id `text` fails, and `text` still serves the `upper` version. `Ex08.1 · (5) an entry class that is not a Plugin, or a JAR without one, is reported the same way`: `asSubclass` fails with `ClassCastException: class com.acme.odd.NotAPlugin` (its message is the class's `toString()` [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java)), and a JAR without the attribute with `IllegalArgumentException: no Plugin-Class attribute in nameless.jar`; neither leaves an entry behind.
+
+**Alternative approach:** [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s `ChildFirstClassLoader`: keep the host's loader as the parent and override `loadClass` to look in the plugin first, except for `java.*` and the shared prefixes, taking `getClassLoadingLock(name)` and calling `findLoadedClass` by hand. A second alternative is a `ModuleLayer` per plugin, when plugins are modules ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks), [Q08.17](#q08-17)). **Trade-offs:** overriding `loadClass` keeps the host as the real parent (`getParent()` returns it) and lets the delegation order be read in one method; the price is that the locking and the cache check are copied code, and a copy that forgets `findLoadedClass` fails only under a second request for the same name. The `findClass` hook inherits both, and its parent chain contains only the JDK, so nothing of the host can shadow a plugin class by accident; its cost is a `getParent()` that is the platform loader, not the host, and a host fallback that lets a plugin quietly depend on a host class it forgot to bundle (drop the fallback, and such a plugin fails at once with `NoClassDefFoundError`). Resources follow the same order without extra code: the inherited `getResource` asks the parent, the JDK, and then `findResource`, the plugin's JAR [Src: JDK 25, java.lang.ClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassLoader.java) [Src: JDK 25, java.net.URLClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java), so the trap of [Q08.17](#q08-17), a plugin reading the host's copy of its own configuration file, cannot happen; host resources are simply invisible to the plugin. A layer per plugin gives `requires`/`exports` checks between plugins, but needs every plugin to be a module.
+
+**Interviewer follow-ups.**
+- *A plugin starts a thread, registers a JDBC driver or adds a shutdown hook. Does `unload` still free it?* No: each of those is a path from a GC root to a plugin object or to the loader, which [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks) lists under failure modes, and the weak reference would stay set ([Q08.18](#q08-18)). Add a lifecycle method to the API (for example `default void stop() {}`), have `unload` call it before closing the loader, and keep the collection test as the regression check for each plugin.
+- *How do you know, in production, that unloading works?* Run with `-Xlog:class+unload=info` and look for `unloading class` lines after a redeploy, and watch `jcmd <pid> VM.classloaders` and `VM.metaspace`: a count of `PluginClassLoader` instances that grows by one per redeploy is the leak, and a heap dump then gives the path from a GC root to the old loader ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks) Failure modes and operations).
+- *A request is still running inside a plugin when `unload` runs.* The classes it already uses keep working after `close()`, but the Javadoc states that "if another thread is loading a class when the `close` method is invoked, then the result of that load is undefined" [Src: JDK 25, java.net.URLClassLoader](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/URLClassLoader.java), and a plugin path that has not run yet may need a class that is not loaded yet. Remove the map entry first, so no new call reaches the plugin, wait until the calls in flight have finished (a per-plugin counter or a read-write lock around calls), then close the loader.
+- *Plugins and the host both use a logging facade. Bundle it in each plugin or share it?* If objects of that type cross the boundary (the host passes a logger in, or configures the facade for everyone), share it: add its package to the parent-first list, or the plugin's copy is a different class and the exchange fails with a `ClassCastException` or a `loader constraint violation` ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)). If it is used only inside the plugin, bundling keeps each plugin free to pick its version, which is the point of the exercise.
+
+**Tests:** [PluginHostTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex1/PluginHostTest.java), [PluginClassLoaderTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex1/PluginClassLoaderTest.java), with the JAR builder [PluginJars](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex1/PluginJars.java).
+
+</details>
 
 <!-- TASK: EX-M08-02 -->
 <a id="ex08-2"></a>
