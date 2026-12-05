@@ -1875,25 +1875,359 @@ Sources for the table: the HotSpot VM guide explains compressed oops as "32-bit 
 
 </details>
 
-<!-- TASK: QB-M08-02 -->
 <a id="q08-08"></a>
 ### Q08.08 · Concept · How `new` allocates in HotSpot: TLABs, bump-the-pointer, and the slow path
+
+An interviewer asks: "Walk me through what HotSpot does when a request thread runs `new Order(id, lines)`. Does it take a lock on the heap? What happens when the object does not fit? And why do people say allocation in Java is cheap?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The `new` instruction first makes sure `Order` is loaded and initialized, then asks for memory. In HotSpot each thread allocates in its own thread-local allocation buffer (TLAB), a chunk of the heap that only it allocates into, so the common case is a bounds check and a pointer increment: no lock, no atomic instruction. The memory is then zeroed and the header written, and only after that does the constructor run. When the object does not fit, the thread either retires its TLAB and gets a new one from the shared heap, or, if the TLAB still has too much free space to throw away, allocates this one object directly in the shared heap. That is why allocation is cheap: the shared, synchronized work happens once per TLAB, not once per object. The cost that remains grows with the object's size, and the real bill comes later, from the garbage collector.
+
+**Full explanation.** The steps, in order, for one `new` (the mechanism is [§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)'s):
+
+1. **Resolve and initialize the class.** The JVMS `new` instruction resolves the class and, "on successful resolution of the class, it is initialized if it has not already been initialized" [Doc: JVMS 25 §6.5 new](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.new). That is the "an instance is created" trigger of [§4](#4-class-loading-linking-and-initialization).
+2. **Bump the pointer in the TLAB.** If the TLAB's `end - top` is at least the object's size, `top` moves forward by that size and the old `top` is the new object's address [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.inline.hpp). No other thread allocates in this buffer, so nothing is synchronized.
+3. **The slow path, when it does not fit.** `MemAllocator::mem_allocate` keeps the TLAB if its free space is above the refill waste limit and allocates this object outside it, in the shared heap; otherwise it retires the TLAB and asks the collector for a new one [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp). Retiring fills the unused tail with a dummy object (`insert_filler` calls `fill_with_dummy_object`), so the heap stays a walkable sequence of objects for the collector [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.cpp). If the collector has no memory to give, this is where a collection, and in the end an `OutOfMemoryError`, comes from ([09](09-jvm-garbage-collection.md), [10](10-jvm-performance-and-troubleshooting.md)).
+4. **Zero the body, write the header.** The fields are cleared and the header ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)) is written, the class pointer last, with a release store [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp). This is where default field values come from: the JVMS says the instance variables are "initialized to their default initial values" by `new` itself [Doc: JVMS 25 §6.5 new](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.new).
+5. **Run the constructor.** "The new instruction does not completely create a new instance; instance creation is not completed until an instance initialization method … has been invoked" [Doc: JVMS 25 §6.5 new](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.new): javac follows `new` with `invokespecial <init>`, and the constructor's assignments overwrite the zeros ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)).
+
+*How big is a TLAB?* It is sized per thread and resized at each collection. HotSpot assumes each thread's TLAB is on average half full at a collection and aims for a number of refills per collection of `100 / (2 * TLABWasteTargetPercent)`, which is 50 with the default of 1; the new size is the thread's share of recent allocation divided by that target, clamped between a minimum and a maximum [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.cpp). So a thread that allocates a lot gets bigger TLABs and a mostly idle one gets small ones. The flags that steer it, with their JDK 25 defaults read from a child JVM:
+
+| Flag | Default | Meaning (tlab_globals.hpp) |
+|---|---|---|
+| `UseTLAB` | `true` | "Use thread-local object allocation" |
+| `ResizeTLAB` | `true` | "Dynamically resize TLAB size for threads" |
+| `TLABSize` | `0` | "Starting TLAB size (in bytes); zero means set ergonomically" |
+| `MinTLABSize` | `2048` | "Minimum allowed TLAB size (in bytes)" |
+| `TLABWasteTargetPercent` | `1` | "Percentage of Eden that can be wasted (half-full TLABs at GC)" |
+| `TLABRefillWasteFraction` | `64` | "Maximum TLAB waste at a refill (internal fragmentation)" |
+
+Sources for the table: [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java) for the values, [Src: HotSpot jdk-25-ga, tlab_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/tlab_globals.hpp) for the descriptions.
+
+*Why "cheap" is true and where it stops.* Per object, the fast path is a compare and an add on thread-local data; the shared heap is touched once per TLAB, about 50 times per thread between two collections at the default target. What does not go away is the zeroing, proportional to size, and the collector's work, proportional to how much survives ([09](09-jvm-garbage-collection.md)). And when the JIT can prove the object never escapes, it is not allocated at all ([Q08.09](#q08-09)).
+
+**Follow-ups an interviewer will ask.**
+- *If the TLAB is private, are the objects in it private too?* No. Only the right to allocate into the buffer is per thread; the objects are ordinary heap objects, and once a reference to one is published any thread can read it. Whether that thread sees the constructor's writes is a Java Memory Model question, safe publication, which is [11](11-concurrency-threads-and-jmm.md)'s.
+- *How do you find which code allocates the most?* With JDK Flight Recorder. Its event types include `jdk.ObjectAllocationInNewTLAB` ("Allocation in new Thread Local Allocation Buffer"), `jdk.ObjectAllocationOutsideTLAB` ("Allocation outside Thread Local Allocation Buffers") and `jdk.ObjectAllocationSample`, whose weights, aggregated over many samples, give "a statistically accurate representation of the allocation pressure" per class, thread or stack trace [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java) [Src: JDK 25, `jfr metadata`]. Recording and reading them is [10](10-jvm-performance-and-troubleshooting.md)'s subject; `-Xlog:gc+tlab=debug` gives the per-collection totals ([§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)).
+- *Should you tune `TLABSize`?* Rarely. With `ResizeTLAB` on, each thread's size follows its own allocation rate [Src: HotSpot jdk-25-ga, threadLocalAllocBuffer.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/threadLocalAllocBuffer.cpp). Look at the `slow allocs` and `waste` figures of the TLAB log first; a high slow-allocation count usually means large arrays on a hot path, which is a code fix.
+- *What about objects too large for any TLAB?* They take the outside-TLAB path of step 3. How each collector places very large objects (G1 handles them specially) is [09](09-jvm-garbage-collection.md)'s.
+
+**Trap to avoid.** Saying that every `new` synchronizes on a shared heap, or the opposite, that allocation is free. The fast path is lock-free and thread-local; the cost that remains is zeroing, the occasional refill, and above all the collector's work for whatever survives.
+
+</details>
 
 <a id="q08-09"></a>
 ### Q08.09 · Concept · Escape analysis and scalar replacement: what the JIT can remove, what defeats it, and why you cannot design around it
 
+An interviewer asks: "What is escape analysis, and what does HotSpot do with its result? A colleague says 'small temporary objects are free in Java because of escape analysis, so allocation never matters'. Is that right?" Then, pointing at this loop, which publishes one `Point` in 1,024 for a debugging view: "How many bytes does each iteration allocate once the loop is hot?"
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_09.java
+    static long escapesOnRareBranch(int iterations) {
+        long total = 0;
+        for (int i = 0; i < iterations; i++) {
+            Point point = new Point(i, i + 1L);
+            if ((i & 1023) == 0) {
+                lastPublished = point;
+            }
+            total += point.x() + point.y();
+        }
+        return total;
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Escape analysis is a C2 compiler pass that decides, for each allocation in the code it compiles, whether the object can be seen outside that compiled code. If it cannot, C2 removes the allocation and keeps the fields in registers (scalar replacement), and it removes locks on objects that do not escape the thread. HotSpot does not allocate on the stack. The colleague is wrong because the analysis is fragile: it runs only in C2-compiled code, after warm-up; it works per allocation site, for every path the compiled code keeps; and it depends on inlining. The loop above allocates a whole `Point`, 32 bytes, on *every* iteration, not one in 1,024: the rare branch is compiled, so the allocation site escapes. The same loop with a branch that is never taken allocates nothing.
+
+**Full explanation.** C2 classifies each allocation as `NoEscape`, `ArgEscape` or `GlobalEscape`, and only `NoEscape` objects can be replaced by their fields; `ArgEscape` objects keep the allocation but lose their locks [Src: HotSpot jdk-25-ga, escape.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/escape.hpp). The Oracle guide states the result: C2 "eliminates the scalar replaceable object allocations and the associated locks" and "does not replace a heap allocation with a stack allocation" [Doc: Java 25 HotSpot VM Guide, Escape Analysis](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html). [§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement) shows the basic cases measured; this answer is about the limits.
+
+*Why the rare branch costs every iteration.* The analysis is an adaptation of Choi et al.'s algorithm, and escape.hpp says plainly that "the flow-insensitive analysis described in the paper has been implemented" [Src: HotSpot jdk-25-ga, escape.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/escape.hpp). Flow-insensitive means it does not ask *on which path* the object escapes: one store to a static field anywhere in the compiled code marks the allocation site `GlobalEscape`, and every object it creates is then allocated. In the lab the loop above allocates at least 28 bytes per iteration after warm-up (32 in every run, one `Point`) [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+
+*Why a branch never taken costs nothing.* The same loop with `if (i < 0)` around the store allocates under 16 bytes per iteration (0 in every run) [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). C2 compiles from the interpreter's profile: when a branch "seems never taken", it does not compile the branch at all and puts an *uncommon trap* there instead, a call back into the interpreter tagged `Reason_unstable_if` [Src: HotSpot jdk-25-ga, parse2.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/parse2.cpp). The store is no longer in the compiled code, so the `Point` does not escape there. If the branch is ever taken, the code deoptimizes, the eliminated objects are re-created (`realloc_objects`, [§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)) and the method is later recompiled with the branch in it, now allocating.
+
+*What defeats it, summed up.*
+
+| Situation | Allocated? | Basis |
+|---|---|---|
+| Object only read inside the hot loop | no (after warm-up) | [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java) |
+| Stored in a static field, a collection, a long-lived object | yes | [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java) |
+| Stored on a rarely taken path that the profile has seen | yes, on every path | [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java) |
+| Stored on a path the profile has never seen | no, until the path runs | [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java) |
+| Passed to a method that is inlined / not inlined | no / yes | [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java) |
+| Interpreter, C1 only, or `-XX:-DoEscapeAnalysis` | yes | [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java) |
+
+*Why you cannot design around it.* Every row depends on something the source code does not control: whether and when C2 compiles the method, what the profile saw during warm-up, and the inlining decisions, which change with method size, call-site type profiles and JDK version ([10](10-jvm-performance-and-troubleshooting.md)). A refactor that adds a log statement or splits a method can move an allocation from "removed" to "allocated" with no visible change. So the sound position is: write small objects freely, because both outcomes are cheap ([Q08.08](#q08-08)), and when a path's allocation rate truly matters, measure it in bytes per operation on the real call path, and if needed remove the allocation in the code (a primitive field, a reused buffer the code owns), not by hoping the JIT will.
+
+**Follow-ups an interviewer will ask.**
+- *Does escape analysis remove `synchronized` on a local `StringBuffer`?* It can: C2 "also eliminates locks for objects that do not globally escape" [Doc: Java 25 HotSpot VM Guide, Escape Analysis](https://docs.oracle.com/en/java/javase/25/vm/java-hotspot-virtual-machine-performance-enhancements.html), controlled by `EliminateLocks`, on by default [Lab: TlabFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/TlabFlagsTest.java). The same limits apply, and the answer is still to use `StringBuilder` for local work.
+- *Does Java have stack allocation, then?* Not in HotSpot: the guide says so in those words (quoted above). Scalar replacement is better than stack allocation when it applies, because the object disappears entirely, but there is no language feature that asks for it.
+- *How do you check whether a path depends on it?* Measure allocated bytes per operation (`getCurrentThreadAllocatedBytes`, [§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)) with defaults and again with `-XX:-DoEscapeAnalysis`; the difference is what escape analysis is saving you on that path today. Use the flag only as that diagnostic.
+- *Would a benchmark of this loop be valid?* Only with a harness that controls warm-up and dead-code elimination (JMH, [10](10-jvm-performance-and-troubleshooting.md)), and only for the profile it ran: a benchmark that never takes the rare branch measures the 0-byte version.
+
+**Trap to avoid.** Treating escape analysis as a guarantee ("temporaries are free") or as a myth ("Java allocates everything"). Both are wrong; say what removes an allocation, what defeats it, and that you would measure before relying on either.
+
+</details>
+
 <a id="q08-10"></a>
 ### Q08.10 · Concept · Loading, linking and initialization: what happens in each phase, and which error each phase throws
+<!-- ledger: core-java-240-03-25, core-java-240-03-26, core-java-240-06-10 (secondary; primaries in 06 and 01) -->
+
+An interviewer asks: "Before a class's code can run, the JVM loads, links and initializes it. What does each phase do, when does each happen, and which error tells you a class failed in which phase? And how long does a `static` field live?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** *Loading* finds the class's bytes through a class loader and creates the class; it fails with `ClassFormatError` (not a class file), `UnsupportedClassVersionError` (too new a version), `NoClassDefFoundError` (missing, or the bytes name another class), or `ClassNotFoundException` when code asked for the class by name. *Linking* verifies the bytecode (`VerifyError`), prepares the static fields with default values, and resolves symbolic references, possibly lazily, one at a time (`NoSuchMethodError`, `NoSuchFieldError`, `IllegalAccessError`, `IncompatibleClassChangeError`, `NoClassDefFoundError`). *Initialization* runs the static initializers, once, at the first active use; if one throws, the first caller gets `ExceptionInInitializerError` and every later one `NoClassDefFoundError: Could not initialize class`. A static field lives as long as its class, and a class lives until its defining class loader can be garbage-collected, which for the application loader means the life of the JVM, but not for a plugin's or a redeployed web app's loader.
+
+**Full explanation.** The phases are [§4](#4-class-loading-linking-and-initialization)'s; this answer maps them to their errors, which is what you need to read a stack trace.
+
+| Phase | What it does | When | Errors (JVMS) |
+|---|---|---|---|
+| Loading (creation) | a loader finds the bytes; the JVM parses them and creates the class | when the class is first needed, or when code asks for it by name | `ClassFormatError`, `UnsupportedClassVersionError` (a subclass of it), `NoClassDefFoundError` (wrong name, or the loader could not find it), `LinkageError` (duplicate definition), `ClassCircularityError`, `IncompatibleClassChangeError` (e.g. the superclass is an interface) |
+| Verification | checks the bytecode is type-safe | during linking; in HotSpot, before initialization | `VerifyError` |
+| Preparation | creates static fields with default values | during linking | none of its own |
+| Resolution | turns each symbolic reference into a direct one | eagerly or lazily, at the latest when an instruction uses it | `NoClassDefFoundError`, `IllegalAccessError`, `NoSuchFieldError`, `NoSuchMethodError`, `IncompatibleClassChangeError` |
+| Initialization | runs `<clinit>` (static initializers in text order) | at the first active use ([Q08.11](#q08-11)) | `ExceptionInInitializerError`, then `NoClassDefFoundError` |
+
+Sources for the table: loading errors from JVMS §5.3.5, which lists them in that order ("derivation throws a ClassFormatError", "an UnsupportedClassVersionError", "a NoClassDefFoundError" when the bytes do "not actually represent a class or interface named N", a `LinkageError` when the loader is already recorded as initiating loader of N, a `ClassCircularityError` when the JVM is already deriving N for that loader) [Doc: JVMS 25 §5.3.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5); verification from §5.4.1, "a VerifyError must be thrown at the point in the program that caused the class or interface to be verified" [Doc: JVMS 25 §5.4.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.1); resolution from §5.4.3 (field lookup failure "throws a NoSuchFieldError", method lookup failure "a NoSuchMethodError", access control "an IllegalAccessError") [Doc: JVMS 25 §5.4.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3); initialization from §5.5, which wraps any exception that is not an `Error` in an `ExceptionInInitializerError` and labels the class erroneous [Doc: JVMS 25 §5.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.5).
+
+*Seen in the lab.* Handing raw bytes to `defineClass` gives each loading error in turn: four junk bytes → `ClassFormatError`; a valid class with major version 70 → `UnsupportedClassVersionError` whose message says "class file version 70.0" and that this runtime recognizes versions "up to 69.0" (Java 25); a valid class defined under another name → `NoClassDefFoundError` with "wrong name"; the same class defined twice by one loader → `LinkageError` "duplicate class definition" [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). A class that is not type-safe loads fine and throws `VerifyError` when it is initialized, and a missing dependency throws `NoClassDefFoundError` only when the method that uses it runs [Lab: LinkingTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/LinkingTest.java).
+
+*`ClassNotFoundException` vs `NoClassDefFoundError`, by phase.* `ClassNotFoundException` is the checked exception of the by-name APIs: `ClassLoader.loadClass`, `Class.forName`; in the lab, `loadClass("com.acme.Missing")` throws it [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). It is not "the JVM failed to load": it is your code asking for a name that no loader has. When the *JVM* needs a class while resolving a reference in already compiled code and the loader throws `ClassNotFoundException`, "the process of loading and creating C then fails with a NoClassDefFoundError whose cause is the ClassNotFoundException" [Doc: JVMS 25 §5.3.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.1): the class was there at compile time and is missing at run time. `NoClassDefFoundError` has a second meaning, "Could not initialize class", after a failed static initializer. Telling the two apart from the message and the cause chain is [Q06.12](06-java-exceptions-strings-io.md#q06-12)'s.
+
+**Follow-ups an interviewer will ask.**
+- *How long does a `static` field live?* As long as its class, which is not always the whole application. JLS §12.7: "A class or interface may be unloaded if and only if its defining class loader may be reclaimed by the garbage collector", and classes of the bootstrap loader are never unloaded [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7). For classes on the class path (application loader) that means until the JVM exits; for a plugin, a redeployed web application or a test framework's loader it ends with the loader, and in the lab such a class is collected once nothing refers to its loader ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)) [Lab: ClassUnloadingTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s05/ClassUnloadingTest.java). A static field that refers to a large cache keeps it alive exactly that long, which is how class-loader leaks hold memory ([Q08.18](#q08-18)).
+- *Why does HotSpot verify late?* The JVMS allows it: verification may happen any time before initialization, as long as the error is thrown at the point that caused it [Doc: JVMS 25 §5.4.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.1). In practice it means bytecode generated by an agent or a proxy library can fail on the first request that uses the class, not at start-up [Lab: LinkingTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/LinkingTest.java).
+- *What is the `NoSuchMethodError` after a dependency upgrade?* Resolution failing: the caller was compiled against a method the library at run time no longer has. Compile and test against the exact versions you deploy ([§4](#4-class-loading-linking-and-initialization)); two versions of a library on one class path are [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s.
+- *Is `UnsupportedClassVersionError` a version problem in the JVM or in the build?* In the build: a class compiled for a newer release than the runtime. The fix is `--release` set to the oldest runtime you deploy on, [Q01.03](01-java-oop-fundamentals.md#q01-03).
+
+**Trap to avoid.** Saying `ClassNotFoundException` and `NoClassDefFoundError` are "the same error for missing classes". One is a checked exception from a lookup by name; the other is a `LinkageError` from code compiled against a class, or the after-effect of a failed static initializer. Name the phase and the API.
+
+</details>
 
 <a id="q08-11"></a>
 ### Q08.11 · Output · Which of these lines initializes `Config`: a constant, an array, a class literal, `Class.forName` with `false`, a subclass's inherited static field, a static method call?
 
+`Q08_11` is started in a fresh JVM (so neither nested class has been initialized). What does it print?
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_11.java
+    static class Config {
+        static final int MAX_ITEMS = 50; // a constant variable
+        static int requests;
+
+        static {
+            System.out.println("Config initialized");
+        }
+
+        static int limit() {
+            return MAX_ITEMS;
+        }
+    }
+
+    static class SubConfig extends Config {
+        static {
+            System.out.println("SubConfig initialized");
+        }
+    }
+
+    private Q08_11() {}
+
+    public static void main(String[] args) throws ClassNotFoundException {
+        System.out.println("1 constant: " + Config.MAX_ITEMS);
+        Config[] slots = new Config[3];
+        System.out.println("2 array: " + slots.length);
+        Class<?> literal = Config.class;
+        System.out.println("3 class literal: " + literal.getSimpleName());
+        Class<?> found = Class.forName(Config.class.getName(), false, Q08_11.class.getClassLoader());
+        System.out.println("4 forName(false): " + found.getSimpleName());
+        System.out.println("5 inherited field: " + SubConfig.requests);
+        System.out.println("6 static method: " + Config.limit());
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).**
+
+```text
+1 constant: 50
+2 array: 3
+3 class literal: Config
+4 forName(false): Config
+Config initialized
+5 inherited field: 0
+6 static method: 50
+```
+
+Lines 1 to 4 do not initialize `Config`. Line 5 does, because `requests` is declared in `Config`: the message prints before "5 inherited field" because the field is read while the string is being built. `SubConfig` is never initialized, and line 6 initializes nothing because `Config` already is.
+
+**Full explanation.** A class is initialized only by the actions JLS §12.4.1 lists: creating an instance, calling a static method it declares, assigning a static field it declares, using a static field it declares "and the field is not a constant variable", and certain reflective calls; "a class or interface will not be initialized under any other circumstance" [Doc: JLS 25 §12.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.1). Line by line:
+
+1. `Config.MAX_ITEMS` is a constant variable (`final`, primitive type, constant initializer), so javac copies `50` into `main` and no field access exists at run time [Doc: JLS 25 §13.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.1). Nothing touches `Config`.
+2. Creating an *array* of `Config` creates an array object, not a `Config`; array creation is not in the list.
+3. A class literal gives the `Class` object, which exists once the class is loaded; loading is not initialization ([§4](#4-class-loading-linking-and-initialization)).
+4. `Class.forName(name, false, loader)` loads without initializing, because `initialize` is `false` [Doc: Java 25 API, Class.forName](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#forName(java.lang.String,boolean,java.lang.ClassLoader)).
+5. `SubConfig.requests` names the subclass, but the field is declared in `Config`, and "a reference to a static field … causes initialization of only the class or interface that actually declares it, even though it might be referred to through the name of a subclass" [Doc: JLS 25 §12.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.1). `Config`'s static block prints before the `println` of line 5 runs, because the argument string is evaluated first.
+6. `Config.limit()` is a static method call, an initialization trigger, but initialization happens once and `Config` is already initialized.
+
+The lab runs `Q08_11` in a child JVM and asserts the seven lines exactly [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java); the same rules, checked one action per fresh class loader, are [§4](#4-class-loading-linking-and-initialization)'s table [Lab: InitializationTriggersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/InitializationTriggersTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *What if `MAX_ITEMS` were `static final Integer`?* Then it is not a constant variable (`Integer` is neither primitive nor `String`), line 1 reads the field with `getstatic`, and "Config initialized" prints first, before "1 constant: 50" [Lab: InitializationTriggersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/InitializationTriggersTest.java).
+- *And `new SubConfig()` on line 5?* Creating a `SubConfig` initializes it, and initializing a class first initializes its superclass, so both messages print, `Config` first [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2) [Lab: InitializationTriggersTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/InitializationTriggersTest.java). The order of static blocks, instance initializers and constructors across a hierarchy is [Q01.12](01-java-oop-fundamentals.md#q01-12)'s.
+- *And `Class.forName("…Config")` with one argument?* It initializes: "A call to `forName("X")` causes the class named `X` to be initialized" [Doc: Java 25 API, Class.forName](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#forName(java.lang.String)).
+- *Why does this matter in practice?* Because "warming up" a class with a class literal, `loadClass` or `forName(…, false, …)` does not run its static initializer, so its cost and its failures still land on the first real use ([§4](#4-class-loading-linking-and-initialization)'s Production scenario).
+
+**Trap to avoid.** Expecting "Config initialized" at line 1 (the constant is inlined) or "SubConfig initialized" at line 5 (only the declaring class is initialized), or putting it after the "5 inherited field" line (the field is read before `println` runs).
+
+</details>
+
 <a id="q08-12"></a>
 ### Q08.12 · Design · A lazily created, thread-safe singleton: the holder idiom and why the JVM makes it safe, vs an enum and an eager field
 
+An interviewer asks: "You need one shared `Settings` object, expensive to build, created only if it is actually used, and safe when many threads ask for it at once. Show me how you would write it without `synchronized`, explain why it is thread-safe, and compare it with an enum and with a plain `static final` field."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Use the holder idiom: a private static nested class whose only field is `static final Settings INSTANCE = new Settings()`, returned by `Settings.instance()`. The instance is created when `instance()` first reads `Holder.INSTANCE`, because that read initializes `Holder`, and the JVM's class-initialization procedure guarantees that the initializer runs exactly once, that every other thread waits until it finishes, and that every thread then sees the fully built object. It needs no `volatile` and no lock in your code. An enum with one constant gives the same guarantees, and also refuses reflective construction and keeps one instance through serialization, but it is created when the enum is first used. A plain `static final` field is already lazy per class, and is the right choice when the class has nothing else that would initialize it early. In a Spring application, the container's singleton bean usually replaces all three.
+
+**Full explanation.** The approach: let the JVM's initialization lock do the synchronization by putting the instance in a class that nothing else touches.
+
+1. `Settings` keeps its other static members (here `name()`), and declares a private nested class `Holder` with one field.
+2. `instance()` returns `Holder.INSTANCE`; that is a `getstatic` of a field declared in `Holder`, an initialization trigger [Doc: JLS 25 §12.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.1).
+3. The first thread to get there initializes `Holder`, which runs `new Settings()`; any other thread arriving meanwhile waits on `Holder`'s initialization lock.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_12.java
+    static final class Settings {
+        static final AtomicInteger CONSTRUCTED = new AtomicInteger();
+
+        static {
+            System.out.println("Settings initialized");
+        }
+
+        private Settings() {
+            CONSTRUCTED.incrementAndGet();
+            System.out.println("Settings instance created");
+        }
+
+        static String name() {
+            return "settings";
+        }
+
+        static Settings instance() {
+            return Holder.INSTANCE; // getstatic Holder.INSTANCE: initializes Holder on first use
+        }
+
+        private static final class Holder {
+            static final Settings INSTANCE = new Settings();
+        }
+    }
+```
+
+*Why it is lazy.* Calling `Settings.name()` initializes `Settings` but not `Holder`: in the lab "Settings initialized" and "name: settings" print before "Settings instance created", which appears only at the first `instance()` call [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+
+*Why it is thread-safe.* JLS §12.4.2 gives each class a unique initialization lock; a thread that finds the class being initialized by another thread blocks until that initialization completes, and the initializing thread marks the class fully initialized and notifies the waiters under that lock [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2). Visibility follows from the same lock: a release followed by an acquire of one lock is a happens-before edge [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5), so the constructor's writes are visible to every thread that later reads `INSTANCE`. After initialization the JVM may skip the lock, "provided that, in terms of the memory model, all happens-before orderings that would exist if the lock were acquired, still exist" [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2), which is why later calls cost a plain field read. In the lab, 32 threads released together all receive one instance, and the constructor ran once [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java); [§4](#4-class-loading-linking-and-initialization) shows the waiting thread held until the initializer finishes [Lab: InitializationProcedureTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/InitializationProcedureTest.java).
+
+*The options compared.*
+
+| Criterion | Holder idiom | Enum singleton | Eager `static final` field | Double-checked locking |
+|---|---|---|---|---|
+| When the instance is created | first `instance()` call | first use of the enum | first use of the class (any static member) | first `getInstance()` |
+| Who synchronizes | class-initialization lock | class-initialization lock | class-initialization lock | your code: `volatile` + `synchronized` |
+| Reflection can make a second one | yes, through `setAccessible` on the private constructor | no: "Cannot reflectively create enum objects" | yes | yes |
+| Serialization keeps one instance | only with `readResolve` | yes, by the spec | only with `readResolve` | only with `readResolve` |
+| Failure in the constructor | `ExceptionInInitializerError`, then never retried | same | same, and the whole class is unusable | can be retried on the next call |
+| Can extend a class | yes | no (enums extend `Enum`) | yes | yes |
+
+Sources for the table: the enum rows from JLS §8.9, "Reflective instantiation of enum classes is prohibited" and serialization "ensures that duplicate instances are never created as a result of deserialization" [Doc: JLS 25 §8.9](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.9), `Constructor.newInstance` throwing `IllegalArgumentException` "if this constructor pertains to an enum class" [Doc: Java 25 API, Constructor.newInstance](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/Constructor.html#newInstance(java.lang.Object...)), and the serialization spec: "the serialized form of an enum constant consists solely of its name", read back with `Enum.valueOf` [Doc: Java Object Serialization Specification, 1.12](https://docs.oracle.com/en/java/javase/25/docs/specs/serialization/serial-arch.html#serialization-of-enum-constants). In the lab, `newInstance` on the enum's constructor throws `IllegalArgumentException: Cannot reflectively create enum objects`, a serialized enum constant comes back as the same object, and a `Serializable` class singleton without `readResolve` comes back as a second object [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). The "reflection can make a second one" cells for classes rest on `setAccessible(true)` switching off the access check for a private constructor of a class on the class path ([§7](#7-reflection-methodhandles-and-their-cost)). The failure row is [§4](#4-class-loading-linking-and-initialization)'s erroneous state; double-checked locking and why its field must be `volatile` are [11](11-concurrency-threads-and-jmm.md)'s.
+
+*Which to choose.*
+- **Eager field** when the class exists only to hold the instance: it is already lazy at class granularity, and the simplest.
+- **Holder idiom** when the class has other static members used without the instance (constants, factory methods), so that using them does not build it.
+- **Enum** when the singleton must resist reflection and serialization (a registry, a strategy with no state), and does not need to extend a class.
+- **Double-checked locking** only when a failed creation must be retried on a later call; otherwise it is more code for the same guarantee.
+- **None of them** in a Spring application: a singleton-scoped bean is created once per container and injected, which keeps it replaceable in tests ([15](15-spring-ioc-and-bean-lifecycle.md)).
+
+**Follow-ups an interviewer will ask.**
+- *Why not `synchronized` on `getInstance()`?* It is correct, but every call, not only the first, takes a lock; the holder pays for synchronization only during initialization (the JLS lets the JVM elide the lock afterwards, quoted above).
+- *What happens if `new Settings()` throws?* The first caller gets `ExceptionInInitializerError`, `Holder` is marked erroneous, and every later call gets `NoClassDefFoundError` for the life of the class loader [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2) ([Q06.12](06-java-exceptions-strings-io.md#q06-12)). If construction can fail for a transient reason (a remote call), do not use any of the class-initialization options; build the object in an explicit start-up step.
+- *Can the holder deadlock?* Yes, if `Settings`'s constructor, through other classes, needs a class whose initializer calls `Settings.instance()` from another thread: the cycle of [Q08.13](#q08-13). Keep the constructor free of calls back into code that uses the singleton.
+- *Is a singleton a good idea at all?* It is global state: hard to replace in tests and hidden in signatures. Prefer passing the dependency in; use a singleton for what is truly one per process.
+
+**Trap to avoid.** Answering "double-checked locking" first, or writing it without `volatile`. The class-initialization guarantee already gives lazy, once-only, safely published creation; say why (JLS §12.4.2 and its happens-before), then compare.
+
+</details>
+
 <a id="q08-13"></a>
 ### Q08.13 · Production scenario · A service hangs at start-up on bigger machines; the thread dump shows two threads inside static initializers
-<!-- /TASK: QB-M08-02 -->
+
+*As the interviewer frames it:* "A pricing service starts fine on developers' laptops and on our old 4-core nodes. Since we moved to 32-core nodes, about one start in ten hangs: the readiness probe never passes, CPU is near zero, and Kubernetes restarts the pod after five minutes. Our deadlock alert, which calls `findDeadlockedThreads()`, never fires. A thread dump from a hung pod shows two warm-up threads, both `RUNNABLE`, one of them inside `Shape.<clinit>`. What is going on, how do you prove it, and how do you fix it?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A class-initialization deadlock. Two classes need each other during initialization, and two threads started them at the same moment: here `Shape`'s static initializer creates an `EmptyShape`, a subclass of `Shape`, while another warm-up thread uses `EmptyShape` first, which must initialize its superclass `Shape` first. Each thread holds one class's initialization and waits for the other's, forever. More cores make the two threads truly run at the same time, so the window that never opened on 4 cores opens one start in ten. HotSpot shows such threads as `RUNNABLE` and `findDeadlockedThreads()` does not report them; the evidence is the line `waiting on the Class initialization monitor for …` in the dump. The fix is to break the cycle (the superclass must not create its subclass in its initializer), and to initialize shared classes in one thread, in a fixed order, before going parallel.
+
+**Full explanation.**
+- **What the symptoms tell you.** A hang (not a crash) at start-up, near-zero CPU, intermittent, more frequent with more cores: threads waiting for each other, with timing deciding whether they meet. A deadlock alert that stays silent rules out ordinary monitor deadlocks, which `findDeadlockedThreads()` does report, and points at something the JVM does not count as one.
+- **Hypotheses, ranked.**
+  1. *A class-initialization deadlock.* JLS §12.4.2 makes a thread that finds a class "being initialized by some other thread" block until that initialization completes [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2), and initializing a class first initializes its superclass (same procedure). A superclass whose initializer creates its subclass, raced by a thread that starts with the subclass, is the most common form; two classes whose initializers read each other's fields is the other ([§4](#4-class-loading-linking-and-initialization)). Fits every symptom, including the silent alert and the `RUNNABLE` states [Lab: ClassInitDeadlockTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/ClassInitDeadlockTest.java).
+  2. *A monitor deadlock between two `synchronized` blocks.* Would show `BLOCKED` threads, a "Found one Java-level deadlock" section in the dump [Src: HotSpot jdk-25-ga, threadService.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/threadService.cpp), and would fire the alert. Ruled out by the states and the silent alert.
+  3. *A static initializer blocked on I/O* (a remote call without a timeout). One thread would be in a socket read inside `<clinit>`, and the others would wait for it; that is [§4](#4-class-loading-linking-and-initialization)'s Production scenario. Ruled out if no thread is in I/O, but check it first, it is cheaper to see.
+- **The evidence that confirms it.** Take a thread dump of the hung process with `jcmd <pid> Thread.print` (or `jstack`). In the lab's reproduction of this exact shape, the two threads read:
+
+  ```text
+  "init-shape" #23 … in Object.wait()  […]
+     java.lang.Thread.State: RUNNABLE
+  	at dev.interview.jvm.m08.outputs.Q08_13$Shape.<clinit>(Q08_13.java:30)
+  	- waiting on the Class initialization monitor for dev.interview.jvm.m08.outputs.Q08_13$EmptyShape
+  "init-empty-shape" #24 … in Object.wait()  […]
+     java.lang.Thread.State: RUNNABLE
+  	at dev.interview.jvm.m08.outputs.Q08_13.lambda$main$1(Q08_13.java:41)
+  	- waiting on the Class initialization monitor for dev.interview.jvm.m08.outputs.Q08_13$Shape
+  ```
+
+  One thread is inside `Shape.<clinit>` waiting for `EmptyShape`; the other is at the line that first used `EmptyShape`, waiting for `Shape`. The second thread shows no `<clinit>` frame, because it is still initializing `EmptyShape`'s superclass, before `EmptyShape`'s own initializer could start [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). The line is printed by HotSpot for a thread waiting on a class's initialization [Src: HotSpot jdk-25-ga, vframe.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp). Two such lines naming each other's class are the proof. To catch the start of the cycle, run a start-up with `-Xlog:class+init=debug`, which logs `Thread "…" waiting for initialization of … by thread "…"` [Src: HotSpot jdk-25-ga, instanceKlass.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceKlass.cpp).
+
+  The code behind the dump:
+
+  ```java
+  // Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_13.java
+      static class Shape {
+          static final Shape EMPTY;
+
+          static {
+              BASE_STARTED.countDown();
+              // Holds Shape's initialization open until the other thread has asked for EmptyShape: on a busy machine
+              // the same window opens by itself.
+              pause(SUB_REQUESTED);
+              EMPTY = new EmptyShape(); // needs EmptyShape initialized
+          }
+      }
+
+      static final class EmptyShape extends Shape {}
+  ```
+
+- **The fix.** Restore service first: start with the warm-up threads disabled, or warm up sequentially, so only one thread initializes classes (the cycle then resolves as a recursive request in one thread). Then break the cycle in the code. Move `EMPTY` out of `Shape` into a class that depends on both (`Shapes.EMPTY`), or make `EmptyShape` not a subclass (a separate implementation of a `Shape` interface whose constant lives elsewhere), so that no initializer needs a class that needs it back. If several classes must be initialized before traffic, do it in one thread in a fixed order with `Class.forName(name, true, loader)` or `MethodHandles.lookup().ensureInitialized` ([§4](#4-class-loading-linking-and-initialization)), then start the parallel work.
+- **Prevention and what to monitor.** Code review rule: a static initializer never instantiates a subclass of its own class and never reaches back into a class that depends on it. Add a start-up test that starts the warm-up threads at the same moment many times, since on small CI machines the window rarely opens. Make the hang visible: a start-up watchdog that, when readiness is not reached in time, takes a thread dump and searches it for `waiting on the Class initialization monitor`, because neither thread states nor `findDeadlockedThreads()` show this case [Lab: ClassInitDeadlockTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/ClassInitDeadlockTest.java). Kubernetes restarting the pod hides the problem; alert on start-up duration and restarts.
+
+**Follow-ups an interviewer will ask.**
+- *Why does one thread alone never deadlock here?* Because when the thread initializing `Shape` reaches `EmptyShape`, `EmptyShape` asks for `Shape`, finds it "in progress" by the *current* thread, and treats it as a recursive request that returns at once [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2). The price is that code in that cycle may see `Shape`'s static fields still at their default values (§4's one-thread case, [Lab: InitializationProcedureTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/InitializationProcedureTest.java)).
+- *Can you interrupt the stuck threads, or set a timeout?* No. HotSpot waits for another thread's class initialization uninterruptibly (`wait_uninterruptibly`) [Src: HotSpot jdk-25-ga, instanceKlass.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceKlass.cpp), and the JLS has no timeout. The only way out is a new process.
+- *Why does the JVM not detect it like a monitor deadlock?* `findDeadlockedThreads()` "finds cycles of platform threads that are in deadlock waiting to acquire object monitors or ownable synchronizers" [Doc: Java 25 API, ThreadMXBean.findDeadlockedThreads](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html#findDeadlockedThreads()), and a class-initialization wait is neither: in the lab `findDeadlockedThreads()` returned none for two deadlocked initializers [Lab: ClassInitDeadlockTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/ClassInitDeadlockTest.java). Treat the dump line as the signal.
+- *Where else does this pattern hide?* Anywhere a class's static field holds an instance of a subclass or of a class that refers back: a "default" or "null object" constant on a base class, a registry that a subclass registers itself into from its initializer. Spring singletons are created by the container, not by class initializers, which is one reason to prefer them for shared objects ([Q08.12](#q08-12)).
+
+**Trap to avoid.** Calling it "a normal deadlock" and looking for `BLOCKED` threads and lock owners, or adding `synchronized` somewhere. The threads are `RUNNABLE`, no monitor is involved, and adding locks cannot help; the cycle between initializers is the bug.
+
+</details>
 
 <!-- TASK: QB-M08-03 -->
 <a id="q08-14"></a>

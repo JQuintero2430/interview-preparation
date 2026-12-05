@@ -1223,6 +1223,18 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Reference.java
 - https://openjdk.org/jeps/374
 - https://www.oracle.com/java/technologies/javase/jdk7-relnotes.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#forName(java.lang.String,boolean,java.lang.ClassLoader)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/Constructor.html#newInstance(java.lang.Object...)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html#findDeadlockedThreads()
+- https://docs.oracle.com/en/java/javase/25/docs/specs/serialization/serial-arch.html#serialization-of-enum-constants
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.9
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.1
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.3.5
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.1
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.new
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/parse2.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/threadService.cpp
 
 ## 17 spring-transactions
 
