@@ -2552,28 +2552,523 @@ The fix, in order of preference:
 
 </details>
 
-<!-- TASK: QB-M08-04 -->
 <a id="q08-20"></a>
 ### Q08.20 · Concept · Reading `javap -c -v`: the constant pool, descriptors, the operand stack and local variable slots
+<!-- ledger: core-java-240-01-12 (secondary) -->
+
+The interviewer shows you this class and the part of `javap -c -v -p` output that belongs to `total`, then asks you to explain the output line by line: what `#7` and `#13` point to, what `(I)J` means, why the header says `stack=4, locals=4, args_size=2`, and what each instruction does.
+
+```java
+package dev.interview.jvm.m08.outputs;
+
+// Q08.20 (Concept): an instance method small enough to read in full with javap -c -v: `this` in slot 0, a field read
+// through a constant-pool Fieldref, an int widened to long, a long that takes two slots, and an inlined constant.
+public final class Q08_20 {
+
+    static final long SHIPPING_CENTS = 499;
+
+    private final long unitCents;
+
+    public Q08_20(long unitCents) {
+        this.unitCents = unitCents;
+    }
+
+    public long total(int quantity) {
+        long subtotal = unitCents * quantity;
+        return subtotal + SHIPPING_CENTS;
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_20.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_20.java)</sub>
+
+```text
+Constant pool:
+   #7 = Fieldref           #8.#9          // dev/interview/jvm/m08/outputs/Q08_20.unitCents:J
+   …
+  #13 = Long               499l
+  #15 = Utf8               SHIPPING_CENTS
+   …
+  public long total(int);
+    descriptor: (I)J
+    flags: (0x0001) ACC_PUBLIC
+    Code:
+      stack=4, locals=4, args_size=2
+         0: aload_0
+         1: getfield      #7                  // Field unitCents:J
+         4: iload_1
+         5: i2l
+         6: lmul
+         7: lstore_2
+         8: lload_2
+         9: ldc2_w        #13                 // long 499l
+        12: ladd
+        13: lreturn
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `javap` disassembles the class file that `javac` wrote. The constant pool is the class's table of every name and constant it uses: instructions carry only an index into it, so `getfield #7` means "the field that entry 7 describes", here `unitCents` of type `J` (`long`), and `#13` is the constant 499 copied in from `SHIPPING_CENTS`. `(I)J` is the method's descriptor: takes an `int`, returns a `long`. `locals=4` counts slots, not variables: `this` in 0, `quantity` in 1, and the `long` `subtotal` in 2 and 3. `stack=4` is the deepest the operand stack gets, counting a `long` as two units. `args_size=2` counts the arguments, `this` included. The instructions then run as a stack machine: push `this`, replace it with the field, push `quantity` and widen it to `long`, multiply, store, reload, push 499, add, return.
+
+**Full explanation.**
+- **What you are reading.** Bytecode is the JVM's instruction set, which `javac` writes into a class file and every JVM runs, whatever the CPU; how a program gets from source to running code is [01 §1](01-java-oop-fundamentals.md#1-how-java-runs)'s. `javap` disassembles it: `-c` prints the instructions, `-v` adds the constant pool and each method's header, `-p` includes private members [Doc: javap 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javap.html). Everything below was printed for the lab class and is asserted by [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+- **The constant pool.** Instructions never contain names or addresses. `getfield #7` points at entry 7, a `Fieldref`, which points at a class entry and a name-and-type entry; `javap` prints the resolved text, `Q08_20.unitCents:J`, as a comment. That symbolic reference is what the JVM resolves to a real field the first time the instruction runs ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)) [Doc: JVMS 25 §4.4](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4).
+- **Why there is no `#14`.** A `long` or `double` constant takes two pool entries: "the next usable entry in the table is located at index n+2", and the specification adds that "in retrospect, making 8-byte constants take two constant pool entries was a poor choice" [Doc: JVMS 25 §4.4.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4.5). In the lab the `Long` is entry 13 and the next entry printed is 15.
+- **The constant was copied in.** `total` does not read the field `SHIPPING_CENTS`: `ldc2_w #13` pushes the value 499 from this class's own pool, because a `static final` primitive initialized with a constant expression is a constant variable, which `javac` inlines into every class that uses it. That is the mechanism behind [Q01.25](01-java-oop-fundamentals.md#q01-25)'s stale-constant incident, and [01 §10](01-java-oop-fundamentals.md#10-static-final-and-constants) explains it.
+- **Descriptors.** `(I)J` lists the parameter types in parentheses and then the return type, one letter per primitive (`I` int, `J` long) [Doc: JVMS 25 §4.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.3); the full alphabet and why the return type matters for binary compatibility are [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)'s.
+- **The header line.** `stack` and `locals` are the `Code` attribute's `max_stack` and `max_locals` [Doc: JVMS 25 §4.7.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.3). In an instance method, local variable 0 holds `this` and the parameters follow from slot 1, and a `long` or `double` occupies two consecutive slots [Doc: JVMS 25 §2.6.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.1), hence 4 slots for three variables. On the operand stack, "a value of type long or double contributes two units to the depth" [Doc: JVMS 25 §2.6.2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.2): after `i2l` the stack holds two `long`s, depth 4. `args_size` counts arguments, not slots: the constructor `Q08_20(long)` shows `stack=3, locals=3, args_size=2` (`this` and one `long` argument, three slots) [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+- **The instructions.** The opcode's first letter is the type it works on (`a` reference, `i` int, `l` long), because "most of the instructions in the Java Virtual Machine instruction set encode type information about the operations they perform" [Doc: JVMS 25 §2.11.1](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.11.1). Walked through:
+
+  | Offset | Instruction | Operand stack after it (top on the right) | Depth |
+  |---|---|---|---|
+  | 0 | `aload_0` | `this` | 1 |
+  | 1 | `getfield #7` | `unitCents` | 2 |
+  | 4 | `iload_1` | `unitCents, quantity` | 3 |
+  | 5 | `i2l` | `unitCents, (long) quantity` | 4 |
+  | 6 | `lmul` | `product` | 2 |
+  | 7 | `lstore_2` | (empty); slots 2–3 = `subtotal` | 0 |
+  | 8 | `lload_2` | `subtotal` | 2 |
+  | 9 | `ldc2_w #13` | `subtotal, 499` | 4 |
+  | 12 | `ladd` | `sum` | 2 |
+  | 13 | `lreturn` | (returned to the caller) | |
+
+  The `i2l` is the source's implicit widening of `quantity` made visible, because `lmul` takes two `long` values from the stack [Doc: JVMS 25 §6.5 lmul](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.lmul). The offsets jump (1 to 4, 9 to 12) because `getfield` and `ldc2_w` carry a two-byte pool index after the opcode [Doc: JVMS 25 §6.5 getfield](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.getfield).
+- **Names come from optional attributes.** `javap` prints `quantity` and `subtotal` from the `LocalVariableTable`, which `javac` writes only with `-g`: "by default, only line number and source file information is generated" [Doc: javac 25 man page, -g](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-g). In the lab, a class compiled in memory with no options has a `LineNumberTable` and no `LocalVariableTable`, while the lab's Maven-built `Q08_20` has both [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java); `-l` prints those tables. The lab also compiles with `-parameters`, which stores parameter names in a `MethodParameters` attribute for reflection [Doc: javac 25 man page, -parameters](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-parameters).
+
+**Follow-ups an interviewer will ask.**
+- *Is this what the CPU runs?* Not for long: the JVM starts by interpreting the bytecode and compiles hot methods to machine code, which `javap` never shows; the compilers are [10](10-jvm-performance-and-troubleshooting.md)'s. A Java agent may also have rewritten the bytes before the class was defined ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions) Failure modes), so `javap` shows the file, not necessarily the loaded class.
+- *Why does reflection sometimes report parameters as `arg0`, `arg1`?* Because neither attribute that carries names is required: without `MethodParameters`, `Parameter.getName` "synthesizes a name of the form argN" [Src: JDK 25, java.lang.reflect.Parameter](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Parameter.java). Frameworks that bind parameters by name need classes compiled with `-parameters`.
+- *Where does a lambda's code appear?* In a private synthetic method of the enclosing class, such as `lambda$parser$0`, which `javap -p` lists; the class that implements the functional interface is generated at run time and has no file ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions), [05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final)).
+- *How would you check bytecode in a test rather than by eye?* Parse the class with the Class-File API (`ClassFile.of().parse(bytes)`) and assert on its methods and instructions [Doc: JEP 484](https://openjdk.org/jeps/484); this question's test reads the opcodes of `total` that way.
+
+**Trap to avoid.** Reading `locals=4` as "four local variables" or `args_size=2` as "two parameters". Slots, units and arguments are three different counts: a `long` takes two slots and two units of stack depth, and `this` is an argument of every instance method.
+
+</details>
 
 <a id="q08-21"></a>
 ### Q08.21 · Difference · Output · `invokestatic`, `invokespecial`, `invokevirtual`, `invokeinterface` and `invokedynamic`: which instruction does each call in this class compile to?
 
+List, in order, every invoke instruction that `javac` 25 emits for `calls()`, with the class or interface each one names. Some calls in the source produce no visible method name, and one line produces two.
+
+```java
+package dev.interview.jvm.m08.outputs;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Supplier;
+
+// Q08.21 (Difference · Output): one method with one call of each kind. The test reads this class's bytecode and lists
+// the invoke instruction that each call in calls() compiled to.
+public final class Q08_21 {
+
+    private final ArrayList<String> names = new ArrayList<>();
+    private final List<String> view = names;
+
+    public String calls() {
+        Q08_21 other = new Q08_21();
+        int onClass = names.size();
+        int onInterface = view.size();
+        int fromPrivate = step();
+        String fromStatic = String.valueOf(onClass);
+        Supplier<String> reference = this::toString;
+        String fromSuper = super.toString();
+        return fromStatic + reference.get() + fromSuper + onInterface + fromPrivate + other.hashCode();
+    }
+
+    private int step() {
+        return 1;
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_21.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_21.java)</sub>
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Ten instructions, in this order:
+
+```text
+invokespecial dev/interview/jvm/m08/outputs/Q08_21.<init>()V
+invokevirtual java/util/ArrayList.size()I
+invokeinterface java/util/List.size()I
+invokevirtual dev/interview/jvm/m08/outputs/Q08_21.step()I
+invokestatic java/lang/String.valueOf(I)Ljava/lang/String;
+invokedynamic get via java.lang.invoke.LambdaMetafactory.metafactory
+invokespecial java/lang/Object.toString()Ljava/lang/String;
+invokeinterface java/util/function/Supplier.get()Ljava/lang/Object;
+invokevirtual java/lang/Object.hashCode()I
+invokedynamic makeConcatWithConstants via java.lang.invoke.StringConcatFactory.makeConcatWithConstants
+```
+
+The instruction follows from how each call is written, not from the method that will run: the compile-time type of the receiver picks `invokevirtual` (a class) or `invokeinterface` (an interface), constructors and `super.` calls use `invokespecial`, the private method uses `invokevirtual` since Java 11, and the method reference and the string concatenation are `invokedynamic` call sites.
+
+**Full explanation.** The list is what the lab's test reads from the compiled class with the Class-File API [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). Line by line:
+1. **`new Q08_21()`** is `new`, `dup`, then `invokespecial` of the constructor `<init>`: constructors are never selected by the receiver's class [Doc: JVMS 25 §6.5 invokespecial](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokespecial).
+2. **`names.size()`** names `ArrayList`, not `List`, and **`view.size()`** names `List` and uses `invokeinterface`, although both reach the same object. The class or interface in the reference is "the erasure of the compile-time type" of the receiver expression [Doc: JLS 25 §13.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.1), and an interface method is called with `invokeinterface`. Both instructions then select `ArrayList.size` from the receiver's run-time class ([01 §8](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch)).
+3. **`step()`**, a private method, is `invokevirtual`: nest-based access control lets `javac` use it "for private non-interface, nestmate instance methods" [Doc: JEP 181](https://openjdk.org/jeps/181). Before Java 11 the same call was `invokespecial`, as [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)'s lab shows with `--release 10`.
+4. **`String.valueOf(onClass)`** is `invokestatic`, with the overload chosen by `javac` frozen in the descriptor `(I)Ljava/lang/String;` [Doc: JVMS 25 §6.5 invokestatic](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokestatic).
+5. **`this::toString`** calls nothing yet: it is an `invokedynamic` site linked by `LambdaMetafactory.metafactory`, which returns a `Supplier`, and its call-site type `(Q08_21)Supplier` shows that `this` is captured. A method reference to an existing method needs no synthetic body: the lab's class has no `lambda$` method [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). What the factory builds is [Q05.05](05-java-lambdas-streams-optional.md#q05-05)'s.
+6. **`super.toString()`** is `invokespecial java/lang/Object.toString`: a `super.` call must not dispatch on the receiver, or it would call this class's own override [Doc: JVMS 25 §6.5 invokespecial](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.invokespecial).
+7. **`reference.get()`** is `invokeinterface Supplier.get()Ljava/lang/Object;`: the descriptor is the erased one, returning `Object`, and `javac` adds a `checkcast` to `String` after it (present in the lab's bytecode) [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java); erasure in the class file is [Q03.14](03-java-generics.md#q03-14)'s.
+8. **`other.hashCode()`** names `java/lang/Object`, not `Q08_21`, although the receiver's type is `Q08_21`: "if D is Object then the qualifying class or interface of the method invocation is Object", where D is the class that declares the method [Doc: JLS 25 §13.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.1).
+9. **The `+` chain** is one `invokedynamic` linked by `StringConcatFactory.makeConcatWithConstants`, emitted after all six operands have been computed, which is why it comes last ([Q06.17](06-java-exceptions-strings-io.md#q06-17)).
+
+**Follow-ups an interviewer will ask.**
+- *Does `invokeinterface` make the call slower?* The instruction names a lookup rule, not a cost; what either instruction costs after JIT compilation is a measurement for [10](10-jvm-performance-and-troubleshooting.md) ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions) Misconceptions).
+- *Why does it matter in production which class the reference names?* Because the reference is what must still resolve at run time. A caller compiled against `int total()` fails with `NoSuchMethodError` when the library changes the return type ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)), and the class named in the reference (here `ArrayList`, not `List`) is the one that must still have the method.
+- *How often does `LambdaMetafactory` run for line 5?* Once per call site, at its first execution; every later execution invokes the bound target [Doc: JVMS 25 §5.4.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3), as [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)'s counting bootstrap method shows.
+
+**Trap to avoid.** Answering with the method that will run ("`ArrayList.size` in both cases") or with the declared variable's interface out of habit ("`List.size` in both cases"). The instruction and the class it names come from the receiver's compile-time type; dispatch to the run-time class happens afterwards. And counting only the calls with visible names: the constructor, the `get` on the `Supplier` and the concatenation are instructions too.
+
+</details>
+
 <a id="q08-22"></a>
 ### Q08.22 · Concept · The `Class` object and reflection: what you can discover and do at run time, and what modules and access checks still forbid
+<!-- ledger: core-java-pdf-02-55, core-java-pdf-03-62 (duplicate-of core-java-pdf-02-55) -->
+
+What is `java.lang.Class`, how do you get one, and what does it let a program learn and do with a type it was not compiled against? Then the other half: what can reflection still not see or do on Java 25?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A `Class` object is the run-time representation of one loaded type, one per type and defining loader, and it is where every reflective operation starts. You get it from `obj.getClass()`, a class literal `Order.class`, or `Class.forName(name)`, which also initializes the class. Through it you can list constructors, methods, fields, record components, modifiers, generic declarations and run-time annotations, and you can create instances, call methods and read or write fields. What stays forbidden: calling a member the caller cannot access unless it is made accessible, which modules allow only for packages opened to the caller; writing `static final`, record and hidden-class `final` fields; seeing annotations not retained at run time; and recovering the type arguments of an object, because instances carry none.
+
+**Full explanation.**
+- **One `Class` object per loaded type.** The JVM creates it when it loads the class, and a type defined by two loaders has two `Class` objects ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks), [Q08.16](#q08-16)). The three ways to reach it return the same object in the lab, and only `Class.forName(String)` initializes the class [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java); which actions initialize a class is [Q08.11](#q08-11)'s.
+- **What you can discover.** `getMethods()` gives the public methods including inherited ones; `getDeclaredMethods()` gives what the class itself declares, private ones included [Doc: Java 25 API, Class.getDeclaredMethods](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getDeclaredMethods()), "not sorted and … not in any particular order" [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java). Declarations keep their generic types (`tags()` reports `java.util.List<java.lang.String>`), and a record lists its components in order [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java). An annotation is visible only if its retention is `RUNTIME`; `CLASS`, the default, records it in the class file "but need not be retained by the VM at run time" [Src: JDK 25, java.lang.annotation.RetentionPolicy](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/annotation/RetentionPolicy.java). In the lab, a class carrying a `RUNTIME` and a default-retention annotation reports only the first [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+- **What you can do.** Create an instance with `getDeclaredConstructor(...).newInstance(...)`, call a method with `Method.invoke`, and read or write a field with `Field.get` and `set`; arguments and results are boxed, and exceptions from the target come back wrapped in `InvocationTargetException` [Doc: Java 25 API, Method.invoke](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/Method.html#invoke(java.lang.Object,java.lang.Object...)). The older `clazz.newInstance()` has been deprecated since Java 9 because it "propagates any exception thrown by the nullary constructor, including a checked exception", bypassing the compiler's exception checking [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java) [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+- **Access checks still apply, at call time.** Finding a private method works; calling it throws `IllegalAccessException` until `setAccessible(true)` is called on that `Method` object [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java), because `Method.invoke` checks access on each call ([§7](#7-reflection-methodhandles-and-their-cost)).
+- **Modules bound `setAccessible`.** It succeeds only for packages open to the caller's module; on a JDK class such as `String` it throws `InaccessibleObjectException` from the class path [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)) [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java). `exports`, `opens` and `--add-opens` are [Q07.17](07-java-modern-language-features.md#q07-17)'s.
+- **Some `final` fields stay final.** Even when accessible, static final fields, final fields of records and final fields of hidden classes cannot be written [Doc: Java 25 API, AccessibleObject.setAccessible](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/AccessibleObject.html#setAccessible(boolean)): in the lab the record's `set` throws `IllegalAccessException` [Lab: AccessChecksTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/AccessChecksTest.java).
+- **What the run-time type does not carry.** `new ArrayList<String>().getClass()` and `new ArrayList<Integer>().getClass()` are the same object in the lab [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java): type arguments exist in declarations (the `Signature` attribute), not in objects ([Q03.14](03-java-generics.md#q03-14)). And a hidden class cannot be found by name at all ([§7](#7-reflection-methodhandles-and-their-cost)).
+
+**Code.**
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java
+    @Retention(RetentionPolicy.RUNTIME)
+    @interface Audited {}
+
+    @interface ClassFileOnly {} // no @Retention: the default, RetentionPolicy.CLASS
+
+    @Audited
+    @ClassFileOnly
+    static final class Annotated {}
+    void q08_22_whatReflectionCanSee() throws Exception {
+        assertThat(Annotated.class.getAnnotation(Audited.class)).isNotNull();
+        assertThat(Annotated.class.getAnnotation(ClassFileOnly.class)).isNull();
+
+        assertThat(new ArrayList<String>().getClass()).isSameAs(new ArrayList<Integer>().getClass());
+
+        Deprecated deprecated = Class.class.getMethod("newInstance").getAnnotation(Deprecated.class);
+        assertThat(deprecated).isNotNull();
+        assertThat(deprecated.since()).isEqualTo("9");
+        assertThat(deprecated.forRemoval()).isFalse();
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *How does a JSON library know that a `List<Order>` field holds `Order`s, if erasure removes type arguments?* It reads the field's declaration: `Field.getGenericType()` returns the `ParameterizedType` recorded in the class file's `Signature` attribute ([Q03.14](03-java-generics.md#q03-14)); only a bare object, with no declaration around it, has lost them.
+- *Why is a `getDeclaredMethods()` result in a different order on another JVM?* Because no order is specified [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java). Code that maps methods to columns or positions must sort them, as [Q08.24](#q08-24)'s exporter does.
+- *Can reflection call a method of a class it cannot name at compile time?* Yes, that is its purpose: `Class.forName(name)` with a name read from configuration, then `getMethod` and `invoke`. The name must come from an allow-list, not from input, because loading by name also runs static initializers ([§7](#7-reflection-methodhandles-and-their-cost) Best practices).
+- *What replaced `Class.newInstance()`?* `getDeclaredConstructor().newInstance()`, which wraps a constructor's exception in a checked `InvocationTargetException` [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java).
+
+**Trap to avoid.** Two opposite overstatements. "Reflection can reach anything" stopped being true with modules (Java 9, strongly enforced since 16, [§7](#7-reflection-methodhandles-and-their-cost) Misconceptions). "Generics are completely erased, so reflection sees no type arguments" ignores declarations, which keep them.
+
+</details>
 
 <a id="q08-23"></a>
 ### Q08.23 · Trade-off · Reflection vs `MethodHandle` vs generated code: access model, typing, cost and when each fits
+<!-- ledger: honeywell-optum-md-01-14 -->
+
+You are designing the part of a framework that calls getters and constructors of user classes it was not compiled against: a mapper, a serializer or a dependency-injection container. How does reflection work and what does it cost? Compare it with method handles and with generated code (at run time or at build time), and say when you would pick each.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** All three call code you did not compile against; they differ in when the work happens. Reflection finds members by name and checks access and argument types on every call, boxing arguments and wrapping exceptions: the simplest to write, fine on cold paths, expensive when the lookup is repeated. A method handle moves the lookup and the access check to creation time and is strictly typed; kept in a `static final` field it is a constant the JIT can optimize, so it fits hot paths when the member is known at setup time. Generated code turns the call into an ordinary call: at build time (an annotation processor such as MapStruct) the compiler checks it and there is no reflection at all, which wins whenever you control the types; at run time (hidden classes, bytecode libraries) it serves frameworks that meet types only at run time and need plain calls, at the price of complexity and Metaspace. Since Java 18 reflection itself runs on method handles, so the choice is less about raw speed than about when errors appear and what you cache.
+
+**Full explanation.**
+- **How reflection works.** A lookup (`getMethod`, `getDeclaredMethods`) searches the class's cached reflective data and returns fresh copies each time [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java). A call (`Method.invoke`) checks access against the caller, unboxes and converts an `Object[]` of arguments, boxes the result, and wraps any exception in `InvocationTargetException` [Doc: Java 25 API, Method.invoke](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/reflect/Method.html#invoke(java.lang.Object,java.lang.Object...)) [Lab: ReflectionBasicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/ReflectionBasicsTest.java). Since Java 18 the call itself runs through a method handle [Doc: JEP 416](https://openjdk.org/jeps/416).
+- **What it costs, without inventing numbers.** Each cost scales with something different: a lookup allocates per call, so repeating it per request is the classic waste; the access check has a fast path for a repeated caller; boxing allocates per primitive argument and result ([§7](#7-reflection-methodhandles-and-their-cost)). JEP 416 states the JIT rule: reflective objects "should be held in `static final` fields so that they can be constant-folded", and the new implementation is faster than the old one in that case but slower when the `Method` sits in a non-final field or an array [Doc: JEP 416](https://openjdk.org/jeps/416). How much any of this matters for a given call is a JMH measurement ([10](10-jvm-performance-and-troubleshooting.md)); [Q08.24](#q08-24) shows a lab measurement of the lookup's allocation.
+- **Method handles.** "Access checks are applied in the factory methods of `Lookup`, when a method handle is created", unlike `Method.invoke`, which checks "on every call" [Doc: Java 25 API, MethodHandles.Lookup](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.Lookup.html). `invokeExact` requires the exact type, so primitives stay unboxed and a mismatch is a `WrongMethodTypeException`, and exceptions propagate unwrapped [Lab: MethodHandlesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/MethodHandlesTest.java).
+- **Generated code at run time.** The framework writes bytecode (with the Class-File API or a library) and defines it, ideally as a hidden class, which only the defining `Lookup` can reach and which can be unloaded when unreachable [Doc: JEP 371](https://openjdk.org/jeps/371) [Lab: HiddenClassTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s07/HiddenClassTest.java). The JDK does this for every lambda ([05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final)). The cost is a generator to maintain, class-file version skew ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)), and Metaspace for every generated class ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)).
+- **Generated code at build time.** An annotation processor writes Java source during compilation; MapStruct's mappers use "plain Java method invocations … i.e. no reflection is involved" [Src: MapStruct 1.6.3, readme](https://github.com/mapstruct/mapstruct/blob/1.6.3/readme.md). Errors become compile errors, and the module system needs nothing beyond normal `exports`, because the generated code makes ordinary calls.
+
+| Criterion | `Method.invoke` | `MethodHandle` (`static final`, `invokeExact`) | Generated at run time | Generated at build time |
+|---|---|---|---|---|
+| When the member is found | at each lookup, by name | once, when the handle is created | once, when the class is generated | at compile time |
+| Access check | each call, per caller | once, at lookup; the handle is then a capability | at definition and linking | `javac` and linking |
+| Type errors appear | at the call (`IllegalArgumentException`) | at the call (`WrongMethodTypeException`) | in the generator, or at verification | at compile time |
+| Primitives | boxed | unboxed | unboxed | unboxed |
+| Target's exception | wrapped | propagates | propagates | propagates |
+| Types must be known | at run time | at setup time | at run time | at build time |
+| Main cost | lookups repeated in the hot path | building and caching the handles | generator code, Metaspace, start-up work | build step, generated sources |
+
+(Qualitative; the basis is the sources and labs cited above.)
+
+When each wins:
+- **Reflection:** start-up wiring, configuration binding, test tooling, admin endpoints; anywhere a call happens once or rarely, provided the lookups are cached.
+- **Method handles:** a hot path where the member is known after setup (a per-type plan built once and cached in a `ClassValue`), and private access granted through `privateLookupIn` and an opened package rather than `setAccessible` ([§7](#7-reflection-methodhandles-and-their-cost)). [Ex08.3](#ex08-3) builds exactly this.
+- **Run-time generation:** framework internals that meet unknown types at run time and want plain call sites, such as proxies ([16](16-spring-aop-and-proxies.md)) and serializers; rarely application code.
+- **Build-time generation:** application mappers and DTO conversions where you own both types; the compiler finds the renamed getter that reflection would only find in production.
+
+**Follow-ups an interviewer will ask.**
+- *Is a method handle always faster than reflection?* No. JEP 416 reports the method-handle-based reflection as slower than the old implementation when the reflective object is not a constant [Doc: JEP 416](https://openjdk.org/jeps/416), and a handle stored in a mutable field or a map has the same problem; the gain comes from constants the JIT can see, then from measurement.
+- *How does the module system change the choice?* Reflection's `setAccessible` and `privateLookupIn` both need the target package to be open to the caller's module [Doc: Java 25 API, MethodHandles.privateLookupIn](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.html#privateLookupIn(java.lang.Class,java.lang.invoke.MethodHandles.Lookup)); public members of exported packages need nothing. Build-time generated code calls public API only, so it needs no `opens` at all.
+- *What does Spring use?* Reflection to instantiate beans (`BeanUtils.instantiateClass` → `Constructor.newInstance`) [Src: spring-beans 7.0.10, BeanUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-beans/src/main/java/org/springframework/beans/BeanUtils.java), and generated proxy classes for AOP; the details are [15](15-spring-ioc-and-bean-lifecycle.md)'s and [16](16-spring-aop-and-proxies.md)'s.
+
+**Trap to avoid.** Quoting a fixed ratio ("reflection is 10 times slower"). It depends on whether lookups are repeated, whether the reflective object is a constant, and on the JDK version (JEP 416 changed the implementation in Java 18); the honest answer names the costs and says how you would measure them.
+
+</details>
 
 <a id="q08-24"></a>
 ### Q08.24 · Production scenario · A generic reflective mapper dominates CPU profiles after traffic grows
+<!-- ledger: honeywell-optum-md-01-14 (secondary) -->
+
+*As the interviewer frames it:* "Our export service turns any domain object into a CSV row with a generic reflective mapper. Since a campaign tripled export traffic, the export pods run near their CPU limit, young collections are three times as frequent, and p99 latency of the export endpoint doubled. Nothing in the export code changed. What do you look at, and what do you change?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Cost that grows with traffic while the code is unchanged means per-row work. The prime suspect is a mapper that repeats its reflective lookup for every row: `getDeclaredMethods()` returns a new array of new `Method` copies on each call, so CPU and allocation scale with rows. Confirm it with a CPU profile whose hot frames are `Class.getDeclaredMethods` and its copying, and an allocation profile dominated by `Method` objects and arrays. The fix is to look the getters up once per class and cache them, in a `ClassValue` so that the cache does not pin plugin classes; in the lab that cut allocation from about 1,550 to about 540 bytes per row. For a further step, switch the cached `Method`s to method handles or the mapper to generated code.
+
+**Full explanation.**
+- **What the symptoms say.** CPU and allocation rate rose with traffic, and young collections followed allocation: the cost is per request or per row, not a leak (a leak would grow over time, not with load) and not a change in the code.
+- **Hypotheses, ranked.**
+  1. *Per-row reflective lookups.* The mapper calls `getDeclaredMethods()` (or `getMethod`) for each object. Each call returns `copyMethods(...)`, a new array with a new `Method` per element, built from a cache that the JVM itself keeps only softly reachable [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java); then the mapper filters and sorts them.
+  2. *Exceptions used as control flow inside the mapper*, such as calling every getter and catching failures: each throw builds an `InvocationTargetException` with a stack trace ([§7](#7-reflection-methodhandles-and-their-cost)).
+  3. *Boxing and string building* in the row itself: present in every version, so it grows with traffic too, but it is the useful work.
+  4. *Not the mapper at all*: output streaming, compression or GC configuration. Rule it out from the same profile.
+- **The evidence.** A CPU profile from JFR (`jdk.ExecutionSample` events) or async-profiler: hypothesis 1 shows `Class.getDeclaredMethods`, `Class.copyMethods` and `ReflectionFactory.copyMethod` under the mapper's frames [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java). An allocation profile (`jdk.ObjectAllocationSample`) shows `java.lang.reflect.Method` and `Method[]` among the top types. Hypothesis 2 shows as a high `jdk.JavaExceptionThrow` count (disabled by default; `jdk.ExceptionStatistics` gives a total). These event names are listed by `jfr metadata` on JDK 25; recording and reading them is [10](10-jvm-performance-and-troubleshooting.md)'s. The lab reproduces hypothesis 1. After warm-up, a naive row of a three-getter `Order` allocated about 1,550 bytes and a cached row about 540 (one run on JDK 25.0.5.1, 2026-12-05). The test asserts only that the naive row allocates at least 500 bytes more, and that the naive version looks up once per row while the cached one looks up once per class [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+- **The fix.** Approach: separate what depends on the class (which getters, in which order) from what depends on the object (their values), and compute the first once per class.
+  1. Move the lookup, filter and sort into one method that takes a `Class`.
+  2. Cache its result per class in a `ClassValue`. `computeValue` may run more than once under a race, "but exactly one value is associated to a `Class` and returned" [Src: JDK 25, java.lang.ClassValue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassValue.java), so the lookup must be free of side effects (the lab's counter is only for the test). A `ConcurrentHashMap<Class<?>, …>` works too, but it holds each class strongly, which keeps a plugin's loader alive after an undeploy ([Q08.18](#q08-18)).
+  3. For each row, only invoke the cached `Method`s, and unwrap `InvocationTargetException` so that a failing getter is reported with its name and the real cause.
+- **The next steps, if the profile still shows the mapper.** Replace the cached `Method`s with method handles adapted to one type, or generate the mapper at build time ([Q08.23](#q08-23)); [Ex08.3](#ex08-3) builds the method-handle version. Measure each step with JMH before keeping it ([10](10-jvm-performance-and-troubleshooting.md)).
+- **Prevention and monitoring.** Make "no `getDeclared*`, `getMethod` or `Class.forName` on a per-request path" a review rule. Keep an allocation-per-operation test like the lab's next to the mapper. Alert on allocation rate and young-GC frequency per request, not only on CPU. Keep continuous profiling (a JFR recording that is always on) so the next regression has a profile from before and after.
+
+**Code.** The naive and the cached exporter share everything except where the getters come from:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_24.java
+    private static final ClassValue<List<Method>> GETTERS = new ClassValue<>() {
+        @Override
+        protected List<Method> computeValue(Class<?> type) {
+            return getters(type);
+        }
+    };
+    // Before: every row pays for getDeclaredMethods (a fresh array of fresh Method copies), the filter and the sort.
+    public static String naiveRow(Object bean) {
+        return row(bean, getters(bean.getClass()));
+    }
+
+    // After: the lookup runs once per class; each row only invokes the cached Method objects.
+    public static String cachedRow(Object bean) {
+        return row(bean, GETTERS.get(bean.getClass()));
+    }
+    private static List<Method> getters(Class<?> type) {
+        LOOKUPS.incrementAndGet();
+        // getDeclaredMethods returns the methods in no particular order, so the columns are sorted by name.
+        return Arrays.stream(type.getDeclaredMethods())
+                .filter(Q08_24::isGetter)
+                .sorted(Comparator.comparing(Method::getName))
+                .toList();
+    }
+    private static String read(Method getter, Object bean) {
+        try {
+            return String.valueOf(getter.invoke(bean));
+        } catch (InvocationTargetException e) {
+            // The wrapper's message is null: report the getter and keep the real exception as the cause.
+            throw new IllegalStateException("getter " + getter.getName() + " failed", e.getCause());
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+```
+
+The sort is not decoration: `getDeclaredMethods()` returns methods "not in any particular order" [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java), so an unsorted exporter can change its column order between JVMs. In the lab both versions produce `acme,7,125000` (`getCustomer`, `getId`, `getTotalCents`) [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Why not cache in a `static final Map<Class<?>, List<Method>>`?* It works in a flat application, but the map keeps every class it has seen reachable; in a server with redeployable applications or plugins that pins their loaders and leaks Metaspace ([Q08.18](#q08-18)). `ClassValue` attaches the value to the `Class` object itself, so it goes away with the class.
+- *Would `setAccessible(true)` on the cached methods help?* It skips the per-call access check for that `Method` object ([§7](#7-reflection-methodhandles-and-their-cost)), but the access-check fast path for a repeat caller already makes that check cheap, and `setAccessible` fails for packages not opened to the mapper's module. Fix the lookups first, then measure.
+- *How do you prove the fix in production, not only in the lab?* Compare the allocation rate per request and the CPU profile before and after the deployment: the reflective frames should disappear from the top of the profile, and young-GC frequency should fall back with allocation.
+
+**Trap to avoid.** Blaming "reflection" as a whole and rewriting the mapper by hand for every type. The expensive part here is the repeated lookup, which one cache removes; the reflective call that remains is a separate, smaller cost to measure before acting on it.
+
+</details>
 
 <a id="q08-25"></a>
 ### Q08.25 · Concept · JNI and `native` methods: how a native method is bound, what it costs, and what can go wrong
+<!-- ledger: core-java-pdf-01-07, core-java-pdf-01-50 (duplicate-of core-java-pdf-01-07) -->
+
+What is a `native` method, and what is the Java Native Interface? Walk through what happens between the declaration in Java and the C function that runs: how the library is found, how the JVM finds the function, and what each call costs. Then give the pros and cons, including what happens when the native code is wrong.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A `native` method is a Java declaration with no body; the body is a C (or C++) function in a native library, and the Java Native Interface (JNI) is the contract between the two. The library is loaded with `System.loadLibrary`, usually from a static initializer, and on the first call the JVM binds the method to a function named `Java_<class>_<method>` (or one the library registered with `RegisterNatives`); `javac -h` writes the matching C header. Each call crosses a boundary with bookkeeping: objects go to C as references, fields and methods are reached through accessor functions, and arrays are copied or pinned. JNI gives access to existing C libraries, operating-system APIs and hardware. The price: C glue to build for every platform, and native code that runs outside every Java guarantee, where a bug crashes the whole JVM with no exception to catch. Since Java 22 the Foreign Function & Memory API ([Q08.26](#q08-26)) is the standard alternative, and since Java 24 loading a library needs native access or prints a warning.
+
+**Full explanation.**
+- **The declaration.** `static native int checksum(byte[] data)` compiles to a method with `ACC_NATIVE` and no `Code` attribute, descriptor `([B)I` [Lab: NativeMethodTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/NativeMethodTest.java).
+- **Loading the library.** `System.loadLibrary("checksum")` maps the name to a platform file (`libchecksum.so` on Linux) found on `java.library.path`; `System.load` takes a file whose "argument must be an absolute path name" [Src: JDK 25, java.lang.System](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java). The JVM keeps loaded libraries per class loader, so one library cannot serve classes of two loaders [Doc: JNI specification 25, Compiling, loading and linking native methods](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#compiling-loading-and-linking-native-methods). A missing library is `UnsatisfiedLinkError: no checksum in java.library.path` [Lab: NativeMethodTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/NativeMethodTest.java).
+- **Binding the function.** By name: `Java_`, the class's binary name with `_` for `/`, `_`, the method name, and, for overloaded native methods only, `__` plus the escaped argument descriptor, where `_1`, `_2` and `_3` stand for `_`, `;` and `[` [Doc: JNI specification 25, Resolving native method names](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#resolving-native-method-names). Or explicitly, with `RegisterNatives` from the library's `JNI_OnLoad` [Doc: JNI specification 25, Resolving native method names](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#resolving-native-method-names). The C side receives a `JNIEnv*`, then a `jclass` for a static method or a `jobject` for an instance method, then the Java arguments [Doc: JNI specification 25, Native method arguments](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#native-method-arguments). In the lab, `javac -h` for a class with two overloaded `checksum` methods and an instance method `digest(String)` writes `Java_demo_Checksum_checksum___3B (JNIEnv *, jclass, jbyteArray)`, `Java_demo_Checksum_checksum___3BI (JNIEnv *, jclass, jbyteArray, jint)` and `Java_demo_Checksum_digest (JNIEnv *, jobject, jstring)` [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). `-h` "specifies where to place generated native header files" [Doc: javac 25 man page, -h](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-h); it replaced the separate `javah` tool, removed in Java 10 [Doc: JEP 313](https://openjdk.org/jeps/313). A call to a method that nothing is bound to throws `UnsatisfiedLinkError` naming the method [Lab: NativeMethodTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/NativeMethodTest.java).
+- **What each call costs.** The JNI specification lists it: a registry of local references per transition from Java to native code, accessor functions whose overhead "is higher than that of direct access to C data structures", and array access that may copy [Doc: JNI specification 25, Global and local references](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#global-and-local-references) [Doc: JNI specification 25, Accessing primitive arrays](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#accessing-primitive-arrays). A native method pays off when it does "nontrivial tasks that overshadow the overhead of this interface" [Doc: JNI specification 25, Accessing Java objects](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#accessing-java-objects).
+- **What can go wrong.** JEP 472 names the hazards: native code can fail in ways that "do not provoke exceptions for Java code to catch", up to a JVM crash; it can read and write fields "without any access checks", `final` fields included; it can hand Java buffers over invalid memory; and misused critical-region functions can disturb the collector [Doc: JEP 472](https://openjdk.org/jeps/472). A forgotten `DeleteGlobalRef` keeps its object alive, and a pending Java exception must be checked by the C code [Doc: JNI specification 25, Global and local references](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#global-and-local-references). [§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api) shows the crash: neither `catch (Throwable)` nor `finally` runs [Lab: NativeCrashTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/NativeCrashTest.java).
+- **Pros and cons, summed up.** For: reuse of C libraries and OS facilities Java does not expose, and fast native code for large units of work. Against: per-platform builds ("platform-dependent artifacts" [Doc: JEP 454](https://openjdk.org/jeps/454)), crossing costs on every call, no memory safety, crashes that take the process down, and one library per class loader.
+- **What the source this question came from leaves out.** Two facts change the answer on Java 25. The FFM API has been final since Java 22 and is the recommended way to call C from Java [Doc: JEP 454](https://openjdk.org/jeps/454). And since Java 24, loading a library or binding a `native` method is a restricted operation, for class-path code as much as for named modules: it prints a warning unless native access is enabled, and a future release will deny it by default [Doc: JEP 472](https://openjdk.org/jeps/472) [Lab: NativeAccessTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/NativeAccessTest.java).
+
+**Code.** The lab's header check compiles three native declarations with `javac -h` and reads the generated header:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java
+        Files.writeString(source, """
+                package demo;
+
+                public class Checksum {
+                    static native int checksum(byte[] data);
+
+                    static native int checksum(byte[] data, int offset);
+
+                    native long digest(String text);
+                }
+                """);
+        Path headers = directory.resolve("headers");
+
+        String output = run(
+                "javac",
+                "-h",
+                headers.toString(),
+                "-d",
+                directory.resolve("classes").toString(),
+                source.toString());
+
+        assertThat(output).isEmpty();
+        assertThat(Files.readString(headers.resolve("demo_Checksum.h")))
+                .contains("JNIEXPORT jint JNICALL Java_demo_Checksum_checksum___3B\n  (JNIEnv *, jclass, jbyteArray);")
+                .contains("JNIEXPORT jint JNICALL Java_demo_Checksum_checksum___3BI\n"
+                        + "  (JNIEnv *, jclass, jbyteArray, jint);")
+                .contains("JNIEXPORT jlong JNICALL Java_demo_Checksum_digest\n  (JNIEnv *, jobject, jstring);");
+```
+
+**Follow-ups an interviewer will ask.**
+- *Why does the overloaded method get `___3B`?* `__` starts the argument signature, and `[B` (a `byte[]`) is escaped as `_3B`, because `[` cannot appear in a C identifier [Doc: JNI specification 25, Resolving native method names](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#resolving-native-method-names); `digest` is not overloaded, so its name has no signature.
+- *How does C code call back into Java?* Through the `JNIEnv` functions: it looks up a method ID once (`GetMethodID` with a name and descriptor) and then calls `CallXxxMethod` with it; an ID does not keep its class loaded, so the code must hold a reference to the class while it uses the ID [Doc: JNI specification 25, Accessing fields and methods](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#accessing-fields-and-methods).
+- *How do you test JNI code?* Run the tests with `-Xcheck:jni`, which makes HotSpot validate JNI calls and stop at the first serious misuse instead of crashing later somewhere unrelated [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java).
+- *Can two web applications in one server both load the same JNI library?* Not from their own loaders: a library is bound to one class loader [Doc: JNI specification 25, Compiling, loading and linking native methods](https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#compiling-loading-and-linking-native-methods), so the second load fails with `UnsatisfiedLinkError: Native Library <path> already loaded in another classloader` [Src: JDK 25, jdk.internal.loader.NativeLibraries](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/loader/NativeLibraries.java). The usual fix is to load it from a class in a shared parent loader.
+
+**Trap to avoid.** "Native code is faster, so move hot loops to C." The crossing costs on every call, and the JIT already compiles hot Java code; native code pays off for large units of work or functionality Java lacks, and only a benchmark settles the rest ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api) Misconceptions). The other trap is wrapping native calls in `catch (Throwable)` and calling the service safe: a crash is not a `Throwable`.
+
+</details>
 
 <a id="q08-26"></a>
 ### Q08.26 · Difference · JNI vs the Foreign Function & Memory API: `Linker`, `MemorySegment`, `Arena`, and restricted native access
-<!-- /TASK: QB-M08-04 -->
+<!-- ledger: core-java-pdf-01-07 (secondary) -->
+
+A team still writes JNI glue for every C library it uses. You propose the Foreign Function & Memory (FFM) API. Explain what changes: how a C function is described and called, how native memory is allocated and freed, what the JVM now checks, how C calls back into Java, and what remains as dangerous as before.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** With JNI you write and compile C glue for each platform, and the JVM binds a `native` method to it by name. With FFM there is no C glue: you look up the function's address with a `SymbolLookup`, describe its C signature with a `FunctionDescriptor`, and the `Linker` gives you a downcall `MethodHandle` to call from Java; `upcallStub` turns a Java method into a C function pointer for callbacks. Native memory is a `MemorySegment` allocated from an `Arena`, and every access is checked against the segment's bounds, its arena's lifetime and its owner thread, so the classic memory bugs become Java exceptions. What stays dangerous is what the JVM cannot check: a descriptor that does not match the C function, a pointer resized with `reinterpret`, and the native code itself. Those are *restricted methods*, and since Java 24 they need native access, exactly like loading a JNI library. FFM is final since Java 22, so Java 25 is the first LTS release with it.
+
+**Full explanation.**
+
+| | JNI | FFM API (`java.lang.foreign`) |
+|---|---|---|
+| Glue code | C functions written against `jni.h`, built per platform [Doc: JEP 454](https://openjdk.org/jeps/454) | none: a `FunctionDescriptor` in Java; `jextract` can generate them from C headers [Src: openjdk/jextract README](https://github.com/openjdk/jextract/blob/master/README.md) |
+| How a function is reached | `native` method bound by name or `RegisterNatives` ([Q08.25](#q08-25)) | `SymbolLookup.find` → `Linker.downcallHandle` → `MethodHandle` [Doc: JEP 454](https://openjdk.org/jeps/454) |
+| Callbacks from C | C calls `JNIEnv` functions with method IDs | `Linker.upcallStub` turns a `MethodHandle` into a function pointer [Doc: JEP 454](https://openjdk.org/jeps/454) |
+| Native memory | `malloc` in C; from Java, direct `ByteBuffer`s (≤ 2 GB, freed by the GC) or `Unsafe` (unchecked) [Doc: JEP 454](https://openjdk.org/jeps/454) | `MemorySegment` from an `Arena`: global, automatic, confined or shared lifetimes [Doc: Java 25 API, Arena](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html) |
+| Checks on memory access | none in native code | bounds, lifetime and owner thread, as Java exceptions [Lab: MemorySegmentTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/MemorySegmentTest.java) |
+| Still unchecked | everything in C | restricted methods (`downcallHandle`, `upcallStub`, `reinterpret`, `AddressLayout.withTargetLayout`) and the native function itself [Src: JDK 25, java.lang.foreign.Linker](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/foreign/Linker.java) [Src: JDK 25, java.lang.foreign.AddressLayout](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/foreign/AddressLayout.java) |
+| Native access (Java 24+) | loading a library and binding a native method are restricted | calling a restricted method is restricted; same flags, same warning [Doc: JEP 472](https://openjdk.org/jeps/472) |
+| Class loaders | one library per loader | a library opened with `libraryLookup` is not tied to a loader [Doc: JEP 454](https://openjdk.org/jeps/454) |
+| Status | since Java 1.1 [Doc: JEP 472](https://openjdk.org/jeps/472) | [Final since Java 22, JEP 454]; incubator in 17–18, preview in 19–21 ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api) Version notes) |
+
+- **Calling a function.** `Linker.nativeLinker()` follows the platform's calling convention, and the `FunctionDescriptor` gives the C types: `ADDRESS` for a pointer, `JAVA_INT` for `int`, `JAVA_LONG` for a 64-bit `size_t` [Doc: JEP 454](https://openjdk.org/jeps/454). The downcall handle is an ordinary method handle, so `invokeExact` needs the exact Java types, including the cast of the result ([§7](#7-reflection-methodhandles-and-their-cost)). [§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)'s `strlen` example is the minimal case; the code below adds a callback.
+- **Memory.** Each segment carries spatial and temporal bounds [Doc: JEP 454](https://openjdk.org/jeps/454). In the lab, reading past the end throws `IndexOutOfBoundsException`, using a closed arena's segment throws `IllegalStateException: Already closed`, and a confined segment read from another thread throws `WrongThreadException` [Lab: MemorySegmentTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/MemorySegmentTest.java): bugs that JNI or `Unsafe` would have turned into memory corruption.
+- **Restricted methods and native access.** The JVM cannot check that a descriptor matches the C function or that a size given to `reinterpret` is true, so those methods are restricted [Doc: JEP 454](https://openjdk.org/jeps/454). In the lab, one wrong `reinterpret` crashes a child JVM [Lab: NativeCrashTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/NativeCrashTest.java). Without `--enable-native-access` for the calling module, the first restricted call prints a warning on Java 25, or throws `IllegalCallerException` under `--illegal-native-access=deny` [Lab: NativeAccessTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/NativeAccessTest.java). JEP 472 applies the same rule to JNI library loading, so moving from JNI to FFM changes neither the flags nor the warning [Doc: JEP 472](https://openjdk.org/jeps/472).
+- **Performance.** JEP 454's goal is overhead "comparable to, if not better than, JNI and `sun.misc.Unsafe`" [Doc: JEP 454](https://openjdk.org/jeps/454); that is a design goal, not a measurement, so compare the two for your own calls with JMH ([10](10-jvm-performance-and-troubleshooting.md)). Either way, look up symbols and create handles once, in `static final` fields ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api) Best practices).
+
+**Code.** The approach: call the C library's `qsort` on a Java array, with a Java method as the comparator, using no C code at all.
+1. Look up `qsort` once and describe its signature: base pointer, element count, element size, comparator function pointer.
+2. Describe the comparator's C signature: two pointers to `int`. `withTargetLayout(JAVA_INT)` makes each pointer a 4-byte segment that Java can read.
+3. For each call, copy the array into a confined arena, create an upcall stub from the Java comparator in the same arena, call `qsort`, and copy the sorted values back; closing the arena frees both the array and the stub.
+
+```java
+package dev.interview.jvm.m08.outputs;
+
+import static java.lang.foreign.ValueLayout.ADDRESS;
+import static java.lang.foreign.ValueLayout.JAVA_INT;
+import static java.lang.foreign.ValueLayout.JAVA_LONG;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+
+// Q08.26 (Difference): the C library's qsort called through the FFM API, with a Java method as its comparator. The
+// downcall goes Java → C; the upcall stub lets C call back into Java. No C code is written or compiled.
+public final class Q08_26 {
+
+    private static final Linker LINKER = Linker.nativeLinker();
+
+    // void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *))
+    private static final MethodHandle QSORT = LINKER.downcallHandle(
+            LINKER.defaultLookup().find("qsort").orElseThrow(),
+            FunctionDescriptor.ofVoid(ADDRESS, JAVA_LONG, JAVA_LONG, ADDRESS));
+
+    // int compare(const int *a, const int *b): the target layout makes each pointer a 4-byte segment Java can read.
+    private static final FunctionDescriptor COMPARE_DESCRIPTOR =
+            FunctionDescriptor.of(JAVA_INT, ADDRESS.withTargetLayout(JAVA_INT), ADDRESS.withTargetLayout(JAVA_INT));
+
+    private static final MethodHandle COMPARE = compareHandle();
+
+    private Q08_26() {}
+
+    public static int[] sort(int[] values) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment array = arena.allocateFrom(JAVA_INT, values);
+            MemorySegment comparator = LINKER.upcallStub(COMPARE, COMPARE_DESCRIPTOR, arena);
+            QSORT.invokeExact(array, (long) values.length, JAVA_INT.byteSize(), comparator);
+            return array.toArray(JAVA_INT);
+        }
+    }
+
+    static int compare(MemorySegment left, MemorySegment right) {
+        return Integer.compare(left.get(JAVA_INT, 0), right.get(JAVA_INT, 0));
+    }
+
+    private static MethodHandle compareHandle() {
+        try {
+            return MethodHandles.lookup()
+                    .findStatic(
+                            Q08_26.class,
+                            "compare",
+                            MethodType.methodType(int.class, MemorySegment.class, MemorySegment.class));
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_26.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_26.java)</sub>
+
+In the lab, `sort(new int[] {5, 3, 9, 1, 3})` returns `[1, 3, 3, 5, 9]` and leaves the caller's array unchanged, because `allocateFrom` copied it off-heap [Lab: Q08OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/outputs/Q08OutputsTest.java). The JNI version needs a C file with a `Java_…_sort` function that reaches the array through `JNIEnv` functions (copying or pinning it, [Q08.25](#q08-25)) and calls `qsort` with a C comparator, plus a build of that file for every platform.
+
+**Follow-ups an interviewer will ask.**
+- *What if the Java comparator throws?* The JVM cannot carry a Java exception through C frames: "if the target method handle does throw an exception, the JVM will terminate abruptly", so wrap the target (for example with `MethodHandles.catchException`) and turn failures into a return value [Src: JDK 25, java.lang.foreign.Linker](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/foreign/Linker.java). `Integer.compare` cannot throw, which is why the lab's comparator needs no wrapper.
+- *And if C keeps the function pointer and calls it after the arena is closed?* The stub is deallocated when its arena closes [Src: JDK 25, java.lang.foreign.Linker](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/foreign/Linker.java), and a call through a dangling pointer happens in native code, where no check can catch it. Give a stub the lifetime of the C code that holds it: a per-call arena for `qsort`, which returns before the arena closes; a longer-lived arena for a callback a library registers and calls later.
+- *Should a team rewrite its working JNI code now?* Not by default. New bindings should use FFM. Migrate existing JNI code when it is touched anyway, when the per-platform C build hurts, or when the library has a JNI-specific crash history; and enable native access for the binding's module either way, since both need it from Java 24 ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)).
+- *Does FFM make native memory visible to the JVM's limits?* No: in the lab an FFM segment is not counted against `-XX:MaxDirectMemorySize` [Lab: DirectMemoryTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s08/DirectMemoryTest.java), so arena memory needs its own budget and monitoring (Native Memory Tracking and RSS, [10](10-jvm-performance-and-troubleshooting.md)).
+
+**Trap to avoid.** Saying "FFM is safe, JNI is unsafe". FFM makes the memory you allocate through it safe; a wrong descriptor or `reinterpret` crashes the process exactly like JNI does, which is why those calls are restricted. The other trap is answering from Java 21 tutorials that still show FFM behind `--enable-preview`: on Java 22 and later it is final.
+
+</details>
 
 ## Hands-on exercises
 

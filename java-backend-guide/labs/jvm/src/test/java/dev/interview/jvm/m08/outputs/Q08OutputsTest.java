@@ -14,10 +14,20 @@ import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.OutputStream;
+import java.io.PrintWriter;
 import java.io.Serializable;
+import java.io.StringWriter;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
 import java.lang.classfile.ClassFile;
+import java.lang.classfile.ClassModel;
+import java.lang.classfile.Instruction;
+import java.lang.classfile.MethodModel;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
+import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Constructor;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -34,6 +44,9 @@ import java.util.jar.Attributes;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.spi.ToolProvider;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -555,5 +568,291 @@ class Q08OutputsTest {
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assertThat(process.exitValue()).as("output: %s", output).isZero();
         return output.lines().toList();
+    }
+
+    @Test
+    @DisplayName("Q08.20 · javap -c -v: total(int) is (I)J, stack=4, locals=4, args_size=2; a long constant takes two"
+            + " pool entries")
+    void q08_20_readingJavap() throws Exception {
+        String output = javap("-c", "-v", "-p", "-cp", classesDirectory(), Q08_20.class.getName());
+
+        assertThat(output)
+                .contains("public long total(int);")
+                .contains("descriptor: (I)J")
+                .contains("stack=4, locals=4, args_size=2")
+                .contains("public dev.interview.jvm.m08.outputs.Q08_20(long);")
+                .contains("stack=3, locals=3, args_size=2")
+                .containsPattern("getfield\\s+#\\d+\\s+// Field unitCents:J")
+                .containsPattern("ldc2_w\\s+#\\d+\\s+// long 499l");
+        Matcher longEntry = Pattern.compile("#(\\d+) = Long\\s+499l").matcher(output);
+        assertThat(longEntry.find()).isTrue();
+        int index = Integer.parseInt(longEntry.group(1));
+        assertThat(output).doesNotContain("#" + (index + 1) + " = ").contains("#" + (index + 2) + " = ");
+        assertThat(opcodes(classModel(Q08_20.class), "total"))
+                .containsExactly(
+                        "aload_0",
+                        "getfield",
+                        "iload_1",
+                        "i2l",
+                        "lmul",
+                        "lstore_2",
+                        "lload_2",
+                        "ldc2_w",
+                        "ladd",
+                        "lreturn");
+    }
+
+    @Test
+    @DisplayName("Q08.20 · javac without -g writes line numbers but no LocalVariableTable; the lab's build writes both")
+    void q08_20_debugInformation() {
+        ClassModel plain = ClassFile.of()
+                .parse(InMemoryCompiler.compile(Map.of("Plain", "class Plain { long twice(int q) { return 2L * q; } }"))
+                        .classes()
+                        .get("Plain"));
+        MethodModel twice = plain.methods().stream()
+                .filter(method -> method.methodName().equalsString("twice"))
+                .findFirst()
+                .orElseThrow();
+        var code = twice.code().orElseThrow();
+        assertThat(code.findAttribute(java.lang.classfile.Attributes.lineNumberTable()))
+                .isPresent();
+        assertThat(code.findAttribute(java.lang.classfile.Attributes.localVariableTable()))
+                .isEmpty();
+
+        MethodModel total = method(classModel(Q08_20.class), "total");
+        assertThat(total.code().orElseThrow().findAttribute(java.lang.classfile.Attributes.localVariableTable()))
+                .isPresent();
+    }
+
+    @Test
+    @DisplayName("Q08.21 · calls() compiles to invokespecial, invokevirtual, invokeinterface, invokevirtual (private),"
+            + " invokestatic, invokedynamic, invokespecial (super), invokeinterface, invokevirtual, invokedynamic")
+    void q08_21() {
+        assertThat(invokes(classModel(Q08_21.class), "calls"))
+                .containsExactly(
+                        "invokespecial dev/interview/jvm/m08/outputs/Q08_21.<init>()V",
+                        "invokevirtual java/util/ArrayList.size()I",
+                        "invokeinterface java/util/List.size()I",
+                        "invokevirtual dev/interview/jvm/m08/outputs/Q08_21.step()I",
+                        "invokestatic java/lang/String.valueOf(I)Ljava/lang/String;",
+                        "invokedynamic get via java.lang.invoke.LambdaMetafactory.metafactory",
+                        "invokespecial java/lang/Object.toString()Ljava/lang/String;",
+                        "invokeinterface java/util/function/Supplier.get()Ljava/lang/Object;",
+                        "invokevirtual java/lang/Object.hashCode()I",
+                        "invokedynamic makeConcatWithConstants via"
+                                + " java.lang.invoke.StringConcatFactory.makeConcatWithConstants");
+
+        ClassModel model = classModel(Q08_21.class);
+        assertThat(model.methods())
+                .noneMatch(method -> method.methodName().stringValue().startsWith("lambda$"));
+        assertThat(opcodes(model, "calls")).contains("checkcast");
+    }
+
+    @Retention(RetentionPolicy.RUNTIME)
+    @interface Audited {}
+
+    @interface ClassFileOnly {} // no @Retention: the default, RetentionPolicy.CLASS
+
+    @Audited
+    @ClassFileOnly
+    static final class Annotated {}
+
+    @Test
+    @DisplayName("Q08.22 · reflection sees RUNTIME annotations only; instances carry no type arguments;"
+            + " Class.newInstance is deprecated since 9")
+    void q08_22_whatReflectionCanSee() throws Exception {
+        assertThat(Annotated.class.getAnnotation(Audited.class)).isNotNull();
+        assertThat(Annotated.class.getAnnotation(ClassFileOnly.class)).isNull();
+
+        assertThat(new ArrayList<String>().getClass()).isSameAs(new ArrayList<Integer>().getClass());
+
+        Deprecated deprecated = Class.class.getMethod("newInstance").getAnnotation(Deprecated.class);
+        assertThat(deprecated).isNotNull();
+        assertThat(deprecated.since()).isEqualTo("9");
+        assertThat(deprecated.forRemoval()).isFalse();
+    }
+
+    public static final class BrokenBean {
+        public String getName() {
+            throw new IllegalStateException("name not loaded");
+        }
+    }
+
+    @Test
+    @DisplayName("Q08.24 · the naive exporter looks the getters up for every row; the cached one once per class,"
+            + " with the same columns")
+    void q08_24_lookupsPerRow() {
+        Q08_24.Order order = new Q08_24.Order(7, "acme", 125_000);
+
+        assertThat(Q08_24.naiveRow(order)).isEqualTo("acme,7,125000");
+        assertThat(Q08_24.cachedRow(order)).isEqualTo("acme,7,125000");
+
+        int before = Q08_24.lookups();
+        for (int i = 0; i < 1_000; i++) {
+            Q08_24.naiveRow(order);
+        }
+        int afterNaive = Q08_24.lookups();
+        for (int i = 0; i < 1_000; i++) {
+            Q08_24.cachedRow(order);
+        }
+        assertThat(afterNaive - before).isEqualTo(1_000);
+        assertThat(Q08_24.lookups()).isEqualTo(afterNaive);
+    }
+
+    @Test
+    @DisplayName("Q08.24 · after warm-up, a naive row allocates at least 500 bytes more than a cached row")
+    void q08_24_allocationPerRow() {
+        Q08_24.Order order = new Q08_24.Order(7, "acme", 125_000);
+
+        double naive = bytesPerRow(() -> Q08_24.naiveRow(order));
+        double cached = bytesPerRow(() -> Q08_24.cachedRow(order));
+
+        assertThat(naive - cached)
+                .as("naive %.0f, cached %.0f bytes per row", naive, cached)
+                .isGreaterThan(500);
+    }
+
+    @Test
+    @DisplayName("Q08.24 · a failing getter is reported with its name and the real exception as the cause")
+    void q08_24_unwrapsTheGetterException() {
+        assertThatThrownBy(() -> Q08_24.cachedRow(new BrokenBean()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("getter getName failed")
+                .cause()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("name not loaded");
+    }
+
+    @Test
+    @DisplayName("Q08.25 · javac -h writes the JNI header: Java_<class>_<method>, and __<escaped descriptor> when"
+            + " native methods are overloaded")
+    void q08_25_javacWritesJniHeaders() throws Exception {
+        Path source = directory.resolve("src/demo/Checksum.java");
+        Files.createDirectories(source.getParent());
+        Files.writeString(source, """
+                package demo;
+
+                public class Checksum {
+                    static native int checksum(byte[] data);
+
+                    static native int checksum(byte[] data, int offset);
+
+                    native long digest(String text);
+                }
+                """);
+        Path headers = directory.resolve("headers");
+
+        String output = run(
+                "javac",
+                "-h",
+                headers.toString(),
+                "-d",
+                directory.resolve("classes").toString(),
+                source.toString());
+
+        assertThat(output).isEmpty();
+        assertThat(Files.readString(headers.resolve("demo_Checksum.h")))
+                .contains("JNIEXPORT jint JNICALL Java_demo_Checksum_checksum___3B\n  (JNIEnv *, jclass, jbyteArray);")
+                .contains("JNIEXPORT jint JNICALL Java_demo_Checksum_checksum___3BI\n"
+                        + "  (JNIEnv *, jclass, jbyteArray, jint);")
+                .contains("JNIEXPORT jlong JNICALL Java_demo_Checksum_digest\n  (JNIEnv *, jobject, jstring);");
+    }
+
+    @Test
+    @DisplayName("Q08.26 · qsort through a downcall, with a Java comparator through an upcall stub, sorts a copy")
+    void q08_26_qsortWithUpcall() throws Throwable {
+        int[] values = {5, 3, 9, 1, 3};
+
+        assertThat(Q08_26.sort(values)).containsExactly(1, 3, 3, 5, 9);
+        assertThat(values).containsExactly(5, 3, 9, 1, 3);
+    }
+
+    private static double bytesPerRow(Runnable row) {
+        com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        for (int i = 0; i < 200_000; i++) {
+            row.run();
+        }
+        int rows = 10_000;
+        long before = threads.getCurrentThreadAllocatedBytes();
+        for (int i = 0; i < rows; i++) {
+            row.run();
+        }
+        return (double) (threads.getCurrentThreadAllocatedBytes() - before) / rows;
+    }
+
+    private static String javap(String... args) {
+        return run("javap", args);
+    }
+
+    private static String run(String tool, String... args) {
+        ToolProvider provider = ToolProvider.findFirst(tool).orElseThrow();
+        StringWriter out = new StringWriter();
+        int exit = provider.run(new PrintWriter(out), new PrintWriter(out), args);
+        assertThat(exit).as(out.toString()).isZero();
+        return out.toString();
+    }
+
+    private static String classesDirectory() throws Exception {
+        return Path.of(Q08_20.class
+                        .getProtectionDomain()
+                        .getCodeSource()
+                        .getLocation()
+                        .toURI())
+                .toString();
+    }
+
+    private static ClassModel classModel(Class<?> type) {
+        String file = type.getSimpleName() + ".class";
+        try (var in = type.getResourceAsStream(file)) {
+            return ClassFile.of().parse(in.readAllBytes());
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    private static MethodModel method(ClassModel model, String name) {
+        return model.methods().stream()
+                .filter(method -> method.methodName().equalsString(name))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private static List<Instruction> instructions(ClassModel model, String methodName) {
+        return method(model, methodName)
+                .code()
+                .orElseThrow()
+                .elementStream()
+                .filter(Instruction.class::isInstance)
+                .map(Instruction.class::cast)
+                .toList();
+    }
+
+    private static List<String> opcodes(ClassModel model, String methodName) {
+        return instructions(model, methodName).stream()
+                .map(instruction -> instruction.opcode().name().toLowerCase())
+                .toList();
+    }
+
+    // Renders each invoke instruction the way M08 §6's tests do: opcode, owner, name and descriptor.
+    private static List<String> invokes(ClassModel model, String methodName) {
+        return instructions(model, methodName).stream()
+                .flatMap(instruction -> switch (instruction) {
+                    case InvokeInstruction invoke ->
+                        Stream.of("%s %s.%s%s"
+                                .formatted(
+                                        invoke.opcode().name().toLowerCase(),
+                                        invoke.owner().asInternalName(),
+                                        invoke.name().stringValue(),
+                                        invoke.type().stringValue()));
+                    case InvokeDynamicInstruction indy ->
+                        Stream.of("invokedynamic %s via %s.%s.%s"
+                                .formatted(
+                                        indy.name().stringValue(),
+                                        indy.bootstrapMethod().owner().packageName(),
+                                        indy.bootstrapMethod().owner().displayName(),
+                                        indy.bootstrapMethod().methodName()));
+                    default -> Stream.<String>empty();
+                })
+                .toList();
     }
 }

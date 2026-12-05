@@ -1242,6 +1242,23 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinWorkerThread.java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html#accessing-fields-and-methods
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-g
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-h
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-parameters
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.11.1
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.2
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.4.5
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.getfield
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.lmul
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassValue.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/annotation/RetentionPolicy.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/foreign/AddressLayout.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/foreign/Linker.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Parameter.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/loader/NativeLibraries.java
+- https://openjdk.org/jeps/313
 
 ## 17 spring-transactions
 
