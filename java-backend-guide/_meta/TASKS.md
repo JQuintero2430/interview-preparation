@@ -2032,11 +2032,11 @@ Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.
 - Done by: S20261205-0001-claudecode-cloud (main session; lab written with the prose: `Q08_09`, `Q08_11`, `Q08_12`, `Q08_13` plus 9 new `Q08OutputsTest` tests, first run green, so no red run; Q08.09 and Q08.12 child-JVM tests 3 of 3 runs green, Q08.13 deadlock reproduction 3 of 3)
 
 ### QB-M08-03 · M · Q08.14–Q08.19
-- Status: `todo` · Deps: SEC-M08-05 · needs: none
+- Status: `done` · Deps: SEC-M08-05 · needs: none
 - Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `QB-M08-03`), lab `m08/outputs/**` (main `Q08_mm` classes and their tests), `SOURCES.md`
 - Inputs: [M08](modules/M08.md) §5 rows Q08.14–Q08.19 and §3; STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
 - Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M08 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261205-0601-claudecode-cloud (main session; lab written before the prose: `Q08_15` (class-path probe), `Q08_16`, `Q08_18` (Metaspace leak probe), `Q08_19` plus 9 new `Q08OutputsTest` tests; one red run, a test-helper misuse (in-memory source keys given with `.java`, so nothing compiled), no behavior surprise; then 3 of 3 runs green)
 
 ### QB-M08-04 · M · Q08.20–Q08.26
 - Status: `todo` · Deps: SEC-M08-06, -07, -08 · needs: none

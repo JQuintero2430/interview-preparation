@@ -3,10 +3,13 @@ package dev.interview.jvm.m08.outputs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import dev.interview.jvm.m08.s05.Greeter;
 import dev.interview.jvm.support.ChildJvm;
+import dev.interview.jvm.support.InMemoryCompiler;
 import dev.interview.jvm.support.PrintedFlags;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
@@ -16,12 +19,19 @@ import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
 import java.lang.reflect.Constructor;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.jar.Attributes;
+import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
 import java.util.stream.Stream;
@@ -314,5 +324,236 @@ class Q08OutputsTest {
             // The manifest is the whole jar.
         }
         return jar;
+    }
+
+    @Test
+    @DisplayName("Q08.15 · without -cp the launcher uses CLASSPATH; -cp replaces CLASSPATH entirely")
+    void q08_15_cpOverridesClasspathVariable() throws Exception {
+        Path jarA = jar("a.jar", acmeClasses().get("com.acme.a.A"), "com.acme.a.A");
+        String classpath = probeLocation() + File.pathSeparator + jarA;
+
+        assertThat(launch(List.of(), Map.of("CLASSPATH", classpath), "com.acme.a.A"))
+                .containsExactly("class path: [classes, a.jar]", "com.acme.a.A: found in a.jar");
+        assertThat(launch(List.of("-cp", probeLocation().toString()), Map.of("CLASSPATH", classpath), "com.acme.a.A"))
+                .containsExactly("class path: [classes]", "com.acme.a.A: not found");
+    }
+
+    @Test
+    @DisplayName("Q08.15 · dir/* expands to the JARs directly in dir, not to its class files or subdirectories")
+    void q08_15_wildcardExpandsToJarsOnly() throws Exception {
+        Map<String, byte[]> classes = acmeClasses();
+        Path lib = Files.createDirectories(directory.resolve("lib"));
+        jar("lib/a.jar", classes.get("com.acme.a.A"), "com.acme.a.A");
+        jar("lib/nested/c.jar", classes.get("com.acme.c.C"), "com.acme.c.C");
+        Files.createDirectories(lib.resolve("com/acme/b"));
+        Files.write(lib.resolve("com/acme/b/B.class"), classes.get("com.acme.b.B"));
+        String classpath = probeLocation() + File.pathSeparator + lib + File.separator + "*";
+
+        assertThat(launch(List.of("-cp", classpath), Map.of(), "com.acme.a.A", "com.acme.b.B", "com.acme.c.C"))
+                .containsExactly(
+                        "class path: [classes, a.jar]",
+                        "com.acme.a.A: found in a.jar",
+                        "com.acme.b.B: not found",
+                        "com.acme.c.C: not found");
+    }
+
+    @Test
+    @DisplayName("Q08.15 · a directory entry is the root of a package tree: the package's own folder finds nothing")
+    void q08_15_directoryEntryIsAPackageRoot() throws Exception {
+        Path root = directory.resolve("tree");
+        Files.createDirectories(root.resolve("com/acme/b"));
+        Files.write(root.resolve("com/acme/b/B.class"), acmeClasses().get("com.acme.b.B"));
+        String separator = File.pathSeparator;
+
+        assertThat(launch(List.of("-cp", probeLocation() + separator + root), Map.of(), "com.acme.b.B"))
+                .containsExactly("class path: [classes, tree]", "com.acme.b.B: found in tree");
+        assertThat(launch(
+                        List.of("-cp", probeLocation() + separator + root.resolve("com/acme/b")),
+                        Map.of(),
+                        "com.acme.b.B"))
+                .containsExactly("class path: [classes, b]", "com.acme.b.B: not found");
+    }
+
+    @Test
+    @DisplayName("Q08.16 · same name, two Class objects, neither is the app's Widget; isInstance false and both casts"
+            + " fail, the checkcast message naming both loaders")
+    void q08_16() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(Q08_16.class.getName(), List.of(), List.of());
+
+        assertThat(result.exitCode()).as("output: %s", result.lines()).isZero();
+        assertThat(result.lines())
+                .containsExactly(
+                        "1 same name: true",
+                        "2 a == b: false",
+                        "3 a == Widget.class: false",
+                        "4 a.isInstance(widget): true",
+                        "5 b.isInstance(widget): false",
+                        "6 b.cast(widget): Cannot cast Widget to Widget",
+                        "7 (Widget) widget: class Widget cannot be cast to class Widget (Widget is in unnamed module"
+                                + " of loader 'loader-a'; Widget is in unnamed module of loader 'app')");
+    }
+
+    @Test
+    @DisplayName("Q08.18 · keeping one object per redeploy pins every loader: OutOfMemoryError: Metaspace after a"
+            + " last-ditch GC that clears soft references")
+    void q08_18_leakedLoadersExhaustMetaspace() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(
+                Q08_18.class.getName(),
+                List.of("-XX:+UseG1GC", "-XX:MaxMetaspaceSize=32m", "-Xlog:gc"),
+                List.of("leak", "20000"));
+
+        assertThat(result.exitCode()).as("output: %s", result.lines()).isZero();
+        assertThat(result.lines())
+                .contains("after more than 1000 redeploys: java.lang.OutOfMemoryError: Metaspace")
+                .anySatisfy(line -> assertThat(line).contains("(Metadata GC Threshold)"))
+                .anySatisfy(line -> assertThat(line).contains("(Metadata GC Clear Soft References)"));
+    }
+
+    @Test
+    @DisplayName("Q08.18 · the same 20,000 redeploys with nothing kept complete: Metaspace GCs unload the old classes")
+    void q08_18_releasedLoadersAreUnloaded() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(
+                Q08_18.class.getName(),
+                List.of("-XX:+UseG1GC", "-XX:MaxMetaspaceSize=32m", "-Xlog:gc"),
+                List.of("release", "20000"));
+
+        assertThat(result.exitCode()).as("output: %s", result.lines()).isZero();
+        assertThat(result.lines())
+                .contains("completed 20000 redeploys, classes unloaded: true")
+                .anySatisfy(line -> assertThat(line).contains("(Metadata GC Threshold)"))
+                .noneSatisfy(line -> assertThat(line).contains("OutOfMemoryError"));
+    }
+
+    @Test
+    @DisplayName("Q08.19 · the lookup finds the plugin's greeter on a thread whose context loader is the plugin's,"
+            + " and nothing on a common-pool thread, whose context loader is the system loader")
+    void q08_19_lookupDependsOnTheThread() throws Exception {
+        try (URLClassLoader plugin = new URLClassLoader(new URL[] {greeterPluginJar()}, appLoader())) {
+            List<String> onRequestThread = Q08_19.withContextLoader(plugin, () -> Q08_19.greetAll("Ana"))
+                    .get();
+            List<String> onPoolThread =
+                    CompletableFuture.supplyAsync(() -> Q08_19.greetAll("Ana")).get(30, TimeUnit.SECONDS);
+            ClassLoader poolContextLoader = CompletableFuture.supplyAsync(
+                            () -> Thread.currentThread().getContextClassLoader())
+                    .get(30, TimeUnit.SECONDS);
+
+            assertThat(onRequestThread).containsExactly("hello Ana");
+            assertThat(onPoolThread).isEmpty();
+            assertThat(poolContextLoader).isSameAs(ClassLoader.getSystemClassLoader());
+        }
+    }
+
+    @Test
+    @DisplayName("Q08.19 · naming the plugin loader, or setting the context loader around the task, finds the greeter"
+            + " on a common-pool thread")
+    void q08_19_fixes() throws Exception {
+        try (URLClassLoader plugin = new URLClassLoader(new URL[] {greeterPluginJar()}, appLoader())) {
+            List<String> explicitLoader = CompletableFuture.supplyAsync(() -> Q08_19.greetAll("Ana", plugin))
+                    .get(30, TimeUnit.SECONDS);
+            List<String> wrappedTask = CompletableFuture.supplyAsync(
+                            Q08_19.withContextLoader(plugin, () -> Q08_19.greetAll("Ana")))
+                    .get(30, TimeUnit.SECONDS);
+
+            assertThat(explicitLoader).containsExactly("hello Ana");
+            assertThat(wrappedTask).containsExactly("hello Ana");
+        }
+    }
+
+    @Test
+    @DisplayName("Q08.19 · a new thread inherits the context loader of the thread that creates it")
+    void q08_19_newThreadsInheritTheContextLoader() throws Exception {
+        try (URLClassLoader plugin = new URLClassLoader(new URL[] {greeterPluginJar()}, appLoader())) {
+            List<ClassLoader> seen = new ArrayList<>();
+            Thread child = Q08_19.withContextLoader(
+                            plugin,
+                            () -> Thread.ofPlatform()
+                                    .unstarted(() ->
+                                            seen.add(Thread.currentThread().getContextClassLoader())))
+                    .get();
+            child.start();
+            child.join();
+
+            assertThat(seen).containsExactly(plugin);
+        }
+    }
+
+    private static final String GREETER_IMPLEMENTATION = """
+            package com.acme.plugin;
+
+            import dev.interview.jvm.m08.s05.Greeter;
+
+            public class HelloGreeter implements Greeter {
+                @Override
+                public String greet(String name) {
+                    return "hello " + name;
+                }
+            }
+            """;
+
+    // A plugin JAR holding one Greeter provider and its META-INF/services entry.
+    private URL greeterPluginJar() throws IOException {
+        Map<String, byte[]> classes = InMemoryCompiler.compile(
+                        Map.of("com/acme/plugin/HelloGreeter", GREETER_IMPLEMENTATION))
+                .classes();
+        Path jar = directory.resolve("greeter-plugin.jar");
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry("com/acme/plugin/HelloGreeter.class"));
+            out.write(classes.get("com.acme.plugin.HelloGreeter"));
+            out.putNextEntry(new JarEntry("META-INF/services/" + Greeter.class.getName()));
+            out.write("com.acme.plugin.HelloGreeter\n".getBytes(StandardCharsets.UTF_8));
+        }
+        return jar.toUri().toURL();
+    }
+
+    private static ClassLoader appLoader() {
+        return Q08OutputsTest.class.getClassLoader();
+    }
+
+    // Three one-class packages, com.acme.a.A, com.acme.b.B and com.acme.c.C, compiled in memory.
+    private static Map<String, byte[]> acmeClasses() {
+        return InMemoryCompiler.compile(Map.of(
+                        "com/acme/a/A", "package com.acme.a; public class A {}",
+                        "com/acme/b/B", "package com.acme.b; public class B {}",
+                        "com/acme/c/C", "package com.acme.c; public class C {}"))
+                .classes();
+    }
+
+    private Path jar(String relativePath, byte[] classFile, String binaryName) throws IOException {
+        Path jar = directory.resolve(relativePath);
+        Files.createDirectories(jar.getParent());
+        try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar))) {
+            out.putNextEntry(new JarEntry(binaryName.replace('.', '/') + ".class"));
+            out.write(classFile);
+        }
+        return jar;
+    }
+
+    // The directory that holds the probe Q08_15 (target/classes), so every launch can find its main class.
+    private static Path probeLocation() throws Exception {
+        return Path.of(
+                Q08_15.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+    }
+
+    // Starts the Q08_15 probe with exactly the given options and environment; ChildJvm always passes -cp, and
+    // these checks need launches without it.
+    private static List<String> launch(List<String> options, Map<String, String> environment, String... classNames)
+            throws IOException, InterruptedException {
+        List<String> command = new ArrayList<>();
+        command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        command.addAll(options);
+        command.add(Q08_15.class.getName());
+        command.addAll(List.of(classNames));
+        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
+        builder.environment().keySet().removeAll(List.of("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"));
+        builder.environment().remove("CLASSPATH");
+        builder.environment().putAll(environment);
+        Process process = builder.start();
+        if (!process.waitFor(60, TimeUnit.SECONDS)) {
+            process.destroyForcibly();
+            throw new IllegalStateException("Q08_15 did not finish in 60 s");
+        }
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertThat(process.exitValue()).as("output: %s", output).isZero();
+        return output.lines().toList();
     }
 }
