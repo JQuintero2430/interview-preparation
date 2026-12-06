@@ -1275,6 +1275,11 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/471
 - https://openjdk.org/jeps/498
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/ByteBuffer.html
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.1
+- https://docs.oracle.com/en/java/javase/25/docs/specs/jni/design.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html
+- https://openjdk.org/jeps/243
+- https://openjdk.org/jeps/377
 
 ## 17 spring-transactions
 

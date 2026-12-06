@@ -1,6 +1,7 @@
 package dev.interview.jvm.m08.outputs;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -15,7 +16,8 @@ public final class Q08_13 {
 
     private static final Duration PATIENCE = Duration.ofSeconds(2);
     private static final CountDownLatch BASE_STARTED = new CountDownLatch(1);
-    private static final CountDownLatch SUB_REQUESTED = new CountDownLatch(1);
+    private static final String SUB_THREAD = "init-empty-shape";
+    private static final String WAITING_FOR = "waiting on the Class initialization monitor for ";
 
     private Q08_13() {}
 
@@ -24,9 +26,9 @@ public final class Q08_13 {
 
         static {
             BASE_STARTED.countDown();
-            // Holds Shape's initialization open until the other thread has asked for EmptyShape: on a busy machine
-            // the same window opens by itself.
-            pause(SUB_REQUESTED);
+            // Holds Shape's initialization open until the other thread waits for Shape, which it does only after it
+            // has started initializing EmptyShape: on a busy machine the same window opens by itself.
+            awaitDumpLine(SUB_THREAD, WAITING_FOR + Shape.class.getName());
             EMPTY = new EmptyShape(); // needs EmptyShape initialized
         }
     }
@@ -35,9 +37,8 @@ public final class Q08_13 {
 
     public static void main(String[] args) throws InterruptedException, IOException {
         Thread base = Thread.ofPlatform().name("init-shape").daemon().start(() -> System.out.println(Shape.EMPTY));
-        Thread sub = Thread.ofPlatform().name("init-empty-shape").daemon().start(() -> {
-            pause(BASE_STARTED);
-            SUB_REQUESTED.countDown();
+        Thread sub = Thread.ofPlatform().name(SUB_THREAD).daemon().start(() -> {
+            await(BASE_STARTED); // from here on, Shape is being initialized by the other thread
             System.out.println(new EmptyShape()); // initializing EmptyShape first initializes Shape
         });
         base.join(PATIENCE);
@@ -48,11 +49,27 @@ public final class Q08_13 {
         System.exit(0); // the stuck threads would otherwise keep running until the process is killed
     }
 
-    // Waits for the latch, then a little longer, so that the other thread is inside its class-initialization request.
-    private static void pause(CountDownLatch latch) {
+    private static void await(CountDownLatch latch) {
         try {
             latch.await(PATIENCE.toMillis(), TimeUnit.MILLISECONDS);
-            Thread.sleep(200);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+    }
+
+    // Polls the thread dump until the thread shows the line, or PATIENCE runs out (main then reports no deadlock).
+    // Each jcmd run takes long enough to pace the loop, so it needs no sleep.
+    private static void awaitDumpLine(String threadName, String suffix) {
+        long deadline = System.nanoTime() + PATIENCE.toNanos();
+        try {
+            while (System.nanoTime() < deadline) {
+                if (threadDumpOf(threadName).stream().anyMatch(line -> line.endsWith(suffix))) {
+                    return;
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);

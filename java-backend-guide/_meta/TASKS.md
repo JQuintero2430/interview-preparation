@@ -2082,10 +2082,159 @@ Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.
 - Done by: S20261206-1201-claudecode-cloud (main session)
 
 ### REVIEW-M08 · L
-- Status: `todo` · Deps: CLOSE-M08 · needs: none
+- Status: `done` · Deps: CLOSE-M08 · needs: none
 - Files touched: `_meta/reviews/REVIEW-M08.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: RUN.md §4 (independent review); the module file; [M08](modules/M08.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
 - Acceptance: run in a session different from every `Done by` session of M08's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M08; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
+- Done by: S20261206-1801-claudecode-cloud (a fresh read-only general-purpose subagent on sonnet, in a session other than every M08 `Done by`; the main session transcribed its verdict into [REVIEW-M08](reviews/REVIEW-M08.md): CHANGES_REQUIRED, 0 BLOCKER · 0 MAJOR · 4 MINOR · 3 NIT → FIX-M08-01, FIX-M08-02; no rejection)
+
+### FIX-M08-01 · S · Sources, callout labels, glosses and nits (REVIEW-M08 findings 1, 2, 4, 5, 6, 7)
+- Status: `done` · Deps: REVIEW-M08 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md` (lines ~66, 160, 167, 313, 322, 479, 926, 1367, §8 first RSS, Q08.21 prompt), `SOURCES.md` (08 block, new URLs only), `_meta/reviews/REVIEW-M08.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [REVIEW-M08](reviews/REVIEW-M08.md) (the findings named); the module locations quoted there; STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
+- Acceptance: C8 script for 08 → 0 missing; `grep -c '^> \*\*Framework vs language\.\*\*'` → 5; each term glossed at first use; row 5 `check-links --planned` exit 0; row 6 row 08 no flag.
+- Done by: S20261206-1801-claudecode-cloud (main session; scope widened while doing it: JEP 243 and JEP 377 added to SOURCES for the new glosses)
+
+### FIX-M08-02 · S · Q08.13 reproduction without `Thread.sleep` (REVIEW-M08 finding 3)
+- Status: `done` · Deps: REVIEW-M08 · needs: none
+- Files touched: `labs/jvm/src/main/java/dev/interview/jvm/m08/outputs/Q08_13.java`, `modules/08-jvm-memory-and-class-loading.md` (Q08.13 Complete/Excerpt of that file only, if quoted), `PROGRESS.md` (row 08 → `done`, added while doing the task), `_meta/reviews/REVIEW-M08.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [REVIEW-M08](reviews/REVIEW-M08.md) finding 3; `Q08_13.java`; `Q08OutputsTest` (Q08.13 test); the module's Q08.13.
+- Acceptance: no `Thread.sleep` in `labs/jvm/src`; threads ordered by a bounded poll on an observable condition; Q08.13 test green in 3 of 3 runs; row 3 `jvm` and row 4 spotless exit 0; module quote byte-identical to the file.
+- Done by: S20261206-1801-claudecode-cloud (main session; probe first: no Java-level state tells a thread waiting for class initialization from one about to start it, so the poll reads the thread dump)
+
+### PLAN-M09 · M
+- Status: `done` · Deps: G1 (ticked), REVIEW-M08 fixes done · needs: none
+- Files touched: `_meta/modules/M09.md`, `modules/09-jvm-garbage-collection.md` (skeleton with `<!-- TASK: <ID> -->` regions, STYLE-GUIDE §2.4), `labs/jvm/**` (m09 smoke test only; the `jvm` Maven module already exists, SYLLABUS §1 row 09), `_meta/TASKS.md` (append SEC, QB, EX, CLOSE, REVIEW tasks), `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: RUN.md §9; SYLLABUS §1 row 09, §4 module 09 checklist (and the 05, 08, 10, 14 checklists for boundaries); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md); ledger rows targeting 09; the `### Q` headings of modules 01 to 08 and 17; [M08](modules/M08.md) as the shape reference.
+- Acceptance: the RUN.md §9 outputs 1 to 4; breadth gate (every SYLLABUS 09 checkbox and every ledger row targeting 09 has a section, a question or a recorded reason); the skeleton has every heading and anchor; Standard checks rows 3 (no Docker needed), 4, 5, 6 pass for `jvm`; SEC, QB, EX, CLOSE tasks appended with inputs, files, `needs:` and acceptance.
+- Done by: S20261206-1801-claudecode-cloud (main session; smoke test written first, 3/3 green on the first run, so no red run)
+
+Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.md). Shared rules for every task below: write only inside the task's own `<!-- TASK: <ID> -->` region(s) of `modules/09-jvm-garbage-collection.md`, in one edit at the end; lab paths are under `labs/jvm/src/{main,test}/java/dev/interview/jvm/m09/` (main and test mirror each other); `dev.interview.jvm.support.*` are read-only (SYLLABUS §9 decision 23), and an `m09.support` helper is created only by the task that declares it and is read-only afterwards; flag- and collector-dependent behavior runs in a child JVM through `support.ChildJvm` with an explicit small heap and an explicit collector, never by changing the test JVM; GC timing follows M09 §1 "Nondeterminism" (invariants with wide margins kept only if stable over repeated runs, otherwise a dated observation or a Doc claim; never an exact pause time, count or age); HotSpot-specific statements say "in HotSpot" and keep JLS/JVMS requirements apart (M09 header); `SOURCES.md` under a "09 jvm-garbage-collection" heading for every new URL; `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md` for bookkeeping. No task needs Docker or vision. No dependency is added. No length target (SYLLABUS §9 decision 21). Every task that writes Java follows the java-workflow skill where the harness has it; otherwise tests first in the main session.
+
+### SEC-M09-01 · M · §1 Reachability, GC roots and what a collector guarantees
+- Status: `todo` · Deps: none · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-01`), lab `m09/s01/**` (main and test), `m09/support/Collectable.java` (test; created here if built, read-only afterwards: bounded `System.gc()` polling of a `WeakReference`), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §1; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M09-02 · M · §2 Generations: the generational hypothesis, young and old, minor, major and full collections
+- Status: `todo` · Deps: SEC-M09-01 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-02`), lab `m09/s02/**`, `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §2; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M09-03 · M · §3 Collection algorithms: mark-sweep, mark-compact, copying, concurrent marking and barriers
+- Status: `todo` · Deps: SEC-M09-02 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-03`), lab `m09/s03/**` (including the `TriColorMarking` model), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §3; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M09-04 · M · §4 HotSpot collectors and how the JVM picks one
+- Status: `todo` · Deps: SEC-M09-03 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-04`), lab `m09/s04/**`, `VERSIONS.md` (new "Garbage collector JEPs" table in "Feature status notes": only JEPs this task cites, each with status, release and read date), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §4; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M09-05 · L · §5 G1 in depth: regions, remembered sets, mixed collections and humongous objects
+- Status: `todo` · Deps: SEC-M09-04 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-05`), lab `m09/s05/**`, `VERSIONS.md` (append rows to the GC JEPs table only), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §5; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M09-06 · M · §6 ZGC and Shenandoah: concurrent compaction, load barriers and generational modes
+- Status: `todo` · Deps: SEC-M09-05 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-06`), lab `m09/s06/**`, `VERSIONS.md` (append rows only), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §6; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M09-07 · M · §7 Reference types, `Cleaner` and the end of finalization
+- Status: `todo` · Deps: SEC-M09-06 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-07`), lab `m09/s07/**`, `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §7; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M09-08 · L · §8 Sizing and tuning: heap size, pause goals, containers and GC logs
+- Status: `todo` · Deps: SEC-M09-07 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-08`), lab `m09/s08/**`, `m09/support/` GC-log line matcher (test; created here if built, read-only afterwards), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §8; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### SEC-M09-09 · M · §9 Safepoints and time-to-safepoint
+- Status: `todo` · Deps: SEC-M09-08 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-09`), lab `m09/s09/**`, `VERSIONS.md` (append rows only), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §9; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
+- Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### QB-M09-01 · M · Q09.01–Q09.07
+- Status: `todo` · Deps: SEC-M09-01, -02, -03 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `QB-M09-01`), lab `m09/outputs/**` (main `Q09_mm` classes and their tests in `Q09OutputsTest`), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §5 rows Q09.01–Q09.07 and §3 (ledger rows and their Notes); STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
+- Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M09 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### QB-M09-02 · M · Q09.08–Q09.15
+- Status: `todo` · Deps: SEC-M09-03, -04, -05, -08 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `QB-M09-02`), lab `m09/outputs/**` (main `Q09_mm` classes and their tests in `Q09OutputsTest`), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §5 rows Q09.08–Q09.15 and §3 (ledger rows and their Notes); STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
+- Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M09 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### QB-M09-03 · M · Q09.16–Q09.22
+- Status: `todo` · Deps: SEC-M09-06, -07, -08 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `QB-M09-03`), lab `m09/outputs/**` (main `Q09_mm` classes and their tests in `Q09OutputsTest`), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §5 rows Q09.16–Q09.22 and §3 (ledger rows and their Notes); STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
+- Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M09 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### QB-M09-04 · M · Q09.23–Q09.28
+- Status: `todo` · Deps: SEC-M09-08, -09 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `QB-M09-04`), lab `m09/outputs/**` (main `Q09_mm` classes and their tests in `Q09OutputsTest`), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §5 rows Q09.23–Q09.28 and §3 (ledger rows and their Notes); STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
+- Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M09 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### EX-M09-01 · M · Ex09.1 · A GC-log summarizer
+- Status: `todo` · Deps: SEC-M09-02, -05, -08 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `EX-M09-01`), lab `m09/ex1/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §6 row Ex09.1; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses.
+- Acceptance: QUALITY-BAR E1 anatomy; every M09 §6 criterion has a test `@DisplayName("Ex09.1 · …")` and every such test maps to a criterion (E2); a criterion that depends on GC timing keeps the fallback M09 §6 states if it is not green in 3 of 3 runs; the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### EX-M09-02 · M · Ex09.2 · Retire a finalizer: `AutoCloseable` plus a `Cleaner` safety net
+- Status: `todo` · Deps: SEC-M09-01, -07 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `EX-M09-02`), lab `m09/ex2/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §6 row Ex09.2; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses.
+- Acceptance: QUALITY-BAR E1 anatomy; every M09 §6 criterion has a test `@DisplayName("Ex09.2 · …")` and every such test maps to a criterion (E2); a criterion that depends on GC timing keeps the fallback M09 §6 states if it is not green in 3 of 3 runs; the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### EX-M09-03 · M · Ex09.3 · Find and remove humongous allocations
+- Status: `todo` · Deps: SEC-M09-02, -05, -08 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (region `EX-M09-03`), lab `m09/ex3/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
+- Inputs: [M09](modules/M09.md) §6 row Ex09.3; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses.
+- Acceptance: QUALITY-BAR E1 anatomy; every M09 §6 criterion has a test `@DisplayName("Ex09.3 · …")` and every such test maps to a criterion (E2); a criterion that depends on GC timing keeps the fallback M09 §6 states if it is not green in 3 of 3 runs; the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### CLOSE-M09 · M
+- Status: `todo` · Deps: every SEC, QB and EX task of M09 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (the three `CLOSE-M09` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 09), `_meta/sources/*.md` (status `written` for every primary row of M09 §3), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: the whole module; [M09](modules/M09.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
+- Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/09-jvm-garbage-collection.md` prints 0; every ledger row of M09 §3 whose primary target is 09 is `written` with its question or section (secondary rows untouched); every incoming promise listed in M09 §2 lands on a section or question of 09 that answers it, or a HOUSE task is queued to narrow or fix those links (as HOUSE-14 did for 08); the SOURCES.md 09 block holds every URL of the module; Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 09 has no flag.
+- Done by: 
+
+### REVIEW-M09 · L
+- Status: `todo` · Deps: CLOSE-M09 · needs: none
+- Files touched: `_meta/reviews/REVIEW-M09.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: RUN.md §4 (independent review); the module file; [M09](modules/M09.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
+- Acceptance: run in a session different from every `Done by` session of M09's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M09; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
 - Done by: 
 
 ## Phase D: source removal tasks (RUN.md §10.2, gate G2)
