@@ -1324,7 +1324,7 @@ Tests: [Lab: NestedTypesTest](../labs/java-language/src/test/java/dev/interview/
 
 ### Failure modes and operations
 
-An object stays alive while a strong path reaches it ([08](08-jvm-memory-and-class-loading.md)). In the lab, reading the synthetic field of a registered inner listener returns the screen itself [Lab: NestedTypesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s11/NestedTypesTest.java).
+An object stays alive while a strong path reaches it ([08 § 1](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)). In the lab, reading the synthetic field of a registered inner listener returns the screen itself [Lab: NestedTypesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s11/NestedTypesTest.java).
 
 > [!IMPORTANT]
 > **Production scenario: heap grows with listener objects that keep their screens alive.** *As the interviewer frames it:* "Memory climbs with each opened report and never falls."

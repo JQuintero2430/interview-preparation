@@ -2067,11 +2067,19 @@ Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.
 - Done by: S20261206-0601-claudecode-cloud (main session)
 
 ### CLOSE-M08 · M
-- Status: `todo` · Deps: every SEC, QB and EX task of M08 · needs: none
+- Status: `done` · Deps: every SEC, QB and EX task of M08 · needs: none
 - Files touched: `modules/08-jvm-memory-and-class-loading.md` (the three `CLOSE-M08` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 08), `_meta/sources/*.md` (status `written` for every primary row of M08 §3), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the whole module; [M08](modules/M08.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
 - Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/08-jvm-memory-and-class-loading.md` prints 0; every ledger row of M08 §3 whose primary target is 08 is `written` with its question or section (secondary rows untouched); the incoming links of 01 §11 and 05 §2 that point at 08 for "a strong path" and "the path to GC roots" land on §1's GC-root paragraph or are reported as a FIX for those modules (M08 §2); Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 08 has no flag.
-- Done by: 
+- Done by: S20261206-1201-claudecode-cloud (main session)
+
+### HOUSE-14 · S · Incoming links to 08 and the SOURCES.md 08 block (found by CLOSE-M08)
+- Status: `done` · Deps: CLOSE-M08 · needs: none
+- Files touched: `modules/01-java-oop-fundamentals.md` (§11, the "strong path" sentence), `modules/05-java-lambdas-streams-optional.md` (§2, "Captured `this` keeps the owner alive"), `modules/04-java-collections-internals.md` (§4 best practice on `WeakHashMap`; §10 "Memory, stated as structure"), `SOURCES.md` (08 block), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [M08](modules/M08.md) §2 (the boundary note on GC roots); 08 §1 paragraph "How long things live, and the roots" and §2; the four sentences named below.
+- Findings: (1) 01 §11 "An object stays alive while a strong path reaches it ([08])" (link to the module file) links the module, not §1's GC-root paragraph; (2) 05 §2 "[08] covers reading the path to GC roots": 08 §1 defines the roots, and reading the path in a heap dump is 10's (08 §1 says so); (3) 04 §4 "reference kinds suited to caches are [08]'s subject": reference types are 09's (SYLLABUS delegate; 08 does not teach them); (4) 04 §10 "the JVM's object layout ([08])" can deep-link 08 §2; (4b, found while doing the task) 04 §4 "reference kinds and reachability belong to [08]" and 04 Connections "[08] (weak and soft references behind `WeakHashMap`, …)": reference kinds are 09's; (5) QUALITY-BAR C8: three URLs the 08 module cites are missing from the SOURCES.md 08 block (they are listed only under 06/07): `https://openjdk.org/jeps/471`, `https://openjdk.org/jeps/498`, `https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/ByteBuffer.html`.
+- Acceptance: (1) and (2) link `08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory` (and (2) also names 10 for the heap-dump path); (3) links `09-jvm-garbage-collection.md`; (4) links 08 §2's anchor; (4b) reachability → 08 §1, reference kinds → 09, and in 04 Connections the weak/soft-references reason moves from the 08 item to the 09 item already beside it; otherwise link text and target only; the C8 comparison script (every `https://` URL in the 08 module appears in the SOURCES.md 08 block) reports 0 missing; rows 5 and 6.
+- Done by: S20261206-1201-claudecode-cloud (main session)
 
 ### REVIEW-M08 · L
 - Status: `todo` · Deps: CLOSE-M08 · needs: none

@@ -1533,8 +1533,11 @@ The JNI side has no Java code worth showing beyond the declaration (`public stat
 Questions that drill this section: [Q08.25](#q08-25), [Q08.26](#q08-26).
 
 ## Summary
-<!-- TASK: CLOSE-M08 -->
-<!-- /TASK: CLOSE-M08 -->
+A JVM process is several memory areas, and `-Xmx` bounds only one of them. Each thread has a pc register, a native method stack and a stack of frames, one per call in progress, holding that call's locals and operand stack, popped (not collected) when the call completes. All threads share the heap, where every object and array lives, and the method area, which HotSpot implements as Metaspace in native memory, unlimited by default. On top come the code cache, direct buffers, the collector's and compilers' structures and native libraries. A variable's kind decides where it lives, not its type: a local or a parameter is in the frame, a field is inside its object on the heap, `int` or not, and a frame holds references, never objects. HotSpot keeps static fields in the class's `Class` object on the heap. PermGen, the fixed-size part of the heap that held class metadata, is gone since Java 8, and since Java 17 `-XX:MaxPermSize` stops the JVM from starting. An object stays alive while a chain of references from a GC root reaches it: the locals of live threads' frames, the static fields of loaded classes, and the references native code holds through JNI ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)). An object is a header plus its fields plus padding to a multiple of 8 bytes. By default the header is 12 bytes, an 8-byte mark word and a 4-byte compressed class pointer, so `new Object()` takes 16 bytes and a `Long` 24. Compressed oops store references in 4 bytes up to a 32 GB heap by default, so going from `-Xmx31g` to `-Xmx32g` doubles every reference. Compact object headers are a product feature of Java 25 but off by default, and their 4-byte saving shows only when it crosses an 8-byte boundary: `new Object()` halves, an `Integer` stays at 16 ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)). `new` takes its memory from the thread's own TLAB with a pointer bump, no lock and no atomic instruction, then zeroes it and writes the header. C2's escape analysis can remove an allocation whose object never leaves the compiled code (scalar replacement). HotSpot never allocates on the stack, and the interpreter and C1 always allocate, so code cannot rely on the optimization ([§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)).
+
+A class is loaded (bytes become a class), linked (verified, prepared with default static values, its symbolic references resolved, possibly lazily) and initialized, and only initialization runs your code. It runs once, at the first active use: an instance creation, a static method call, or a use of a static field that is not a constant variable. Loading the class, a class literal, an array of the type, `Class.forName(name, false, loader)` and reading a constant variable (which `javac` copies into the caller) initialize nothing, and reading an inherited static field initializes only the class that declares it. The JVM's initialization lock is what makes the holder idiom a thread-safe lazy singleton. It also turns two classes that need each other during initialization into a start-up deadlock, which HotSpot shows as `RUNNABLE` threads and `findDeadlockedThreads()` does not report ([§4](#4-class-loading-linking-and-initialization)). Class loaders ask their parent first (application → platform → bootstrap, which Java code sees as `null`), and a class is identified by its name *and* its defining loader: the same bytes defined by two loaders are two classes, and a cast between them throws `ClassCastException`. A child-first plugin loader still keeps `java.*` and the shared API parent-first, and `defineClass` refuses `java.*` names anyway. A class is unloaded only when its loader is unreachable, so one leftover reference per redeploy (a thread, a listener, a JDBC driver, a `ThreadLocal`) keeps a whole generation of classes in Metaspace, until `OutOfMemoryError: Metaspace`. `ServiceLoader.load(Class)` searches the thread's context loader, not the caller's ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)).
+
+Bytecode computes on an operand stack and numbered local slots, and it names every class, field and method through the constant pool, by name and descriptor. The descriptor includes the return type, so changing only a method's return type breaks every caller that is not recompiled, with `NoSuchMethodError`. A static call compiles to `invokestatic`, a constructor or `super.` call to `invokespecial`, a call through a class type to `invokevirtual` (private methods too, since Java 11) and a call through an interface type to `invokeinterface`. `invokedynamic` runs its bootstrap method once per call site and then calls the bound target directly ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)). Reflection finds members by name and checks access and arguments on every call, boxes arguments and wraps exceptions in `InvocationTargetException`; the lookup, which returns copies, is the cost to cache. A `MethodHandle` is access-checked once, when it is looked up, and strictly typed (`invokeExact` with another call-site type throws `WrongMethodTypeException`), and in a `static final` field the JIT treats it as a constant. `setAccessible` cannot open a package that its module does not open, and a hidden class has a name but no binary name that other code could use ([§7](#7-reflection-methodhandles-and-their-cost)). Native code runs outside Java's checks. JNI needs C glue compiled for each platform, and a bug in it crashes the whole process, which neither `catch (Throwable)` nor `finally` sees. The FFM API, final since Java 22, replaces the glue with a `Linker` downcall handle and checks every `MemorySegment` access against its bounds and its `Arena`'s lifetime. Its restricted methods are still as dangerous as JNI, and since Java 24 both print a native-access warning unless `--enable-native-access` names the caller. Off-heap memory is outside `-Xmx` and you own its lifetime ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)).
 
 ## Question bank
 
@@ -3931,9 +3934,78 @@ The leak test copies a plugin's `Point` into its `PointForm`, both compiled in m
 </details>
 
 ## Check your understanding
-<!-- TASK: CLOSE-M08 -->
-<!-- /TASK: CLOSE-M08 -->
+**Explain it back.**
+1. To an SRE whose service is killed by the container while the heap graph shows 900 MB used: which memory areas a JVM process has besides the heap, which ones are per thread, which flag bounds each one (and which have none by default), and why `-Xmx` set just below the container limit is not a memory budget.
+2. To a teammate who wants to turn on compact object headers "to halve the cache's memory" and to pool small objects "because allocation is expensive": what an object header holds, why the saving per object is 0 or 8 bytes and never 4, where compressed oops stop, what a TLAB allocation costs, and why escape analysis is not something to design around.
+3. To a colleague who writes lazy singletons with `volatile` and double-checked locking: which actions initialize a class and which do not, what the JVM guarantees while a class is being initialized, why the holder idiom needs no `volatile`, and how two static initializers can hang start-up without a single `BLOCKED` thread in the dump.
+4. To a platform engineer whose application server fails with `OutOfMemoryError: Metaspace` after the tenth hot redeploy: how parent delegation works, why a class's identity includes its loader, what has to become unreachable before a class can be unloaded, the usual holders of an old loader, and the `jcmd` output and heap-dump path that prove which one it is.
+5. To a library maintainer who changed `Prices.total()` from `int` to `long` and broke a service that was not rebuilt: what the constant pool and a method descriptor record, which invoke instruction each kind of call compiles to, when a symbolic reference is resolved, and why the failure is a `NoSuchMethodError` at the first call rather than a compile error.
+6. To a reviewer who believes "reflection is slow and native code is fast": where reflection really spends its time and what a cached `Method` or a `static final` `MethodHandle` changes, what every JNI call pays to cross the boundary, what the FFM API checks and what it cannot, and why a native crash cannot be caught.
+
+**Flashcards.**
+
+<details><summary>The heap is capped with <code>-Xmx2g</code>. Is that the most memory the JVM process can use?</summary>
+
+No: `-Xmx` bounds only the heap; Metaspace (unlimited by default), the code cache, one stack per platform thread, direct buffers and native libraries come on top ([Q08.04](#q08-04)).
+
+</details>
+
+<details><summary>A class has an <code>int</code> field. Where is that <code>int</code> stored?</summary>
+
+Inside its object, on the heap: whether a variable is a local or a field decides where it lives, not whether it is a primitive ([Q08.02](#q08-02)).
+
+</details>
+
+<details><summary>How many bytes does <code>new Object()</code> take on 64-bit HotSpot 25, by default and with <code>-XX:+UseCompactObjectHeaders</code>?</summary>
+
+16 by default (a 12-byte header padded to 16), 8 with compact headers ([Q08.06](#q08-06)).
+
+</details>
+
+<details><summary>A cache runs with <code>-Xmx31g</code>. What changes if you raise it to <code>-Xmx32g</code>?</summary>
+
+HotSpot turns compressed oops off, so every reference grows from 4 to 8 bytes, and a reference-heavy heap can hold less than before ([Q08.07](#q08-07)).
+
+</details>
+
+<details><summary>Does HotSpot allocate an object that never escapes its method on the stack?</summary>
+
+No: C2 may remove the allocation and keep the fields as scalar values, only in compiled code after warm-up; otherwise the object is allocated on the heap ([Q08.09](#q08-09)).
+
+</details>
+
+<details><summary>Does <code>Class.forName("com.acme.Config", false, loader)</code> run <code>Config</code>'s static block?</summary>
+
+No: `false` loads without initializing; the one-argument `Class.forName` does initialize ([Q08.11](#q08-11)).
+
+</details>
+
+<details><summary>Two loaders define a class from the same bytes. Is <code>a == b</code>, and does a cast from one to the other work?</summary>
+
+No and no: a class is its name plus its defining loader, so they are two classes and the cast throws `ClassCastException` ([Q08.16](#q08-16)).
+
+</details>
+
+<details><summary>When can the classes of an undeployed plugin be unloaded?</summary>
+
+Only when their defining class loader is unreachable: any leftover object, class or thread that leads to it keeps every class it defined ([Q08.18](#q08-18)).
+
+</details>
+
+<details><summary>A library changes a method's return type from <code>int</code> to <code>long</code>. What happens to a caller compiled against the old JAR?</summary>
+
+It throws `NoSuchMethodError` the first time the call runs, because its method reference includes the old descriptor `()I` ([§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)).
+
+</details>
+
+<details><summary>A JNI call crashes the JVM inside <code>try { … } catch (Throwable t) { … } finally { … }</code>. Which block runs?</summary>
+
+Neither: a native crash ends the process and is not a `Throwable`; only process isolation contains it ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)).
+
+</details>
 
 ## Connections
-<!-- TASK: CLOSE-M08 -->
-<!-- /TASK: CLOSE-M08 -->
+- **Builds on:** [01. OOP fundamentals § 1. How Java runs](01-java-oop-fundamentals.md#1-how-java-runs), because the class file, its version and the JVM that runs it are the starting point of [§4](#4-class-loading-linking-and-initialization) and [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions); [§ 4. Classes, objects, references and pass-by-value](01-java-oop-fundamentals.md#4-classes-objects-references-and-pass-by-value), whose references and objects [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory) places in frames and on the heap; [§ 5. Constructors and initialization order](01-java-oop-fundamentals.md#5-constructors-and-initialization-order), the order of static and instance initializers inside a class, where [§4](#4-class-loading-linking-and-initialization) adds when the JVM runs them; [§ 8. Polymorphism](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch), the method selection that [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions)'s `invokevirtual` and `invokeinterface` perform; [§ 10. `static`, `final` and constants](01-java-oop-fundamentals.md#10-static-final-and-constants), the constant variables that [§4](#4-class-loading-linking-and-initialization) shows copied into callers; [03. Generics, Q03.14](03-java-generics.md#q03-14), the `Signature` attribute that the class files of [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions) and the reflection of [§7](#7-reflection-methodhandles-and-their-cost) carry for erased types; [05. Lambdas, streams and `Optional` § 2. How lambdas compile and capture](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final), the best-known `invokedynamic` call site and hidden class, explained in general in [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions) and [§7](#7-reflection-methodhandles-and-their-cost); [06. Exceptions, strings and I/O § 4. The JVM's errors](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors), which owns `ExceptionInInitializerError`, `NoClassDefFoundError` and the `OutOfMemoryError` kinds that [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), [§4](#4-class-loading-linking-and-initialization) and [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks) trace to an area or a phase; [07. Modern language features § 7. The module system](07-java-modern-language-features.md#7-the-module-system-jpms), whose `exports`, `opens` and layers decide what [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s loaders and [§7](#7-reflection-methodhandles-and-their-cost)'s `setAccessible` may reach.
+- **Read next:** [09. JVM garbage collection](09-jvm-garbage-collection.md), because it starts from [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)'s GC roots and explains how collectors trace from them, the heap's generations, the reference types that weaken a link, and the `Metadata GC Threshold` collections of [Q08.18](#q08-18); [10. JVM performance and troubleshooting](10-jvm-performance-and-troubleshooting.md), which diagnoses what this module describes: native memory tracking and container RSS for [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)'s areas, the JIT tiers behind [§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)'s escape analysis, the path from a GC root to a leaked loader in a heap dump, and the benchmarks that measure [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions) to [§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)'s call costs.
+- **Uses these ideas later:** [11. Threads and the JMM](11-concurrency-threads-and-jmm.md) (the per-thread stacks of [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), the visibility that class initialization gives the holder idiom of [Q08.12](#q08-12), and the `ThreadLocal` values that pin a plugin loader in [Q08.18](#q08-18)); [13. Executors and `CompletableFuture`](13-concurrency-executors-and-completablefuture.md) (choosing the executor whose threads carry the right context loader, the fix of [Q08.19](#q08-19)); [14. Virtual threads](14-concurrency-virtual-threads.md) (stacks kept on the heap instead of [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)'s fixed per-thread reservation); [15. Spring IoC and bean lifecycle](15-spring-ioc-and-bean-lifecycle.md) (bean classes found, loaded and instantiated through [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s loaders and [§7](#7-reflection-methodhandles-and-their-cost)'s reflection); [16. Spring AOP and proxies](16-spring-aop-and-proxies.md) (JDK dynamic proxies and generated subclasses, classes defined at run time as in [§7](#7-reflection-methodhandles-and-their-cost)); [21. Boot Actuator and operations](21-spring-boot-actuator-and-operations.md) (start-up time, where loading and linking done ahead of time shortens [§4](#4-class-loading-linking-and-initialization)'s work); [22. JDBC and connection pooling](22-jdbc-and-connection-pooling.md) (`DriverManager`, which still loads drivers with an initializing `Class.forName`, and the driver deregistration that [Q08.18](#q08-18) needs on undeploy); [48. Build with Maven and Gradle](48-build-maven-and-gradle.md) (dependency mediation and duplicate-class checks that prevent [§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)'s `NoSuchMethodError` in one environment only); [49. Containers, Kubernetes and AWS](49-containers-kubernetes-and-aws.md) (sizing a container's memory limit from every area of [§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), not from `-Xmx`).
+- **Comparisons:** [Angular guide, 05. Modules, memory and modern features § 4. Garbage collection and memory leaks](../../angular-fullstack-guide/modules/05-js-modules-memory-modern-features.md#4-garbage-collection-and-memory-leaks), where a JavaScript engine also keeps whatever its roots reach, and an interval callback nobody cleared plays the part of the leftover listener that keeps a plugin loader alive in [Q08.18](#q08-18); the difference is where it shows: a page's leak grows its heap, while a leaked loader barely moves the Java heap and fills Metaspace with the class metadata it pins. [§ 1. ES modules](../../angular-fullstack-guide/modules/05-js-modules-memory-modern-features.md#1-es-modules-static-structure-linking-and-live-bindings), where every module of the graph is linked and evaluated once, eagerly, at start-up, against [§4](#4-class-loading-linking-and-initialization)'s lazy initialization at a class's first active use; in both, a cycle read too early goes wrong: there with a `ReferenceError`, here with a silent default value in one thread or a start-up deadlock in two.

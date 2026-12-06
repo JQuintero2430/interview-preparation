@@ -1272,6 +1272,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Currency.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ImmutableCollections.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/WeakHashMap.java
+- https://openjdk.org/jeps/471
+- https://openjdk.org/jeps/498
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/ByteBuffer.html
 
 ## 17 spring-transactions
 
