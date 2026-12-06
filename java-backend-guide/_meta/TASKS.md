@@ -2060,11 +2060,11 @@ Appended by PLAN-M08 (S20261202-1802-claudecode-cloud). Plan: [M08](modules/M08.
 - Done by: S20261206-0001-claudecode-cloud (main session; lab written first and probed in child JVMs before the tests fixed any number (sizes 256/80 default, 200/64 compact; accessor loop 0 vs 72 bytes, stored entry 80), so no red run; 11 tests green on the first run, `CacheEntrySizeTest` 4 of 4 runs green)
 
 ### EX-M08-03 · M · Ex08.3 · A property copier: reflection, then method handles
-- Status: `todo` · Deps: SEC-M08-04, -05, -06, -07 · needs: none
+- Status: `done` · Deps: SEC-M08-04, -05, -06, -07 · needs: none
 - Files touched: `modules/08-jvm-memory-and-class-loading.md` (region `EX-M08-03`), lab `m08/ex3/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
 - Inputs: [M08](modules/M08.md) §6 row Ex08.3; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses (§7, §6, §4, §5).
 - Acceptance: QUALITY-BAR E1 anatomy; every M08 §6 criterion has a test `@DisplayName("Ex08.3 · …")` and every such test maps to a criterion (E2); the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261206-0601-claudecode-cloud (main session)
 
 ### CLOSE-M08 · M
 - Status: `todo` · Deps: every SEC, QB and EX task of M08 · needs: none

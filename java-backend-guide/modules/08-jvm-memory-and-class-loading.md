@@ -3618,10 +3618,317 @@ Read it row by row and the saving explains itself. Nine of the eleven objects di
 
 </details>
 
-<!-- TASK: EX-M08-03 -->
 <a id="ex08-3"></a>
 ### Exercise 08.3 · A property copier: reflection, then method handles
-<!-- /TASK: EX-M08-03 -->
+
+**Problem.** An order service turns API records into the JavaBeans that a legacy reporting library expects: `Order` becomes `OrderForm`, `Refund` becomes `RefundForm`, and a new pair arrives every sprint. Nobody wants a hand-written mapper per pair, so the team asks for one generic copier: for each component of the source record, call the target's public setter of the same name (`quantity` → `setQuantity`). Plugins loaded in their own class loaders ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks), [Ex08.1](#ex08-1)) will use the same copier for their own record and bean types. Write it twice, behind one interface. `ReflectiveCopier` is the obvious version: `Class.getRecordComponents` and `Method.invoke` ([§7](#7-reflection-methodhandles-and-their-cost)). `HandleCopier` does the lookups and checks once per pair of types, turns them into method handles, and caches the result without keeping a plugin's classes alive. The interface and a pair of types from the tests are given:
+
+```java
+package dev.interview.jvm.m08.ex3;
+
+// Copies the components of a record into a new JavaBean: component `quantity` goes to the public setter
+// `setQuantity`. Two strategies implement it: ReflectiveCopier (Method.invoke) and HandleCopier (method handles).
+public interface PropertyCopier {
+
+    <T> CopyResult<T> copy(Record source, Class<T> targetType);
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/PropertyCopier.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/PropertyCopier.java)</sub>
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/CopyFixtures.java
+    // internalId has no setter in OrderForm, so it is skipped and reported.
+    public record Order(
+            String sku, int quantity, long amountMinor, String couponCode, boolean gift, String internalId) {}
+```
+
+`CopyResult` holds the new target and a `CopyReport`: the names of the components that were copied and of those that were skipped, both in declaration order ([CopyResult.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/CopyResult.java), [CopyReport.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/CopyReport.java)). `OrderForm` has a public no-argument constructor and the setters `setSku(String)`, `setQuantity(Integer)`, `setAmountMinor(long)`, `setCouponCode(CharSequence)` and `setGift(boolean)`, and no setter for `internalId` ([CopyFixtures.java](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/CopyFixtures.java)).
+
+**Constraints.** JDK only: `java.lang.reflect` and `java.lang.invoke`, no framework, no bytecode generation. The copiers use only what any caller may use: public constructors and public methods of public classes. Neither calls `setAccessible`, and `HandleCopier` looks members up with `MethodHandles.publicLookup()`. A component is copied when the setter's parameter type is the component's type, or a reference type that accepts the boxed value (`int` into `Integer`, `Number` or `Object`; `String` into `CharSequence`); a reference component into a primitive setter (`Integer` into `int`) is refused, because a `null` cannot be unboxed. A target with no setter for a component is fine (the component is skipped); a setter that exists but cannot take the value is an error. Both copiers share the matching rules, so they cannot disagree on which pairs are valid.
+
+**Acceptance criteria.**
+- [ ] (1) `ReflectiveCopier` copies each component into the public setter of the same name, through `getRecordComponents` and `Method.invoke`: a value into its own type (`long`, `boolean`, `String`), a primitive into its wrapper (`int` into `Integer`) and a reference into a supertype (`String` into `CharSequence`); a `null` reference as `null`; a component with no setter is skipped and listed in the `CopyReport`.
+- [ ] (2) `HandleCopier` builds, once per (source, target) pair, a plan of method handles: a constructor handle of type `()Object` and one step of type `(Object,Object)void` per copied component (accessor → setter, adapted with `asType`). Plans are cached in a `ClassValue`: the same pair returns the same plan object, and copying a plugin's types does not keep the plugin's loader reachable, while a `HashMap` keyed by the plugin's class does.
+- [ ] (3) Both copiers give equal targets and equal reports on the same inputs, and when a setter throws, both let the setter's own exception reach the caller, not a wrapper.
+- [ ] (4) A pair the copier cannot fill fails while the plan is built, before any target exists, with a `CopyPlanException` whose message names the members involved: a `String` component into an `Integer` setter (the message names the component and the setter), a boxed component into a primitive setter, an overloaded setter, a target with no public no-argument constructor.
+- [ ] (5) The target class is initialized when the plan is built, not when it is loaded or when the copier is created ([§4](#4-class-loading-linking-and-initialization)'s initialization log shows the order), and a private setter is reported as skipped and never called.
+
+<details><summary>Hint 1</summary>
+
+Separate what depends only on the two *types* from what depends on the *values*. Which component goes to which setter, whether the setter can take the value and how to create the target are all decided by the two `Class` objects; only the reads and the setter calls need the source object. Put the first part in one place that both copiers call, and criteria (3) and (4) follow almost for free. For the handle version, ask what one copied property is as a function: it takes the target and the source and returns nothing. Which `MethodHandles` combinator feeds the result of one handle (the accessor) into an argument of another (the setter)?
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+A cache keyed by `Class` is where loader leaks come from ([§5](#5-class-loaders-delegation-identity-custom-loaders-and-leaks)): a `static` or long-lived `Map<Class<?>, …>` in the host is a strong path to the plugin's class, and through it to its loader. `ClassValue` stores each value with the `Class` object itself. A pair of types needs two keys: what can you put inside a `ClassValue`'s value to add the second one? For (5), recall from [§4](#4-class-loading-linking-and-initialization) which operations initialize a class: does `getMethods()` or `unreflect` do it, and what does?
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** One matcher decides everything that depends on the types; two strategies (the Strategy pattern behind `PropertyCopier`) differ only in how they *call* what the matcher found. The reflective copier asks the matcher again on every copy and calls through `Method.invoke`, which is exactly the hot-path cost of [§7](#7-reflection-methodhandles-and-their-cost) and [Q08.24](#q08-24). The handle copier asks the matcher once per pair, turns each match into a handle of one erased type, and keeps the list in a `ClassValue`.
+
+1. **Match by types, fail early.** `PropertyMatcher.match(sourceType, targetType)` initializes the target class, finds its public no-argument constructor with `getConstructor()`, and for each record component looks for a public instance method named `set` + the capitalized component name with one parameter among `getMethods()`, which returns public methods only, inherited ones included [Doc: Java 25 API, Class.getMethods](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getMethods()) [Doc: Java 25 API, Class.getConstructor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#getConstructor(java.lang.Class...)). No candidate means "skip and report"; two candidates, an incompatible parameter type or no constructor mean `CopyPlanException`. A private setter is never a candidate, so nothing ever needs `setAccessible`.
+2. **The compatibility rule in one line.** `MethodType.methodType(value).wrap()` turns a primitive into its wrapper and leaves reference types unchanged [Src: JDK 25, java.lang.invoke.MethodType](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodType.java); the setter accepts the value when its parameter is the same type, or a reference type assignable from the wrapped type. This is stricter than what `asType` would allow: `asType` also unboxes a reference into a primitive "at runtime" [Src: JDK 25, java.lang.invoke.MethodHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandle.java), which turns a `null` component into an exception in the middle of a copy. Refusing it at plan time is the design choice of the constraints.
+3. **Initialize at plan time, on purpose.** Looking members up does not initialize a class: a handle from `unreflectConstructor` initializes the constructor's class only "if the returned method handle is invoked" [Src: JDK 25, java.lang.invoke.MethodHandles](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandles.java). Left alone, the target's static initializer would run inside the first copy. The matcher calls `Class.forName(name, true, loader)`, one of the initialization triggers of [§4](#4-class-loading-linking-and-initialization) [Doc: Java 25 API, Class.forName](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Class.html#forName(java.lang.String,boolean,java.lang.ClassLoader)), so a failing initializer surfaces while the plan is built, where every other type problem surfaces too.
+4. **One step per property.** `unreflect` of the record accessor gives `(S)C` and of the setter `(T,P)R`, with the receiver as the first parameter [Src: JDK 25, java.lang.invoke.MethodHandles](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandles.java). `filterArguments(setter, 1, read)` makes a handle that runs `read` on argument 1 and passes the result to the setter, and requires the filter's return type to be "identical to the corresponding parameter type of the target" [Src: JDK 25, java.lang.invoke.MethodHandles](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandles.java), so the accessor is first adapted from `(S)C` to `(S)P` with `asType` (boxing `int` to `Integer`, widening `String` to `CharSequence`). A final `asType` to `(Object,Object)void` casts both references and discards a fluent setter's return value ("if the return type T1 is marked as void, any returned value is discarded") [Src: JDK 25, java.lang.invoke.MethodHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandle.java). Every step now has the same type, so a plan is a plain list, called with `invokeExact`; its descriptor is `(Ljava/lang/Object;Ljava/lang/Object;)V`, the form [§6](#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions) reads in `javap` output.
+5. **A two-key cache that belongs to the classes.** `ClassValue.get(type)` keeps its value in a map held by the `Class` object itself (`Class.classValueMap`, a `WeakHashMap` keyed by the `ClassValue`'s identity) [Src: JDK 25, java.lang.ClassValue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassValue.java) [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java). The copier keeps a `ClassValue` keyed by the target type whose value is another `ClassValue`, keyed by the source type, whose value is the plan. The copier holds only the outer `ClassValue`; each plan hangs off the source `Class`, so when the plugin's classes become unreachable the plan goes with them. A `ClassValue` computes once and associates "exactly one value" per class even under a race [Src: JDK 25, java.lang.ClassValue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ClassValue.java), and a `computeValue` that throws associates nothing, so a bad pair fails again on the next call instead of caching the failure.
+
+The matcher, shared by both copiers:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/PropertyMatcher.java
+    static Matches match(Class<?> sourceType, Class<?> targetType) {
+        initialize(targetType);
+        Constructor<?> constructor = noArgConstructor(targetType);
+        List<PropertyMatch> matched = new ArrayList<>();
+        List<String> skipped = new ArrayList<>();
+        for (RecordComponent component : sourceType.getRecordComponents()) {
+            setterFor(component, targetType)
+                    .ifPresentOrElse(
+                            setter -> matched.add(new PropertyMatch(component, setter)),
+                            () -> skipped.add(component.getName()));
+        }
+        List<String> copied = matched.stream().map(m -> m.component().getName()).toList();
+        return new Matches(constructor, matched, new CopyReport(copied, skipped));
+    }
+
+    // Runs the target's static initializer now, while the plan is built, so a failing initializer surfaces here
+    // and not inside the first copy. Looking up members and method handles does not initialize a class.
+    private static void initialize(Class<?> targetType) {
+        try {
+            Class.forName(targetType.getName(), true, targetType.getClassLoader());
+        } catch (ClassNotFoundException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    // An absent public setter is not an error (the component is skipped); an unusable one is.
+    private static Optional<Method> setterFor(RecordComponent component, Class<?> targetType) {
+        String name = "set" + Character.toUpperCase(component.getName().charAt(0))
+                + component.getName().substring(1);
+        List<Method> candidates = Arrays.stream(targetType.getMethods())
+                .filter(m -> m.getName().equals(name) && isInstanceSetter(m))
+                .toList();
+        if (candidates.size() > 1) {
+            throw new CopyPlanException("cannot copy %s: %s.%s is overloaded"
+                    .formatted(describe(component), targetType.getSimpleName(), name));
+        }
+        return candidates.stream().findFirst().map(setter -> requireCompatible(component, setter));
+    }
+
+    // The same type, or a reference parameter that accepts the value once boxed (int into Integer, Number or
+    // Object). A reference into a primitive is refused: a null component could not be unboxed.
+    private static boolean accepts(Class<?> parameter, Class<?> value) {
+        Class<?> boxed = MethodType.methodType(value).wrap().returnType();
+        return parameter == value || (!parameter.isPrimitive() && parameter.isAssignableFrom(boxed));
+    }
+```
+
+The reflective strategy calls the matcher on every copy and every member through `Method.invoke`; `PropertyCopyException.propagate` rethrows an unchecked exception as it is, rethrows an `Error`, and wraps only a checked exception ([PropertyCopyException.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/PropertyCopyException.java)):
+
+```java
+package dev.interview.jvm.m08.ex3;
+
+import java.lang.reflect.InvocationTargetException;
+
+// The first version: everything through core reflection, on every call. It matches the types again for each
+// copy (each lookup returns fresh Method copies), calls each accessor and setter with Method.invoke (an Object[]
+// of boxed arguments, an access check per call) and unwraps InvocationTargetException.
+public final class ReflectiveCopier implements PropertyCopier {
+
+    @Override
+    public <T> CopyResult<T> copy(Record source, Class<T> targetType) {
+        Matches matches = PropertyMatcher.match(source.getClass(), targetType);
+        T target = targetType.cast(call(() -> matches.constructor().newInstance()));
+        for (PropertyMatch match : matches.matched()) {
+            Object value = call(() -> match.component().getAccessor().invoke(source));
+            call(() -> match.setter().invoke(target, value));
+        }
+        return new CopyResult<>(target, matches.report());
+    }
+
+    // The target's own exception is the cause of InvocationTargetException; the caller gets it as it was thrown.
+    private static Object call(ReflectiveCall call) {
+        try {
+            return call.run();
+        } catch (InvocationTargetException e) {
+            throw PropertyCopyException.propagate(e.getCause());
+        } catch (ReflectiveOperationException e) {
+            throw PropertyCopyException.propagate(e);
+        }
+    }
+
+    @FunctionalInterface
+    private interface ReflectiveCall {
+        Object run() throws ReflectiveOperationException;
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/ReflectiveCopier.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/ReflectiveCopier.java)</sub>
+
+The handle strategy:
+
+```java
+package dev.interview.jvm.m08.ex3;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+
+// The second version: the lookups, the access checks and the type adaptation happen once per (source, target)
+// pair, when the plan is built; a copy is then a few invokeExact calls. Plans are cached in ClassValues, which
+// store each value with the Class object it belongs to, so the cache does not keep a plugin's classes alive.
+public final class HandleCopier implements PropertyCopier {
+
+    // Minimal trust: only public members of public classes in exported packages, the same rule as for any caller.
+    private static final MethodHandles.Lookup LOOKUP = MethodHandles.publicLookup();
+    private static final MethodType FACTORY = MethodType.methodType(Object.class);
+    private static final MethodType STEP = MethodType.methodType(void.class, Object.class, Object.class);
+
+    // Outer key: the target type; inner key: the source type.
+    private final ClassValue<ClassValue<CopyPlan>> plans = new ClassValue<>() {
+        @Override
+        protected ClassValue<CopyPlan> computeValue(Class<?> targetType) {
+            return new ClassValue<>() {
+                @Override
+                protected CopyPlan computeValue(Class<?> sourceType) {
+                    return build(sourceType, targetType);
+                }
+            };
+        }
+    };
+
+    @Override
+    public <T> CopyResult<T> copy(Record source, Class<T> targetType) {
+        CopyPlan plan = plan(source.getClass(), targetType);
+        return new CopyResult<>(targetType.cast(plan.apply(source)), plan.report());
+    }
+
+    public CopyPlan plan(Class<? extends Record> sourceType, Class<?> targetType) {
+        return plans.get(targetType).get(sourceType);
+    }
+
+    private static CopyPlan build(Class<?> sourceType, Class<?> targetType) {
+        Matches matches = PropertyMatcher.match(sourceType, targetType);
+        try {
+            MethodHandle factory =
+                    LOOKUP.unreflectConstructor(matches.constructor()).asType(FACTORY);
+            var steps = matches.matched().stream().map(HandleCopier::step).toList();
+            return new CopyPlan(factory, steps, matches.report());
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    // accessor (S)C, adapted to (S)P, feeds argument 1 of the setter (T,P)R; the result is erased to
+    // (Object,Object)void, which casts the two references and drops any return value.
+    private static MethodHandle step(PropertyMatch match) {
+        try {
+            MethodHandle accessor = LOOKUP.unreflect(match.component().getAccessor());
+            MethodHandle setter = LOOKUP.unreflect(match.setter());
+            Class<?> parameter = match.setter().getParameterTypes()[0];
+            MethodHandle read = accessor.asType(accessor.type().changeReturnType(parameter));
+            return MethodHandles.filterArguments(setter, 1, read).asType(STEP);
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/HandleCopier.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/HandleCopier.java)</sub>
+
+The plan itself is the list of handles and the call loop. Both calls have the exact erased types the handles were adapted to, so `invokeExact` matches ([§7](#7-reflection-methodhandles-and-their-cost)); the step call is an expression statement, so its return type is `void` [Doc: JLS 25 §15.12.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.12.3):
+
+```java
+package dev.interview.jvm.m08.ex3;
+
+import java.lang.invoke.MethodHandle;
+import java.util.List;
+
+// The compiled form of one (source, target) pair: a factory of type ()Object and one step of type
+// (Object,Object)void per copied component, each "read the component, then call the setter".
+public record CopyPlan(MethodHandle factory, List<MethodHandle> steps, CopyReport report) {
+
+    public CopyPlan {
+        steps = List.copyOf(steps);
+    }
+
+    // invokeExact with the erased types the handles were adapted to; a handle propagates the target's exceptions
+    // unchanged.
+    Object apply(Object source) {
+        try {
+            Object target = (Object) factory.invokeExact();
+            for (MethodHandle step : steps) {
+                step.invokeExact(target, source);
+            }
+            return target;
+        } catch (Throwable failure) {
+            throw PropertyCopyException.propagate(failure);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/CopyPlan.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex3/CopyPlan.java)</sub>
+
+The leak test copies a plugin's `Point` into its `PointForm`, both compiled in memory and loaded by a fresh loader, in a helper that returns only a weak reference to the loader; the contrast test keeps the same plan in a `HashMap` keyed by the plugin's class:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/HandleCopierTest.java
+    @Test
+    @DisplayName("Ex08.3 · (2) the plan cache does not keep a discarded plugin loader reachable")
+    void cacheDoesNotPinPluginTypes() throws Exception {
+        WeakReference<ClassLoader> loader = copyPluginPoint();
+
+        assertThat(collectedWithinBound(loader)).isTrue();
+    }
+
+    @Test
+    @DisplayName("Ex08.3 · (2) by contrast, a HashMap keyed by the plugin's class pins the loader until cleared")
+    void hashMapCachePinsPluginTypes() throws Exception {
+        Map<Class<?>, CopyPlan> mapCache = new HashMap<>();
+        WeakReference<ClassLoader> loader = copyPluginPointInto(mapCache);
+
+        assertThat(collectedWithinBound(loader)).isFalse();
+
+        mapCache.clear();
+        assertThat(collectedWithinBound(loader)).isTrue();
+    }
+
+    // Loads the plugin's types in a fresh loader, copies one record, checks the result, and returns only a weak
+    // reference to the loader, so no local variable of the test method keeps the plugin reachable.
+    private WeakReference<ClassLoader> copyPluginPoint() throws ReflectiveOperationException {
+        ClassLoader loader =
+                new InMemoryClassLoader("plugin", PLUGIN_TYPES, getClass().getClassLoader());
+        Class<?> pointType = loader.loadClass("plugin.Point");
+        Record point = (Record) pointType.getConstructor(int.class, int.class).newInstance(3, 4);
+
+        Object form = copier.copy(point, loader.loadClass("plugin.PointForm")).target();
+
+        assertThat(form).hasToString("3,4");
+        return new WeakReference<>(loader, collected);
+    }
+```
+
+**How each criterion is met** [Lab: ReflectiveCopierTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/ReflectiveCopierTest.java) [Lab: HandleCopierTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/HandleCopierTest.java) [Lab: CopierEquivalenceTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/CopierEquivalenceTest.java) [Lab: CopyPlanFailureTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/CopyPlanFailureTest.java).
+- (1) `Ex08.3 · (1) components reach the setters of the same name, with boxing and supertypes`: `Order("SKU-42", 3, 12_999L, "WINTER", true, "internal-7")` becomes an `OrderForm` with those five values, the `int` 3 arriving as an `Integer` and the `String` as a `CharSequence`. `Ex08.3 · (1) a null reference is copied as null`: null `sku` and `couponCode` stay null. `Ex08.3 · (1) a component without a setter is skipped and reported, in component order`: `copied` is `[sku, quantity, amountMinor, couponCode, gift]` and `skipped` is `[internalId]`.
+- (2) `Ex08.3 · (2) one plan per type pair: a constructor handle and one (Object,Object)void step per property`: a second `plan(Order.class, OrderForm.class)` returns the same object; the factory's type is `()Object`; each of the five steps has type `(Object,Object)void` and descriptor `(Ljava/lang/Object;Ljava/lang/Object;)V`. `Ex08.3 · (2) the plan cache does not keep a discarded plugin loader reachable`: after the copy, with the copier still alive and its cache holding the plugin's plan, twenty bounded `System.gc()` calls clear the weak reference to the plugin's loader. `Ex08.3 · (2) by contrast, a HashMap keyed by the plugin's class pins the loader until cleared`: the same plan stored in a `HashMap<Class<?>, CopyPlan>` keeps the loader reachable, and `clear()` releases it, which shows that the first test can detect a pinned loader. Both collection checks passed in each of the four runs of this task (three targeted, one full build).
+- (3) `Ex08.3 · (3) both copiers produce equal targets and equal reports`, for three orders (ordinary values; nulls with `0` and `Long.MIN_VALUE`; empty strings with `Integer.MAX_VALUE` and `Long.MAX_VALUE`): the targets are equal field by field (AssertJ's recursive comparison) and the reports are equal records. `Ex08.3 · (3) a setter's exception reaches the caller unwrapped, the same from both copiers`: copying `Count(0)` into `CountForm`, whose setter rejects non-positive counts, throws exactly `IllegalArgumentException: count must be positive: 0` from both; the reflective copier unwraps it from `InvocationTargetException`, the handle copier never wraps it [Doc: Java 25 API, MethodHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandle.html).
+- (4) `Ex08.3 · (4) a String component into an Integer setter fails when the plan is built, naming both members`: `plan(TextQuantity.class, OrderForm.class)`, with no `TextQuantity` instance in existence, throws `cannot copy TextQuantity.quantity (java.lang.String) into OrderForm.setQuantity(java.lang.Integer)`. `Ex08.3 · (4) both copiers reject the mismatch before creating the target`: `copy` with an instance fails the same way from both. `Ex08.3 · (4) a boxed component into a primitive setter is rejected at plan time, not left to a null`: `cannot copy BoxedCount.count (java.lang.Integer) into CountForm.setCount(int)` from both. `Ex08.3 · (4) an overloaded setter or a missing no-arg constructor is rejected at plan time`: `cannot copy Count.count: OverloadedForm.setCount is overloaded` and `NoDefaultConstructorForm has no public no-arg constructor` from both.
+- (5) `Ex08.3 · (5) the target class is initialized when the plan is built, not when it is loaded`: `forms.AuditForm`, compiled in memory with a static initializer and a constructor that write to `InitLog`, is loaded with `loadClass` (which does not initialize, [§4](#4-class-loading-linking-and-initialization)) and a new copier is created: the log is empty. After `plan(Credentials.class, formType)` it is `[AuditForm.<clinit>]`, and only the copy adds `AuditForm.<init>`. `Ex08.3 · (5) a private setter is reported as skipped and never called`: for both copiers, `Credentials("ana", "s3cret")` into `CredentialsForm`, whose `setSecret` is private, copies `user`, leaves `secret` null and reports `skipped` `[secret]`.
+
+**Alternative approach:** generate the copier at build time. An annotation processor such as MapStruct writes a plain Java class per mapping, with "plain Java method invocations … i.e. no reflection is involved" [Src: MapStruct 1.6.3, readme](https://github.com/mapstruct/mapstruct/blob/1.6.3/readme.md); in this guide's own code a mapper then exposes `Mapper INSTANCE = Mappers.getMapper(Mapper.class)` (STYLE-GUIDE §7.1). A second alternative stays at run time but goes one step further than handles: generate a hidden class per pair with the Class-File API and `defineHiddenClass` ([§7](#7-reflection-methodhandles-and-their-cost)'s `HiddenClassFactory`), the route of serializers that need a real class per type. **Trade-offs:** build-time generation moves every error of criterion (4) to compile time and the code is readable and debuggable like any other; the price is that it needs the types at build time, so it cannot serve plugins loaded at run time, the case `HandleCopier` is built for. Method handles keep the program generic and pay the lookup and checks once per pair; the JIT can fold a handle held in a `static final` field [Doc: JEP 416](https://openjdk.org/jeps/416), but a handle read from a cache is not such a constant, so a copy through `HandleCopier` still costs one indirect call per property, which only a measurement ([10](10-jvm-performance-and-troubleshooting.md)) can price for your workload. A hidden class per pair turns each copy into direct calls, at the cost of generating bytecode and of one class per pair in Metaspace ([§1](#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)). Inside `HandleCopier`, the nested `ClassValue` has one limit worth knowing: the plan hangs off the *source* class and refers to the *target* class through its handles, so if a host-owned record is copied into a plugin's bean, the host's `Class` keeps the plugin's bean class, and its loader, reachable until the host class itself goes. The `WeakHashMap` behind each class's values does not help here: its values are held strongly, and a value that refers, even indirectly, to its own key keeps that key from being discarded [Src: JDK 25, java.util.WeakHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/WeakHashMap.java); a cache for mixed pairs should be keyed so that the value lives with the class whose lifetime is shorter, or be cleared with `ClassValue.remove` when a plugin is unloaded.
+
+**Interviewer follow-ups.**
+- *Why does the reflective copier not just cache its `Method` objects too?* It could, and it then becomes the middle column of [§7](#7-reflection-methodhandles-and-their-cost)'s table: the lookup cost disappears, but `Method.invoke` still takes an `Object[]`, boxes every primitive and checks access per call [Src: JDK 25, java.lang.reflect.Method](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/reflect/Method.java). Keeping the first version uncached is deliberate here: it is the shape of the incident in [Q08.24](#q08-24), with `getMethods()` returning a fresh copy of every public `Method` on each copy [Src: JDK 25, java.lang.Class](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Class.java).
+- *How do you make it map nested records, lists or renamed properties?* Keep the matcher as the single place of policy and add strategies to it: a `@CopyAs("couponCode")` annotation read from the record component (`RecordComponent.getAnnotation`), a converter registry keyed by (component type, parameter type) whose converters become one more `filterArguments` stage in the step, and recursion for a component whose type is itself a record. Each addition is still decided once per pair, so the copy path does not grow.
+- *A target class's static initializer fails. What does the caller see, and when?* With this design, the first `plan` or `copy` for that target throws `ExceptionInInitializerError` from the matcher's `Class.forName`, and every later attempt throws `NoClassDefFoundError`, because the class stays in the erroneous state [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2) ([§4](#4-class-loading-linking-and-initialization), [Q08.10](#q08-10)). The `ClassValue` caches nothing for that pair, since `computeValue` threw. A host that must survive such a plugin catches `LinkageError` at the plugin boundary, as [Ex08.1](#ex08-1) does.
+- *Could the copier use `MethodHandles.lookup()` or `privateLookupIn` and reach private setters?* `privateLookupIn(target, lookup())` would give private access to every class in the copier's own module, which for a class-path application is every class on the class path [Doc: Java 25 API, MethodHandles.privateLookupIn](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/MethodHandles.html#privateLookupIn(java.lang.Class,java.lang.invoke.MethodHandles.Lookup)), so the copier would quietly bypass the bean's own decision to keep a setter private. `publicLookup()` is trusted minimally: it "can only be used to create method handles to public members of public classes in packages that are exported unconditionally" [Src: JDK 25, java.lang.invoke.MethodHandles](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandles.java). **Security:** a generic copier is called with types chosen far away from it; least privilege keeps it from becoming a way around encapsulation, which is the [§7](#7-reflection-methodhandles-and-their-cost) rule of treating a private `Lookup` as a capability.
+
+**Tests:** [ReflectiveCopierTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/ReflectiveCopierTest.java), [HandleCopierTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/HandleCopierTest.java), [CopierEquivalenceTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/CopierEquivalenceTest.java), [CopyPlanFailureTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/CopyPlanFailureTest.java), with the fixtures [CopyFixtures](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex3/CopyFixtures.java).
+
+</details>
 
 ## Check your understanding
 <!-- TASK: CLOSE-M08 -->
