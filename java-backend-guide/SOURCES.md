@@ -1260,6 +1260,13 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/loader/NativeLibraries.java
 - https://openjdk.org/jeps/313
 - https://docs.oracle.com/en/java/javase/25/docs/specs/jar/jar.html#jar-manifest
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10.5
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Integer.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/LocalDate.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/LocalDateTime.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/LocalTime.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Currency.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ImmutableCollections.java
 
 ## 17 spring-transactions
 

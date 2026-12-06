@@ -3314,10 +3314,309 @@ The collection test keeps only a weak reference, made in a helper so that no loc
 
 </details>
 
-<!-- TASK: EX-M08-02 -->
 <a id="ex08-2"></a>
 ### Exercise 08.2 · Shrink a hot cache entry
-<!-- /TASK: EX-M08-02 -->
+
+**Problem.** The pricing service of [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers) keeps millions of price entries in an in-memory cache, and its heap is several times what the fields suggest. The entry was written the comfortable way, every value an object:
+
+```java
+package dev.interview.jvm.m08.ex2;
+
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Objects;
+
+// The starting point of Ex08.2, as a pricing service first wrote it: every value is an object. A cache keeps
+// millions of these, so each boxed number, the timestamp's three objects and the list's array and Integers are
+// paid for once per entry.
+public record PriceEntry(Long id, Double price, String currency, LocalDateTime timestamp, List<Integer> tiers) {
+
+    public PriceEntry {
+        Objects.requireNonNull(id, "id");
+        Objects.requireNonNull(price, "price");
+        Objects.requireNonNull(currency, "currency");
+        Objects.requireNonNull(timestamp, "timestamp");
+        tiers = List.copyOf(tiers);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex2/PriceEntry.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex2/PriceEntry.java)</sub>
+
+Do two things. First, write `Footprint`, a helper that reports what one entry really costs: its *shallow* size (the entry object alone) and its *retained* size (every object reachable from it that would be freed with it), measured by the JVM rather than estimated. Second, redesign the entry as `CompactPriceEntry`, which holds the same information in primitives and must be a drop-in replacement for the code that reads entries. A sample entry for the measurements: id `4_211_337`, price `1234.5` EUR, timestamp `2026-12-06T10:15:30`, quantity tiers `500, 1_000, 5_000`.
+
+**Constraints.** JDK only. Sizes come from `Instrumentation.getObjectSize` through [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s `support.AgentJar` agent, in child JVMs (one per header mode), never from a formula alone. `Footprint` walks the object graph by reflection and counts each object once, by identity, however many references lead to it; it stops at `Class` objects and at the shared constants the caller names, because dropping an entry would not free them. The compact entry uses a `long` id, a `long` price in minor units (cents for EUR), a `short` index into a table of currencies, a `long` count of epoch seconds and an `int[]` of tiers. Timestamps are whole seconds in UTC, and a value the compact form cannot hold exactly is rejected, never rounded.
+
+**Acceptance criteria.**
+- [ ] (1) `Footprint` reports the shallow and the retained size of an entry graph in a child JVM through the `support.AgentJar` agent, counting each reachable object once and stopping at shared constants such as the interned currency code, both with default headers and with `-XX:+UseCompactObjectHeaders`.
+- [ ] (2) `CompactPriceEntry` keeps `PriceEntry`'s public behavior: the same accessor values, equality and hash codes that agree with `PriceEntry`'s, a lossless round trip to and from `PriceEntry`, no way to change a cached entry through an accessor, and a clear rejection of what it cannot hold exactly.
+- [ ] (3) The retained size of `CompactPriceEntry` is at most 40% of `PriceEntry`'s under both header modes.
+- [ ] (4) Each saved byte is explained by [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s layout rules (every object of both graphs has the size that header plus fields plus padding predicts), and the solution names what escape analysis ([§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)) would remove and what it would not.
+
+<details><summary>Hint 1</summary>
+
+Count objects before you count bytes. Draw the graph a `PriceEntry` points at: the record, then one object per boxed number, then what a `LocalDateTime` holds, then what `List.copyOf` returns and what *that* holds. Every box in the drawing pays a header and its own padding ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)). For the walk, two equal `Integer`s are still two objects, so "seen" must mean the same object (`IdentityHashMap`), not an equal one. And the string `"EUR"` written as a literal is shared by every EUR entry: is it part of an entry's cost?
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+For each component, ask which primitive holds the same information: an id fits a `long`; a price with a fixed number of fraction digits is an integer count of minor units; the few hundred ISO currencies fit a `short` index; a whole-second UTC timestamp is one `long`; a list of small numbers is an `int[]`. Then predict the size with [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s `ObjectLayout` before you measure, and only then write the 40% assertion. For "same public behavior", remember that a class holding an array gets identity equality unless you write `equals` and `hashCode` yourself ([02 §6](02-java-equality-immutability-records.md#6-records)).
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Measure first, then redesign, then explain the difference object by object. The measuring tool and the redesign are independent: `Footprint` works on any graph, and the redesign is checked by the same tool.
+
+1. **Walk the graph.** Start at the root with a stack and an identity set. For each object not yet seen, skip it if it is a `Class` or a shared constant; otherwise record its class, its array length and its shallow size, and push what it refers to: the elements of a reference array, or the values of every non-static reference field of the class and its superclasses (`Field.setAccessible`, then `Field.get`). The sizer is a strategy (`ToLongFunction<Object>`), so the walk can be unit-tested with fake sizes and run in production code against `Instrumentation`.
+2. **Measure in child JVMs.** Reading the private fields of `Long`, `LocalDateTime` or the immutable list needs `--add-opens` for `java.lang`, `java.time` and `java.util`, because `java.base` does not open its packages to class-path code [Doc: JEP 403](https://openjdk.org/jeps/403); the child JVMs get those options, the agent, and, in one of them, `-XX:+UseCompactObjectHeaders`. The probe names the literal `"EUR"` as the only shared constant: string literals are interned, so every EUR entry points at the same `String` [Doc: JLS 25 §3.10.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10.5). The tiers are above 127 on purpose: `Integer.valueOf` "will always cache values in the range -128 to 127" [Src: JDK 25, java.lang.Integer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Integer.java), and a cached box would be shared, not retained.
+3. **Redesign component by component.** `long id`; `long priceMinor`, the price times 10 to the power of the currency's fraction digits, which `Currency.getDefaultFractionDigits` gives (2 for the euro, 0 for the yen, -1 for pseudo-currencies, which the table leaves out) [Src: JDK 25, java.util.Currency](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Currency.java); `short currency`, an index into `CurrencyTable`, one shared sorted list of the JDK's currencies; `long epochSecond` in UTC; `int[] tiers`.
+4. **Keep the behavior.** Accessors rebuild the original types (`price()` divides the minor units back, `timestamp()` calls `LocalDateTime.ofEpochSecond`, `tiers()` returns a fresh unmodifiable list), so callers do not change. `equals` and `hashCode` compare the array's contents with `Arrays.equals` and `Arrays.hashCode`, because a field of array type would otherwise compare by identity ([02 §6](02-java-equality-immutability-records.md#6-records), [Q02.19](02-java-equality-immutability-records.md#q02-19)). Conversion refuses what it cannot hold exactly: a price whose minor units do not divide back to the same `double`, and a timestamp with nanoseconds.
+5. **Predict, then assert.** [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s rules predict 80 of 256 bytes (31%) by default and 64 of 200 (32%) with compact headers; the measurements matched, so the 40% bound holds in both modes with a margin and still fails if, say, the timestamp went back to being an object.
+
+```java
+package dev.interview.jvm.m08.ex2;
+
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
+import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
+import java.util.stream.Stream;
+
+// The memory an object graph costs: the root's shallow size, and its retained size, the sum of every object
+// reachable from the root that is not shared with the rest of the program. Each object counts once, however many
+// references lead to it. The walk stops at Class objects and at whatever `shared` accepts (interned strings,
+// cached boxes), because dropping the entry would not free them. Sizes come from the `sizer` strategy, in practice
+// Instrumentation.getObjectSize; reading JDK classes' private fields needs --add-opens for their packages.
+public record Footprint(long shallowBytes, long retainedBytes, List<Part> parts) {
+
+    // One object of the graph: its class, its array length (-1 for a non-array) and its shallow size.
+    public record Part(Class<?> type, int arrayLength, long bytes) {}
+
+    public static Footprint of(Object root, Predicate<Object> shared, ToLongFunction<Object> sizer) {
+        Set<Object> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        Deque<Object> pending = new ArrayDeque<>(List.of(root));
+        List<Part> parts = new ArrayList<>();
+        while (!pending.isEmpty()) {
+            Object current = pending.pop();
+            if (seen.add(current) && !(current instanceof Class<?>) && !shared.test(current)) {
+                parts.add(new Part(current.getClass(), arrayLength(current), sizer.applyAsLong(current)));
+                referents(current).forEach(pending::push);
+            }
+        }
+        long retained = parts.stream().mapToLong(Part::bytes).sum();
+        return new Footprint(parts.getFirst().bytes(), retained, List.copyOf(parts));
+    }
+
+    private static int arrayLength(Object object) {
+        return object.getClass().isArray() ? Array.getLength(object) : -1;
+    }
+
+    private static Stream<Object> referents(Object object) {
+        Class<?> type = object.getClass();
+        if (type.isArray()) {
+            return type.getComponentType().isPrimitive() ? Stream.empty() : elements((Object[]) object);
+        }
+        return referenceFields(type).map(field -> read(field, object)).filter(value -> value != null);
+    }
+
+    private static Stream<Object> elements(Object[] array) {
+        return Stream.of(array).filter(element -> element != null);
+    }
+
+    // Instance fields of reference type, declared by the class or any superclass.
+    static Stream<Field> referenceFields(Class<?> type) {
+        return instanceFields(type).filter(field -> !field.getType().isPrimitive());
+    }
+
+    static Stream<Field> instanceFields(Class<?> type) {
+        return Stream.<Class<?>>iterate(type, current -> current != null, Class::getSuperclass)
+                .flatMap(current -> Stream.of(current.getDeclaredFields()))
+                .filter(field -> !Modifier.isStatic(field.getModifiers()));
+    }
+
+    private static Object read(Field field, Object owner) {
+        try {
+            field.setAccessible(true);
+            return field.get(owner);
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException("cannot read " + field, e);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex2/Footprint.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex2/Footprint.java)</sub>
+
+```java
+package dev.interview.jvm.m08.ex2;
+
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+// The redesign of PriceEntry: one object with primitive fields and one int[], instead of a record whose five
+// references lead to eight more objects. Its public behavior is PriceEntry's: the same accessor values, equality
+// that agrees with PriceEntry's, and a lossless round trip. Timestamps are whole seconds in UTC and prices have at
+// most the currency's fraction digits; anything else is rejected instead of being rounded.
+public final class CompactPriceEntry {
+
+    private final long id;
+    private final long priceMinor;
+    private final long epochSecond;
+    private final short currency;
+    private final int[] tiers;
+
+    private CompactPriceEntry(long id, long priceMinor, short currency, long epochSecond, int[] tiers) {
+        this.id = id;
+        this.priceMinor = priceMinor;
+        this.currency = currency;
+        this.epochSecond = epochSecond;
+        this.tiers = tiers;
+    }
+
+    public static CompactPriceEntry from(PriceEntry entry) {
+        short currency = CurrencyTable.indexOf(entry.currency());
+        return new CompactPriceEntry(
+                entry.id(),
+                toMinorUnits(entry.price(), currency),
+                currency,
+                toEpochSecond(entry.timestamp()),
+                toIntArray(entry.tiers()));
+    }
+
+    public PriceEntry toPriceEntry() {
+        return new PriceEntry(id, price(), currency(), timestamp(), tiers());
+    }
+
+    public long id() {
+        return id;
+    }
+
+    public double price() {
+        return (double) priceMinor / CurrencyTable.minorUnitsPerMajor(currency);
+    }
+
+    public long priceMinor() {
+        return priceMinor;
+    }
+
+    public String currency() {
+        return CurrencyTable.code(currency);
+    }
+
+    public LocalDateTime timestamp() {
+        return LocalDateTime.ofEpochSecond(epochSecond, 0, ZoneOffset.UTC);
+    }
+
+    // A fresh list each time: handing out the array itself would let a caller change a cached entry.
+    public List<Integer> tiers() {
+        return Arrays.stream(tiers).boxed().toList();
+    }
+
+    @Override
+    public boolean equals(Object other) {
+        return other instanceof CompactPriceEntry that
+                && id == that.id
+                && priceMinor == that.priceMinor
+                && currency == that.currency
+                && epochSecond == that.epochSecond
+                && Arrays.equals(tiers, that.tiers);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(id, priceMinor, currency, epochSecond, Arrays.hashCode(tiers));
+    }
+
+    @Override
+    public String toString() {
+        return "CompactPriceEntry[id=%d, price=%s %s, timestamp=%s, tiers=%s]"
+                .formatted(id, price(), currency(), timestamp(), Arrays.toString(tiers));
+    }
+
+    // Exact or rejected: 12.34 EUR becomes 1234, while 12.345 EUR, which has no exact minor-unit value, fails.
+    private static long toMinorUnits(double price, short currency) {
+        long perMajor = CurrencyTable.minorUnitsPerMajor(currency);
+        long minor = Math.round(price * perMajor);
+        if ((double) minor / perMajor != price) {
+            throw new IllegalArgumentException(
+                    "price " + price + " has more fraction digits than " + CurrencyTable.code(currency) + " allows");
+        }
+        return minor;
+    }
+
+    // A plain loop, so a cache refresh allocates the entry and this array and nothing else (CacheEntrySizeTest
+    // measures exactly one entry's retained size per refresh).
+    private static int[] toIntArray(List<Integer> values) {
+        int[] array = new int[values.size()];
+        for (int i = 0; i < array.length; i++) {
+            array[i] = values.get(i);
+        }
+        return array;
+    }
+
+    private static long toEpochSecond(LocalDateTime timestamp) {
+        if (timestamp.getNano() != 0) {
+            throw new IllegalArgumentException("timestamp " + timestamp + " is not a whole second");
+        }
+        return timestamp.toEpochSecond(ZoneOffset.UTC);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m08/ex2/CompactPriceEntry.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex2/CompactPriceEntry.java)</sub>
+
+`CurrencyTable` keeps the sorted list and an index map, and returns interned codes, so `currency()` hands back the same `String` object as the literal ([CurrencyTable.java](../labs/jvm/src/main/java/dev/interview/jvm/m08/ex2/CurrencyTable.java)). The child JVM's probe builds the sample entry and prints both footprints ([FootprintProbe.java](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/FootprintProbe.java)).
+
+**Where the bytes go.** Every row below is a size measured with `Instrumentation.getObjectSize` in the lab, and each equals what `ObjectLayout` predicts from the class's instance fields: a 12-byte header by default or 8 with compact headers, the fields, an array's 4-byte length, and padding to 8 [Lab: CacheEntrySizeTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CacheEntrySizeTest.java). The fields of the JDK classes are those declared at `jdk-25-ga` [Src: JDK 25, java.time.LocalDateTime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/LocalDateTime.java) [Src: JDK 25, java.time.LocalDate](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/LocalDate.java) [Src: JDK 25, java.time.LocalTime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/LocalTime.java) [Src: JDK 25, java.util.ImmutableCollections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ImmutableCollections.java).
+
+| Object (HotSpot, 64-bit, JDK 25.0.5.1) | Fields after the header | Default | Compact headers |
+|---|---|---|---|
+| `PriceEntry` (record) | 5 references (20) | 32 | 32 |
+| `Long` | `long` (8) | 24 | 16 |
+| `Double` | `double` (8) | 24 | 16 |
+| `LocalDateTime` | 2 references (8) | 24 | 16 |
+| `LocalDate` | `int`, 2 × `short` (8) | 24 | 16 |
+| `LocalTime` | 3 × `byte`, `int` (7) | 24 | 16 |
+| `ImmutableCollections.ListN` (from `List.copyOf`) | reference, `boolean` (5) | 24 | 16 |
+| `Object[3]` | length (4), 3 references (12) | 32 | 24 |
+| 3 × `Integer` | `int` (4) each | 48 | 48 |
+| `"EUR"` (interned literal, shared) | not retained | 0 | 0 |
+| **`PriceEntry` retained** | 11 objects | **256** | **200** |
+| `CompactPriceEntry` | 3 × `long`, `short`, reference (30) | 48 | 40 |
+| `int[3]` | length (4), 3 × `int` (12) | 32 | 24 |
+| **`CompactPriceEntry` retained** | 2 objects | **80** | **64** |
+
+Read it row by row and the saving explains itself. Nine of the eleven objects disappear, and with them nine headers and nine paddings: a `Long` costs a 4-byte reference plus a 24-byte object to carry 8 bytes of data, while the `long` field costs those 8 bytes and nothing else. The timestamp alone was three objects (72 bytes by default) for what one `long` holds. The tiers were a list object, an array and three boxes (104 bytes) for 12 bytes of `int`s, now one 32-byte `int[]`. The currency costs a 2-byte `short` instead of a 4-byte reference, which in this entry the padding absorbs (30 bytes of fields pad to 48 either way). Two traps show in the same table. The *shallow* size grew, from 32 to 48 bytes, because primitives live inside the object while references point out of it: a heap histogram sorted by shallow size would call the redesign a regression, which is why the criterion is about retained size. And compact headers shrink both designs but leave the `Integer`s at 16 bytes, because 8 + 4 pads back to 16 ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)); turning the flag on alone saves 56 bytes per entry (256 → 200), the redesign 176 (256 → 80), both together 192 (256 → 64) [Lab: CacheEntrySizeTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CacheEntrySizeTest.java).
+
+**What escape analysis removes, and what it cannot.** Escape analysis removes allocations that never leave C2-compiled code ([§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)). The compact entry creates such temporaries on purpose: `timestamp()` builds a `LocalDateTime`, a `LocalDate` and a `LocalTime` on every call. In the lab, a hot loop that reads `entry.timestamp().getHour()` allocated 0 bytes per iteration with C2's defaults and 72 with `-XX:-DoEscapeAnalysis`, the three 24-byte objects of the table [Lab: CacheEntrySizeTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CacheEntrySizeTest.java), so rebuilding the original types in accessors is cheap on hot paths that only read them, once they are compiled and inlined. What it can never remove is the entry itself. A cache stores its entries in a structure that outlives the method, which is the `GlobalEscape` case ([§3](#3-allocation-tlabs-escape-analysis-and-scalar-replacement)): in the lab, a refresh loop that converts a `PriceEntry` and stores the result in a static array allocated, per iteration, at least the entry's 80 retained bytes, with escape analysis on [Lab: CacheEntrySizeTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CacheEntrySizeTest.java). The same holds for the original design: the `Long`, the `Double` and the time objects are stored in the record, so they escape with it. Escape analysis removes a whole allocation or nothing, and it never changes the layout of an object that stays on the heap; only the class design does.
+
+**How each criterion is met** [Lab: FootprintTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/FootprintTest.java) [Lab: CompactPriceEntryTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CompactPriceEntryTest.java) [Lab: CacheEntrySizeTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CacheEntrySizeTest.java).
+- (1) `Ex08.2 · (1) Footprint counts each reachable object once and reports shallow and retained size`: in-process, with a fake sizer (100 bytes for the root, 10 for anything else), a `Leaf` reached through two fields and an array slot counts once, null fields and slots cost nothing, and the result is 100 shallow and 130 retained. `Ex08.2 · (1) Footprint stops at shared constants and at Class objects`: a shared string and a `Class` field are not in the parts. `Ex08.2 · (1) Footprint reports shallow and retained size of an entry graph in both header modes`: in the child JVMs, `PriceEntry` is 32 shallow and 256 retained (200 with compact headers), over 11 objects and without the shared `String`, and `CompactPriceEntry` is 48 and 80 (40 and 64).
+- (2) `Ex08.2 · (2) the accessors return PriceEntry's values and the round trip is lossless`: id, price `1234.5`, minor units `123_450`, the same `"EUR"` object, the timestamp and the tiers come back, and `toPriceEntry()` equals the original. `Ex08.2 · (2) minor units follow the currency: 0 fraction digits for JPY, 3 for KWD`: 1,500 yen is 1,500 minor units and 12.345 dinars 12,345, both round-tripping. `Ex08.2 · (2) equality and hash codes agree with PriceEntry's`: entries built from equal `PriceEntry`s are equal with equal hash codes, and a different tier list or price makes them unequal. `Ex08.2 · (2) a caller cannot change a cached entry through tiers()`: the returned list throws `UnsupportedOperationException` on `set`. `Ex08.2 · (2) values the compact form cannot hold exactly are rejected, not rounded`: `price 12.345 has more fraction digits than EUR allows`, `timestamp 2026-12-06T10:15:30.000000001 is not a whole second`, `unknown currency ABC`, each an `IllegalArgumentException`.
+- (3) `Ex08.2 · (3) CompactPriceEntry retains at most 40% of PriceEntry's bytes under both header modes`: 80 of 256 and 64 of 200, asserted in integer arithmetic (`after × 100 ≤ before × 40`).
+- (4) `Ex08.2 · (4) every object of both graphs has the size §2's rules predict: header, fields, padding`: for each of the 13 objects measured in each mode, the test reads the class's instance fields (superclasses included) by reflection, maps them to `FieldType`s and checks the measured size against `ObjectLayout.DEFAULT` or `ObjectLayout.COMPACT_HEADERS`; arrays against `arraySize`. `Ex08.2 · (4) escape analysis removes the accessor's temporary LocalDateTime but never a stored entry`: below 24 bytes per iteration with defaults and at least 72 without escape analysis for the accessor loop, and at least the measured 80 retained bytes per stored entry. These are JIT effects, so the bounds are wide (STYLE-GUIDE §7.5); the task's runs measured exactly 0, 72 and 80.
+
+**Alternative approach:** a *columnar* cache. Instead of one object per entry, keep parallel arrays, `long[] ids`, `long[] prices`, `short[] currencies`, `long[] seconds`, plus every entry's tiers in one shared `int[]` with an `int[]` of offsets, and give out a lightweight view (an index) instead of an entry object. By [§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s rules, an entry then costs only its elements, 8 + 8 + 2 + 8 bytes, 4 bytes of offset and 4 per tier, with no header and no padding per entry, because a primitive array stores its elements back to back [Lab: ObjectSizesTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s02/ObjectSizesTest.java). A second alternative moves the data off the heap with the FFM API's memory segments ([§8](#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)), which removes it from garbage collection altogether. **Trade-offs:** the object-per-entry design keeps the code ordinary: entries can be put in any map, passed around, compared and replaced one at a time, and the garbage collector frees an evicted entry. The columnar layout saves the remaining header and padding per entry but deletion, resizing and concurrent updates become your code, and every reader must go through index arithmetic; it pays only when the entry count is large and the shape is fixed. Off-heap storage also removes the data from the GC's work, at the price of manual lifetime management (arenas) and of serializing values in and out. Choose the compact class first, and measure again before going further.
+
+**Interviewer follow-ups.**
+- *The cache holds ten million entries. What does the redesign save?* By the table, (256 − 80) × 10,000,000 bytes, about 1.76 GB of live data at default settings, before counting the map's own nodes and keys ([04 §10](04-java-collections-internals.md#10-choosing-a-collection-complexity-memory-and-workload) does that arithmetic for `HashMap`). Less live data also means fewer and shorter collections ([09](09-jvm-garbage-collection.md)). Say "about" and "by the measured sizes on this JVM": the sizes are HotSpot's, not the JVMS's ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers)).
+- *Why not just turn on `-XX:+UseCompactObjectHeaders`?* Do both, but know what each buys: in the lab the flag alone takes the entry from 256 to 200 bytes, the redesign alone to 80, both to 64 [Lab: CacheEntrySizeTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CacheEntrySizeTest.java). The flag shrinks every header but cannot remove an object or a box, and it is off by default in Java 25 [Doc: JEP 519](https://openjdk.org/jeps/519), so it needs a canary rollout of its own.
+- *Why a `long` of minor units and not a `double`, or a `BigDecimal`?* Size is not the reason against `double`: both take 8 bytes. A binary `double` cannot hold most decimal fractions exactly, so sums of prices drift ([01 §2](01-java-oop-fundamentals.md#2-primitive-types-conversions-and-overflow): `0.1 + 0.2` prints `0.30000000000000004`), while an integer count of cents is exact for the currency's precision; the conversion in this solution refuses any price it cannot represent exactly instead of rounding silently. A `BigDecimal` is exact too, but it is a reference to another object per entry, which is the cost this exercise removes.
+- *How do you show the saving in production?* Compare class histograms (`jcmd <pid> GC.class_histogram`) before and after the change: the instance counts of `java.lang.Long`, `java.lang.Double`, `java.time.LocalDate`, `java.time.LocalTime` and `java.lang.Integer` should fall by about one per entry each, and the live heap after a full collection should fall by roughly the per-entry difference times the entry count ([§2](#2-object-layout-headers-compressed-pointers-and-compact-object-headers) Failure modes and operations). A heap dump's retained size of the cache object is the direct measure; reading heap dumps is [10](10-jvm-performance-and-troubleshooting.md)'s.
+
+**Tests:** [FootprintTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/FootprintTest.java), [CompactPriceEntryTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CompactPriceEntryTest.java), [CacheEntrySizeTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/CacheEntrySizeTest.java), with the child-JVM probes [FootprintProbe](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/FootprintProbe.java) and [EntryAllocationProbe](../labs/jvm/src/test/java/dev/interview/jvm/m08/ex2/EntryAllocationProbe.java).
+
+</details>
 
 <!-- TASK: EX-M08-03 -->
 <a id="ex08-3"></a>
