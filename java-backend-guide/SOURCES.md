@@ -1286,8 +1286,13 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#gc()
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/System.html#gc()
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#obsolete-java-options
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#removed-java-options
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html
+- https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html
+- https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html
 - https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html
 - https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html
 - https://docs.oracle.com/en/java/javase/25/gctuning/parallel-collector1.html
@@ -1317,6 +1322,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTable.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTableBarrierSet.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcCause.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcConfig.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gc_globals.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/satbMarkQueue.hpp
@@ -1326,8 +1332,11 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zBarrier.inline.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/universe.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/javaThread.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/jniHandles.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/thread.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/Bits.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ArrayList.java
@@ -1336,8 +1345,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/248
 - https://openjdk.org/jeps/291
 - https://openjdk.org/jeps/307
+- https://openjdk.org/jeps/318
 - https://openjdk.org/jeps/333
 - https://openjdk.org/jeps/363
+- https://openjdk.org/jeps/366
 - https://openjdk.org/jeps/376
 - https://openjdk.org/jeps/377
 - https://openjdk.org/jeps/379
@@ -1346,6 +1357,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/474
 - https://openjdk.org/jeps/490
 - https://openjdk.org/jeps/521
+- https://openjdk.org/jeps/522
+- https://openjdk.org/jeps/523
 
 ## 17 spring-transactions
 

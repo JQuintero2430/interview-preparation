@@ -569,12 +569,175 @@ Questions that drill this section: [Q09.07](#q09-07), [Q09.08](#q09-08), [Q09.09
 ## 4. HotSpot collectors and how the JVM picks one
 <!-- TASK: SEC-M09-04 -->
 ### The problem it solves
+
+A team moves an order service from an 8-core VM to Kubernetes, with the same image, the same start script and the same 1 GB heap, and sets the pod's CPU limit to one core because the service is mostly idle. The next week, p99 latency doubles at the same traffic, and the GC log, which nobody had read since the move, has a different first line: `Using Serial` instead of `Using G1`. Nothing in the deployment chose a collector; the JVM chose one at start-up from the CPUs and memory it saw, and the new pod looked like a small machine. A second team upgrades a service from Java 8 to 17 and copies the old start script with it; the JVM does not start at all, because the script still says `-XX:+UseConcMarkSweepGC`. Both incidents come from the same gap: not knowing which collectors a Java 25 JVM has, which one it runs when nobody says, and what an old flag does today. This section covers the six collectors of HotSpot in Java 25 and their design goals, the ergonomic rule that picks one, the selection flags and the retired ones, and the trade-off table used to choose.
+
 ### Mental model
+
+Think of the cleaning staff of a supermarket. **Serial** is one cleaner who closes the shop, cleans it alone and reopens: no coordination cost, fine for a corner shop. **Parallel** sends a whole team when the shop closes: the shop is closed for less time per clean, and the team cleans the most floor per hour, but the shop is still closed while they work. **G1** divides the floor into aisles and, with a promise about how long the doors stay shut, closes briefly to clean only the dirtiest aisles, while some of the inspection happens with customers inside. **ZGC** and **Shenandoah** clean with the customers inside almost all the time, closing the doors only for moments; the price is that every customer has to follow a few extra rules (the barriers of [§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)) and the cleaners take some of the till staff's time. **Epsilon** is no cleaner at all: the shop closes for good when the floor is full. The manager hires one crew per shop and keeps it until the shop restarts.
+
+```mermaid
+flowchart TD
+    A["No collector flag: G1 (server-class machine)"] --> B{"Measured p99 pause above the latency budget, after heap sizing?"}
+    B -- yes --> C["ZGC (or Shenandoah, if the build ships it)"]
+    B -- no --> D{"One CPU or a small heap, footprint first?"}
+    D -- yes --> E[Serial]
+    D -- no --> F{"Batch job: total throughput only, long pauses acceptable?"}
+    F -- yes --> G[Parallel]
+    F -- no --> H[Stay on G1]
+```
+
+What to notice: the default is the first answer, and every arrow away from it starts from a measurement or a hard constraint (one CPU, a batch job), not from a collector's reputation.
+
 ### How it actually works
+
+**One collector per JVM, fixed at start-up.** HotSpot keeps a list of the collectors compiled into the build, each switched on by one boolean flag: `-XX:+UseSerialGC`, `-XX:+UseParallelGC`, `-XX:+UseG1GC`, `-XX:+UseZGC`, `-XX:+UseShenandoahGC` and `-XX:+UseEpsilonGC`. At start-up it checks that exactly one is set; with none set it picks one (ergonomics, below), and with two set it stops with "Multiple garbage collectors selected" [Src: HotSpot jdk-25-ga, gcConfig.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcConfig.cpp) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). There is no switching later: a different collector is a restart, and each flag in the lab overrides the pick, even on one processor [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+
+**The collectors in Java 25 and what each is designed for.**
+
+- **Serial** "uses a single thread to perform all garbage collection work, which makes it relatively efficient because there is no communication overhead between threads"; the GC Tuning Guide places it on single-processor machines and on "applications with small data sets (up to approximately 100 MB)" [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html). Young collections copy, full collections mark-compact, all stop-the-world ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)).
+- **Parallel**, "also known as throughput collector", is "a generational collector similar to the serial collector" whose difference is that "the parallel collector has multiple threads that are used to speed up garbage collection" [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html). Every collection still stops the application; Parallel only makes each stop shorter by using more threads, and it has no concurrent phase.
+- **G1** "is a mostly concurrent collector", designed "to meet a pause-time goal with high probability, while achieving high throughput", and is "selected by default on most hardware and operating system configurations" [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html). Its pause goal, `-XX:MaxGCPauseMillis`, defaults to 200 milliseconds and is "a soft goal"; "the other generational collectors do not use a pause time goal by default" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). Regions, remembered sets and mixed collections are [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)'s.
+- **ZGC** "provides max pause times under a millisecond, but at the cost of some throughput", with "pause times … independent of heap size", for heaps "from a few hundred megabytes to 16TB" [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html). It became a product feature in Java 15 [Doc: JEP 377](https://openjdk.org/jeps/377), generational in Java 21 [Doc: JEP 439](https://openjdk.org/jeps/439), and generational is its only mode since Java 24 [Removed in Java 24: non-generational ZGC] [Doc: JEP 490](https://openjdk.org/jeps/490).
+- **Shenandoah** "reduces GC pause times by doing evacuation work concurrently with the running Java threads", so that pause times "are independent of heap size" [Doc: JEP 189](https://openjdk.org/jeps/189); it became a product feature in Java 15 [Doc: JEP 379](https://openjdk.org/jeps/379). Its generational mode (`-XX:ShenandoahGCMode=generational`) is a product option in Java 25, and the default mode is still single-generation: "By default, Shenandoah will continue to use a single generation" [Final since Java 25, JEP 521] [Doc: JEP 521](https://openjdk.org/jeps/521). Whether a JDK has Shenandoah is decided when the JDK is built: a build without it rejects the flag with "Option -XX:+UseShenandoahGC not supported" [Src: HotSpot jdk-25-ga, gcConfig.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcConfig.cpp). Oracle's GC Tuning Guide and `java` man page for 25 do not document it [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html); the Temurin 25.0.5.1 build the lab runs on has it [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+- **Epsilon** [Experimental in Java 11: -XX:+UnlockExperimentalVMOptions] "handles memory allocation but does not implement any actual memory reclamation mechanism. Once the available Java heap is exhausted, the JVM will shut down"; its JEP aims it at performance and memory-pressure testing [Doc: JEP 318](https://openjdk.org/jeps/318). Without the unlock flag the JVM does not start [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). It is a test tool, not a production collector.
+
+**How the JVM picks one: ergonomics.** With no selection flag, the rule is "Garbage-First (G1) Collector on server-class machines, Serial Collector otherwise", and "the VM considers machines as server-class if the VM detects two or more processors and physical memory larger than or equal to 1792 MB" [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). In HotSpot the check is `os::is_server_class_machine()`: at least 2 active processors and at least 2 GB of physical memory minus 256 MB allowed to be "missing" (hence 1792 MB); on CPUs that report several logical processors per package it also divides the processor count by that number and requires at least two packages; and the flags `-XX:+AlwaysActAsServerClassMachine` and `-XX:+NeverActAsServerClassMachine` override the test [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp) [Src: HotSpot jdk-25-ga, gcConfig.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcConfig.cpp). On Linux, container support (on by default) makes the JVM determine "the amount of memory and number of processors that are available to a Java process running in docker containers" from the container, and `-XX:ActiveProcessorCount` overrides the processor count [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). So a pod limited to one CPU, or to less than 1792 MB, gets Serial. In the lab, `-XX:ActiveProcessorCount=1` gives `Using Serial` and `=4` gives `Using G1`; and `-XX:MaxRAM=1g`, which caps the memory the heap is sized from, does not change the pick, because the test reads physical memory, not `MaxRAM` [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). `-XX:+PrintFlagsFinal` shows who decided: the collector's flag is `{ergonomic}` when the JVM picked it and `{command line}` when someone chose it [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+
+**Retired flags: an error or a warning.** The `java` man page sorts retired options into two groups: obsolete options "are still accepted but ignored, and a warning is issued when they're used", while removed options result in "an error of: Unrecognized VM option" [Doc: java 25 man page, obsolete options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#obsolete-java-options) [Doc: java 25 man page, removed options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#removed-java-options). An unrecognized option stops the JVM before `main`. In Java 25:
+
+| Flag | What it did | Java 25 behavior |
+|---|---|---|
+| `-XX:+UseConcMarkSweepGC` | selected CMS; deprecated in 9, removed in 14 | "Unrecognized VM option": the JVM does not start |
+| `-XX:-UseParallelOldGC` | paired Parallel's young collector with Serial's old one; deprecated in 14 | "Unrecognized VM option": the JVM does not start |
+| `-XX:±ZGenerational` | chose ZGC's mode; deprecated in 23, obsolete in 24 | "Ignoring option ZGenerational; support was removed in 24.0", and ZGC runs generational |
+| `-XX:+UseEpsilonGC` without `-XX:+UnlockExperimentalVMOptions` | (experimental since 11) | the JVM does not start: the option "is experimental and must be enabled via -XX:+UnlockExperimentalVMOptions" |
+
+[Doc: JEP 291](https://openjdk.org/jeps/291) [Doc: JEP 363](https://openjdk.org/jeps/363) [Doc: JEP 366](https://openjdk.org/jeps/366) [Doc: JEP 474](https://openjdk.org/jeps/474) [Doc: JEP 490](https://openjdk.org/jeps/490) [Src: HotSpot jdk-25-ga, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java) [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java)
+
+The CMS flag went through both stages. In Java 14, JEP 363 made it print a warning ("Ignoring option UseConcMarkSweepGC; support was removed in <version>") and "the VM will continue execution using the default collector" [Doc: JEP 363](https://openjdk.org/jeps/363); by Java 25 it is unrecognized and the JVM exits [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java). `ZGenerational` is in the first stage today: HotSpot's table of special flags lists it as deprecated in 23 and obsolete in 24, with no expiry release yet [Src: HotSpot jdk-25-ga, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp).
+
+**Throughput, latency, footprint: the trade-off.** The GC Tuning Guide frames tuning as two goals, a maximum pause time and an application throughput goal (`-XX:GCTimeRatio`, "the ratio of garbage collection time to application time is 1/(1+nnn)"), with footprint as the third pressure that shrinks the heap once both are met [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). Each collector picks a point among the three. The cells are qualitative on purpose: the only numbers are the ones the sources state.
+
+| Collector | Pauses | Throughput and CPU | Memory footprint | Fits |
+|---|---|---|---|---|
+| Serial | every collection stops the application, single-threaded | no thread coordination; JEP 523 found it had "significant advantages in throughput and footprint" in constrained environments | the smallest | one CPU, heaps up to about 100 MB |
+| Parallel | every collection stops the application, multi-threaded; "pauses of one second or longer" acceptable | the highest on multiprocessors: "peak application performance is the first priority" | no concurrent-cycle headroom needed | batch and offline jobs |
+| G1 | mostly short young and mixed pauses aimed at a soft 200 ms goal; marking concurrent | high, minus SATB and remembered-set barrier work | remembered sets per region, headroom for concurrent marking | the default for services |
+| ZGC | "under a millisecond", independent of heap size | "at the cost of some throughput": load and store barriers, concurrent threads | needs heap headroom so allocation continues during a cycle | strict latency, large heaps |
+| Shenandoah | short, independent of heap size | "trades concurrent cpu cycles and space for pause time improvements" | extra space, as its JEP says | strict latency, on builds that ship it |
+
+[Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Doc: JEP 189](https://openjdk.org/jeps/189) [Doc: JEP 523](https://openjdk.org/jeps/523)
+
+The guide's own advice for choosing starts from the default: "Unless your application has rather strict pause-time requirements, first run your application and allow the VM to select a collector", then adjust the heap size, and only then change collector: Serial for small data sets or a single processor without pause requirements, Parallel when "peak application performance is the first priority" and "pauses of one second or longer are acceptable", G1 when "response time is more important than overall throughput", ZGC when "response time is a high priority" [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html). Measuring before and after a switch is [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s and [10](10-jvm-performance-and-troubleshooting.md)'s.
+
+**Class unloading, by collector.** A class is unloaded when its class loader becomes unreachable ([08 §5](08-jvm-memory-and-class-loading.md#5-class-loaders-delegation-identity-custom-loaders-and-leaks)), and only a collection that traces the whole heap can prove that. In the lab, every Java 25 collector unloaded the class of a dropped `URLClassLoader` within a few `System.gc()` requests [Lab: ClassUnloadingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/ClassUnloadingTest.java). G1 also unloads at the end of a concurrent marking cycle, controlled by `ClassUnloadingWithConcurrentMark` ("Do unloading of classes with a concurrent marking cycle", on by default) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp): with only concurrent cycles running (`-XX:+ExplicitGCInvokesConcurrent`), the class was unloaded with the flag on and never with it off [Lab: ClassUnloadingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/ClassUnloadingTest.java). That ability is why JEP 248 called G1, after concurrent class unloading arrived in 8u40, "a fully-featured garbage collector, ready to be the default" [Doc: JEP 248](https://openjdk.org/jeps/248).
+
 ### Code
+
+The approach: a service should know, and log, which collector it runs, because the JVM may have picked it. The `GarbageCollectorMXBean` names are fixed per collector in HotSpot, so a small enum can name the collector from them; the lab then runs one child JVM per configuration and checks both the `-Xlog:gc` start-up line and the enum.
+
+1. Read the names of the `GarbageCollectorMXBean`s.
+2. Return the first collector whose expected bean names are all present (order does not matter: Parallel lists its old-generation bean first).
+3. Fail loudly on unknown names rather than guess, so a new JDK or a different build shows up in a test.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/s04/RunningCollector.java
+public enum RunningCollector {
+    SERIAL("Copy", "MarkSweepCompact"),
+    PARALLEL("PS Scavenge", "PS MarkSweep"),
+    G1("G1 Young Generation", "G1 Old Generation"),
+    ZGC("ZGC Minor Cycles", "ZGC Major Cycles"),
+    SHENANDOAH("Shenandoah Cycles", "Shenandoah Pauses"),
+    EPSILON("Epsilon Heap");
+
+    // Log this once at start-up: the JVM may have picked the collector, and the pick depends on the machine.
+    public static RunningCollector current() {
+        return fromBeanNames(ManagementFactory.getGarbageCollectorMXBeans().stream()
+                .map(GarbageCollectorMXBean::getName)
+                .toList());
+    }
+
+    public static RunningCollector fromBeanNames(List<String> names) {
+        return Arrays.stream(values())
+                .filter(collector -> names.containsAll(collector.beanNames))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("unknown collector beans: " + names));
+    }
+}
+```
+
+The test that reproduces the opening incident: the same program, started once with one active processor and once with four.
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java
+    @Test
+    @DisplayName("M09 §4 · with one active processor the JVM picks Serial, with four it picks G1")
+    void ergonomicChoice_followsTheProcessorCount() throws Exception {
+        var one = probe(List.of("-XX:ActiveProcessorCount=1", "-Xlog:gc"));
+        var four = probe(List.of("-XX:ActiveProcessorCount=4", "-Xlog:gc"));
+
+        assertThat(one.lines()).first().satisfies(line -> assertThat(line).endsWith("[gc] Using Serial"));
+        assertThat(one.lines()).contains("running: SERIAL");
+        assertThat(four.lines()).first().satisfies(line -> assertThat(line).endsWith("[gc] Using G1"));
+        assertThat(four.lines()).contains("running: G1");
+    }
+```
+
+The bean names behind the enum, as `SelectionProbe` printed them (2026-12-07, JDK 25.0.5.1 Temurin; one line per collector, joined here). G1 has a third bean for its concurrent cycle, and ZGC and Shenandoah report cycles and pauses separately, which matters when a dashboard sums "GC time" across beans ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java):
+
+```text
+Serial      Copy, MarkSweepCompact
+Parallel    PS MarkSweep, PS Scavenge
+G1          G1 Young Generation, G1 Concurrent GC, G1 Old Generation
+ZGC         ZGC Minor Cycles, ZGC Minor Pauses, ZGC Major Cycles, ZGC Major Pauses
+Shenandoah  Shenandoah Pauses, Shenandoah Cycles
+Epsilon     Epsilon Heap
+```
+
+To check a JVM without changing code:
+
+```bash
+java -Xlog:gc -version                                       # first line: [gc] Using G1 (or Serial, Parallel, ...)
+java -XX:+PrintFlagsFinal -version | grep -E 'Use\w+GC '     # {ergonomic} = picked by the JVM, {command line} = chosen
+jcmd <pid> VM.flags                                          # the flags in force in a running JVM
+```
+
 ### Failure modes and operations
+
+- **A silent switch to Serial.** A JVM without a collector flag in a container with one CPU, or less than 1792 MB, runs Serial; every collection stops all application threads, and old-generation collections are full collections ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)) [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). Nothing fails; latency changes. The evidence is the `Using …` line at the top of the GC log and the `{ergonomic}` origin in `-XX:+PrintFlagsFinal`. Under load it gets worse: more allocation means more collections, and during each one nothing but the single GC thread runs.
+- **A retired flag stops the JVM.** An upgrade that carries old flags fails at start-up with "Unrecognized VM option" for CMS and `UseParallelOldGC`, before any health check can run; on Java 14 the CMS flag was instead ignored and the JVM fell back to the default collector without failing [Doc: JEP 363](https://openjdk.org/jeps/363) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). Flags from several places (a base image, a start script, a platform's environment variable) are the usual source; [07 §10](07-java-modern-language-features.md#10-migration-paths-from-java-8-to-25) covers the rest of the Java 8 → 25 upgrade.
+- **Two selection flags.** A base image that sets one collector and a start script that sets another stop the JVM with "Multiple garbage collectors selected" [Src: HotSpot jdk-25-ga, gcConfig.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcConfig.cpp) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+- **A low-latency collector on a throughput job.** ZGC and Shenandoah buy short pauses with barriers in the application's threads and with concurrent GC threads ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)); a nightly batch job, which only cares when it finishes, then takes longer for pauses nobody would have noticed. The GC Tuning Guide's own rule points such jobs at Parallel [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html) [Doc: JEP 189](https://openjdk.org/jeps/189).
+- **A collector missing from the build.** A start script with `-XX:+UseShenandoahGC` that works on one vendor's JDK fails on a build compiled without Shenandoah, with "Option -XX:+UseShenandoahGC not supported" [Src: HotSpot jdk-25-ga, gcConfig.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcConfig.cpp). Changing the base image's JDK vendor is a change to test like a release.
+- **Observability and deployment.** The collector is visible in three places: the `Using …` log line, the MXBean names (which is what metrics libraries export, so a dashboard built for G1's bean names shows nothing for ZGC), and `jcmd <pid> VM.flags` [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). GC thread counts also follow the CPUs the JVM sees: `-XX:ParallelGCThreads` "depends on the number of CPUs available to the JVM and the garbage collector selected" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java); sizing for containers is [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s and the pod side is [49](49-containers-kubernetes-and-aws.md)'s.
+
+> [!IMPORTANT]
+> **Production scenario: the pod that became a small machine.** *As the interviewer frames it:* "We moved a payments API from VMs with 8 vCPUs to Kubernetes. To pack more pods per node we set `resources.limits.cpu: 1` and `memory: 2Gi`, kept `-Xmx1g`, and changed nothing else. Average latency is the same, but p99 went from 80 ms to 400 ms, and the spikes line up with GC pauses of 300 to 600 ms. On the VMs the longest pause was about 40 ms."
+> **Reasoning.** The start script never chose a collector, so the JVM chose one from what it saw. With container support on, the JVM takes the processor count from the pod's CPU limit, and one processor fails the server-class test, so the pods run Serial instead of G1 [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java) [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). Serial collects the old generation only with full, single-threaded, stop-the-world collections of the whole 1 GB heap, which explains spikes an order of magnitude above G1's mixed pauses; G1 had a 200 ms pause goal and concurrent marking, Serial has neither [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). Evidence: the first line of the GC log says `Using Serial`; `-XX:+PrintFlagsFinal` with the same options shows `UseSerialGC` with the origin `{ergonomic}`; the GC metrics' bean names change from `G1 …` to `Copy` and `MarkSweepCompact`. Fix: either give the pod at least 2 CPUs, which keeps the ergonomic choice on G1, or state the collector explicitly (`-XX:+UseG1GC`) so the choice no longer depends on the pod size; with one CPU, G1's concurrent work competes with the request threads on that core, so a second CPU is the better fix for a latency-sensitive API. Prevention: set the collector in the image's start script, log `RunningCollector.current()` or the `Using …` line at start-up, and alert on collector changes between releases. Java 27 removes this trap by selecting G1 in all environments [Doc: JEP 523](https://openjdk.org/jeps/523), but no LTS release has that yet.
+
+> [!NOTE]
+> **Version notes.** Java 8: Parallel is the default on server-class machines ("a throughput-oriented collector such as the Parallel GC, which is currently the default"), and CMS is available [Doc: JEP 248](https://openjdk.org/jeps/248). Java 9: G1 becomes the default on server configurations [Doc: JEP 248](https://openjdk.org/jeps/248); CMS is deprecated [Deprecated since Java 9 — use G1] [Doc: JEP 291](https://openjdk.org/jeps/291). Java 11: Epsilon and ZGC arrive as experimental [Doc: JEP 318](https://openjdk.org/jeps/318) [Doc: JEP 333](https://openjdk.org/jeps/333). Java 14: CMS is removed (its flag ignored with a warning at first, unrecognized by Java 25) [Removed in Java 14] [Doc: JEP 363](https://openjdk.org/jeps/363); `-XX:-UseParallelOldGC` is deprecated [Doc: JEP 366](https://openjdk.org/jeps/366). Java 15: ZGC and Shenandoah become product features [Doc: JEP 377](https://openjdk.org/jeps/377) [Doc: JEP 379](https://openjdk.org/jeps/379). Java 21: generational ZGC [Final since Java 21, JEP 439] [Doc: JEP 439](https://openjdk.org/jeps/439); Java 23 makes it ZGC's default mode [Doc: JEP 474](https://openjdk.org/jeps/474) and Java 24 removes the other mode, so `ZGenerational` is ignored with a warning [Doc: JEP 490](https://openjdk.org/jeps/490). Java 25 (default): generational Shenandoah is a product option, not the default mode [Final since Java 25, JEP 521] [Doc: JEP 521](https://openjdk.org/jeps/521). Not in an LTS release: Java 26 reduces G1's synchronization to raise its throughput [Doc: JEP 522](https://openjdk.org/jeps/522), and Java 27 makes G1 the default in all environments, so a 1-CPU container no longer gets Serial [Doc: JEP 523](https://openjdk.org/jeps/523).
+
 ### Best practices and anti-patterns
+
+- Do state the collector explicitly in production start scripts, because the ergonomic choice depends on the CPUs and memory of whatever machine or pod the JVM lands on, and the same image can run Serial in one environment and G1 in another [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+- Do start from G1 and move only with a measured reason, because the GC Tuning Guide's own procedure is to let the JVM select, size the heap, and only then change collector [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html).
+- Do log the running collector at start-up and export it with the GC metrics, because a dashboard keyed to one collector's MXBean names goes blank, not red, when the collector changes [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+- Do audit JVM flags on every Java upgrade with `-XX:+PrintFlagsFinal` and a start-up smoke test, because removed GC flags stop the JVM and obsolete ones are silently ignored [Doc: java 25 man page, removed options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#removed-java-options) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+- Do choose Parallel for batch jobs that only care about total run time, because it is the throughput collector and long pauses cost them nothing [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html).
+- Do not run Epsilon in production, because it never reclaims memory and the JVM shuts down when the heap is full; use it to measure a workload's allocation or the cost of another collector's barriers [Doc: JEP 318](https://openjdk.org/jeps/318).
+- Do not copy a CMS-era tuning block into a modern start script, because those flags either stop the JVM or tune a collector that no longer exists ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)) [Doc: JEP 363](https://openjdk.org/jeps/363).
+
 ### Misconceptions and traps
+
+- *"ZGC is always better than G1."* ZGC's pauses are shorter, "but at the cost of some throughput", and it needs CPU for concurrent threads and heap headroom for allocation during a cycle [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). For a service whose p99 already meets its budget on G1, switching buys nothing and costs CPU. The myth comes from benchmarks that report pause times only.
+- *"Parallel is obsolete."* It is still a product collector in Java 25, and the GC Tuning Guide still recommends it when "peak application performance is the first priority" and long pauses are acceptable [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). What was deprecated in Java 14 was one pairing, Parallel's young collector with Serial's old one [Doc: JEP 366](https://openjdk.org/jeps/366). The myth comes from Java 9, when Parallel stopped being the default.
+- *"G1 is the default everywhere since Java 9."* It is the default on server-class machines; a JVM that sees one processor or less than 1792 MB runs Serial in every LTS release up to 25 [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). Java 27 changes that [Doc: JEP 523](https://openjdk.org/jeps/523). The myth comes from JEP 248's title, which leaves out the "server configurations" of its summary.
+- *"An old GC flag is just ignored."* Once true for CMS: in Java 14 the JVM warned and ran the default collector [Doc: JEP 363](https://openjdk.org/jeps/363). Now: the CMS and `UseParallelOldGC` flags are unrecognized and the JVM does not start, while `ZGenerational` is still ignored with a warning [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java) [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java). Which of the two a flag gets depends on how far through its retirement it is [Doc: java 25 man page, obsolete options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#obsolete-java-options).
+- *"`-XX:MaxRAM` (or `-Xmx`) decides whether the JVM is server-class."* The server-class test reads the processor count and the physical memory the JVM detects; in the lab `-XX:MaxRAM=1g` on a 16 GB machine still selected G1 [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). The confusion comes from `MaxRAM`'s role in heap sizing, which is [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s.
+
+Questions that drill this section: [Q09.10](#q09-10), [Q09.11](#q09-11), [Q09.12](#q09-12).
 <!-- /TASK: SEC-M09-04 -->
 
 ## 5. G1 in depth: regions, remembered sets, mixed collections and humongous objects
