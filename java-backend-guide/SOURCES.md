@@ -1281,6 +1281,31 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/243
 - https://openjdk.org/jeps/377
 
+## 09 jvm-garbage-collection
+
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#gc()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/System.html#gc()
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.2
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3
+- https://docs.python.org/3/library/gc.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/stringTable.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/oopMap.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1CollectedHeap.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1RootProcessor.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/parallel/parallelScavengeHeap.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/universe.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/javaThread.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/jniHandles.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/thread.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/Bits.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ArrayList.java
+- https://openjdk.org/jeps/376
+- https://openjdk.org/jeps/444
+
 ## 17 spring-transactions
 
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/module/spring-boot-jdbc/src/main/java/org/springframework/boot/jdbc/autoconfigure/DataSourceTransactionManagerAutoConfiguration.java
