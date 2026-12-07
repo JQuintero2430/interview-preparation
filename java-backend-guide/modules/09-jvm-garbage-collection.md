@@ -377,12 +377,193 @@ Questions that drill this section: [Q09.04](#q09-04), [Q09.05](#q09-05), [Q09.06
 ## 3. Collection algorithms: mark-sweep, mark-compact, copying, concurrent marking and barriers
 <!-- TASK: SEC-M09-03 -->
 ### The problem it solves
+
+Two services run the same code on the same 8 GB heap. The first, on an old Java 8 start script with `-XX:+UseConcMarkSweepGC`, ran for days with pauses of a few milliseconds and then, once a week, stopped for several seconds while its log said the old generation still had gigabytes free. The second runs a low-pause collector: it never pauses for long, yet it needs more CPU than the first for the same traffic, and when traffic spikes its threads slow down without any pause in the log. Neither behavior makes sense if "the GC" is one black box. The first collector freed memory without moving objects, so its free space broke into holes too small for the objects being promoted, and only a stop-the-world compaction could fix that. The second moves objects while the application runs, and pays for it with code that runs on every reference read or write in the application's own threads. This section explains the three ways of reclaiming memory (mark-sweep, mark-compact and copying), what each costs and where HotSpot uses each, then how a collector marks while the application keeps changing the object graph, and why that needs **barriers**: small pieces of code the JVM adds around reference loads and stores.
+
 ### Mental model
+
+Think of a car park after a concert. **Mark-sweep** walks every row and puts a "free" sign on each empty space: quick to do, but the free spaces stay scattered, and a coach that needs four spaces in a row cannot park although a hundred single spaces are free. **Mark-compact** asks every remaining car to move forward until the rows are packed, and gives everyone the new space number; afterwards, the whole back of the car park is one empty block. **Copying** opens a second, empty car park and drives only the remaining cars across, one after another; the old car park is then empty in one go, and the work depended only on how many cars were left, not on how big the car park was.
+
+Marking while the application runs is like counting the cars in the car park while people are still moving them around. A counter who has finished row A and moves on to row B can miss a car that a driver moves from row B, not yet counted, into row A, already counted. A barrier is the rule every driver follows while the count is running: "before you take a car out of a row, tell the counter", or "after you park in a counted row, tell the counter to count that row again".
+
+```mermaid
+stateDiagram-v2
+    [*] --> White: marking starts (every object)
+    White --> Grey: a root or a scanned object points to it
+    Grey --> Black: the marker has scanned its fields
+    Black --> Grey: incremental-update barrier (a white object stored into it)
+    White --> Grey: SATB barrier (its reference is about to be overwritten)
+    Black --> [*]: marking ends: live
+    White --> [*]: marking ends: garbage
+```
+
+What to notice: marking ends when nothing is grey, and everything still white is freed. The two barrier arrows exist only because the application keeps storing references while the marker works; without them, a reference stored into a black object is never looked at again.
+
 ### How it actually works
+
+**Every algorithm starts by marking.** A tracing collector first finds the live objects by following references from the roots ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)). The classic description uses three colors: **white** (not reached yet; still white at the end means garbage), **grey** (reached, but its fields not scanned yet) and **black** (reached and scanned). HotSpot's G1 uses the same vocabulary in its marking code, where marking an object and pushing it on the work queue is "grey the object" and the work queues hold "grey objects" [Src: HotSpot jdk-25-ga, g1ConcurrentMark.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1ConcurrentMark.hpp). The three algorithms differ in what they do once the live objects are known.
+
+**Mark-sweep** leaves live objects where they are and turns the space between them into free blocks, which a later allocation finds in **free lists** (lists of free blocks by size). The sweep reads the whole heap, live or dead, and the free space is only as useful as its largest hole: in the lab's model heap of 64 slots filled with 2-slot objects, a sweep that frees every other object leaves 32 free slots, the largest hole is 2 slots, and a 4-slot allocation fails [Lab: SlotHeapTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java). That is **fragmentation**. HotSpot's last non-moving old generation was CMS's: it kept its free space in free lists (`CompactibleFreeListSpace`) and could start a collection early because of "excessive fragmentation in the generation" [Src: HotSpot jdk-11+28, compactibleFreeListSpace.hpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/compactibleFreeListSpace.hpp) [Src: HotSpot jdk-11+28, concurrentMarkSweepGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/concurrentMarkSweepGeneration.cpp). CMS was deprecated in Java 9 and removed in Java 14 [Doc: JEP 291](https://openjdk.org/jeps/291) [Doc: JEP 363](https://openjdk.org/jeps/363), so no collector in Java 25 has a sweep-only old generation.
+
+**Mark-compact** moves the live objects together so the free space becomes one block, and allocation goes back to bumping a pointer ([08 §3](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement)). Moving an object means every reference to it must change, so compaction is a sequence of passes. Serial's full collection is HotSpot's plainest example, a "global mark-compact garbage collection … using a four-phase pointer forwarding algorithm" [Src: HotSpot jdk-25-ga, serialFullGC.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/serialFullGC.hpp), and its log names the four phases [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java):
+
+1. **Mark live objects** from the roots.
+2. **Compute new object addresses**: walk the heap in address order and give each live object its destination, recorded as a **forwarding pointer** in the object (the mark word has room for it, [08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers)).
+3. **Adjust pointers**: rewrite every reference, in roots and in live objects, to the forwarded address.
+4. **Move objects** to their new addresses.
+
+The work grows with the size of the heap (the walks in phases 2 and 4) and with the number of references (phase 3), and everything happens while the application is stopped. In the lab's model, compaction of the same fragmented heap leaves one 32-slot free block, keeps the live objects in their original order, and the 4-slot allocation succeeds [Lab: SlotHeapTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java). Parallel's full collection is a parallel mark-compact (its log shows `Marking Phase`, `Summary Phase`, `Adjust Pointers` and `Compaction Phase`), and G1's full collection is too: the GC Tuning Guide calls it "an in-place stop-the-world full heap compaction", and its log shows `Phase 1: Mark live objects` to `Phase 4: Compact heap` [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java).
+
+**Copying** marks and moves in one pass: each live object reached is copied into an empty **to-space** with a bump pointer, a forwarding pointer is left in the old copy, and when the pass ends the whole **from-space** is free. The cost is proportional to the live objects only, because dead objects are never read, and the price is the to-space that must be kept empty [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html). In the lab's model, evacuating the heap with 16 live 2-slot objects copies 32 slots, while the sweep of the same heap visited all 64 [Lab: SlotHeapTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java). This is the young collection of [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections), where the survivor spaces are the to-space [Src: HotSpot jdk-25-ga, defNewGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/defNewGeneration.cpp), and it is how G1 reclaims space: "G1 reclaims space mostly by using evacuation: live objects found within selected memory areas to collect are copied into new memory areas, compacting them in the process" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). G1 copies region by region, so it needs free regions as its to-space, not half the heap ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)).
+
+| | Mark-sweep | Mark-compact | Copying (evacuation) |
+|---|---|---|---|
+| Work grows with | marking: live objects; sweep: the whole heap | live objects, then the heap (address-order walks) and references | live objects only |
+| Free space after | scattered holes, free lists | one block, bump allocation | one block (the whole from-space), bump allocation |
+| Moves objects | no | yes, references updated in a separate pass | yes, forwarding pointer left while copying |
+| Extra space | none | none (in place) | an empty to-space or free regions |
+| In HotSpot 25 | no collector (CMS, removed in Java 14) | Serial, Parallel and G1 full collections | Serial and Parallel young collections; G1 young and mixed collections; ZGC and Shenandoah, concurrently |
+
+[Src: HotSpot jdk-25-ga, serialFullGC.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/serialFullGC.hpp) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Doc: JEP 363](https://openjdk.org/jeps/363) [Doc: JEP 333](https://openjdk.org/jeps/333) [Doc: JEP 189](https://openjdk.org/jeps/189) [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java) [Lab: SlotHeapTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java)
+
+**Concurrent marking and the lost object.** Marking a large old generation inside a pause would make the pause as long as the live set is big, so G1, ZGC and Shenandoah mark while the application runs. The application's threads are called the **mutator** in collector literature, because they mutate the object graph the marker is reading. A concurrent marker can then miss a live object. Two things must both happen while marking runs:
+
+1. The mutator stores a reference to a white object into a black object, which the marker will not scan again.
+2. The mutator erases every path to that white object from grey objects, so the marker will not reach it some other way.
+
+The white object is then still white when marking ends, and it is freed while the application holds a reference to it. In the lab's model, with root A → B → C: the marker scans A (A black, B grey), the mutator stores C into A and clears B's reference to C, and marking finishes with C white although C is reachable from A [Lab: TriColorMarkingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/TriColorMarkingTest.java). A collector prevents this by breaking one of the two conditions, with code the JVM runs around every reference store while marking is active.
+
+```mermaid
+sequenceDiagram
+    participant M as Marker
+    participant A as Mutator
+    M->>M: scan A: A black, B grey
+    A->>A: A.z = C (store into black A)
+    A->>A: B.y = null (last grey path to C erased)
+    Note over A: SATB pre-write barrier: the old value C is queued for the marker
+    M->>M: scan B (nothing to C), then the queued C
+    Note over M: without the barrier, C ends white and is freed while A refers to it
+```
+
+What to notice: the race needs both stores, and SATB breaks it by remembering the *old* value of the erased reference, not by looking at the new one.
+
+**Snapshot-at-the-beginning (SATB)** breaks condition 2. A **pre-write barrier** records the value a store is about to overwrite, so nothing reachable when marking started can disappear from the marker's view. G1's marking "uses an algorithm called Snapshot-At-The-Beginning (SATB). It takes a virtual snapshot of the heap at the time of the Concurrent Start pause. All objects that were live at the start of marking are considered live for the remainder of marking" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). In HotSpot, G1's `write_ref_field_pre` loads the old value of the field and, if it is not null and marking is active, puts it in the thread's SATB queue; "SATB is only active during marking", and outside marking the barrier returns at once [Src: HotSpot jdk-25-ga, g1BarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.inline.hpp) [Src: HotSpot jdk-25-ga, satbMarkQueue.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/satbMarkQueue.hpp). Shenandoah keeps the same kind of SATB queues for its concurrent marking [Src: HotSpot jdk-25-ga, shenandoahBarrierSet.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahBarrierSet.hpp). The price is **floating garbage**: an object that dies during marking is still treated as live until the next cycle; the guide says so, "objects that become dead (unreachable) during marking are still considered live for the purpose of space reclamation", in exchange for "better latency during the Remark pause" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). The same applies to reading a `WeakReference` during marking: G1 queues the referent it returns, because "the object may not have been reachable (part of the snapshot) when marking started" [Src: HotSpot jdk-25-ga, g1BarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.inline.hpp) ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)).
+
+**Incremental update** breaks condition 1 instead: a **post-write barrier** notes the object a reference was stored into, and the marker scans it again before marking ends. CMS did this with its card table: a comment in its source describes the race exactly ("an only reference to an object A was placed in object B after the marker scanned B. Unless B is rescanned, A would be collected") and the fix, rescanning the cards dirtied since marking started during its stop-the-world remark pause [Src: HotSpot jdk-11+28, concurrentMarkSweepGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/concurrentMarkSweepGeneration.cpp). It retains less floating garbage, but the remark pause must rescan whatever the mutator dirtied. In the lab's model, both barriers keep C marked; when the only reference to B is cleared during marking, SATB still marks B and incremental update does not [Lab: TriColorMarkingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/TriColorMarkingTest.java). With CMS gone, no Java 25 collector uses incremental update; it matters as history and as the other answer to the interview question.
+
+**Write barriers for generations and regions.** The card marking of [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) is also a post-write barrier, and it runs whether or not marking is active, because every young collection needs the old-to-young references. Serial and Parallel mark the card of the updated object or array element [Src: HotSpot jdk-25-ga, cardTableBarrierSet.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTableBarrierSet.hpp). G1 keeps a **remembered set** instead of one card table scan: "the set of locations outside the collection set that contain references into the collection set", recorded as 512-byte cards [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). Every young region is in every collection set, so a store into a young object needs no record, and G1's `write_ref_field_post` filters it out first: it does nothing when the field's card is marked young; otherwise the slow path dirties the card and queues it on a per-thread dirty card queue, from which the remembered sets are updated [Src: HotSpot jdk-25-ga, g1BarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.inline.hpp) [Src: HotSpot jdk-25-ga, g1BarrierSet.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.cpp) ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)). So a G1 reference store can run two barriers: the SATB pre-write barrier while marking, and the card post-write barrier always. Generational ZGC uses store barriers for the same purpose, "to efficiently keep track of references from objects in one generation to objects in another generation" [Doc: JEP 439](https://openjdk.org/jeps/439).
+
+**Load barriers: moving objects while the application runs.** Copying in a pause is safe because no application thread can see the object between the copy and the reference update. ZGC and Shenandoah copy while the application runs, so a thread can load a reference to the old copy of an object that has just moved. They add a **load barrier**: code that runs when a reference is read from a field, checks whether it may point at a moved object, and if so returns the new address. ZGC's design is "load barriers in combination with colored object pointers", which "enables ZGC to do concurrent operations, such as object relocation, while Java application threads are running" [Doc: JEP 333](https://openjdk.org/jeps/333): metadata bits in each reference say whether the address is known to be correct, and in Java 25 the barrier's slow path finds the new address and **self-heals** the field with a compare-and-swap, so the next load of that field takes the fast path [Src: HotSpot jdk-25-ga, zBarrier.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zBarrier.hpp) [Src: HotSpot jdk-25-ga, zBarrier.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zBarrier.inline.hpp). Shenandoah's load-reference barrier checks whether the loaded object is in the collection set; if it has been copied, it returns the copy, and if it has not been copied yet, the application thread copies it itself, then updates the field it loaded from [Src: HotSpot jdk-25-ga, shenandoahBarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahBarrierSet.inline.hpp). (JEP 189's original design, from 2014, added "an indirection pointer to every Java object" for the same purpose [Doc: JEP 189](https://openjdk.org/jeps/189).) How each collector schedules its phases is [§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)'s subject; the lab shows both logging `Concurrent` mark and relocation or evacuation phases between short `Pause` phases [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java).
+
+**Barriers are the price of short pauses.** Every barrier is extra work in the application's threads, on its hottest operations, reference loads and stores, interpreted or compiled. A collector that does more work concurrently needs more barriers and more CPU for its own threads: Shenandoah's JEP states it "trades concurrent cpu cycles and space for pause time improvements" [Doc: JEP 189](https://openjdk.org/jeps/189), and ZGC's experimental JEP set itself the goal of "no more than 15% application throughput reduction compared to using G1" [Doc: JEP 333](https://openjdk.org/jeps/333). Serial and Parallel, with only a card-marking store barrier and no concurrent phases, give the most throughput per CPU and the longest pauses. That trade-off, measured per collector, is [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)'s table.
+
 ### Code
+
+The approach: the algorithms run inside HotSpot and cannot be single-stepped from Java, so the lab does two things. It models them, with names and slots instead of memory, to show the properties the prose claims (fragmentation, compaction, copying cost, the lost object and each barrier); and it runs one workload under every collector to show that each collector's log names the algorithm it uses.
+
+1. Build a tiny object graph (`link`), start marking from a root, and let the marker advance one grey object per `step()`.
+2. Between two steps, perform the two mutator stores of the race through `store`, which applies the configured barrier.
+3. Finish marking and compare the marked set with what is reachable now.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/s03/TriColorMarking.java
+    // The application's reference store, with the barrier the collector asked the JIT to emit around it.
+    public void store(String holder, String field, String target) {
+        if (marking && barrier == Barrier.SATB) {
+            shade(heap.get(holder).get(field)); // pre-write: keep the value about to be overwritten
+        }
+        object(holder).put(field, target);
+        if (marking && barrier == Barrier.INCREMENTAL_UPDATE && colors.get(holder) == Color.BLACK) {
+            regrey(holder); // post-write: the holder must be scanned again
+        }
+    }
+```
+
+The model is deterministic on purpose: the question is what each barrier does *given* the race, not whether a real JVM happens to produce the race in a test run.
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s03/TriColorMarkingTest.java
+    // root A → B → C; the marker scans A, then the application moves the only path to C from B into A.
+    private static TriColorMarking lostObjectRace(Barrier barrier) {
+        var marking = new TriColorMarking(barrier).link("A", "x", "B").link("B", "y", "C");
+        marking.startMarking("A");
+        marking.step(); // A is black, B grey, C white
+        marking.store("A", "z", "C"); // a white object stored into a black one
+        marking.store("B", "y", null); // the last grey path to C is erased
+        return marking;
+    }
+
+    @Test
+    @DisplayName("M09 §3 · without a barrier, concurrent marking misses an object the application still reaches")
+    void noBarrier_losesAReachableObject() {
+        var marking = lostObjectRace(Barrier.NONE);
+
+        Set<String> marked = marking.finishMarking();
+
+        assertThat(marking.reachableNow()).contains("C");
+        assertThat(marked).doesNotContain("C"); // a sweep would now free a live object
+        assertThat(marking.color("C")).isEqualTo(Color.WHITE);
+    }
+```
+
+The real collectors, from one run of `AlgorithmWorkload` per collector (`-Xlog:gc,gc+phases=info`, 2026-12-07, JDK 25.0.5.1; time stamps removed, lines selected): Serial's full collection in its four mark-compact phases, G1's concurrent marking between a start pause and the Remark and Cleanup pauses, and one generational ZGC young collection whose expensive phases are `Concurrent` (the interleaved `O:` line belongs to an old collection running at the same time). `AlgorithmLogsTest` asserts these phase names, not the timings [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java).
+
+```text
+[gc,phases] GC(64) Phase 1: Mark live objects 2.073ms
+[gc,phases] GC(64) Phase 2: Compute new object addresses 1.714ms
+[gc,phases] GC(64) Phase 3: Adjust pointers 1.066ms
+[gc,phases] GC(64) Phase 4: Move objects 0.992ms
+[gc       ] GC(64) Pause Full (System.gc()) 24M->10M(61M) 6.048ms
+
+[gc] GC(32) Pause Young (Concurrent Start) (System.gc()) 18M->10M(64M) 1.361ms
+[gc] GC(33) Concurrent Mark Cycle
+[gc] GC(33) Pause Remark 10M->10M(44M) 0.534ms
+[gc] GC(33) Pause Cleanup 10M->10M(44M) 0.017ms
+[gc] GC(33) Concurrent Mark Cycle 8.065ms
+
+[gc,phases] GC(3) y: Pause Mark Start 0.008ms
+[gc,phases] GC(3) y: Concurrent Mark 0.623ms
+[gc,phases] GC(3) y: Pause Mark End 0.023ms
+[gc,phases] GC(2) O: Concurrent Relocate 4.030ms
+[gc,phases] GC(3) y: Concurrent Select Relocation Set 0.184ms
+[gc,phases] GC(3) y: Pause Relocate Start 0.010ms
+[gc,phases] GC(3) y: Concurrent Relocate 0.490ms
+```
+
+To see which algorithms a service's collector runs, and how long each phase takes:
+
+```bash
+java -Xlog:gc,gc+phases=info -jar app.jar   # pause kinds plus the phases of each collection
+```
+
 ### Failure modes and operations
+
+- **Fragmentation.** A non-moving old generation can fail to place an object while the total free space is large, which is the week-long CMS pattern of the opening: frequent short pauses, then a long compacting full collection [Src: HotSpot jdk-11+28, concurrentMarkSweepGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/concurrentMarkSweepGeneration.cpp) [Lab: SlotHeapTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java). Java 25's collectors all move objects, so classic fragmentation is mostly gone; what remains is per-region waste in G1, such as large objects that occupy whole regions ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)), and Parallel's promotion buffers, where "dividing the available space into these 'promotion buffers' can cause a fragmentation effect" [Doc: GC Tuning Guide 25, Parallel Collector](https://docs.oracle.com/en/java/javase/25/gctuning/parallel-collector1.html).
+- **Copying with nowhere to copy to.** A copying collector needs free space for what survives. In G1, "evacuation failure means that G1 could not move some objects during garbage collection", and if a collection frees nothing at all, G1 schedules a full collection, an in-place compaction that "might be very slow" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). Serial's equivalent is the promotion failure of [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections). The evidence is in `-Xlog:gc*` before the `Pause Full` line.
+- **Concurrent marking losing the race against allocation.** A concurrent collector must finish its cycle before the application fills the heap. CMS's name for losing that race was "concurrent mode failure", followed by a full stop-the-world collection [Src: HotSpot jdk-11+28, concurrentMarkSweepGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/concurrentMarkSweepGeneration.cpp); in Java 25 the same pressure shows up as G1 full collections (§5) and as allocation stalls in ZGC and Shenandoah (§6). Under load this is the usual failure: a higher allocation rate fills the heap faster while the concurrent threads have the same CPU budget. The ZGC guide asks for "enough headroom in the heap to allow allocations to be serviced while the GC is running" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html).
+- **CPU taken from the application.** Concurrent phases run on collector threads that compete with request threads, and barriers run inside the request threads. `-XX:ConcGCThreads` "sets the number of threads used for concurrent GC", by default about a quarter of `-XX:ParallelGCThreads` (the stop-the-world workers), both derived from "the number of CPUs available to the JVM" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). In a container with a small CPU limit, those threads and the application share very little CPU; sizing them is [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s, and the pod side is [49](49-containers-kubernetes-and-aws.md)'s.
+- **Observability and deployment.** `-Xlog:gc+phases=info` names each phase and its duration, and the concurrent phases are logged separately from the `Pause` ones, so a log shows which work stopped the application [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java). The algorithm comes with the collector, chosen by a start-up flag; switching it is a restart and a change in CPU and memory profile, to be load-tested like any other release ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)).
+
+> [!NOTE]
+> **Version notes.** Java 8: CMS, a concurrent mark-sweep old generation with incremental-update marking and free lists, is available with `-XX:+UseConcMarkSweepGC` [Src: HotSpot jdk-11+28, concurrentMarkSweepGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/concurrentMarkSweepGeneration.cpp). Java 9: CMS is deprecated [Deprecated since Java 9 — use G1] [Doc: JEP 291](https://openjdk.org/jeps/291), and G1 becomes the default [Doc: JEP 248](https://openjdk.org/jeps/248). Java 14: CMS is removed [Removed in Java 14] [Doc: JEP 363](https://openjdk.org/jeps/363); the flag now stops the JVM at start-up with "Unrecognized VM option" [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java), [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one). Java 15: ZGC and Shenandoah, both concurrently copying with load barriers, become product features [Doc: JEP 377](https://openjdk.org/jeps/377) [Doc: JEP 379](https://openjdk.org/jeps/379). Java 21: generational ZGC adds store barriers for its remembered sets [Doc: JEP 439](https://openjdk.org/jeps/439). In Java 25, every collector moves objects, and the concurrent ones mark with SATB or with ZGC's colored pointers.
+
 ### Best practices and anti-patterns
+
+- Do read a collector's behavior from its phase log before tuning it, because "the GC is slow" can mean a long mark-compact pause, an evacuation failure or concurrent threads starved of CPU, and each has a different fix [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java).
+- Do budget CPU for a concurrent collector, not only heap, because its marking and relocation threads and its barriers run on the same cores as the application [Doc: JEP 189](https://openjdk.org/jeps/189) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java).
+- Do leave heap headroom above the live set for a concurrent collector, because the application keeps allocating while a cycle runs, and SATB counts objects that die during marking as live until the next cycle [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html).
+- Do not compare collectors by pause times alone, because a collector with shorter pauses pays in barriers and concurrent CPU, which shows up as lower throughput and higher latency under CPU saturation, not in the pause log [Doc: JEP 333](https://openjdk.org/jeps/333).
+- Do not carry CMS flags (`-XX:+UseConcMarkSweepGC`, `-XX:CMSInitiatingOccupancyFraction`) into a Java 25 start script, because CMS was removed in Java 14 and an unrecognized VM option stops the JVM at start-up [Doc: JEP 363](https://openjdk.org/jeps/363) [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java) ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)).
+
 ### Misconceptions and traps
+
+- *"Copying collectors are slow because they copy the whole heap."* A copying collection copies only the live objects; the dead ones are never read, which is why a young generation full of garbage is collected quickly [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html) [Lab: SlotHeapTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java). The myth comes from picturing "copying" as copying memory, rather than copying objects that are still reachable.
+- *"A concurrent collector has no pauses."* G1's concurrent marking sits between stop-the-world pauses (Concurrent Start, Remark, Cleanup), and ZGC and Shenandoah still pause briefly to start and end marking and relocation [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). "Concurrent" names the phases that do not stop the application; it does not promise that none does. The myth comes from the collectors' marketing summaries, which quote pause targets and not the pauses' existence.
+- *"Barriers are work the GC threads do."* Barriers run in the application's own threads, inside the code for every reference load or store, interpreted or compiled; G1's SATB and card barriers enqueue into per-thread queues, and Shenandoah's load barrier may copy an object in the application thread [Src: HotSpot jdk-25-ga, g1BarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.inline.hpp) [Src: HotSpot jdk-25-ga, shenandoahBarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahBarrierSet.inline.hpp). The myth comes from treating the collector as a separate process; its cost is spread into the application's code.
+- *"SATB marking is exact: whatever dies is freed in the same cycle."* SATB treats everything live at the start of marking as live for the whole cycle, so objects that die during marking float until the next one [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Lab: TriColorMarkingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/TriColorMarkingTest.java). The belief comes from stop-the-world marking, which is exact because nothing changes during it.
+- *"Mark-sweep-compact is how the JVM's GC works."* Once true for CMS's old generation, which swept without moving objects and kept its free space in free lists, until Java 14 [Src: HotSpot jdk-11+28, compactibleFreeListSpace.hpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/compactibleFreeListSpace.hpp). Now: no Java 25 collector sweeps; young and mixed collections copy, full collections mark-compact, and ZGC and Shenandoah copy concurrently [Removed in Java 14] [Doc: JEP 363](https://openjdk.org/jeps/363) [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java). The phrase survives from Java 8-era tutorials.
+
+Questions that drill this section: [Q09.07](#q09-07), [Q09.08](#q09-08), [Q09.09](#q09-09).
 <!-- /TASK: SEC-M09-03 -->
 
 ## 4. HotSpot collectors and how the JVM picks one
