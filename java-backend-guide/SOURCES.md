@@ -1286,7 +1286,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#gc()
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/System.html#gc()
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html
+- https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html
+- https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.2
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3
@@ -1294,17 +1297,36 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/stringTable.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/oopMap.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1CollectedHeap.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1MonitoringSupport.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Policy.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1RootProcessor.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/parallel/parallelScavengeHeap.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/parallel/psScavenge.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/defNewGeneration.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/serialHeap.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/tenuredGeneration.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/ageTable.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTable.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTableBarrierSet.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcCause.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gc_globals.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/universe.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/javaThread.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/jniHandles.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/thread.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/Bits.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ArrayList.java
+- https://openjdk.org/jeps/122
+- https://openjdk.org/jeps/248
+- https://openjdk.org/jeps/307
 - https://openjdk.org/jeps/376
+- https://openjdk.org/jeps/439
 - https://openjdk.org/jeps/444
+- https://openjdk.org/jeps/474
+- https://openjdk.org/jeps/490
+- https://openjdk.org/jeps/521
 
 ## 17 spring-transactions
 
