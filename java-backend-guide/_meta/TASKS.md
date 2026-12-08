@@ -2154,11 +2154,11 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
 - Done by: S20261208-0601-claudecode-cloud (main session; probes first, then lab code and tests together; 34 s06 tests green on the first run and in 3 of 3 runs)
 
 ### SEC-M09-07 · M · §7 Reference types, `Cleaner` and the end of finalization
-- Status: `todo` · Deps: SEC-M09-06 · needs: none
+- Status: `done` · Deps: SEC-M09-06 · needs: none
 - Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-07`), lab `m09/s07/**`, `SOURCES.md`
 - Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §7; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261208-1201-claudecode-cloud (main session; sources and probes first, then lab code and tests together; 17 s07 tests green on the first run and the 16 GC-timing ones in 3 of 3 runs)
 
 ### SEC-M09-08 · L · §8 Sizing and tuning: heap size, pause goals, containers and GC logs
 - Status: `todo` · Deps: SEC-M09-07 · needs: none

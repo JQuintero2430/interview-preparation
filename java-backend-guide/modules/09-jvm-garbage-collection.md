@@ -1208,12 +1208,237 @@ Questions that drill this section: [Q09.16](#q09-16), [Q09.17](#q09-17), [Q09.18
 ## 7. Reference types, `Cleaner` and the end of finalization
 <!-- TASK: SEC-M09-07 -->
 ### The problem it solves
+
+A document-conversion service wraps each native image handle in a `NativeImage` class whose `finalize` method frees the handle "in case the caller forgets". The callers do forget, often, and nobody notices for a year, because the finalizer cleans up. Then traffic doubles. The service starts failing with "too many open files" from the native library, while the heap is only half full and GC pauses look normal. A thread dump shows the `Finalizer` thread busy inside one slow `finalize`, and `jcmd <pid> GC.finalizer_info` shows thousands of `NativeImage` objects waiting in the finalization queue. The design had three faults. The release depended on the garbage collector running, which happens when the *heap* needs memory, not when the *operating system* runs out of handles. Every finalizer ran on one thread, so one slow release delayed all the others. And a missing `close()` stayed invisible until the load changed. Next door, a team caches thumbnails in a `HashMap<String, SoftReference<byte[]>>` "so the JVM frees them when memory is tight", and every old-generation collection gets longer as the heap fills with images the JVM is in no hurry to drop. This section explains the tools Java gives for code that must react when an object dies: the reference types, `ReferenceQueue`, `Cleaner` and `Reference.reachabilityFence`. It also explains why finalization, the oldest of them, is on its way out of the platform.
+
 ### Mental model
+
+Go back to [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)'s inspector, who keeps every room reachable from the doors. The `java.lang.ref` classes let a program say, for one room, how hard it should be kept:
+
+- A **strong** reference is an ordinary corridor: the room stays.
+- A **soft** reference is a sign saying "keep if there is space". The inspector may reclaim the room when the building gets crowded, and must do so before declaring the building full.
+- A **weak** reference is a sign saying "do not keep for my sake". The room is reclaimed on the next visit that finds no corridor to it.
+- A **phantom** reference is a request for a notice slip after the room has been emptied. You never get the key back; you only learn that the room is gone, so you can do the paperwork, such as releasing the handle.
+- A **finalizer** is an older, stranger arrangement: before emptying the room, the inspector lets the tenant back in for one last visit, and the tenant may decide to stay.
+
+```mermaid
+flowchart LR
+    S["strongly reachable"] -->|"last strong path dropped"| SO["softly reachable"]
+    SO -->|"soft refs cleared<br/>(collector's choice;<br/>always before OOM)"| W["weakly reachable"]
+    S -->|"no soft path"| W
+    W -->|"weak refs cleared,<br/>object finalizable"| F["finalizer-reachable<br/>(only with finalize)"]
+    F -->|"finalize ran once"| P["phantom reachable"]
+    W -->|"no finalizer"| P
+    P -->|"phantom refs cleared<br/>and enqueued;<br/>Cleaner action runs"| U["unreachable:<br/>memory reclaimed"]
+    F -.->|"finalize stores this:<br/>resurrection"| S
+```
+
+What to notice: each step down gives the program a later and more limited chance to act. A soft or weak reference can still hand the object back until it is cleared. A finalizer gets the object itself and can even bring it back. A phantom reference or a `Cleaner` learns only that the object is gone, and that limit is what makes them safe.
+
 ### How it actually works
+
+**Reference objects and reachability levels.** A *reference object* is an instance of a subclass of `java.lang.ref.Reference` that holds one reference to another object, its *referent*, which the collector treats specially. The package defines three kinds, "each weaker than the last": soft, weak and phantom. "Soft references are for implementing memory-sensitive caches, weak references are for implementing canonicalizing mappings that do not prevent their keys (or values) from being reclaimed, and phantom references are for scheduling post-mortem cleanup actions" [Doc: Java 25 API, java.lang.ref](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability). Each kind defines a level of reachability:
+
+- **strongly reachable**: reachable without traversing the referent of any reference object;
+- **softly reachable**: not strongly reachable, but reachable through a soft reference;
+- **weakly reachable**: neither strongly nor softly reachable, but reachable through a weak reference. "When the weak references to a weakly-reachable object are cleared, the object becomes eligible for finalization";
+- **phantom reachable**: none of the above, "it has been finalized, and some phantom reference refers to it";
+- **unreachable**: none of these, "and therefore eligible for reclamation" [Doc: Java 25 API, java.lang.ref](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability).
+
+Reference objects have `get()` and `clear()` and no setter, so a reference object never changes referent; it can only be cleared [Doc: Java 25 API, java.lang.ref](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability). A strongly reachable referent is never cleared by the collector, whatever its kind of reference. In the lab, a weak reference and a soft reference to objects that a local still holds both survive explicit collections [Lab: ReferenceTypesTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/ReferenceTypesTest.java).
+
+**Soft references: cleared "at the discretion of the garbage collector".** The contract is loose on purpose. The collector "may choose" to clear a softly reachable object's soft references at any collection. The one firm promise is: "All soft references to softly-reachable objects are guaranteed to have been cleared before the virtual machine throws an `OutOfMemoryError`." Otherwise no timing or order is promised, and implementations are "encouraged to bias against clearing recently-created or recently-used soft references" [Doc: Java 25 API, SoftReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/SoftReference.html). HotSpot implements that bias as a least-recently-used policy:
+
+- Every `SoftReference` carries a timestamp. `get()` updates it, and each collection advances a clock [Src: JDK 25, java.lang.ref.SoftReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/SoftReference.java) [Src: HotSpot jdk-25-ga, referenceProcessor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referenceProcessor.cpp).
+- A softly reachable object is kept while the time since that timestamp is at most `free megabytes × SoftRefLRUPolicyMSPerMB`. The flag defaults to 1000, "one second of lifetime per free megabyte in the heap" [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java).
+- With the C2 compiler on (the normal server JVM), "free" means `-Xmx` minus the heap used after the last collection (`LRUMaxHeapPolicy`); without C2 it is the free space of the current heap (`LRUCurrentHeapPolicy`). When the JVM is about to give up on an allocation, an "always clear" policy replaces both [Src: HotSpot jdk-25-ga, referencePolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referencePolicy.cpp) [Src: HotSpot jdk-25-ga, referenceProcessor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referenceProcessor.cpp).
+
+So a JVM with 3 GB free keeps an untouched softly reachable object for about 3,000 seconds, nearly an hour, by this arithmetic. In the lab, with a 64 MB heap under Serial, Parallel and G1, a 1 MiB array reachable only through a soft reference survived five `System.gc()` requests. With `-XX:SoftRefLRUPolicyMSPerMB=0` it was cleared by the second one: the first collection finds the timestamp equal to the clock, and the clock advances after it. In a run that filled the heap with strongly held chunks, the soft reference was always cleared by the time `OutOfMemoryError` arrived [Lab: SoftReferencePolicyTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/SoftReferencePolicyTest.java).
+
+**Weak references: cleared as soon as the collector sees them.** When the collector finds an object weakly reachable, "it will atomically clear all weak references to that object", and at the same time "declare all of the formerly weakly-reachable objects to be finalizable" [Doc: Java 25 API, WeakReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/WeakReference.html). No policy and no memory pressure is involved: the first collection that examines the object clears the reference. (In a generational collector, that can be a while for an object already promoted to the old generation, [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections).) `WeakHashMap` is built on this. Each entry is a `WeakReference` to its key, and the map removes cleared entries when it is next used; its values "are held by ordinary strong references" [Doc: Java 25 API, WeakHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/WeakHashMap.html). The map's semantics and its never-shrinking failure belong to [04 §4](04-java-collections-internals.md#4-ordered-and-special-purpose-maps), [Q04.17](04-java-collections-internals.md#q04-17) and [Q04.18](04-java-collections-internals.md#q04-18).
+
+**Phantom references: a notice, never the object.** "The `get` method of a phantom reference always returns `null`", so that "a reclaimable object remains so". The collector clears phantom references when the referent becomes phantom reachable, then enqueues them [Doc: Java 25 API, PhantomReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/PhantomReference.html). Phantom reachability requires that the object "has been finalized" [Doc: Java 25 API, java.lang.ref](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability). An object with a finalizer therefore reaches its phantom references only after `finalize` has run, which takes at least two collections: one to find it finalizable, and one after `finalize` returns to find it unreachable again. The only constructor takes a queue (`null` is allowed, but such a reference "will never be enqueued", which makes it useless) [Doc: Java 25 API, PhantomReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/PhantomReference.html). The lab asserts both `get() == null` while the referent is alive and the ordering after `finalize` [Lab: ReferenceTypesTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/ReferenceTypesTest.java) [Lab: FinalizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java).
+
+**`ReferenceQueue`: how the program finds out.** A reference created with a queue is registered with it. "Some time after the garbage collector determines that the reachability of the referent has changed", it clears the reference and adds it to the queue, where `poll()` (non-blocking) or `remove()` (blocking, optionally with a timeout) hands it to the program. Two details catch people. The queue does not keep its references alive: "If a registered reference becomes unreachable itself, then it will never be enqueued", so the program must hold its reference objects somewhere. And no thread is required: `WeakHashMap` "could poll its reference queue each time the table is accessed", and it does [Doc: Java 25 API, java.lang.ref](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability). Subclass a reference to carry the state needed when it comes off the queue (a handle number, a cache key), never the referent itself.
+
+**`get()` versus `refersTo`.** `get()` "returns a strong reference to the referent", which "may cause the garbage collector to treat it as strongly reachable until some later collection cycle". `refersTo(obj)` [Final since Java 16] tests identity without that side effect, and `refersTo(null)` tests whether the reference was cleared [Doc: Java 25 API, Reference.refersTo](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#refersTo(T)). This module's test helpers poll with `refersTo(null)` for that reason ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)).
+
+**`Cleaner`: phantom references packaged for cleanup.** `Cleaner` [Final since Java 9] does the queue-and-thread work for you.
+
+1. `cleaner.register(obj, action)` returns a `Cleanable`. The action is a `Runnable` "invoked at most once when the object has become phantom reachable unless it has already been explicitly cleaned".
+2. `Cleanable.clean()` runs it at once, and "the most efficient use is to explicitly invoke the `clean` method when the object is closed".
+3. Each cleaner runs its actions on its own thread ("a daemon thread" for `Cleaner.create()`). Exceptions from actions are ignored. Whether actions run at `System.exit` is "implementation specific".
+4. The rule everything depends on: "the cleaning action must not refer to the object being registered. If so, the object will not become phantom reachable and the cleaning action will not be invoked automatically". The Javadoc's example keeps the cleaning state in a static nested class and warns that a lambda "all too easily will capture the object reference" [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html).
+
+In the lab, a `TrackedResource` closed twice releases its handle once. A resource nobody closes is released by its cleaner after a few `System.gc()` requests. A resource whose action is a lambda reading `this.handle` was still reachable, and its handle still open, after the same bounded polling [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java). That is a demonstration of the leak, not a proof: no bounded test can prove that something never happens. The proof is the reference chain. The cleaner holds the action strongly until it runs, and the action holds the object, so the object is strongly reachable for as long as the cleaner is.
+
+**`Reference.reachabilityFence`: keeping `this` alive while its resource is in use.** [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) showed that the JIT may end an object's reachability at the last use of a reference on the stack [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). For an object with a cleaner, that is a race. The `Reference` Javadoc describes it: the VM can move "the loading of values from the object's fields to occur earlier", the object "becomes unreachable, and the method can continue running using the obtained values". Meanwhile "the cleanup thread could free a resource, followed by the program thread (still running the method) attempting to access the now-already-freed resource". `reachabilityFence(ref)` [Final since Java 9] ensures the object "is not reclaimable by garbage collection at least until after the invocation of this method". The Javadoc places the fence in a `finally` block after the last use of the resource, as in `new Resource().action()`, where the caller holds no other reference. It also notes that `synchronized (this)` on every access gives the same guarantee where locking is acceptable [Doc: Java 25 API, Reference.reachabilityFence](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)). The fence costs nothing at run time: its body is empty, and it is force-inlined [Src: JDK 25, java.lang.ref.Reference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Reference.java). No test asserts the race, because whether the JIT ends reachability early depends on compilation; the rule rests on the specification.
+
+**Finalization: what the JLS defines.** "Before the storage for an object is reclaimed by the garbage collector, the Java Virtual Machine will invoke the finalizer of that object", but the language "does not specify how soon a finalizer will be invoked", "which thread will invoke the finalizer", or any order: "Finalizers may be called in any order, or even concurrently". An uncaught exception in a finalizer "is ignored and finalization of that object terminates". Since Java SE 25 the specification also "allows finalization of class instances to be disabled in an implementation", in anticipation of its removal [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6). §12.6.1 adds the *finalizer-reachable* state (reachable only from objects waiting to be finalized) and the *unfinalized*, *finalizable* and *finalized* attributes [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). `Object.finalize` adds the rule interviewers ask about: it "is never invoked more than once by a Java virtual machine for any given object". It may also make "this object available again to other threads". When that resurrected object later becomes unreachable a second time, it is simply discarded, with no second call [Doc: Java 25 API, Object.finalize](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#finalize()). In the lab, a `Phoenix` whose finalizer stores `this` in a static field is finalized once and resurrected. Dropped again, it becomes phantom reachable (finalized and reachable in no other way) with its finalizer call count still at 1 [Lab: FinalizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java).
+
+**Finalization in HotSpot.** The JDK starts one daemon thread named `Finalizer`, at priority `MAX_PRIORITY - 2`. It takes finalizable objects off an internal reference queue one at a time and runs their `finalize` methods. It is started only if finalization is enabled [Src: JDK 25, java.lang.ref.Finalizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Finalizer.java). `--finalization=disabled` turns finalization off: "no finalizers are invoked" [Doc: java 25 man page, standard options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java). In the lab, a child JVM started with it never ran a dropped object's `finalize` and had no thread named `Finalizer`; the same program without the flag ran the finalizer and had the thread [Lab: FinalizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java). The cost exists before any finalizer runs. The VM registers each new instance of a class that overrides `finalize` with `Finalizer.register` [Src: JDK 25, java.lang.ref.Finalizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Finalizer.java), and a finalizable object, with everything it reaches, survives at least one more collection, because only a later one can find it unreachable after `finalize` returns. JEP 421 lists the consequences: "unpredictable latency" ("the GC provides no guarantee that any finalizer will ever be called"), resurrection, unspecified threading, security holes, and performance, "increased pause times for throughput-oriented collectors" [Doc: JEP 421](https://openjdk.org/jeps/421).
+
+**Finalization is deprecated for removal.** `Object.finalize` has been `@Deprecated(since="9", forRemoval=true)` since JEP 421 in Java 18 [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java) [Doc: JEP 421](https://openjdk.org/jeps/421), and `Runtime.runFinalization` is deprecated for removal since 18 [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java). Finalization is still enabled by default in Java 25 [Doc: java 25 man page, standard options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java). JEP 421's plan is to disable it by default in a future release and remove it in a later one. It names the replacements: try-with-resources for anything opened and closed in one scope, and cleaners for long-lived resources, with the warning that cleaners, "like finalizers", are "scheduled by the GC, so they may suffer from unbounded delays" [Doc: JEP 421](https://openjdk.org/jeps/421).
+
+**Off-heap memory.** The FFM API's arenas make the same choice explicit. A confined or shared `Arena` frees its memory on `close()`, while `Arena.ofAuto()` frees it when the collector finds its segments unreachable ([08 §8](08-jvm-memory-and-class-loading.md#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)). Direct `ByteBuffer`s are the JDK's own example of GC-driven release, with the failure mode [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) showed.
+
 ### Code
+
+The approach: make release explicit and deterministic with `AutoCloseable`, register a `Cleaner` only as a safety net, keep the cleaning state free of any reference to the owner, and fence `this` in methods that use the handle. Then contrast it with the capturing mistake and with what finalization does.
+
+1. Open the handle in the constructor and register a `Release` action that holds only the handle number. "A nested record class is implicitly static" [Doc: JLS 25 §8.10](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10), so it cannot capture the outer instance.
+2. Make `close()` call `cleanable.clean()`. The action "is invoked at most once regardless of the number of calls to `clean`" [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html), whether `close()`, a second `close()` or the cleaner gets there first.
+3. In every method that uses the handle, put `Reference.reachabilityFence(this)` in a `finally` block after the last use.
+4. Never let the action read a field of the owner, since that captures `this`.
+
+```java
+package dev.interview.jvm.m09.s07;
+
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
+
+// try-with-resources releases the handle deterministically; the Cleaner is only the safety net for a caller who
+// forgets close().
+public final class TrackedResource implements AutoCloseable {
+
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    private final int handle;
+    private final Cleaner.Cleanable cleanable;
+
+    public TrackedResource() {
+        this.handle = HandleTable.open();
+        this.cleanable = CLEANER.register(this, new Release(handle));
+    }
+
+    public int handle() {
+        return handle;
+    }
+
+    public void write(byte value) {
+        try {
+            HandleTable.write(handle, value);
+        } finally {
+            // Without the fence, this object could become unreachable after the field read above and the Cleaner
+            // could release the handle while the write is still using it.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    @Override
+    public void close() {
+        cleanable.clean(); // runs Release at most once, whether close() or the Cleaner gets there first
+    }
+
+    // A record nested in a class is implicitly static: it holds the handle number only, never the TrackedResource,
+    // so the resource can become phantom reachable.
+    private record Release(int handle) implements Runnable {
+
+        @Override
+        public void run() {
+            HandleTable.release(handle);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/s07/TrackedResource.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/s07/TrackedResource.java)</sub>
+
+`HandleTable` stands in for the operating system's table of handles, so that tests can count releases. The mistake is one line. It compiles and works in every test that calls `close()`:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/s07/CapturingResource.java
+    public CapturingResource() {
+        this.handle = HandleTable.open();
+        this.cleanable = CLEANER.register(this, () -> HandleTable.release(this.handle));
+    }
+```
+
+Finalization, for contrast. The test drops a `Phoenix` whose `finalize` saves `this` in a static field, waits for the one call, takes the resurrected object back, and drops it again. A phantom reference proves it reached the end of the chain without a second call:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java
+    @Test
+    @DisplayName("M09 §7 · finalize runs at most once, even after resurrection")
+    void finalize_runsAtMostOnce_evenAfterResurrection() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        dropPhoenix(calls);
+
+        boolean firstCall = GcPolling.requestGcUntil(millis -> awaitCalls(calls, 1, millis), LIMIT);
+        assertThat(firstCall).isTrue();
+
+        // The finalizer stored the object in a static field: it is strongly reachable again.
+        Phoenix resurrected = Phoenix.takeSaved();
+        assertThat(resurrected).isNotNull();
+
+        // Drop it a second time and wait until it is phantom reachable: finalized and reachable in no other way.
+        ReferenceQueue<Phoenix> queue = new ReferenceQueue<>();
+        PhantomReference<Phoenix> phantom = new PhantomReference<>(resurrected, queue);
+        resurrected = null;
+        boolean reclaimable = GcPolling.requestGcUntil(millis -> queue.remove(millis) == phantom, LIMIT);
+
+        assertThat(reclaimable).isTrue();
+        assertThat(calls.get()).isEqualTo(1);
+        assertThat(Phoenix.takeSaved()).isNull();
+    }
+```
+
+Every test in this section that waits for the collector asks for a collection at most 20 times within a time limit. It waits through a latch or `ReferenceQueue.remove(timeout)`, never a sleep, and each one passed in 3 of 3 runs before it was kept (2026-12-08, JDK 25.0.5.1) [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java) [Lab: FinalizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java).
+
+To see reference processing and finalization in a running JVM:
+
+```bash
+java -Xlog:gc+phases+ref=debug -jar app.jar     # per collection: Reference Processing time, Soft/Weak/Final/PhantomReference Discovered, Dropped, Processed
+jcmd <pid> GC.finalizer_info                     # the Java finalization queue: what is waiting for the Finalizer thread
+java --finalization=disabled -jar app.jar        # test run without finalizers, before the platform removes them
+```
+
+[Lab: SoftReferencePolicyTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/SoftReferencePolicyTest.java) [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Doc: JEP 421](https://openjdk.org/jeps/421)
+
 ### Failure modes and operations
+
+- **A finalizer backlog.** All finalizers share the one `Finalizer` thread [Src: JDK 25, java.lang.ref.Finalizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Finalizer.java). One `finalize` that blocks (on I/O, a lock or a remote call) stalls the rest. Under load, objects become finalizable faster than they are finalized. The heap fills with objects waiting in the queue, and so do the native resources they hold. JEP 421 describes exactly this: "application threads might allocate resources more quickly than they can be released by finalizer threads" [Doc: JEP 421](https://openjdk.org/jeps/421). Evidence: `jcmd <pid> GC.finalizer_info` [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html), the `jdk.FinalizerStatistics` JFR event [Doc: JEP 421](https://openjdk.org/jeps/421), and the `Finalizer` thread's stack in a thread dump ([10](10-jvm-performance-and-troubleshooting.md) covers the tools).
+- **Release that waits for a collection.** A cleaner or finalizer runs only after a collection finds the object unreachable, and collections happen when the heap needs memory. A service that allocates little can hold thousands of dead file handles or sockets for hours. JEP 421's verdict on cleaners is the same: "should not be used in situations where the timely release of a resource is required" [Doc: JEP 421](https://openjdk.org/jeps/421). An object promoted to the old generation waits for an old or mixed collection, which may be rarer still ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). The fix is `close()`, with the cleaner as a safety net that also logs.
+- **A cleaner thread blocked by one action.** "If the cleaning action blocks, it may delay processing other cleaning actions registered to the same cleaner" [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html). Keep actions short, and give a library its own `Cleaner` if its actions can be slow.
+- **Soft-reference caches under memory pressure.** By HotSpot's policy, a soft reference stays alive for one second per free megabyte, measured against `-Xmx` on a server JVM [Src: HotSpot jdk-25-ga, referencePolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referencePolicy.cpp). A soft cache therefore grows until the heap is nearly full, and only then is it cleared, often all at once. Every old-generation collection has to trace a heap full of cache, and the clearing happens near the full-GC cliff ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections), [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). Heap use after collection stays high while the cache holds nothing anyone needs. `-XX:SoftRefLRUPolicyMSPerMB` changes the rate but not the shape [Lab: SoftReferencePolicyTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/SoftReferencePolicyTest.java). [Q09.22](#q09-22) is this incident.
+- **Many references make pauses longer.** Reference processing is part of a collection; G1 reports its time and the per-kind counts (`SoftReference Discovered: …, Dropped: …, Processed: …`) under `-Xlog:gc+phases+ref=debug` [Lab: SoftReferencePolicyTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/SoftReferencePolicyTest.java). Millions of short-lived weak or phantom references (a weak-keyed map per request, a cleaner registration per small object) show up there first.
+- **Configuration and deployment.** `--finalization=disabled` is the test for "does anything still depend on finalizers?". JEP 421 suggests a load test with and without it, comparing the results, and warns to use it "only for testing and not in a production environment" [Doc: JEP 421](https://openjdk.org/jeps/421). `-XX:SoftRefLRUPolicyMSPerMB` is a `product` flag, not a `manageable` one, so it is set at start-up only [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). Changing it is a restart, and rarely the right fix for a soft cache.
+
+> [!IMPORTANT]
+> **Production scenario: the file handles the finalizer could not keep up with.** *As the interviewer frames it:* "After a traffic increase, our document service fails with 'too many open files'. Heap usage is 50%, GC pauses are normal, and `lsof` shows tens of thousands of descriptors for temporary files we always delete. Restarting fixes it for a day."
+> **Reasoning.** Descriptors that are open while the heap looks healthy point at a resource whose release waits for something other than the code. The first check is a thread dump: the `Finalizer` thread is the single thread that runs every finalizer [Src: JDK 25, java.lang.ref.Finalizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Finalizer.java). Here it sits inside a third-party class's `finalize` that waits on a network call. `jcmd <pid> GC.finalizer_info` then shows the finalization queue and its backlog [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). The temporary-file wrapper was never closed by our code. It relied on its own finalizer, which now waits behind the slow one, so its descriptors leak at the rate traffic creates them, exactly the "resource shortage" JEP 421 describes [Doc: JEP 421](https://openjdk.org/jeps/421). The fix is in two parts. First, close every wrapper with try-with-resources ([06 §3](06-java-exceptions-strings-io.md#3-try-with-resources-suppressed-exceptions-and-chaining)), so that release no longer depends on the collector. Second, upgrade or isolate the library whose finalizer blocks. Prevention: run the load tests with `--finalization=disabled` and watch the open-descriptor count. A leak that appears only then shows code that still depends on finalization [Doc: JEP 421](https://openjdk.org/jeps/421). Export the process's open file descriptors as a metric next to the heap.
+
+> [!WARNING]
+> **Legacy / deprecated.** `Object.finalize` [Deprecated for removal since Java 18 — use try-with-resources or java.lang.ref.Cleaner] and `Runtime.runFinalization` [Deprecated for removal since Java 18 — use try-with-resources or java.lang.ref.Cleaner] [Doc: JEP 421](https://openjdk.org/jeps/421) [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java). Finalization gave no guarantee of when, whether, or on which thread cleanup ran. It allowed resurrection, cost every instance extra work, and opened a security hole on partly constructed objects. Migration path: give the class a `close()` and use it with try-with-resources; if instances can outlive any single scope, add a `Cleaner` whose action holds only the resource handle; then remove `finalize` and test with `--finalization=disabled`. [01 §7](01-java-oop-fundamentals.md#7-inheritance-composition-and-object) lists `finalize` among `Object`'s methods and points here.
+
+> [!NOTE]
+> **Version notes.** Java 1.2: `SoftReference`, `WeakReference`, `PhantomReference` and `ReferenceQueue` [Src: JDK 25, java.lang.ref.SoftReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/SoftReference.java) (`@since 1.2`). Java 9: `Cleaner` and `Reference.reachabilityFence` [Final since Java 9] [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html), and `Object.finalize` deprecated [Deprecated since Java 9 — use try-with-resources or java.lang.ref.Cleaner] [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). Java 16: `Reference.refersTo` [Final since Java 16], and `Reference.isEnqueued` deprecated [Deprecated since Java 16 — use refersTo(null) or a ReferenceQueue] [Src: JDK 25, java.lang.ref.Reference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Reference.java). Java 18: finalization deprecated for removal, with `--finalization=disabled` [Doc: JEP 421](https://openjdk.org/jeps/421). Java 25 (default): finalization still enabled by default [Doc: java 25 man page, standard options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java), and the JLS allows an implementation to disable it [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6).
+
+> [!NOTE]
+> **Framework vs language.** Here, the JLS vs the Java SE API vs HotSpot. The **JLS** defines finalization: when a finalizer may run, finalizer-reachability, no thread or order guarantees, and since Java SE 25 permission to disable it [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6). It deliberately "does not discuss weak references in any way" and refers to the API. The **`java.lang.ref` API** defines soft, weak and phantom reachability, what each reference kind promises, `ReferenceQueue`, `Cleaner` and `reachabilityFence` [Doc: Java 25 API, java.lang.ref](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability). **HotSpot** chooses the rest: the soft-reference LRU policy and `-XX:SoftRefLRUPolicyMSPerMB` [Src: HotSpot jdk-25-ga, referencePolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referencePolicy.cpp), the single `Finalizer` thread [Src: JDK 25, java.lang.ref.Finalizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Finalizer.java), and when collections run at all. Code that is correct only under HotSpot's soft-reference timing is not correct Java.
+
 ### Best practices and anti-patterns
+
+- Do release resources with `close()` and try-with-resources, because only that runs at a time the program controls; cleaners and finalizers run "some time after" a collection that may not come for hours [Doc: JEP 421](https://openjdk.org/jeps/421) ([06 §3](06-java-exceptions-strings-io.md#3-try-with-resources-suppressed-exceptions-and-chaining)).
+- Do add a `Cleaner` only as a safety net for long-lived objects that hold a native resource, and have `close()` call `Cleanable.clean()`, because the action then runs exactly once on either path [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html) [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java). Make the safety net log the leak, because a release by the cleaner means a caller forgot `close()`; [Exercise 09.2](#ex09-2) builds that.
+- Do keep cleaning state in a static nested class or a record that holds only the handle, never a lambda that touches the owner's fields, because an action that reaches the object keeps it reachable and never runs [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html) [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java).
+- Do put `Reference.reachabilityFence(this)` in a `finally` block of every method that uses a resource a cleaner can free, because the JIT may otherwise end `this`'s reachability before the method is done with the resource [Doc: Java 25 API, Reference.reachabilityFence](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)).
+- Do share one `Cleaner` per library rather than one per class or instance, because each cleaner owns a thread [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html). Keep actions fast and non-blocking, because a slow action delays the others on the same cleaner.
+- Do not build caches on `SoftReference`, because HotSpot keeps soft referents by an age policy, not by value, until the heap is nearly full [Src: HotSpot jdk-25-ga, referencePolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referencePolicy.cpp) [Lab: SoftReferencePolicyTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/SoftReferencePolicyTest.java). Use a cache with an explicit size or time bound; [Q09.22](#q09-22) walks through the replacement.
+- Do use weak references for metadata about objects you do not own (a weak-keyed map keyed by identity), because the entry then lives exactly as long as its key; mind the strong values ([04 §4](04-java-collections-internals.md#4-ordered-and-special-purpose-maps), [Q04.18](04-java-collections-internals.md#q04-18)).
+- Do use `refersTo(null)` to test whether a reference was cleared, because `get()` returns a strong reference that can delay clearing [Doc: Java 25 API, Reference.refersTo](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#refersTo(T)).
+- **Security:** never add a `finalize` method, and do not rely on a constructor exception to make a half-built object harmless in a class that has one, because "a new instance of that class is eligible for finalization as soon as its constructor begins to execute". Malicious code can use a finalizer to resurrect "ill-formed objects", and the same holds for objects created by deserialization [Doc: JEP 421](https://openjdk.org/jeps/421). Cleaning actions cannot reach the object, so "object resurrection is impossible" [Doc: JEP 421](https://openjdk.org/jeps/421).
+- Do not call `System.runFinalization()` or `System.gc()` to "flush" cleanup in production code, because the first is deprecated for removal [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java) and the second is a request that may be ignored or cost a full pause ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)).
+
 ### Misconceptions and traps
+
+- *"`finalize` is Java's destructor."* A C++ destructor runs at a known point, at the end of scope or on `delete`. A finalizer runs "after an indefinite delay", or never when finalization is disabled, on a thread the language does not specify [Doc: Java 25 API, Object.finalize](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#finalize()) [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6), and the GC may never call it at all [Doc: JEP 421](https://openjdk.org/jeps/421). The myth comes from the C++ habit and from the method's name; the Java analogue of a destructor is `close()` with try-with-resources.
+- *"Soft references make a good cache: the JVM frees them exactly when memory is needed."* The only promise is that they are cleared before `OutOfMemoryError` [Doc: Java 25 API, SoftReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/SoftReference.html). HotSpot keeps them by age, one second per free megabyte [Src: HotSpot jdk-25-ga, referencePolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referencePolicy.cpp). The cache crowds the heap, then disappears at once, often during the collections that are already the longest. The myth comes straight from the Javadoc's first sentence ("most often used to implement memory-sensitive caches"), read without its second half.
+- *"`WeakHashMap` values are weak."* Only the keys are; values "are held by ordinary strong references", so a value that refers to its key keeps the entry forever [Doc: Java 25 API, WeakHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/WeakHashMap.html) ([Q04.18](04-java-collections-internals.md#q04-18)). The myth comes from the package summary, which mentions mappings that free "their keys (or values)", and from the class name.
+- *"A phantom reference lets you get the object back for cleanup."* `get()` always returns `null`, "in order to ensure that a reclaimable object remains so" [Doc: Java 25 API, PhantomReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/PhantomReference.html) [Lab: ReferenceTypesTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/ReferenceTypesTest.java). Cleanup state must be stored beside the reference, in a subclass or a cleaning action. Only finalizers could resurrect [Lab: FinalizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java). The confusion comes from mixing phantom references up with finalizers, the one mechanism that does hand the dying object to cleanup code.
+- *"A resurrected object will be finalized again when it dies a second time."* `finalize` is "never invoked more than once by a Java virtual machine for any given object" [Doc: Java 25 API, Object.finalize](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#finalize()) [Lab: FinalizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java). A design that resurrects objects to reuse them gets no cleanup on their second death. The intuition comes from treating `finalize` as an event handler that fires every time the object becomes garbage.
+- *"A `Cleaner` releases the resource soon after the object is no longer used."* It runs after a collection finds the object phantom reachable, so cleaners "may suffer from unbounded delays", like finalizers [Doc: JEP 421](https://openjdk.org/jeps/421); a lambda that captures the object makes the delay infinite [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java). The myth comes from tests like this section's, where explicit `System.gc()` requests on a nearly empty heap make the cleaner run almost at once.
+
+Questions that drill this section: [Q09.19](#q09-19), [Q09.20](#q09-20), [Q09.21](#q09-21), [Q09.22](#q09-22); [Exercise 09.2](#ex09-2) retires a finalizer.
 <!-- /TASK: SEC-M09-07 -->
 
 ## 8. Sizing and tuning: heap size, pause goals, containers and GC logs

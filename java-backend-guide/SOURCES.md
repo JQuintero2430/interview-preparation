@@ -1378,6 +1378,26 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zPageAllocator.cpp
 - https://openjdk.org/jeps/351
 - https://openjdk.org/jeps/404
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#finalize()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/PhantomReference.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#refersTo(T)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/SoftReference.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/WeakReference.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/WeakHashMap.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referencePolicy.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referenceProcessor.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Finalizer.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Reference.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/SoftReference.java
+- https://openjdk.org/jeps/421
 
 ## 17 spring-transactions
 
