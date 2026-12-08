@@ -1371,6 +1371,13 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/521
 - https://openjdk.org/jeps/522
 - https://openjdk.org/jeps/523
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahDegeneratedGC.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahForwarding.inline.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoah_globals.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zArguments.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zPageAllocator.cpp
+- https://openjdk.org/jeps/351
+- https://openjdk.org/jeps/404
 
 ## 17 spring-transactions
 

@@ -197,8 +197,11 @@ Each JEP's Status and Release fields were read from its page on 2026-12-07 (SEC-
 | 521 | Generational Shenandoah | 25 | generational mode is a product option; single generation stays the default |
 | 522 | G1 GC: Improve Throughput by Reducing Synchronization | 26 (not LTS) | not in 25 |
 | 523 | Make G1 the Default Garbage Collector in All Environments | 27 (not LTS) | not in 25: a non-server-class JVM still selects Serial (lab) |
+| 351 | ZGC: Uncommit Unused Memory | 13 | `ZUncommit` on, `ZUncommitDelay` 300 s by default (lab); never below `-Xms`; row read 2026-12-08 (SEC-M09-06) |
+| 376 | ZGC: Concurrent Thread-Stack Processing | 16 | thread stacks processed concurrently (stack watermark barrier); row read 2026-12-08 (SEC-M09-06) |
+| 404 | Generational Shenandoah (Experimental) | 24 | experimental mode; superseded by 521; row read 2026-12-08 (SEC-M09-06) |
 
-Sources: https://openjdk.org/jeps/189 , https://openjdk.org/jeps/248 , https://openjdk.org/jeps/291 , https://openjdk.org/jeps/318 , https://openjdk.org/jeps/333 , https://openjdk.org/jeps/363 , https://openjdk.org/jeps/366 , https://openjdk.org/jeps/377 , https://openjdk.org/jeps/379 , https://openjdk.org/jeps/439 , https://openjdk.org/jeps/474 , https://openjdk.org/jeps/490 , https://openjdk.org/jeps/521 , https://openjdk.org/jeps/522 , https://openjdk.org/jeps/523 . Lab: `labs/jvm/.../m09/s04/CollectorSelectionTest`, `labs/jvm/.../m09/s03/AlgorithmLogsTest`. , https://openjdk.org/jeps/192 , https://openjdk.org/jeps/307 , https://openjdk.org/jeps/344 , https://openjdk.org/jeps/346 , https://openjdk.org/jeps/423
+Sources: https://openjdk.org/jeps/189 , https://openjdk.org/jeps/248 , https://openjdk.org/jeps/291 , https://openjdk.org/jeps/318 , https://openjdk.org/jeps/333 , https://openjdk.org/jeps/363 , https://openjdk.org/jeps/366 , https://openjdk.org/jeps/377 , https://openjdk.org/jeps/379 , https://openjdk.org/jeps/439 , https://openjdk.org/jeps/474 , https://openjdk.org/jeps/490 , https://openjdk.org/jeps/521 , https://openjdk.org/jeps/522 , https://openjdk.org/jeps/523 . Lab: `labs/jvm/.../m09/s04/CollectorSelectionTest`, `labs/jvm/.../m09/s03/AlgorithmLogsTest`. , https://openjdk.org/jeps/192 , https://openjdk.org/jeps/307 , https://openjdk.org/jeps/344 , https://openjdk.org/jeps/346 , https://openjdk.org/jeps/423 , https://openjdk.org/jeps/351 , https://openjdk.org/jeps/376 , https://openjdk.org/jeps/404
 
 ### Native interop JEPs (from openjdk.org JEP pages, checked 2026-12-04)
 

@@ -971,12 +971,238 @@ Questions that drill this section: [Q09.06](#q09-06), [Q09.09](#q09-09), [Q09.12
 ## 6. ZGC and Shenandoah: concurrent compaction, load barriers and generational modes
 <!-- TASK: SEC-M09-06 -->
 ### The problem it solves
+
+An ad-bidding service has 10 ms to answer each request, and its heap holds 40 GB of campaign data. On G1 ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) its young pauses are short, but each mixed pause copies old regions while every request thread waits, and the cost of a pause follows the live data it copies and the references it must fix. The team lowers `MaxGCPauseMillis`, and G1 answers with more, smaller collections and less throughput, while the long tail stays. The fallback full GC, rare as it is, compacts all 40 GB in one stop.
+
+The root of the problem is that G1 moves objects only while the application is stopped. Compaction is what keeps a heap from fragmenting, so it cannot be skipped; to keep pauses in the low milliseconds or below whatever the heap size, objects must move *while the application uses them*. ZGC and Shenandoah do exactly that. Both mark and compact concurrently, and both pause only for short, bounded steps whose length does not depend on the heap size or the live set [Doc: JEP 333](https://openjdk.org/jeps/333) [Doc: JEP 189](https://openjdk.org/jeps/189). This section explains how: what each collector's cycle looks like, why both became generational, what they need from the deployment (headroom, CPU), what happens when they cannot keep up (allocation stalls, degenerated cycles), and what the short pauses cost. The barrier mechanics themselves (colored pointers, self-healing, Shenandoah's load-reference barrier) are introduced in [§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers); the overview, history and selection of collectors are [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)'s.
+
 ### Mental model
+
+Think of a library that reorganizes its shelves while it stays open. Movers carry books to new shelves at any time. Every catalogue card carries a stamp that says which reorganization it was last checked in. A reader who picks up a card with an old stamp goes to the desk, looks up where the book went in the forwarding list, writes the new shelf on the card, stamps it, and puts it back: the next reader of that card goes straight to the shelf. That is the load barrier and its self-healing; readers do a little of the movers' work, which is why nobody has to wait for the movers. The library closes its doors only for a moment, three times per reorganization: to note what readers are holding when the inventory starts, to confirm the inventory is complete, and to note again what readers hold before the moving starts. If readers bring in new books faster than the movers can free shelves, a reader arriving with a new book has to wait at the door until a shelf is free: the allocation stall.
+
+```mermaid
+sequenceDiagram
+    participant T as Application thread
+    participant F as Heap field
+    participant B as Load barrier (inlined code)
+    participant S as Slow path (in the JVM)
+    T->>F: load reference
+    F-->>B: colored pointer
+    B->>B: color is the current good color?
+    alt good color (almost always)
+        B-->>T: address, no further work
+    else stale color
+        B->>S: call slow path
+        S->>S: object relocated? find new address in forwarding table
+        S->>F: compare-and-set healed pointer (good color)
+        S-->>T: new address
+    end
+    Note over T,F: the next load of the same field takes the fast path
+```
+
+What to notice: the application thread itself does a small part of the collector's work, once per field per phase; that is why the pauses stay short and why the throughput drops.
+
 ### How it actually works
+
+**ZGC's cycle and its three pauses.** ZGC is "a concurrent, single-generation, region-based, NUMA-aware, compacting collector" in its first JEP, whose "stop-the-world phases are limited to root scanning, so GC pause times do not increase with the size of the heap or the live set" [Doc: JEP 333](https://openjdk.org/jeps/333). Java 16 went further and moved thread-stack scanning out of the pauses: a pause now only invalidates every stack "by flipping a global variable", and each thread fixes its own frames lazily as it returns into them (a **stack watermark barrier**), while GC threads process the rest concurrently; the JEP's success metric was "less than one millisecond should be spent inside ZGC safepoints on typical machines" [Doc: JEP 376](https://openjdk.org/jeps/376). The Java 25 Tuning Guide states the result: ZGC "performs all expensive work concurrently, without stopping the execution of application threads for more than a millisecond" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). With `-Xlog:gc+phases=info`, one collection reads as six steps, three of them pauses:
+
+1. `Pause Mark Start`: the start of marking, with the roots snapshot.
+2. `Concurrent Mark`: tracing the object graph while the application runs.
+3. `Pause Mark End`: the "time-bounded marking termination operation" that confirms marking is complete [Doc: JEP 376](https://openjdk.org/jeps/376).
+4. `Concurrent Select Relocation Set`: choosing the regions (ZGC calls them pages) worth evacuating.
+5. `Pause Relocate Start`: the start of relocation.
+6. `Concurrent Relocate`: copying live objects out of the selected pages while the application runs; the load barriers fix references lazily.
+
+In the lab, every `Pause` line ZGC logged in a 512 MB heap was one of those three (plus `Pause Mark Start (Major)` for the start of a whole-heap collection), and in one run (2026-12-08) every pause lasted between 0.003 ms and 0.53 ms [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). Those are pauses for the collector only; a pause also includes the time to reach the safepoint, which depends on the application's code ([§9](#9-safepoints-and-time-to-safepoint)).
+
+**Colored pointers in generational ZGC.** [§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers) introduced the idea: a reference stored in a heap field carries metadata bits that describe "whether the object is known to be alive, whether the address is correct, and so forth", and the load barrier reads them before the application uses the reference [Doc: JEP 439](https://openjdk.org/jeps/439). Java 21's generational ZGC changed the layout. References on the thread stacks and in CPU registers are **colorless**: plain addresses. Only references stored in heap fields are colored, with "the metadata in the low-order bits of the pointer and the object address in the high-order bits", so that "a single shift instruction (on x64) can both check whether the pointer requires processing and remove the metadata bits"; the barriers translate between the two forms on every load and store [Doc: JEP 439](https://openjdk.org/jeps/439). Two consequences matter in interviews:
+
+- **No compressed oops.** "ZGC always uses 64-bit object pointers" [Doc: JEP 439](https://openjdk.org/jeps/439), and HotSpot switches compressed oops off when ZGC is selected ("CompressedOops not supported") [Src: HotSpot jdk-25-ga, zArguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zArguments.cpp). In the lab, `-XX:+PrintFlagsFinal` with a 1 GB heap reports `UseCompressedOops` `false {ergonomic}` under ZGC and `true` under G1 and Shenandoah [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java). Every reference field takes 8 bytes instead of 4 ([08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers)), so the same object graph can need a noticeably larger heap after a switch from G1; measure the live set, do not copy the old `-Xmx`.
+- **No multi-mapped memory.** The old, non-generational ZGC mapped the same heap memory at three virtual address ranges, "so the heap usage reported by tools such as ps is around triple the amount of memory actually used"; generational ZGC uses explicit code in its barriers instead [Doc: JEP 439](https://openjdk.org/jeps/439). A Java 17 dashboard that showed ZGC processes at three times their real memory was reading that artifact.
+
+**Barriers in generational ZGC.** Non-generational ZGC used only load barriers, and they did two jobs: update stale pointers to relocated objects, and mark loaded objects alive. Generational ZGC adds **store barriers** and redistributes the work [Doc: JEP 439](https://openjdk.org/jeps/439):
+
+| Barrier | Runs on | Responsibilities in generational ZGC |
+|---|---|---|
+| Load barrier | every load of a reference from a heap field | remove the metadata bits; update a stale pointer to a relocated object (and heal the field) |
+| Store barrier | every store of a reference into a heap field | add the metadata bits; record the field in the remembered set (old-to-young pointers); report the overwritten value for marking (SATB, [§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)) |
+
+Both have a **fast path** compiled into the application's code and a **slow path** in the JVM; after a slow path the pointer's color changes "so that subsequent accesses to the same pointer do not trigger the slow path again for a while", and the store barrier is "act-once": between two young marking phases, the slow path runs "just once per stored-to object field" [Doc: JEP 439](https://openjdk.org/jeps/439). Two further tricks keep the fast path cheap: a JIT-compiled **medium path** that appends to a per-thread store-barrier buffer instead of calling the slow path, and **barrier patching**, which encodes the current phase's colors as immediate values in the machine code and rewrites them when the phase changes [Doc: JEP 439](https://openjdk.org/jeps/439). The Code subsection below models the load barrier's fast path, slow path and healing.
+
+**Generations in ZGC, and why it became generational.** Before Java 21, ZGC "stores all objects together, regardless of age, so it must collect all objects every time it runs", which works "as long as there are sufficient resources (i.e., memory and CPU) available to ensure that ZGC can reclaim memory faster than the concurrently-running application threads consume it" [Doc: JEP 439](https://openjdk.org/jeps/439). The weak generational hypothesis of [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) says most of that work is wasted on objects that are still alive, so JEP 439 split the heap into a young and an old generation, "each generation is collected independently of the other", with the goals of "lower risks of allocation stalls, lower required heap memory overhead, and lower garbage collection CPU overhead", while keeping pauses under 1 ms and asking for no manual configuration of generation sizes, thread counts or tenuring [Doc: JEP 439](https://openjdk.org/jeps/439). The log calls a young-only collection a `Minor Collection` and a collection of both generations a `Major Collection`, each with its cause in parentheses [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). The mechanism differs from G1's in five ways, all from JEP 439:
+
+- **Precise, double-buffered remembered sets.** Instead of a card table with one byte per 512 bytes of heap ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)), each old region has two bitmaps with "each bit represents a single potential object field address": the application's store barriers fill one while the GC reads the other, and they swap at the start of each young collection.
+- **Mark, then relocate.** Scavenging collectors, G1's young collections included, copy while they discover what is alive, so they must guess how much free space the survivors need, and a wrong guess ends in evacuation failure ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)). ZGC marks first and relocates afterwards, frees each page as soon as it is evacuated, and "even when there are no more free regions to relocate objects into", compacts objects into the pages it is relocating, so relocation needs no extra heap.
+- **Dense regions aged in place.** Pages that are too full to be worth evacuating stay where they are, as survivor pages or promoted to old, so their objects "get a second chance to die".
+- **Large objects can be young.** Because a page can be aged without copying, a large object is allocated in the young generation and promoted cheaply if it lives; there is no humongous detour into the old generation as in G1.
+- **`System.gc()` promotes first.** A major collection does not apply reference processing or class unloading to objects still in the young generation, so an explicit `System.gc()` runs an extra young collection first, "to promote all surviving objects into the old generation", so code that drops its last reference, calls `System.gc()` and expects a `WeakReference` to be cleared ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)) is not surprised.
+
+Since Java 23 the generational mode is the default, and since Java 24 it is the only mode: `-XX:±ZGenerational` is obsolete, printed as ignored, and generational ZGC runs [Doc: JEP 474](https://openjdk.org/jeps/474) [Doc: JEP 490](https://openjdk.org/jeps/490) (the flag's lab check is in [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)).
+
+**Headroom, triggers and the allocation stall.** A concurrent collector frees memory while the application keeps allocating, so the heap must hold the live set *plus* everything allocated during one cycle. The Tuning Guide's first rule for ZGC is therefore the maximum heap size: it must accommodate "the live-set of your application and there is enough headroom in the heap to allow allocations to be serviced while the GC is running", and "the main tuning knob is to increase the maximum heap size" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). ZGC decides when to start a collection by itself; the cause in each log line names the reason: `Warmup`, `Allocation Rate` (the predicted time to fill the heap approaches the time a collection takes), `Proactive` (a cheap collection when the application is quiet), `High Usage`, or `Allocation Stall` [Src: HotSpot jdk-25-ga, gcCause.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcCause.cpp) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). `-XX:ZAllocationSpikeTolerance` (default 2.0) tells the allocation-rate heuristic how sudden a spike to expect: 3.0 means "the current allocation rate can be expected to triple at any time" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java).
+
+When the heap fills anyway, ZGC does not fall back to a stop-the-world compaction. The thread that cannot allocate waits until the running collection frees memory: an **allocation stall**, logged as `Allocation Stall (<thread name>) <time>` and recorded by the `ZAllocationStall` JFR event [Src: HotSpot jdk-25-ga, zPageAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zPageAllocator.cpp) [Doc: JEP 377](https://openjdk.org/jeps/377). Only the allocating threads stop, but for them it is a pause like any other, and it does not show up as a GC pause. In the lab, one thread churning through a 40 MB live set stalled 19 and 43 times in two runs in a 128 MB heap, and not once in 256 MB (one run) or 1 GB (six runs) (2026-12-08); the test asserts at least one stall at 128 MB and none at 1 GB [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java).
+
+`-XX:SoftMaxHeapSize` is the knob between those two sizes: "a soft limit on how large the Java heap can grow". With `-Xmx5g -XX:SoftMaxHeapSize=4g`, "ZGC will use 4GB as the limit for its heuristics", and goes above it, up to `-Xmx`, only "to prevent the Java application from stalling" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). In the lab its default is `-Xmx` (set ergonomically), and the flag is `manageable`, so it can be changed in a running JVM with `jcmd <pid> VM.set_flag` [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java) [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html).
+
+**Size range and returning memory.** ZGC "supports heap sizes from 8MB to 16TB" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java), and the Tuning Guide says it "works well with heap sizes from a few hundred megabytes to 16TB" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html); in the lab an 8 MB ZGC heap runs a small workload to the end [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java). ZGC uncommits memory that has been unused for `-XX:ZUncommitDelay` seconds (300 by default; `-XX:-ZUncommit` turns it off), never below `-Xms`, since Java 13 [Doc: JEP 351](https://openjdk.org/jeps/351) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). Committing and uncommitting cost latency, so for the lowest latency the guide suggests `-Xms` equal to `-Xmx` with `-XX:+AlwaysPreTouch`, and large pages, which "will generally yield better performance … and comes with no real disadvantage" except setup [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html).
+
+**Shenandoah's design.** Shenandoah reaches the same goal by a different route. JEP 189 (Java 12) introduced it as a collector that "trades concurrent cpu cycles and space for pause time improvements", and its first design "added an indirection pointer to every Java object" so that GC threads could move an object while application threads reached it through the indirection [Doc: JEP 189](https://openjdk.org/jeps/189). HotSpot 25 no longer spends that extra word: the forwarding address lives in the object's mark word while the object is being moved (when the mark word is "marked", it holds the pointer to the new copy) [Src: HotSpot jdk-25-ga, shenandoahForwarding.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahForwarding.inline.hpp), and the **load-reference barrier** of [§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers) returns the copy, or makes it. Unlike ZGC's colored pointers, Shenandoah's barrier "supports 32-bit builds and compressed 32-bit object pointers" [Doc: JEP 404](https://openjdk.org/jeps/404), so it keeps compressed oops; the lab confirms `UseCompressedOops` `true` under Shenandoah [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java).
+
+A Shenandoah cycle, as `-Xlog:gc` prints it in the lab: `Pause Init Mark`, `Concurrent marking`, `Pause Final Mark`, then, when there is something to move, `Concurrent evacuation`, `Pause Init Update Refs`, `Concurrent update references` and `Pause Final Update Refs`, and finally `Concurrent cleanup` [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java). Evacuation copies the live objects out of the collection set; update-references then walks the heap and replaces every pointer to an old copy, which is why Shenandoah has four short pauses where ZGC has three: in ZGC, pointers to moved objects "are not eagerly updated. Instead the pointers are lazily updated, by load barriers" [Doc: JEP 439](https://openjdk.org/jeps/439). Its JEP puts the same limit on what the pauses still do: "pause the Java threads long enough to scan the thread stacks to find and update the roots" [Doc: JEP 189](https://openjdk.org/jeps/189).
+
+Shenandoah has **modes**, chosen with `-XX:ShenandoahGCMode`: `satb` (the default: "snapshot-at-the-beginning concurrent GC (three pass mark-evac-update)"), `passive` ("stop the world GC only", for measurement) and `generational`; and **heuristics**, chosen with `-XX:ShenandoahGCHeuristics`, which decide when a cycle starts: `adaptive` (the default, "adapt to maintain the given amount of free heap at all times, even during the GC cycle"), `static`, `aggressive` and `compact` [Src: HotSpot jdk-25-ga, shenandoah_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoah_globals.hpp) [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java). The adaptive heuristic logs its reasoning: its first cycles start at a fixed threshold (`Trigger: Learning 1 of 5`), later ones when the average GC time is above the time the current allocation rate needs to "deplete free headroom" [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java).
+
+**When Shenandoah cannot keep up: degenerated and full collections.** If allocation fails during a concurrent cycle, Shenandoah does not stall the thread as ZGC does; it finishes the work stop-the-world. A **degenerated GC** is "the graceful degradation step": it continues the interrupted cycle from where it stopped, with every application thread paused ("Degenerated GC is STW") [Src: HotSpot jdk-25-ga, shenandoah_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoah_globals.hpp) [Src: HotSpot jdk-25-ga, shenandoahDegeneratedGC.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahDegeneratedGC.cpp). If it makes too little progress, it is upgraded to a **full GC**, a stop-the-world compaction of the whole heap: in single-generation mode right after a degenerated cycle "with bad progress", in generational mode after two in a row, and after `ShenandoahFullGCThreshold` (3) back-to-back degenerated cycles in any case [Src: HotSpot jdk-25-ga, shenandoahDegeneratedGC.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahDegeneratedGC.cpp) [Src: HotSpot jdk-25-ga, shenandoah_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoah_globals.hpp). In the lab, the same 40 MB churn in a 128 MB Shenandoah heap logged `Trigger: Handle Allocation Failure` followed by `Pause Degenerated GC (…)` in every run, and one run in 256 MB also logged a `Pause Full` [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java).
+
+**Generational Shenandoah.** JEP 404 (Java 24, experimental) gave Shenandoah a young and an old generation made of subsets of its regions, because single-generation Shenandoah "tends to require more heap headroom and work harder to recover space occupied by unreachable objects" than generational collectors [Doc: JEP 404](https://openjdk.org/jeps/404). It mirrors G1's young and mixed collections, and "the principal improvement over G1 is that Generational Shenandoah's young and mixed collections are concurrent with the mutator"; old-generation marking runs in the background and can be preempted by young collections; the remembered set reuses card marking, scanned concurrently [Doc: JEP 404](https://openjdk.org/jeps/404). JEP 521 made the mode a product feature in Java 25, so `-XX:ShenandoahGCMode=generational` no longer needs `-XX:+UnlockExperimentalVMOptions`, but "by default, Shenandoah will continue to use a single generation" [Final since Java 25, JEP 521] [Doc: JEP 521](https://openjdk.org/jeps/521). In the lab, the generational mode starts without the unlock flag and logs `Pause Init Mark (Young)` and `Concurrent remembered set scanning`, while the default mode's log has no `(Young)` phase [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java).
+
+**What still stops the world.** "Concurrent" describes where the expensive work happens, not the absence of pauses. Both collectors keep short stop-the-world steps, and both have a slower path when allocation outruns them:
+
+| | ZGC (generational, Java 25) | Shenandoah (Java 25) |
+|---|---|---|
+| Regular pauses per collection | `Pause Mark Start`, `Pause Mark End`, `Pause Relocate Start` | `Pause Init Mark`, `Pause Final Mark`, and when objects moved, `Pause Init Update Refs`, `Pause Final Update Refs` |
+| What the pauses do | roots snapshot (stack scanning is concurrent since Java 16), bounded marking termination | root scanning and updating, phase transitions |
+| When allocation outruns the cycle | the allocating thread stalls (`Allocation Stall`) | a stop-the-world degenerated cycle, then possibly a full GC |
+| Compressed oops | no | yes |
+| Generational | always (since 24) | with `-XX:ShenandoahGCMode=generational` (product since 25) |
+
+Sources: [Doc: JEP 376](https://openjdk.org/jeps/376) [Doc: JEP 439](https://openjdk.org/jeps/439) [Doc: JEP 189](https://openjdk.org/jeps/189) [Doc: JEP 521](https://openjdk.org/jeps/521) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java) [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java).
+
+On top of the collector's own pauses, every pause includes the time all threads need to reach the safepoint, which Shenandoah's JEP explicitly leaves out of scope ("Time To Safe Point (TTSP) issues") [Doc: JEP 189](https://openjdk.org/jeps/189); that is [§9](#9-safepoints-and-time-to-safepoint)'s subject.
+
+**What the short pauses cost.** Three things, each named by the JEPs themselves. CPU: concurrent GC threads compete with the application, and barriers run in the application's threads on every reference load (and, for generational ZGC, every reference store); ZGC's first goal was "no more than 15% application throughput reduction compared to using G1" [Doc: JEP 333](https://openjdk.org/jeps/333), and JEP 439 adds that generational ZGC "runs two garbage collectors concurrently" whose CPU use must be balanced [Doc: JEP 439](https://openjdk.org/jeps/439). Memory: headroom for allocation during the cycle, and for ZGC 8-byte references. Efficiency: Generational Shenandoah's JEP says plainly that if longer pauses are acceptable, "other collectors such as G1 may still provide more energy-efficient behavior", and Parallel "may still provide superior throughput" [Doc: JEP 404](https://openjdk.org/jeps/404). Monitoring must also adjust: ZGC's and Shenandoah's `Cycles` MXBeans report the duration of whole collections, mostly concurrent, while the `Pauses` beans count the stops. In the lab, one ZGC run in a 512 MB heap reported 16 ms and 23 ms for the minor and major `Cycles` beans and 0 ms for both `Pauses` beans, across 32 pauses (2026-12-08); the test asserts that cycle time exceeds pause time [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). A dashboard that sums all beans as "GC pause time" reports concurrent work as pauses ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+
 ### Code
+
+The approach: a load barrier is a few lines of logic, so it can be modeled in plain Java to see its two properties, the slow path runs once per field per phase, and threads that race on a stale field agree on the result. The model is a teaching device: HotSpot's colors are bits inside the 64-bit pointer, and its slow path is C++.
+
+1. A reference is an address plus a color; the collector keeps one "good" color per phase.
+2. On every load, compare the reference's color with the good color: equal means the fast path, return it.
+3. Otherwise, take the slow path: look the address up in the forwarding table of the current relocation, build a reference with the new address and the good color, and compare-and-set it into the field, so concurrent healers cannot overwrite a newer value.
+4. When the collector starts a relocation, it installs a new forwarding table and changes the good color, which makes every existing reference suspect at once.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/s06/LoadBarrierModel.java
+public final class LoadBarrierModel {
+
+    public record Ref(long address, int color) {}
+
+    private volatile int goodColor;
+    private volatile Map<Long, Long> forwarding = Map.of();
+    private final AtomicLong slowPaths = new AtomicLong();
+
+    // The barrier: what the JIT inserts after every load of a reference from a heap field.
+    public Ref load(AtomicReferenceArray<Ref> fields, int index) {
+        Ref ref = fields.get(index);
+        if (ref == null || ref.color() == goodColor) {
+            return ref; // fast path: one comparison
+        }
+        return heal(fields, index, ref);
+    }
+
+    // A collector phase change: objects in the relocation set move, and every existing reference becomes suspect.
+    public void startRelocation(Map<Long, Long> movedFromTo) {
+        forwarding = Map.copyOf(movedFromTo);
+        goodColor = goodColor + 1; // single writer: the collector
+    }
+
+    private Ref heal(AtomicReferenceArray<Ref> fields, int index, Ref stale) {
+        slowPaths.incrementAndGet();
+        Ref healed = new Ref(forwarding.getOrDefault(stale.address(), stale.address()), goodColor);
+        if (fields.compareAndSet(index, stale, healed)) {
+            return healed;
+        }
+        return fields.get(index); // another thread healed it first, or the application stored a new reference
+    }
+}
+```
+
+The tests check the properties the prose relies on: no slow path before any relocation; after one, the first load of a field heals it and returns the new address; a thousand loads over two fields cost exactly two slow paths per phase; and four threads racing on the same stale field all return the new address, with between one and four slow paths (repeated 20 times) [Lab: LoadBarrierModelTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LoadBarrierModelTest.java):
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LoadBarrierModelTest.java
+    @Test
+    @DisplayName("M09 §6 · each field pays the slow path once per phase, however often it is loaded")
+    void slowPath_oncePerFieldPerPhase() {
+        var fields = new AtomicReferenceArray<Ref>(new Ref[] {barrier.allocate(100), barrier.allocate(200)});
+        barrier.startRelocation(Map.of(100L, 900L));
+
+        for (int i = 0; i < 1_000; i++) {
+            barrier.load(fields, i % 2);
+        }
+        assertThat(barrier.slowPaths()).isEqualTo(2);
+
+        barrier.startRelocation(Map.of(900L, 500L));
+        for (int i = 0; i < 1_000; i++) {
+            barrier.load(fields, i % 2);
+        }
+        assertThat(barrier.slowPaths()).isEqualTo(4);
+        assertThat(fields.get(0).address()).isEqualTo(500);
+        assertThat(fields.get(1).address()).isEqualTo(200);
+    }
+```
+
+The real collectors, from `LiveSetChurn` (a 40 MB live set of 64 KB arrays, replaced as fast as one thread can) in a 128 MB heap, one run each (2026-12-08, JDK 25.0.5.1; time stamps removed, lines selected) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java):
+
+```text
+[gc] GC(4) Major Collection (Allocation Rate) 86M(67%)->74M(58%) 0.010s
+[gc] GC(15) Minor Collection (Allocation Stall) 128M(100%)->128M(100%) 0.002s
+[gc] Allocation Stall (main) 3.399ms
+
+[gc] Trigger: Learning 5 of 5. Free (70387K) is below initial threshold (91750K)
+[gc] Trigger: Handle Allocation Failure
+[gc] GC(5) Pause Degenerated GC (Outside of Cycle) 91M->41M(128M) 1.457ms
+```
+
+ZGC's lines show a collection started because of the allocation rate, then one started by a stall, and the stalled thread's wait: the `main` thread stopped for 3.4 ms while the collector, which had nothing left to free in time, ran. Shenandoah's lines show the adaptive heuristic still learning, then an allocation failure handled by a stop-the-world degenerated cycle.
+
+To see the same in a service:
+
+```bash
+java -XX:+UseZGC -Xlog:gc -jar app.jar                 # Minor/Major Collection lines with their cause, and Allocation Stall lines
+java -XX:+UseZGC -Xlog:gc+phases=info -jar app.jar     # the three pauses and the concurrent phases of every collection
+java -XX:+UseShenandoahGC -Xlog:gc -jar app.jar        # Trigger lines, pauses, and any Degenerated GC or Pause Full
+jcmd <pid> VM.set_flag SoftMaxHeapSize 4294967296     # ZGC: lower the heuristics' target in a running JVM
+```
+
+[Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html) [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java)
+
 ### Failure modes and operations
+
+- **Allocation stalls (ZGC).** The heap fills before a collection frees memory, and the allocating threads wait. Request latency rises while the GC pause metrics stay flat, because the stall is not a GC pause. Evidence: `Allocation Stall (<thread>)` lines, collections whose cause is `(Allocation Stall)`, the `ZAllocationStall` JFR event [Src: HotSpot jdk-25-ga, zPageAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zPageAllocator.cpp) [Doc: JEP 377](https://openjdk.org/jeps/377) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). Fixes: more heap (the Tuning Guide's "main tuning knob"), less allocation, a higher `ZAllocationSpikeTolerance` for bursty traffic so cycles start earlier, and CPU for the GC threads [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). Under load, a higher request rate means a higher allocation rate with the same GC CPU, so stalls appear first at the peak.
+- **Degenerated and full collections (Shenandoah).** The same race, lost the other way: a degenerated cycle is a stop-the-world pause of the length of the remaining work, and a full GC compacts the whole heap [Src: HotSpot jdk-25-ga, shenandoahDegeneratedGC.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahDegeneratedGC.cpp). Evidence: `Trigger: Handle Allocation Failure`, `Pause Degenerated GC (…)`, `Pause Full` [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java). Fixes: more heap, less allocation, or the generational mode, whose goals include to "decrease the risk of incurring degenerated and full collections during allocation spikes" [Doc: JEP 404](https://openjdk.org/jeps/404).
+- **A heap sized for G1.** Moving a service from G1 to ZGC with the same `-Xmx` loses compressed oops (bigger objects) and adds a headroom requirement; the live set that fit comfortably may now leave too little room for allocation during a cycle [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). Measure the live set after full collections under the new collector before choosing `-Xmx` ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+- **CPU limits starving the concurrent threads.** A concurrent collector is only as fast as the CPU it gets; under a tight container CPU quota, the GC threads and the request threads share the same small budget, the cycle takes longer, and stalls or degenerated cycles follow. ZGC scales its thread count with the workload [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html), but cannot use CPU the quota does not grant; CPU counts in containers are [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s and [49](49-containers-kubernetes-and-aws.md)'s.
+- **Transparent huge pages.** The Tuning Guide warns that transparent huge pages "tends to cause unwanted latency spikes" for latency-sensitive applications, and that ZGC uses shmem huge pages, so a distribution that enables THP for private pages only gives every collector but ZGC huge pages, which skews benchmarks between collectors [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html).
+- **Memory going back and forth.** ZGC uncommits idle memory after five minutes and commits it again under load; that is good for footprint and can cost latency when traffic returns. For a latency-critical service, set `-Xms` equal to `-Xmx` (which disables uncommit) and consider `-XX:+AlwaysPreTouch` [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html).
+- **Observability and deployment.** `-Xlog:gc` for collections with their causes and stalls, `-Xlog:gc+phases=info` for each pause, `-Xlog:gc*` for ZGC's per-collection tables (page counts, allocation stalls per phase, heap statistics); the `Pauses` MXBeans for pause metrics and the `Cycles` beans for collector activity, never their sum [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). Whether a JDK build ships Shenandoah is a build-time choice ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)); check it in the image the service runs on.
+
+> [!NOTE]
+> **Version notes.** Java 11: ZGC arrives as an experimental collector, Linux/x64 only, with `-XX:+UnlockExperimentalVMOptions` [Doc: JEP 333](https://openjdk.org/jeps/333). Java 12: Shenandoah arrives as experimental [Doc: JEP 189](https://openjdk.org/jeps/189); Red Hat's 8u and 11u builds already shipped it as supported [Doc: JEP 379](https://openjdk.org/jeps/379). Java 13: ZGC returns unused memory to the operating system [Doc: JEP 351](https://openjdk.org/jeps/351). Java 15: both become product features, no unlock flag [Doc: JEP 377](https://openjdk.org/jeps/377) [Doc: JEP 379](https://openjdk.org/jeps/379). Java 16: ZGC processes thread stacks concurrently [Doc: JEP 376](https://openjdk.org/jeps/376). Java 21: generational ZGC, selected with `-XX:+UseZGC -XX:+ZGenerational` [Doc: JEP 439](https://openjdk.org/jeps/439). Java 23: generational is ZGC's default [Doc: JEP 474](https://openjdk.org/jeps/474). Java 24: non-generational ZGC is removed and `ZGenerational` is obsolete [Removed in Java 24: non-generational ZGC] [Doc: JEP 490](https://openjdk.org/jeps/490); generational Shenandoah arrives as experimental [Doc: JEP 404](https://openjdk.org/jeps/404). Java 25 (default): generational Shenandoah is a product option, single generation stays Shenandoah's default [Final since Java 25, JEP 521] [Doc: JEP 521](https://openjdk.org/jeps/521). A service on Java 17 or 21 with `-XX:+UseZGC` alone runs the non-generational ZGC; on 25 the same flag gives generational ZGC, with different log lines and management data ("workloads that switch to Generational ZGC may experience differences in log output and in the data available from the serviceability and management APIs") [Doc: JEP 474](https://openjdk.org/jeps/474).
+
 ### Best practices and anti-patterns
+
+- Do choose ZGC or Shenandoah for a measured latency requirement (a p99 or p99.9 budget that G1's pauses break), not by default, because the short pauses cost CPU, heap headroom and throughput [Doc: JEP 333](https://openjdk.org/jeps/333) [Doc: JEP 404](https://openjdk.org/jeps/404); the decision itself is [Q09.18](#q09-18).
+- Do size the heap for the live set plus allocation during a cycle, and treat `-Xmx` as ZGC's main tuning knob, because a concurrent collector without headroom stalls or degrades [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java).
+- Do use `-XX:SoftMaxHeapSize` below `-Xmx` when the footprint matters, because ZGC then aims at the soft limit and keeps the space up to `-Xmx` as a reserve against stalls [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html).
+- Do re-measure the heap when moving from G1 to ZGC, because ZGC gives up compressed oops [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java).
+- Do alert on `Allocation Stall` (ZGC) and on `Degenerated GC` and `Pause Full` (Shenandoah), because these are where the latency goes when the collector loses the race, and pause percentiles do not show a stall [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java).
+- Do try Shenandoah's generational mode before adding heap when degenerated cycles come from allocation spikes, because reducing them is one of its stated goals [Doc: JEP 404](https://openjdk.org/jeps/404).
+- Do not drop Java 21 ZGC flags (`-XX:+ZGenerational`, `-XX:-ZGenerational`) into a Java 25 start script, because they are obsolete and only print a warning; remove them [Doc: JEP 490](https://openjdk.org/jeps/490).
+- Do not pick a low-latency collector for batch jobs, because nobody waits on their pauses and they pay the barrier and CPU cost for nothing ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)).
+
 ### Misconceptions and traps
+
+- *"ZGC has no pauses."* It has three per collection (`Pause Mark Start`, `Pause Mark End`, `Pause Relocate Start`), each short, plus the time to reach each safepoint, and its allocating threads can stall [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Doc: JEP 376](https://openjdk.org/jeps/376). The myth comes from "concurrent" and from pause numbers so small that they look like zero, as in the `Pauses` MXBeans' 0 ms.
+- *"ZGC is for terabyte heaps only."* It supports heaps from 8 MB to 16 TB, and the Tuning Guide says it works well from a few hundred megabytes [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html) [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java). The myth comes from ZGC's original pitch of "many terabytes" heaps [Doc: JEP 333](https://openjdk.org/jeps/333) and from the minimum of the experimental releases, lowered to 8 MB before Java 15 [Doc: JEP 377](https://openjdk.org/jeps/377).
+- *"Low-latency collectors are free."* They buy short pauses with barrier work in the application's threads, concurrent GC threads and heap headroom; their own JEPs point at G1 or Parallel when longer pauses are acceptable [Doc: JEP 333](https://openjdk.org/jeps/333) [Doc: JEP 404](https://openjdk.org/jeps/404). The myth comes from benchmarks that report pause times only.
+- *"Shenandoah adds a word to every object."* Once true: JEP 189's design "added an indirection pointer to every Java object" [Doc: JEP 189](https://openjdk.org/jeps/189). In HotSpot 25 the forwarding pointer lives in the mark word during evacuation, and Shenandoah also keeps compressed oops [Src: HotSpot jdk-25-ga, shenandoahForwarding.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahForwarding.inline.hpp) [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java). The myth survives because the JEP page still describes the original design.
+- *"A concurrent collector never compacts with the world stopped."* Shenandoah falls back to a stop-the-world degenerated cycle and, if that does not help, to a full GC [Src: HotSpot jdk-25-ga, shenandoahDegeneratedGC.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahDegeneratedGC.cpp) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java); ZGC instead stalls allocating threads and can compact in place within its concurrent relocation [Doc: JEP 439](https://openjdk.org/jeps/439). The myth generalizes from the normal cycle to the failure path.
+- *"`-XX:-ZGenerational` gets the old ZGC back."* Not in Java 25: the option is obsolete and ignored, and ZGC is always generational [Doc: JEP 490](https://openjdk.org/jeps/490) ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one) shows the warning). The trap comes from Java 21 and 23 documentation, where the flag still chose the mode [Doc: JEP 474](https://openjdk.org/jeps/474).
+- *"Generational Shenandoah is the default in Java 25."* JEP 521 made the mode a product option without changing the default, which stays single-generation [Doc: JEP 521](https://openjdk.org/jeps/521) [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java). The myth comes from JEP 404's stated intent to make it the default "in a future release" [Doc: JEP 404](https://openjdk.org/jeps/404).
+
+Questions that drill this section: [Q09.16](#q09-16), [Q09.17](#q09-17), [Q09.18](#q09-18); the latency-spike incident is [Q09.25](#q09-25).
 <!-- /TASK: SEC-M09-06 -->
 
 ## 7. Reference types, `Cleaner` and the end of finalization
