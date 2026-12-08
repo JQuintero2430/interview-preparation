@@ -178,14 +178,19 @@ Each JEP's Status and Release fields were read from its page on 2026-12-07 (SEC-
 | JEP | Title | Release | JDK 25 (latest LTS) |
 |---|---|---|---|
 | 189 | Shenandoah: A Low-Pause-Time Garbage Collector (Experimental) | 12 | experimental collector; superseded by 379 |
+| 192 | String Deduplication in G1 | 8u20 | `-XX:+UseStringDeduplication` (off by default) works with every collector in 25 (lab), though the man page still says G1 only; row read 2026-12-08 (SEC-M09-05) |
 | 248 | Make G1 the Default Garbage Collector | 9 | G1 default on server-class machines; Parallel was the default before |
 | 291 | Deprecate the Concurrent Mark Sweep (CMS) Garbage Collector | 9 | CMS deprecated |
+| 307 | Parallel Full GC for G1 | 10 | G1's fallback full GC is parallel; read 2026-12-08 (SEC-M09-05) |
 | 318 | Epsilon: A No-Op Garbage Collector (Experimental) | 11 | still experimental in 25 (`-XX:+UnlockExperimentalVMOptions`; lab) |
 | 333 | ZGC: A Scalable Low-Latency Garbage Collector (Experimental) | 11 | experimental; superseded by 377 |
+| 344 | Abortable Mixed Collections for G1 | 12 | mixed collections have an optional part of the collection set; read 2026-12-08 (SEC-M09-05) |
+| 346 | Promptly Return Unused Committed Memory from G1 | 12 | `G1PeriodicGCInterval` (0 = off by default); read 2026-12-08 (SEC-M09-05) |
 | 363 | Remove the Concurrent Mark Sweep (CMS) Garbage Collector | 14 | removed; in 14 the flag warned and fell back to the default, in 25 it is unrecognized (lab) |
 | 366 | Deprecate the ParallelScavenge + SerialOld GC Combination | 14 | deprecated `UseParallelOldGC`; unrecognized in 25 (lab) |
 | 377 | ZGC: A Scalable Low-Latency Garbage Collector (Production) | 15 | product |
 | 379 | Shenandoah: A Low-Pause-Time Garbage Collector (Production) | 15 | product (only in builds that include it) |
+| 423 | Region Pinning for G1 | 22 | pinned regions instead of disabling GC in JNI critical regions; read 2026-12-08 (SEC-M09-05) |
 | 439 | Generational ZGC | 21 | generational mode added |
 | 474 | ZGC: Generational Mode by Default | 23 | generational default; `ZGenerational` deprecated |
 | 490 | ZGC: Remove the Non-Generational Mode | 24 | only mode; `ZGenerational` obsolete, ignored with a warning in 25 (lab) |
@@ -193,7 +198,7 @@ Each JEP's Status and Release fields were read from its page on 2026-12-07 (SEC-
 | 522 | G1 GC: Improve Throughput by Reducing Synchronization | 26 (not LTS) | not in 25 |
 | 523 | Make G1 the Default Garbage Collector in All Environments | 27 (not LTS) | not in 25: a non-server-class JVM still selects Serial (lab) |
 
-Sources: https://openjdk.org/jeps/189 , https://openjdk.org/jeps/248 , https://openjdk.org/jeps/291 , https://openjdk.org/jeps/318 , https://openjdk.org/jeps/333 , https://openjdk.org/jeps/363 , https://openjdk.org/jeps/366 , https://openjdk.org/jeps/377 , https://openjdk.org/jeps/379 , https://openjdk.org/jeps/439 , https://openjdk.org/jeps/474 , https://openjdk.org/jeps/490 , https://openjdk.org/jeps/521 , https://openjdk.org/jeps/522 , https://openjdk.org/jeps/523 . Lab: `labs/jvm/.../m09/s04/CollectorSelectionTest`, `labs/jvm/.../m09/s03/AlgorithmLogsTest`.
+Sources: https://openjdk.org/jeps/189 , https://openjdk.org/jeps/248 , https://openjdk.org/jeps/291 , https://openjdk.org/jeps/318 , https://openjdk.org/jeps/333 , https://openjdk.org/jeps/363 , https://openjdk.org/jeps/366 , https://openjdk.org/jeps/377 , https://openjdk.org/jeps/379 , https://openjdk.org/jeps/439 , https://openjdk.org/jeps/474 , https://openjdk.org/jeps/490 , https://openjdk.org/jeps/521 , https://openjdk.org/jeps/522 , https://openjdk.org/jeps/523 . Lab: `labs/jvm/.../m09/s04/CollectorSelectionTest`, `labs/jvm/.../m09/s03/AlgorithmLogsTest`. , https://openjdk.org/jeps/192 , https://openjdk.org/jeps/307 , https://openjdk.org/jeps/344 , https://openjdk.org/jeps/346 , https://openjdk.org/jeps/423
 
 ### Native interop JEPs (from openjdk.org JEP pages, checked 2026-12-04)
 

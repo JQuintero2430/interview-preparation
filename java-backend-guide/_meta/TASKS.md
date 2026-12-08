@@ -2140,11 +2140,11 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
 - Done by: S20261207-1801-claudecode-cloud (main session)
 
 ### SEC-M09-05 · L · §5 G1 in depth: regions, remembered sets, mixed collections and humongous objects
-- Status: `todo` · Deps: SEC-M09-04 · needs: none
+- Status: `done` · Deps: SEC-M09-04 · needs: none
 - Files touched: `modules/09-jvm-garbage-collection.md` (region `SEC-M09-05`), lab `m09/s05/**`, `VERSIONS.md` (append rows to the GC JEPs table only), `SOURCES.md`
 - Inputs: [M09](modules/M09.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §5; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JLS, the JVMS, the man pages, the GC Tuning Guide and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M09 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M09 §2 linked, not re-taught; every named test exists and passes (GC-timing tests green in 3 of 3 runs before they are kept); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261208-0001-claudecode-cloud (main session; lab code and tests written together after probes, first run red on two test-design faults (dedup probe ended before the background thread ran; `GCPauseIntervalMillis` needs `MaxGCPauseMillis`), fixed, then 3 of 3 green)
 
 ### SEC-M09-06 · M · §6 ZGC and Shenandoah: concurrent compaction, load barriers and generational modes
 - Status: `todo` · Deps: SEC-M09-05 · needs: none
