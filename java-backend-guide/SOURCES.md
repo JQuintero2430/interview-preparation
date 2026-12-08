@@ -1398,6 +1398,25 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Reference.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/SoftReference.java
 - https://openjdk.org/jeps/421
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp
+- https://docs.oracle.com/en/java/javase/25/gctuning/factors-affecting-garbage-collection-performance.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/workerPolicy.cpp
+- https://openjdk.org/jeps/158
+- https://openjdk.org/jeps/271
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/logging/logFileOutput.cpp
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcTraceTime.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html
+- https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-serviceability-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-the-jdk_java_options-launcher-environment-variable
+- https://www.oracle.com/java/technologies/javase/8u191-relnotes.html
+- https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/runtime/arguments.cpp
+- https://www.oracle.com/java/technologies/javase/10-relnote-issues.html
 
 ## 17 spring-transactions
 

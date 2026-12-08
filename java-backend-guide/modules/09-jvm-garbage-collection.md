@@ -1444,12 +1444,267 @@ Questions that drill this section: [Q09.19](#q09-19), [Q09.20](#q09-20), [Q09.21
 ## 8. Sizing and tuning: heap size, pause goals, containers and GC logs
 <!-- TASK: SEC-M09-08 -->
 ### The problem it solves
+
+A team moves an order service from a VM to a Kubernetes pod with a 2 GB memory limit and no JVM flags. The service now runs young collections several times a second and fails at the first traffic peak with `OutOfMemoryError: Java heap space`, while the pod's memory graph shows 1.5 GB unused. Nobody chose the heap size, so the JVM chose it: a quarter of the memory it sees, 512 MB [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java). The obvious fix, `-Xmx2g`, makes it worse: a week later the pod is killed by the kernel at peak with exit code 137, with no Java error and no heap dump, because the heap now leaves no room for the thread stacks, Metaspace, code cache and direct buffers that also live in the pod's 2 GB.
+
+A second team inherits a start script with twenty GC flags copied from a Java 8 blog post. On Java 25 the JVM refuses to start (`Unrecognized VM option 'PrintGCDateStamps'`) [Lab: LegacyGcFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/LegacyGcFlagsTest.java). Once the dead flags are deleted, no one can say what the remaining ones do. And when the first long pause hits production, there is no GC log to look at, because logging was "too expensive" to leave on.
+
+Both teams are missing the same thing: a method. Decide the goal, size the memory from the container's limit with room for everything that is not heap, let the collector's own ergonomics work, and keep a GC log that can show whether a change helped.
+
 ### Mental model
+
+Think of the container's memory limit as a flat with fixed walls. The heap is the largest room, and the JVM decides its size by default, at a quarter of the flat. The kitchen, corridors and storage (thread stacks, Metaspace, the code cache, direct buffers, the collector's own tables) are real rooms too. Making the living room as large as the whole flat does not remove them; it only means the walls give way at the worst moment, and the landlord (the kernel's out-of-memory killer) evicts the tenant without notice.
+
+Tuning is a contract with three clauses, and a collector can honour two at most: **pause time** (how long one stop may last), **throughput** (what share of time goes to collection), and **footprint** (how much memory the process uses). The GC Tuning Guide describes the collectors as meeting "one of two goals: maximum pause-time and application throughput" and then shrinking the heap for footprint once both are met [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one) compared the collectors on these three axes; this section turns them into flags and evidence.
+
+The GC log is the flight recorder. It costs little to keep running, and after an incident it is the only witness that saw every pause.
+
+```mermaid
+flowchart LR
+    G["1. Goals<br/>p99 pause? throughput?<br/>memory budget?"] --> S["2. Size the memory<br/>heap from the limit,<br/>headroom for non-heap"]
+    S --> C["3. Collector<br/>default first,<br/>change only for a goal"]
+    C --> M["4. Measure<br/>GC log under<br/>production-like load"]
+    M -->|"goal met"| D["Keep the flags<br/>you can explain"]
+    M -->|"goal missed"| O["5. Change one thing:<br/>heap size, pause goal,<br/>or collector"]
+    O --> M
+```
+
+What to notice: flags come last, one at a time, and every change goes through a measurement. The GC Tuning Guide gives the same order: use the default selections "before using the more detailed controls", do not choose a maximum heap "unless you know that you need a heap greater than the default", and set a pause goal only if the throughput goal is met but pauses are too long [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). In a container, the second step is never optional, because the default heap is sized for a machine the process does not own.
+
 ### How it actually works
+
+**The three goals as flags.** The pause-time goal is `-XX:MaxGCPauseMillis`, "a soft goal", by default 200 ms for G1, while "the other generational collectors do not use a pause time goal by default" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). The collector tracks a weighted average and variance of its pauses and treats the goal as missed when the average plus the variance exceeds it [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). G1 meets the goal mainly by sizing the young generation, which is why fixing the young size with `-Xmn` or `-XX:NewRatio` "practically disables pause-time control" ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html). The throughput goal is `-XX:GCTimeRatio=<n>`, which sets the target share of time in collection to 1/(1+n); when the goal is missed, the collector grows the heap so that collections come less often [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). Its default is 99 (1%) for Parallel [Doc: GC Tuning Guide 25, Parallel Collector](https://docs.oracle.com/en/java/javase/25/gctuning/parallel-collector1.html), and G1 lowers it to 12, "about 8%" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html), because "the heap might be expanded too aggressively" otherwise [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp) [Lab: TuningDefaultsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/TuningDefaultsTest.java). Footprint is the third pressure: with both goals met, the collector shrinks the heap "until one of the goals (invariably the throughput goal) can't be met" [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). ZGC has no pause goal at all; its one important knob is the maximum heap, which must hold the live set plus enough "headroom in the heap to allow allocations to be serviced while the GC is running" ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html).
+
+**How the JVM sizes the heap when nobody tells it.** The starting point is the memory "available to the JVM process": "the minimum of the machine's physical memory and any constraints set by the environment (e.g. container)", capped at 128 GB by default, or the value of `-XX:MaxRAM` if set [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). On Linux the container limit comes from the cgroup: HotSpot's `os::physical_memory()` returns the container's memory limit when the process is containerized and one is set [Src: HotSpot jdk-25-ga, os_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp). That detection is `-XX:+UseContainerSupport`, on by default, and `-Xlog:os+container=trace` shows what the JVM read [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java) [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java). From that number, `Arguments::set_heap_size` computes the maximum heap in three bands [Src: HotSpot jdk-25-ga, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp):
+
+1. If half the memory (`-XX:MinRAMPercentage`, default 50) is less than a small heap, about 125 MB, the heap is that half.
+2. Otherwise the heap is a quarter of the memory (`-XX:MaxRAMPercentage`, default 25), but never less than that small heap.
+3. The initial heap is `-XX:InitialRAMPercentage` of the memory, default 1.5625%.
+
+The man page states the three percentages and calls a small heap "approximately 125 MB" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). In the lab, with `-XX:MaxRAM` standing in for a container limit (this container is not resized, and the man page defines both as the memory available to the process), 2 GB gives a 512 MB maximum heap and a 32 MB initial heap, `-XX:MaxRAMPercentage=75` gives 1536 MB, 200 MB gives 100 MB, and 300 MB gives the 125 MB floor; the `HeapErgonomics` model below predicts all six sizes the test tries, within the JVM's alignment rounding [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java). `-Xmx` (an alias of `-XX:MaxHeapSize`) and `-Xms` replace the computed values; with `-Xmx300m` and `-XX:MaxRAMPercentage=75` both present, the heap is 300 MB, flagged `{command line}` [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java) [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java). Between `-Xms` and `-Xmx` the heap grows and shrinks at each collection to keep the free share between `-XX:MinHeapFreeRatio` (40%) and `-XX:MaxHeapFreeRatio` (70%), as the Tuning Guide describes it for Serial [Doc: GC Tuning Guide 25, Factors Affecting Garbage Collection Performance](https://docs.oracle.com/en/java/javase/25/gctuning/factors-affecting-garbage-collection-performance.html).
+
+**The memory budget beyond the heap.** The heap is one of several areas the process commits ([08 §1](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory) maps them all). For a 2 GB container, the man page gives these limits and defaults; the rows without a number have none by default, which is exactly why they need headroom:
+
+| Area | Flag | Default in Java 25 | In a 2 GB container |
+|---|---|---|---|
+| Java heap | `-XX:MaxRAMPercentage`, `-Xmx` | 25% of available memory [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) | 512 MB by default, 1536 MB at 75% [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java) |
+| Thread stacks | `-Xss` | 1024 KB per thread on Linux/x64, 2048 KB on Linux/AArch64 [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java) | 200 platform threads reserve 200 MB on Linux/x64 |
+| Metaspace | `-XX:MaxMetaspaceSize` | "the size isn't limited" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) | grows with loaded classes ([08 §5](08-jvm-memory-and-class-loading.md#5-class-loaders-delegation-identity-custom-loaders-and-leaks)) |
+| Code cache | `-XX:ReservedCodeCacheSize` | 240 MB maximum (48 MB without tiered compilation) [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java) | up to 240 MB |
+| Direct buffers | `-XX:MaxDirectMemorySize` | "the JVM chooses the size … automatically" [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java) | whatever NIO and network libraries allocate |
+| GC data structures | (follow the heap and collector) | no flag | card tables and remembered sets ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers), [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) |
+
+A heap at 75% of a 2 GB limit leaves 512 MB for everything below the first row; a heap at 100% leaves nothing. The way to measure the non-heap side of a real service is Native Memory Tracking, which is [10](10-jvm-performance-and-troubleshooting.md)'s; how a pod's limit and request are set is [49](49-containers-kubernetes-and-aws.md)'s.
+
+**Committed is not resident.** The JVM reserves the whole `-Xmx` range at start-up, commits `-Xms` of it [Doc: GC Tuning Guide 25, Factors Affecting Garbage Collection Performance](https://docs.oracle.com/en/java/javase/25/gctuning/factors-affecting-garbage-collection-performance.html), and the operating system backs committed pages with physical memory only when they are first touched. `-XX:+AlwaysPreTouch`, off by default, touches "every page on the Java heap" before the application gets it [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). In the lab, a G1 JVM with `-Xms256m -Xmx256m` had a resident set under 128 MB at the start of `main`, and at least 256 MB with `-XX:+AlwaysPreTouch` [Lab: TuningDefaultsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/TuningDefaultsTest.java). That has two consequences. A heap that does not fit the container is discovered at start-up with pre-touch, and at the first peak without it. And the Tuning Guide recommends `-Xms` equal to `-Xmx` plus pre-touch for G1 and ZGC when committing and uncommitting memory shows up as pause time [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html), at the price of a slower start and a footprint that never shrinks.
+
+**GC threads follow the CPUs the JVM sees.** Without `-XX:ParallelGCThreads`, HotSpot uses one stop-the-world worker per processor up to 8, then five eighths of each processor beyond 8; G1 sets `-XX:ConcGCThreads` to about a quarter of that, at least one [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Src: HotSpot jdk-25-ga, workerPolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/workerPolicy.cpp) [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp). The processor count is the container's CPU limit when container support finds one, or `-XX:ActiveProcessorCount`, which the man page suggests for "partitioning CPU resources when running multiple Java processes in docker containers" [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). In the lab, 2, 4, 8, 16 and 32 processors gave 2, 4, 8, 13 and 23 parallel threads and 1, 1, 2, 3 and 6 concurrent ones, as the `GcThreadErgonomics` model predicts [Lab: GcThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcThreadsTest.java). G1 also caps the threads used in each pause by heap size, one per `-XX:HeapSizePerGCThread` of heap [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html).
+
+**Unified logging: one syntax for every GC message.** Since Java 9, GC logging is written through the JVM's unified logging framework [Doc: JEP 158](https://openjdk.org/jeps/158) [Doc: JEP 271](https://openjdk.org/jeps/271). Every message carries a level and a set of tags, and `-Xlog` selects them with `[tag-selection][:[output][:[decorators][:output-options]]]` [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework):
+
+- **Tag selection.** `gc` matches messages tagged exactly `gc`; `gc*` matches every tag set that contains `gc`; `gc+age=debug` matches the set `gc,age` at debug level. JEP 271's rule is that `-Xlog:gc` prints "one line per GC", like the old `-XX:+PrintGC` [Doc: JEP 271](https://openjdk.org/jeps/271). In the lab, `-Xlog:gc` printed only `[gc]` lines, while `-Xlog:gc*` added `gc,heap` (regions per space), `gc,phases` (each phase of the pause), `gc,metaspace` and `gc,cpu` (`User=… Sys=… Real=…`) lines to every pause [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java).
+- **Output.** `stdout`, `stderr` or `file=<name>`, where `%p`, `%t` and `%hn` in the name expand to the process id, start time and host name [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework).
+- **Decorators.** The prefix of each line; the default is `uptime,level,tags`, and `time` adds an ISO-8601 wall-clock time [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework) [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java). Uptime aligns the log with the JVM's life; wall-clock time aligns it with request logs and traces, so production configurations want both.
+- **Output options: rotation.** File output rotates "by default with up to 5 rotated files of target size 20 MB"; `filecount` and `filesize` change that, and `filecount=0` turns rotation off [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework). In the lab, `filecount=3,filesize=64k` left exactly `gc.log` plus `gc.log.0` to `gc.log.2`, with the oldest lines gone. At start-up, an existing `gc.log` was kept as `gc.log.0`, while with `filecount=0` the second start overwrote the first run's log [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java) [Src: HotSpot jdk-25-ga, logFileOutput.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/logging/logFileOutput.cpp).
+- **At run time.** `jcmd <pid> VM.log` accepts "everything that can be specified on the command line", so GC logging can be switched on in a running JVM without a restart; `-Xlog:async` moves file writes off the logging threads [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework).
+
+The old flags map onto the new syntax; the man page's conversion table gives, among others, `PrintGCDetails` → `-Xlog:gc*`, `PrintTenuringDistribution` → `-Xlog:gc+age*=debug`, `PrintGCApplicationStoppedTime` → `-Xlog:safepoint`, and rotation "handled by the framework" [Doc: java 25 man page, Convert GC Logging Flags to Xlog](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog). JDK 25 still accepts three of the old flags with a warning and translates them (`-XX:+PrintGC`, `-XX:+PrintGCDetails`, `-Xloggc:<file>`); the rest stop the JVM before `main` [Src: HotSpot jdk-25-ga, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp) [Lab: LegacyGcFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/LegacyGcFlagsTest.java).
+
+**Reading a pause line.** HotSpot prints a pause line when the pause ends: the title, the cause in parentheses, the heap used before and after and the heap capacity in whole megabytes, and the duration in milliseconds [Src: HotSpot jdk-25-ga, gcTraceTime.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcTraceTime.cpp). One line from the lab run, with `-Xlog:gc:stdout:time,uptime,level,tags` (2026-12-08, JDK 25.0.5.1; times and sizes vary by run) [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java):
+
+```text
+[2026-12-08T23:06:24.611+0000][0.063s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 57M->17M(128M) 4.833ms
+ └── time ─────────────────┘ └uptime┘└level┘└tag┘ └id┘ └ title and kind ┘ └ cause ───────────┘ └before→after(capacity)┘ └duration┘
+```
+
+- **time / uptime**: when the line was written, that is, the end of the pause.
+- **GC(1)**: the collection's id. Young pauses get a new id each; a concurrent cycle gets one id, and its `Pause Remark` and `Pause Cleanup` lines carry it, so ids are not in time order when young pauses interleave with marking ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java).
+- **Pause Young (Normal)**: the kind of collection; `Concurrent Start`, `Prepare Mixed`, `Mixed`, `Remark`, `Cleanup` and `Full` are the others under G1 (§5).
+- **(G1 Evacuation Pause)**: the cause: eden full. Others say `G1 Humongous Allocation`, `System.gc()`, `Metadata GC Threshold`.
+- **57M->17M(128M)**: heap used before and after the pause, and the heap's capacity at that moment, which moves between `-Xms` and `-Xmx`. The values are truncated to whole megabytes [Src: HotSpot jdk-25-ga, gcTraceTime.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcTraceTime.cpp).
+- **4.833ms**: how long the pause took, measured by the JVM from its start to its end. It does not include the time threads needed to reach the safepoint before it ([§9](#9-safepoints-and-time-to-safepoint)).
+
+Four numbers come out of consecutive lines; [Exercise 09.1](#ex09-1) computes them for a whole log:
+
+1. **Allocation rate**: the heap used before pause n+1 minus the heap used after pause n, divided by the time between them. In the same lab run, `GC(0)` ended at 0.042 s with 7 MB used and `GC(1)` started at about 0.058 s with 57 MB, so the toy workload allocated about 50 MB in 16 ms.
+2. **Promotion and old-generation growth**: the heap used after successive young pauses. A floor that keeps rising (7, 17, 29, 40 MB in that run, where the cache was being built) is the live set plus promoted objects; [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) explains why a rising floor leads to a full collection.
+3. **GC overhead**: the sum of pause durations over the elapsed time, to compare with the `GCTimeRatio` goal.
+4. **Pause percentiles**: p50, p99 and the maximum of the durations, to compare with the pause goal and the service's latency objective ([44](44-observability-logging-metrics-slos.md) covers percentiles).
+
+Inside the process, the same totals are available as each `GarbageCollectorMXBean`'s collection count and time ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one) reads their names), which metrics libraries export, and as JDK Flight Recorder events such as `jdk.GarbageCollection` and `jdk.GCHeapSummary`, enabled in the JDK's default recording settings [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc). `jstat -gcutil <pid>` prints a summary of the heap spaces and collection times [Doc: jstat 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html), and `jcmd <pid> GC.heap_info` prints the heap of a running JVM [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html); [10](10-jvm-performance-and-troubleshooting.md) teaches the tools.
+
 ### Code
+
+The approach: the sizing rules are arithmetic, so the lab writes them down as two small models and checks them against what child JVMs print with `-XX:+PrintFlagsFinal`; a capacity plan or a container-sizing review can then compute the heap and thread counts a given limit will produce before anything is deployed.
+
+1. Take the memory the JVM will see (the container limit) and compute half of it; if that is below a small heap, it is the answer.
+2. Otherwise take a quarter of it, with the small heap as the floor.
+3. For GC threads, keep every processor up to 8 and five eighths of each one beyond.
+4. For G1's marking threads, take about a quarter of the parallel threads, at least one.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/s08/HeapErgonomics.java
+public final class HeapErgonomics {
+
+    private static final long MB = 1024 * 1024;
+
+    // -XX:MaxRAMPercentage, -XX:MinRAMPercentage and -XX:InitialRAMPercentage defaults (java man page, JDK 25).
+    public static final double MAX_RAM_PERCENTAGE = 25.0;
+    public static final double MIN_RAM_PERCENTAGE = 50.0;
+    public static final double INITIAL_RAM_PERCENTAGE = 1.5625;
+
+    // The built-in MaxHeapSize default, "a small heap ... of approximately 125 MB" on a 64-bit JVM.
+    public static final long SMALL_HEAP_BYTES = 125 * MB;
+
+    // Small memory: MinRAMPercentage of it. Otherwise MaxRAMPercentage of it, but never less than a small heap.
+    public static long defaultMaxHeap(long availableBytes, double maxRamPercentage, double minRamPercentage) {
+        long smallMemoryHeap = percentOf(availableBytes, minRamPercentage);
+        if (smallMemoryHeap < SMALL_HEAP_BYTES) {
+            return smallMemoryHeap;
+        }
+        return Math.max(percentOf(availableBytes, maxRamPercentage), SMALL_HEAP_BYTES);
+    }
+
+    public static long defaultInitialHeap(long availableBytes) {
+        return percentOf(availableBytes, INITIAL_RAM_PERCENTAGE);
+    }
+}
+```
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/s08/GcThreadErgonomics.java
+    // All processors up to 8, then five eighths of each processor beyond 8 (x86-64 and AArch64 Linux).
+    public static int parallelGcThreads(int processors) {
+        if (processors <= SWITCH_POINT) {
+            return processors;
+        }
+        return SWITCH_POINT + (processors - SWITCH_POINT) * 5 / 8;
+    }
+
+    // G1's concurrent marking threads: about a quarter of the parallel threads, at least one.
+    public static int g1ConcGcThreads(int parallelGcThreads) {
+        return Math.max((parallelGcThreads + 2) / 4, 1);
+    }
+```
+
+The checks start a child JVM per configuration, with `-XX:MaxRAM` or `-XX:ActiveProcessorCount` standing in for the container's limits, and read the flags back through the `PrintedFlags` helper; the model and the JVM agree for every case in [HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java) and [GcThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcThreadsTest.java):
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java
+    @ParameterizedTest(name = "MaxRAM={0}m")
+    @ValueSource(longs = {200, 300, 400, 1024, 2048, 8192})
+    @DisplayName("M09 §8 · HeapErgonomics predicts the JVM's default maximum and initial heap")
+    void model_matchesTheJvm(long maxRamMb) throws Exception {
+        var printed = flags("-XX:+UseG1GC", "-XX:MaxRAM=" + maxRamMb + "m");
+        long maxHeap = HeapErgonomics.defaultMaxHeap(maxRamMb * MB);
+        long initialHeap = HeapErgonomics.defaultInitialHeap(maxRamMb * MB);
+
+        assertThat(bytes(printed, "MaxHeapSize")).isBetween(maxHeap, maxHeap + ALIGNMENT_SLACK);
+        // The initial heap is never below MinHeapSize (8 MB in these runs), however little memory there is.
+        long expectedInitial = Math.max(initialHeap, bytes(printed, "MinHeapSize"));
+        assertThat(bytes(printed, "InitialHeapSize")).isBetween(expectedInitial, expectedInitial + ALIGNMENT_SLACK);
+    }
+```
+
+Later tests in this module read GC logs through one shared matcher for the pause line described above. Approach: anchor on the `GC(<id>) Pause` text and the `before->after(capacity) duration` tail, so the same pattern works with any decorators.
+
+1. Find `GC(<id>) Pause <title>` followed by `<before>M-><after>M(<capacity>M) <duration>ms` at the end of the line.
+2. Read the uptime decorator if the line has one.
+3. Return nothing for every other line, so a whole log can be streamed through it.
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/support/GcLogLines.java
+public final class GcLogLines {
+
+    private static final Pattern PAUSE =
+            Pattern.compile("GC\\((\\d+)\\) (Pause .+?) (\\d+)M->(\\d+)M\\((\\d+)M\\) (\\d+\\.\\d+)ms$");
+    private static final Pattern UPTIME = Pattern.compile("\\[(\\d+\\.\\d+)s]");
+
+    // uptimeSeconds is -1 when the line has no uptime decorator.
+    public record Pause(
+            double uptimeSeconds,
+            int gcId,
+            String title,
+            long beforeMb,
+            long afterMb,
+            long capacityMb,
+            double millis) {}
+
+    public static Optional<Pause> parse(String line) {
+        Matcher pause = PAUSE.matcher(line);
+        if (!pause.find()) {
+            return Optional.empty();
+        }
+        return Optional.of(new Pause(
+                uptime(line),
+                Integer.parseInt(pause.group(1)),
+                pause.group(2),
+                Long.parseLong(pause.group(3)),
+                Long.parseLong(pause.group(4)),
+                Long.parseLong(pause.group(5)),
+                Double.parseDouble(pause.group(6))));
+    }
+}
+```
+
+In the lab, every line of a G1 run that contains ` Pause ` parses, every young pause frees memory, and no value exceeds the capacity [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java).
+
+A production configuration that keeps a week of GC history on disk, in bounded space, with both clocks on every line (each flag is from the man page [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework); the percentages are this section's rule, not a default):
+
+```bash
+java -XX:MaxRAMPercentage=75 \
+     -Xlog:gc*,safepoint:file=/var/log/app/gc-%p.log:time,uptime,level,tags:filecount=10,filesize=20m \
+     -jar app.jar
+# Inspect or change a running JVM without a restart:
+jcmd <pid> VM.flags                                   # the flags in force, including ergonomic ones
+jcmd <pid> VM.log output=/var/log/app/gc-extra.log what=gc+age=debug
+java -XX:MaxRAM=2g -XX:+PrintFlagsFinal -version | grep -E ' (MaxHeapSize|ParallelGCThreads|ConcGCThreads) '
+```
+
+The last line is the cheap capacity check: it prints what a JVM would choose for a 2 GB limit without starting the service [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java) [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html).
+
 ### Failure modes and operations
+
+- **`-Xmx` equal to the container limit.** Heap plus non-heap memory then exceeds the limit as soon as the heap grows to its maximum, and the kernel kills the process: Kubernetes reports `OOMKilled` with exit code 137 [Doc: Kubernetes docs, Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/). No `OutOfMemoryError` is thrown, so `-XX:+HeapDumpOnOutOfMemoryError` writes nothing; it applies only to Java heap exhaustion [Doc: java 25 man page, advanced serviceability options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-serviceability-options-for-java). Because pages become resident only when touched, the kill comes at the first peak that grows the heap, not at start-up [Lab: TuningDefaultsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/TuningDefaultsTest.java). The callout below is this incident; [10](10-jvm-performance-and-troubleshooting.md) separates it from a Java `OutOfMemoryError` in diagnosis.
+- **The default heap in a container.** Without flags the heap is a quarter of the limit, so a 2 GB pod runs a 512 MB heap and collects far more often than it needs to [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java). Under load the young collections multiply with the allocation rate, and a live set that would fit in 1.5 GB ends in `OutOfMemoryError` at 512 MB. Evidence: a log where the capacity in `before->after(capacity)` sits at the computed maximum and the heap used after each pause stays close to it.
+- **GC threads beyond the CPU limit.** GC thread counts follow the processors the JVM sees. When container support cannot read a CPU limit, or `-XX:ParallelGCThreads` is copied from a large VM, a pod limited to two CPUs can start many more GC workers than it can run at once [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Lab: GcThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcThreadsTest.java). The CPU quota throttles them, and pause times stretch. Evidence: `Real=` well above `User=` divided by the worker count in the `gc,cpu` lines, and `jcmd <pid> VM.flags` showing the thread counts in force; the pod side (CPU limits and throttling) is [49](49-containers-kubernetes-and-aws.md)'s.
+- **Flags copied from another JVM version.** Java 8 logging flags stop a Java 25 JVM at start-up (`Unrecognized VM option`); three still start with a deprecation warning that names their replacement [Lab: LegacyGcFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/LegacyGcFlagsTest.java). Flags that do start can be worse than ones that fail: a fixed young size from a Parallel or CMS script silently disables G1's pause control ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)). A base-image upgrade is a change to load-test like a release.
+- **No GC log when the incident happens.** Without a log, a latency spike cannot be attributed to GC or ruled out; turning logging on afterwards captures only the next incident. Unified logging is designed to stay on: `-Xlog:gc` writes one line per collection [Doc: JEP 271](https://openjdk.org/jeps/271), rotation bounds the disk it uses, and `-Xlog:async` keeps file writes off the logging threads [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework). [Q09.25](#q09-25) shows what the log proves.
+- **Logs lost on restart.** A file output with `filecount=0` is overwritten when the JVM starts again, which is exactly when the log of a crash or an OOM kill was needed [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java). In a container, a log file inside the container's own filesystem disappears with the container: write it to a mounted volume, or to stdout for the platform's log collector.
+- **Configuration and deployment.** Heap size, collector, goals and thread counts are start-up flags; changing them is a restart, so roll them out like code, one change per release, with the GC log compared before and after. `jcmd <pid> VM.flags` shows the values a running JVM actually uses, including the ergonomic ones [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). Flags can also arrive from outside the start script: the launcher prepends `JDK_JAVA_OPTIONS` to the command line and, when it is set, "prints a message to stderr as a reminder" [Doc: java 25 man page, Using the JDK_JAVA_OPTIONS Launcher Environment Variable](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-the-jdk_java_options-launcher-environment-variable), so a base image can change GC settings without any change to the service.
+
+> [!IMPORTANT]
+> **Production scenario: the pod killed with a heap that "fits".** *As the interviewer frames it:* "Our search service runs in pods with a 4 GiB memory limit. After a round of `OutOfMemoryError`s, someone set `-Xmx4g` so the heap would match the pod. Since then the pods restart a few times a week, always at peak. `kubectl describe pod` shows `Last State: Terminated, Reason: OOMKilled, Exit Code: 137`. There is no `OutOfMemoryError` in the application log and no heap dump, although `-XX:+HeapDumpOnOutOfMemoryError` is set."
+> **Reasoning.** Exit code 137 with reason `OOMKilled` means the container exceeded its memory limit and was terminated from outside the JVM [Doc: Kubernetes docs, Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/). The JVM did not run out of heap, which is why there is no `OutOfMemoryError` and no heap dump: the dump flag applies only to Java heap exhaustion [Doc: java 25 man page, advanced serviceability options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-serviceability-options-for-java). The process as a whole outgrew the limit: a 4 GiB heap plus the stacks of a few hundred threads (1 MB each on Linux/x64), Metaspace (unlimited by default), up to 240 MB of code cache, direct buffers from the network library, and the collector's own tables [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java). It happens only at peak because heap pages become resident when they are first used, so the total crosses the limit only when the heap grows to its maximum [Lab: TuningDefaultsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/TuningDefaultsTest.java). The fix is a heap sized from the limit with headroom: remove `-Xmx`, set `-XX:MaxRAMPercentage=75` (or a fixed `-Xmx` near 3 GiB), and measure the non-heap areas under load with Native Memory Tracking ([10](10-jvm-performance-and-troubleshooting.md)) before deciding the percentage. The original `OutOfMemoryError`s were a separate problem, a live set or a leak larger than the heap, and need a heap dump and [Q09.24](#q09-24)'s reasoning, not a bigger number. Prevention: add `-XX:+AlwaysPreTouch` in a staging run, so an oversized heap fails at start-up instead of at peak, and alert on container restarts with reason `OOMKilled` as well as on Java errors. A pause that outlasts a distributed lock's lease is a different GC incident, covered in [Q09.25](#q09-25).
+
+> [!NOTE]
+> **Version notes.** Java 8: GC logging uses `-XX:+PrintGC`, `-XX:+PrintGCDetails`, `-XX:+PrintGCDateStamps`, `-Xloggc:<file>` and the rotation flags `UseGCLogFileRotation`, `NumberOfGCLogFiles` and `GCLogFileSize` [Doc: java 25 man page, Convert GC Logging Flags to Xlog](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog). Java 8u191: the container detection and the `-XX:*RAMPercentage` flags are backported from Java 10 [Doc: JDK 8u191 release notes](https://www.oracle.com/java/technologies/javase/8u191-relnotes.html). Java 9: unified logging and `-Xlog` [Final since Java 9, JEP 158] [Doc: JEP 158](https://openjdk.org/jeps/158), with GC logging reimplemented on it [Doc: JEP 271](https://openjdk.org/jeps/271); `-XX:+PrintGCDetails` and `-Xloggc` [Deprecated since Java 9 — use -Xlog:gc* and -Xlog:gc:<file>] [Src: HotSpot jdk-9+181, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/runtime/arguments.cpp). Java 10: the JVM detects the container's CPU and memory limits (JDK-8146115, `-XX:-UseContainerSupport` to disable it, `-XX:ActiveProcessorCount` to override), and `-XX:InitialRAMPercentage`, `-XX:MaxRAMPercentage` and `-XX:MinRAMPercentage` replace the `*RAMFraction` flags (JDK-8186248) [Doc: JDK 10 release notes](https://www.oracle.com/java/technologies/javase/10-relnote-issues.html). Java 25 (default): `-XX:+PrintGC`, `-XX:+PrintGCDetails` and `-Xloggc` start with a warning and are translated; `PrintGCDateStamps`, `PrintTenuringDistribution`, `UseGCLogFileRotation`, `MaxRAMFraction` and `UseCGroupMemoryLimitForHeap` are unrecognized and the JVM exits [Lab: LegacyGcFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/LegacyGcFlagsTest.java).
+
+> [!WARNING]
+> **Legacy / deprecated.** `-XX:+PrintGC` [Deprecated since Java 9 — use -Xlog:gc], `-XX:+PrintGCDetails` [Deprecated since Java 9 — use -Xlog:gc*] and `-Xloggc:<file>` [Deprecated since Java 9 — use -Xlog:gc:<file>] still work in Java 25, each with a warning such as `-XX:+PrintGCDetails is deprecated. Will use -Xlog:gc* instead.` [Src: HotSpot jdk-25-ga, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp) [Src: HotSpot jdk-9+181, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/runtime/arguments.cpp) [Lab: LegacyGcFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/LegacyGcFlagsTest.java). The old format cannot be produced any more; JEP 271 did not aim to keep old log parsers working [Doc: JEP 271](https://openjdk.org/jeps/271). Migration path: replace each flag with its `-Xlog` form from the man page's conversion table, put rotation and decorators in the same `-Xlog` option, delete flags the table marks "Not Applicable", and update any log-parsing tool or dashboard to the unified format.
+
 ### Best practices and anti-patterns
+
+- Do size the heap from the container limit with `-XX:MaxRAMPercentage` and leave headroom for non-heap memory, because the JVM reads the limit itself [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) and the same image then fits any pod size. Pick the percentage from measured non-heap usage (Native Memory Tracking, [10](10-jvm-performance-and-troubleshooting.md)), not from a blog post.
+- Do not set `-Xmx` to the container limit, because thread stacks, Metaspace, the code cache and direct buffers live outside the heap and the kernel kills the whole process when the sum crosses the limit [Doc: Kubernetes docs, Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/).
+- Do start from the collector's defaults and set only the heap size and, for G1, the pause goal, because the Tuning Guide's own recommendation for G1 is exactly that, and moving from another collector starts by "removing all options that affect garbage collection" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+- Do change one flag at a time and compare GC logs from the same load before and after, because the goals compete (a lower pause goal costs throughput, a smaller heap costs both) and two changes at once cannot be told apart [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html).
+- Do run every production JVM with `-Xlog:gc*` to a rotated file (or stdout collected by the platform) with `time` and `uptime` decorators, because a log turned on after an incident cannot explain it, and both clocks are needed to line pauses up with request latencies [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework).
+- Do set `-Xms` equal to `-Xmx` with `-XX:+AlwaysPreTouch` for latency-sensitive services that own their memory, because heap growth and first-touch page faults then happen at start-up, not in pauses [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html) [Lab: TuningDefaultsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/TuningDefaultsTest.java). Skip it where footprint matters more than tail latency, because the heap then never shrinks.
+- Do check what the JVM will choose before deploying, with `-XX:MaxRAM=<limit> -XX:+PrintFlagsFinal -version` or `jcmd <pid> VM.flags` on a running pod, because ergonomic values depend on limits that differ between a laptop and a pod [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java) [Lab: GcThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcThreadsTest.java).
+- **Security:** treat heap dumps as secrets: a heap dump is a copy of the Java heap [Doc: java 25 man page, advanced serviceability options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-serviceability-options-for-java), so it holds whatever the objects held (tokens, passwords, personal data in request objects). Write `-XX:HeapDumpPath` to a volume with restricted access, and never attach a dump to a ticket. Bound GC log files with `filecount` and `filesize`, because a log that can grow without limit can fill the disk the service needs [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework) [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java).
+- Do not keep a flag nobody can explain, because flags outlive the JVM version they were written for: Java 8 logging flags stop a Java 25 JVM at start-up [Lab: LegacyGcFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/LegacyGcFlagsTest.java), and a leftover young-size flag disables G1's pause control.
+
 ### Misconceptions and traps
+
+- *"More flags means a better-tuned JVM."* Each collector's ergonomics already adapt the young size, the heap and the thread counts to the goals, and several classic flags override exactly that adaptation; the Tuning Guide's advice for G1 is the defaults plus a pause goal and a heap size [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html). Once true, in part: until Java 8 the default server collector was Parallel, which has no pause goal by default, and the JVM did not read container limits, so start scripts set sizes by hand. Now: G1 is the default [Doc: JEP 248](https://openjdk.org/jeps/248), and the container limit drives the defaults [Doc: JDK 10 release notes](https://www.oracle.com/java/technologies/javase/10-relnote-issues.html). The myth lives on in start scripts copied between projects.
+- *"Set `-Xmx` to the container's memory limit."* The limit applies to the whole process, and the heap is only part of it; the kernel kills the process with exit code 137 when the total crosses the limit [Doc: Kubernetes docs, Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/). The myth comes from the VM era, when the heap was sized against a whole machine the process had to itself.
+- *"The JVM ignores the container and sizes the heap from the host's memory."* Once true: until Java 10 (and 8u191), the JVM read the host's memory and CPU count. Now: container support is on by default and the heap is a percentage of the container limit [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java) [Doc: JDK 8u191 release notes](https://www.oracle.com/java/technologies/javase/8u191-relnotes.html) [Src: HotSpot jdk-25-ga, os_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp). The myth survives from incidents on Java 8 images older than 8u191.
+- *"GC logging is too expensive for production."* `-Xlog:gc` writes one line per collection [Doc: JEP 271](https://openjdk.org/jeps/271), and even `-Xlog:gc*` adds about a dozen lines per pause [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java); file writes can be made asynchronous with `-Xlog:async` [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework). The myth comes from debug and trace levels, which are verbose (`gc*=debug` filled four 64 KB files in one short lab run), and from Java 8, where a log file without rotation grew until the disk was full.
+- *"A lower `MaxGCPauseMillis` makes everything faster."* It is a soft goal that G1 meets by shrinking the young generation, so collections come more often, more objects are copied before they die, and total GC time rises; in the lab, a 1 ms goal multiplied young pauses ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) [Lab: G1CycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1CycleTest.java). The man page warns that the goal "doesn't adapt to your heap size" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). The myth comes from reading the flag as a guarantee rather than a trade against throughput.
+- *"The pause in the GC log is how long the application stopped."* The duration on the pause line is measured from the pause's start, after every thread has reached the safepoint; the time spent getting there is not in it, and other operations stop the application too. `-Xlog:safepoint` (the replacement of `PrintGCApplicationStoppedTime`) shows the full stop [Doc: java 25 man page, Convert GC Logging Flags to Xlog](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog); [§9](#9-safepoints-and-time-to-safepoint) explains the gap. The confusion comes from Java 8 logs, where "Total time for which application threads were stopped" lines sat next to the GC lines.
+
+Questions that drill this section: [Q09.15](#q09-15), [Q09.23](#q09-23), [Q09.24](#q09-24), [Q09.25](#q09-25), [Q09.26](#q09-26); [Exercise 09.1](#ex09-1) builds the log summarizer.
 <!-- /TASK: SEC-M09-08 -->
 
 ## 9. Safepoints and time-to-safepoint
