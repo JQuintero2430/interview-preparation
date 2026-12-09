@@ -1417,6 +1417,18 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://www.oracle.com/java/technologies/javase/8u191-relnotes.html
 - https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/runtime/arguments.cpp
 - https://www.oracle.com/java/technologies/javase/10-relnote-issues.html
+- https://github.com/openjdk/jdk/blob/jdk-10+46/src/hotspot/share/gc/g1/g1Arguments.cpp
+- https://github.com/openjdk/jdk/blob/jdk-11+28/src/hotspot/share/runtime/arguments.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahArguments.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/loopnode.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/handshake.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepointMechanism.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperation.hpp
+- https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/opto/c2_globals.hpp
+- https://openjdk.org/jeps/312
+- https://openjdk.org/jeps/374
 
 ## 17 spring-transactions
 

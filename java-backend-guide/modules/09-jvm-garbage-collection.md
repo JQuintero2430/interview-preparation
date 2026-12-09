@@ -1709,13 +1709,216 @@ Questions that drill this section: [Q09.15](#q09-15), [Q09.23](#q09-23), [Q09.24
 
 ## 9. Safepoints and time-to-safepoint
 <!-- TASK: SEC-M09-09 -->
+<!-- ledger: architect-md-04-05 -->
 ### The problem it solves
+
+A pricing service runs on G1 with a GC log, and its dashboards show p99 latency jumping from 40 ms to over a second a few times an hour. The team lines the spikes up with the GC log and finds nothing to blame: the pauses at those moments are 3 to 5 ms. Yet every request in flight stalled at the same instant, as if the whole JVM had stopped. It had. The collector's pause was short; getting every thread to stop so that the pause could begin took almost two seconds, and the GC log does not record that part.
+
+The lab reproduces it. One thread runs a tight `int`-indexed loop compiled without safepoint polls, and another calls `System.gc()`. G1 logs `Pause Full (System.gc()) 3M->1M(10M) 5.619ms`, while the safepoint log for the same pause says `Reaching safepoint: 2023289063 ns` and `Total: 2028976854 ns`, and `System.gc()` returned after 2,029 ms (one run, 2026-12-09) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). The pause users feel is the time to stop everyone plus the operation, and only the second half is in the GC log. Garbage collection is not even the only thing that stops the world: in the lab, `Thread.getAllStackTraces()` and `ThreadMXBean.findDeadlockedThreads()` each stop every thread too [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java), so a monitoring agent that collects thread dumps every few seconds adds pauses no GC log will ever show.
+
 ### Mental model
+
+Think of a referee who needs to review a goal on video. The whistle goes, and every player must stop where they stand before the review can begin. Most players hear it within a step or two. One player wearing headphones keeps sprinting to the far end of the field, and the review cannot start until that player notices and stops. The crowd waits for the whole thing: the run of the player who did not hear, plus the review. The match report lists only how long the review took.
+
+In the JVM, the review is a **VM operation** (a piece of work the JVM runs on behalf of the collector, a thread dump, a class redefinition and so on), the referee is the **VM thread** that runs it, and the moment every Java thread has stopped at a known point is a **safepoint**. The whistle is a flag each thread checks at **polls**, small checks the interpreter and the JIT compilers place at method returns and loop back-edges. The player with headphones is a thread in a loop the JIT compiled without a poll. **Time-to-safepoint (TTSP)** is the time from the whistle to the last player stopping.
+
+```mermaid
+sequenceDiagram
+    participant VM as VM thread
+    participant T1 as Thread A (polls often)
+    participant T2 as Thread B (loop without a poll)
+    VM->>VM: operation requested (e.g. a GC)
+    VM->>T1: arm the poll
+    VM->>T2: arm the poll
+    T1-->>VM: next poll: blocks (stopped)
+    Note over T2: keeps running until the loop ends
+    T2-->>VM: first poll after the loop: blocks
+    Note over VM: all stopped, time-to-safepoint ends
+    VM->>VM: run the operation (At safepoint)
+    VM->>T1: resume
+    VM->>T2: resume
+```
+
+What to notice: Thread A is stopped and idle for the whole time Thread B takes to arrive, so one slow thread turns into a stop of the whole application. The GC log measures only the "run the operation" step; `-Xlog:safepoint` measures the whole sequence.
+
 ### How it actually works
+
+**What a safepoint guarantees.** HotSpot's safepoint code describes the synchronized state as "All Java threads are running in native, blocked in OS or stopped at safepoint. VM thread and any NonJavaThread may be running" [Src: HotSpot jdk-25-ga, safepoint.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.hpp). In that state no Java code can change an object reference or a stack frame, and every compiled frame is stopped at a point whose oop map says where its references are ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)). That is what a stop-the-world collector needs to scan roots and move objects, and it is also what a thread dump needs to walk stacks that are not changing underneath it.
+
+**What runs at a safepoint.** Each operation that needs one is a VM operation with a name, and the names are the ones `-Xlog:safepoint` prints. The JDK 25 list includes each collector's pauses (`SerialCollectForAllocation`, `ParallelGCCollect`, `G1CollectForAllocation`, `G1CollectFull`, `G1PauseRemark`, `G1PauseCleanup`, `ZMarkStartYoung`, `ZRelocateStartYoung`, `ShenandoahInitMark`, `ShenandoahFinalMarkStartEvac`), and operations that are not garbage collection at all: `ThreadDump`, `FindDeadlocks`, `HeapDumper`, `GC_HeapInspection` (a class histogram), `RedefineClasses`, `DeoptimizeAll` and `Exit` [Src: HotSpot jdk-25-ga, vmOperation.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperation.hpp). In the lab, `System.gc()` logs one safepoint named `SerialGCCollect`, `ParallelGCCollect` or `G1CollectFull` depending on the collector, `Thread.getAllStackTraces()` and `ThreadMXBean.dumpAllThreads` each log a `ThreadDump` safepoint, and `ThreadMXBean.findDeadlockedThreads` logs `FindDeadlocks` [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java). The concurrent collectors ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)) still have safepoints; they keep the work done inside each one small.
+
+**How threads reach it.** The VM thread *arms* the safepoint, and each thread stops in a way that depends on what it is doing at that moment. HotSpot lists five cases [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp):
+
+1. **Interpreted code** checks the poll "when executing branching/returning byte codes" and blocks if it is armed.
+2. **Compiled code** "reads the local polling page that is set to fault" when a safepoint is requested; the trap sends the thread into the VM, where it blocks.
+3. **Native code** does not have to stop: the VM thread "does not wait for this thread", and the thread checks and blocks only when it returns from native code to Java. A thread in a long JNI or FFM call ([08 §8](08-jvm-memory-and-class-loading.md#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)) therefore does not delay the safepoint, as long as its stack is walkable.
+4. **Blocked threads** (waiting on a lock, sleeping, parked) are already safe and cannot return from the blocking call until the operation is finished.
+5. **Threads inside the VM or changing state** are watched until they block themselves at their next state transition.
+
+The poll is per thread: since Java 10, each thread reads its own polling word and page, so the VM can arm one thread or all of them [Doc: JEP 312](https://openjdk.org/jeps/312) [Src: HotSpot jdk-25-ga, safepointMechanism.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepointMechanism.hpp). Compiled code has a poll immediately before each return, and C2 (the optimizing JIT compiler, which [10](10-jvm-performance-and-troubleshooting.md) covers) keeps one in each loop that is not a counted loop [Src: HotSpot jdk-25-ga, loopnode.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/loopnode.cpp).
+
+**The counted-loop exception.** A **counted loop** is one C2 can prove runs a known number of times: an `int` index, a constant stride, a bound fixed before the loop starts (`for (int i = 0; i < n; i++)`). A poll on every back-edge would cost a load per iteration in exactly the loops that matter most for throughput, so C2 removes the safepoint from counted loops unless `-XX:+UseCountedLoopSafepoints` is set, in which case loop strip mining keeps one [Src: HotSpot jdk-25-ga, loopnode.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/loopnode.cpp). **Loop strip mining** "transforms counted loops into two level nested loops. Safepoints are kept in the outer loop while the inner loop can execute at full speed"; `-XX:LoopStripMiningIter` bounds the inner loop at 1,000 iterations by default, and `-XX:LoopStripMiningIterShortLoop` (a tenth of that) leaves short loops without a poll [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java). The man page says the default of `UseCountedLoopSafepoints` "depends on whether the selected garbage collector requires low latency safepoints" [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java), and the source is specific: G1 turns it on "to offer better pause time guarantees", ZGC and Shenandoah turn it on too, each with `LoopStripMiningIter` 1000, and Serial and Parallel leave it off [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp) [Src: HotSpot jdk-25-ga, zArguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zArguments.cpp) [Src: HotSpot jdk-25-ga, shenandoahArguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahArguments.cpp). `-XX:+PrintFlagsFinal` shows the same split in the lab: `true`/`1000`/`100` for G1, ZGC and Shenandoah, `false`/`0`/`0` for Serial and Parallel [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+
+| Collector | Counted loops keep a poll by default | `LoopStripMiningIter` default |
+|---|---|---|
+| Serial | no | 0 |
+| Parallel | no | 0 |
+| G1 (default) | yes, every 1,000 iterations | 1000 |
+| ZGC | yes, every 1,000 iterations | 1000 |
+| Shenandoah | yes, every 1,000 iterations | 1000 |
+
+All rows: [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java) [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp).
+
+The difference is large. In the lab, a thread runs `HotLoops.mix(Integer.MAX_VALUE)`, compiled by C2, while `main` calls `System.gc()` under Serial: reaching the safepoint took 2,003 ms without polls and 0.11 ms with `-XX:+UseCountedLoopSafepoints -XX:LoopStripMiningIter=1000` (one probe run each, 2026-12-09). The test asserts the shape with wide margins, over 300 ms without polls, more than 90% of the stop spent reaching it, and at least ten times less with polls, and passed 3 of 3 runs [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). Setting `-XX:+UseCountedLoopSafepoints` alone under Serial makes the JVM print "LoopStripMiningIter must be at least 1 (a safepoint every 1 iteration): setting it to 1", a poll on every iteration; the two flags belong together [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). Why the JIT compiles some loops as counted loops and what strip mining costs in throughput is [10](10-jvm-performance-and-troubleshooting.md)'s.
+
+**Handshakes: stopping one thread instead of all.** JEP 312 (Java 10) introduced thread-local handshakes, "a way to execute a callback on threads without performing a global VM safepoint". A handshake runs its callback on each target thread "as soon as possible", and each thread continues as soon as its own part is done; it can also target a single running thread. The JEP's motivation is latency: biased-lock revocation, stack-trace queries, and memory-barrier elision "will help the VM achieve lower latency by reducing the number of global safepoints" [Doc: JEP 312](https://openjdk.org/jeps/312). In JDK 25, suspending a thread is a handshake (`SuspendThread`) [Src: HotSpot jdk-25-ga, handshake.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/handshake.cpp), and ZGC processes thread stacks concurrently rather than at its safepoints ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)) [Doc: JEP 376](https://openjdk.org/jeps/376). The callback runs while its thread "is in a safepoint safe state" [Doc: JEP 312](https://openjdk.org/jeps/312), so a handshake still waits for the target to reach a poll, and a loop without polls delays it the same way. `-Xlog:handshake` logs each one as `Handshake "<name>", Targeted threads: …, Total completion time: … ns` [Src: HotSpot jdk-25-ga, handshake.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/handshake.cpp).
+
+**Reading `-Xlog:safepoint`.** Each safepoint ends with one info-level line [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp):
+
+```text
+[0.288s][info][safepoint] Safepoint "G1CollectFull", Time since last: 272215995 ns, Reaching safepoint: 99967 ns, At safepoint: 4493895 ns, Leaving safepoint: 57365 ns, Total: 4651227 ns, Threads: 2 runnable, 11 total
+```
+
+- **`Safepoint "G1CollectFull"`**: the VM operation, which tells GC pauses apart from thread dumps, deoptimization or class redefinition.
+- **`Time since last`**: how long the application ran since the previous safepoint ended; many short gaps in a row are a safepoint storm.
+- **`Reaching safepoint`**: the time-to-safepoint, from arming until the last thread stopped.
+- **`At safepoint`**: the operation itself, which for a GC is the pause the GC log reports.
+- **`Leaving safepoint`**: restarting the threads.
+- **`Total`**: the sum of the three, the time the application was stopped [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java).
+- **`Threads: 2 runnable, 11 total`**: how many threads were still running at the first check after arming (the ones the VM thread had to wait for) out of the total.
+
+The man page's conversion table maps both Java 8 flags `PrintGCApplicationStoppedTime` and `PrintGCApplicationConcurrentTime` onto this one tag [Doc: java 25 man page, Convert GC Logging Flags to Xlog](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog). Two more sources go further. `-Xlog:safepoint+stats` adds a statistics line per safepoint and, when the JVM exits, how many times each operation ran and the maximum sync and operation times [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp). And `-XX:+SafepointTimeout` with `-XX:SafepointTimeoutDelay=<ms>` (off, and 10,000 ms, by default) makes the VM thread print, at warning level on the `safepoint` tag, every thread that has not reached the safepoint after the delay [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp) [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp). Neither flag is in the man page, so treat them as diagnostic tools for a test or staging run. In the lab, a 200 ms delay names the culprit: `# "hot-loop" #18 [3573] daemon … runnable` under `Threads which did not reach the safepoint:` [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). In JDK Flight Recorder, `jdk.SafepointBegin` and `jdk.ExecuteVMOperation` are enabled in the default settings with a 10 ms threshold [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc); recording and reading them is [10](10-jvm-performance-and-troubleshooting.md)'s.
+
 ### Code
+
+The approach: make time-to-safepoint visible by running the worst case on purpose. One thread runs a counted loop that C2 has compiled, another requests a GC, and the safepoint log line is parsed so that a test, or a script over production logs, can compare the time spent reaching the safepoint with the time spent at it.
+
+1. Write a loop C2 will treat as a counted loop and cannot remove: an `int` index and a dependent chain of arithmetic.
+2. Warm it up so that C2 compiles it, then start a thread that runs it for a long time.
+3. Wait until that thread is burning CPU inside the loop, then call `System.gc()` and time the call.
+4. Parse the `-Xlog:safepoint` line for the GC operation and compare `Reaching safepoint` with `At safepoint`.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/s09/HotLoops.java
+    // A dependent multiply-add chain, so the JIT cannot fold the loop away or replace it with a formula.
+    public static long mix(int iterations) {
+        long state = 1;
+        for (int i = 0; i < iterations; i++) {
+            state = state * 31 + i;
+        }
+        return state;
+    }
+```
+
+The probe waits on the worker's CPU time, not on a timer, because reading another thread's CPU time does not itself need a safepoint:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TtspProbe.java
+    public static void main(String[] args) throws Exception {
+        for (int call = 0; call < WARM_UP_CALLS; call++) {
+            sink = HotLoops.mix(10_000);
+        }
+        if (args[0].equals("loop")) {
+            awaitLoopRunning(startHotLoop());
+        }
+        long start = System.nanoTime();
+        System.gc();
+        System.out.println("System.gc() returned after ms: " + (System.nanoTime() - start) / 1_000_000);
+    }
+
+    // Reading another thread's CPU time needs no safepoint, so polling it does not disturb what the test measures.
+    private static void awaitLoopRunning(Thread thread) {
+        var threads = ManagementFactory.getThreadMXBean();
+        while (threads.getThreadCpuTime(thread.threadId()) < CPU_NANOS_IN_LOOP) {
+            Thread.onSpinWait();
+        }
+    }
+```
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/s09/SafepointLogLine.java
+public record SafepointLogLine(
+        String operation,
+        long sinceLastNanos,
+        long reachingNanos,
+        long atSafepointNanos,
+        long leavingNanos,
+        long totalNanos,
+        int runnableThreads,
+        int totalThreads) {
+
+    private static final Pattern LINE = Pattern.compile("Safepoint \"(\\w+)\", Time since last: (\\d+) ns, "
+            + "Reaching safepoint: (\\d+) ns, At safepoint: (\\d+) ns, Leaving safepoint: (\\d+) ns, "
+            + "Total: (\\d+) ns, Threads: (\\d+) runnable, (\\d+) total$");
+
+    // Time-to-safepoint as a share of the whole stop: near 1.0 means the threads, not the operation, made it long.
+    public double reachingShare() {
+        return totalNanos == 0 ? 0.0 : (double) reachingNanos / totalNanos;
+    }
+}
+```
+
+The test that compares the two runs:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java
+    @Test
+    @DisplayName("M09 §9 · a counted loop without polls delays a safepoint")
+    void loopWithoutPolls_delaysTheSafepoint() throws Exception {
+        var withoutPolls = gcSafepoint(runLoop(List.of("-XX:+UseSerialGC")), "SerialGCCollect");
+        var withPolls = gcSafepoint(
+                runLoop(List.of("-XX:+UseSerialGC", "-XX:+UseCountedLoopSafepoints", "-XX:LoopStripMiningIter=1000")),
+                "SerialGCCollect");
+
+        assertThat(withoutPolls.reachingNanos()).isGreaterThan(300 * MS);
+        assertThat(withoutPolls.reachingShare()).isGreaterThan(0.9);
+        assertThat(withPolls.reachingNanos() * 10).isLessThan(withoutPolls.reachingNanos());
+    }
+```
+
+In production, the same evidence comes from the log configuration of [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) (`-Xlog:gc*,safepoint:file=…`). A one-line filter lists the safepoints where reaching took longer than the operation (each flag and tag from the man page [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework); the flags of the second command are HotSpot's [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp)):
+
+```bash
+# Safepoints where reaching took longer than the operation itself (field 11 = reaching ns, field 15 = at-safepoint ns)
+awk -F'[ ,]+' '/Safepoint "/ && $11 > $15 {print $1, $3, $11/1e6 " ms reaching", $15/1e6 " ms at"}' gc-1234.log
+# In a staging run: name the threads that take longer than 100 ms to stop
+java -XX:+SafepointTimeout -XX:SafepointTimeoutDelay=100 -Xlog:safepoint -jar app.jar
+```
+
 ### Failure modes and operations
+
+- **Long time-to-safepoint from a counted loop.** A loop over a large array or a long numeric computation, compiled without a poll, holds every other thread stopped until it ends; under Serial and Parallel that is the default, and under G1, ZGC and Shenandoah it happens when someone has set `-XX:-UseCountedLoopSafepoints` [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). Under load it gets worse in two ways: more requests are caught in each stop, and young collections come more often as the allocation rate rises ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)), so the loop meets more safepoints. Evidence: `Reaching safepoint` far above `At safepoint` in `-Xlog:safepoint`, with `Threads: 1 runnable` or a small number; `-XX:+SafepointTimeout` names the thread.
+- **Safepoint storms from diagnostics.** Every thread dump and deadlock check is a global safepoint [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java), and so are heap dumps and class histograms (`HeapDumper`, `GC_HeapInspection`) [Src: HotSpot jdk-25-ga, vmOperation.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperation.hpp). A monitoring agent or health check that calls `ThreadMXBean.dumpAllThreads` every few seconds, or a script that runs `jcmd <pid> GC.class_histogram` in a loop during an incident, adds stops that each wait for the slowest thread. Evidence: many `ThreadDump` or `GC_HeapInspection` lines with short `Time since last` values.
+- **Blaming GC for a stop it did not cause, or clearing it wrongly.** A GC log with short pauses does not rule out a long stop; a latency spike lined up with a short GC pause needs the safepoint line of the same moment ([Q09.25](#q09-25)). The opposite mistake is reading a long `Total` as "the GC was slow" when `At safepoint` is short [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+- **A collector change that changes TTSP.** Moving a service from G1 to Parallel for throughput also turns off counted-loop safepoints [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java), so a loop that was harmless before can start stalling every pause. The callout below is this incident.
+- **Configuration, observability and deployment.** The relevant flags are start-up flags: `-XX:+UseCountedLoopSafepoints` and `-XX:LoopStripMiningIter` (defaults by collector, above), and the logging tags `safepoint`, `safepoint+stats` and `handshake`. Keep `-Xlog:safepoint` in the production log configuration next to `gc*`, so a stall can be attributed after the fact; turning it on afterwards only covers the next one. A collector or JDK change is a restart and a change of TTSP behavior, so compare `Reaching safepoint` percentiles before and after, as for GC pauses ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+
+> [!IMPORTANT]
+> **Production scenario: the throughput collector that made p99 worse.** *As the interviewer frames it:* "Our risk-scoring service ran on G1. To cut CPU spent in GC, the team switched to `-XX:+UseParallelGC`. Throughput went up, but p99 latency went from 80 ms to over 1 s, while the GC log shows young pauses of 10 to 20 ms. CPU is not saturated. What happened, and how do you prove it?"
+> **Reasoning.** A p99 that rises while GC pauses stay short points at the stop around the pause, not the pause itself. The evidence is `-Xlog:safepoint`: lines for `ParallelCollectForAllocation` whose `Reaching safepoint` is hundreds of milliseconds while `At safepoint` matches the GC log's 10 to 20 ms [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp). The cause is the switch itself: G1 enables counted-loop safepoints with strip mining, Parallel does not [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java), so a scoring loop over a large `int`-indexed array, compiled by C2, now runs to its end before any thread can stop. A staging run with `-XX:+SafepointTimeout -XX:SafepointTimeoutDelay=100` names the late thread (a scoring worker), and a CPU profile of that thread ([10](10-jvm-performance-and-troubleshooting.md)) names the method [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp). Two fixes, either of which works: go back to G1, whose throughput cost bought exactly this latency guarantee, or keep Parallel and add both `-XX:+UseCountedLoopSafepoints` and `-XX:LoopStripMiningIter=1000`, which in the lab brought reaching from about 2 s to under a millisecond [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java), then measure throughput again, because the poll is the cost Parallel was avoiding. Prevention: collector changes are load-tested on latency percentiles, not only on GC time, and the dashboards plot the `Reaching safepoint` time from the safepoint log next to the GC pauses. The hands-on version, finding the loop in given code, is [Q09.28](#q09-28).
+
+> [!NOTE]
+> **Version notes.** Java 8: stopped time is printed by `-XX:+PrintGCApplicationStoppedTime` [Doc: java 25 man page, Convert GC Logging Flags to Xlog](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog) and per-safepoint statistics by `-XX:+PrintSafepointStatistics` [Src: HotSpot jdk-11+28, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-11+28/src/hotspot/share/runtime/arguments.cpp). Java 9: unified logging [Final since Java 9, JEP 158] [Doc: JEP 158](https://openjdk.org/jeps/158); both stopped-time flags map to `-Xlog:safepoint`. Java 10: thread-local handshakes [Final since Java 10, JEP 312] [Doc: JEP 312](https://openjdk.org/jeps/312); loop strip mining (`LoopStripMiningIter`) arrives in C2, and G1 turns on `UseCountedLoopSafepoints` with 1,000 iterations per strip, which Java 9 did not have [Src: HotSpot jdk-10+46, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-10+46/src/hotspot/share/gc/g1/g1Arguments.cpp) [Src: HotSpot jdk-9+181, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/opto/c2_globals.hpp). Java 11: `PrintSafepointStatistics` [Deprecated since Java 11 — use -Xlog:safepoint+stats], obsolete in 12 and expired in 13 [Src: HotSpot jdk-11+28, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-11+28/src/hotspot/share/runtime/arguments.cpp); in Java 25 it stops the JVM with "Unrecognized VM option" [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java). Java 15: biased locking, whose revocations stopped all threads (one of JEP 312's motivations) [Doc: JEP 312](https://openjdk.org/jeps/312), is disabled and deprecated [Doc: JEP 374](https://openjdk.org/jeps/374) ([08](08-jvm-memory-and-class-loading.md)).
+
 ### Best practices and anti-patterns
+
+- Do log safepoints in production with `-Xlog:gc*,safepoint` to a rotated file, because the GC log alone cannot show time-to-safepoint or stops caused by other operations, and a stall that happened before logging was on cannot be explained [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+- Do read `Reaching safepoint` and `At safepoint` separately, because they have different owners: a long `At safepoint` is the operation's cost (heap size, live set, collector), a long `Reaching safepoint` is the application's code [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp).
+- Do not set `-XX:-UseCountedLoopSafepoints` on G1, ZGC or Shenandoah, because the collectors turn it on for their pause-time goals, and one long loop then defeats a sub-millisecond collector [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+- Do add `-XX:+UseCountedLoopSafepoints -XX:LoopStripMiningIter=1000` when a latency-sensitive service must run Serial or Parallel, and set both, because the first flag alone sets a poll on every iteration [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). Measure throughput afterwards, because the poll is a real cost.
+- Do use `-XX:+SafepointTimeout -XX:SafepointTimeoutDelay=<ms>` in a staging run to name the thread that stops late, because the safepoint log says how long reaching took but not who was late [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). Keep it out of the normal production configuration, because it is not a documented option [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java).
+- Do not poll thread dumps on a timer from agents or health checks, because each one is a global safepoint that waits for the slowest thread [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java); sample with JFR instead, which [10](10-jvm-performance-and-troubleshooting.md) covers.
+- **Security:** restrict who can trigger thread dumps, heap dumps and class histograms remotely (JMX, diagnostic endpoints, `jcmd` access), because each one stops the whole application at a safepoint [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java) [Src: HotSpot jdk-25-ga, vmOperation.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperation.hpp), so an open endpoint lets anyone pause the service repeatedly, and the dumps expose thread names, stack frames and heap contents ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+
 ### Misconceptions and traps
+
+- *"Only the garbage collector stops the world."* Thread dumps, deadlock detection, heap dumps, class histograms, class redefinition, deoptimization and JVM exit are all VM operations that run at a global safepoint [Src: HotSpot jdk-25-ga, vmOperation.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperation.hpp) [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java). The myth comes from GC being the most frequent and the only one with its own log by default.
+- *"The pause in the GC log is how long the application stopped."* The GC log reports the operation; the time spent reaching the safepoint comes before it and is only in `-Xlog:safepoint`. In the lab, a 5.6 ms `Pause Full` sat inside a 2 s stop [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). The myth survives migrations: on Java 8 the stopped time came from a GC logging flag, `PrintGCApplicationStoppedTime`, which now maps to the `safepoint` tag [Doc: java 25 man page, Convert GC Logging Flags to Xlog](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog), and `-Xlog:gc*` does not select that tag, so a migrated configuration of `-Xlog:gc*` alone silently drops it [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java).
+- *"Safepoints happen only during GC."* A safepoint is a mechanism, not a GC phase; `Thread.getAllStackTraces()` creates one in a JVM that has not collected anything [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java). The myth comes from the term's appearance in GC tuning articles.
+- *"A thread stuck in a long native call holds up the safepoint."* A thread in native code is already safe if its stack is walkable; the VM thread does not wait for it, and it blocks only when it returns to Java [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp). The myth mixes up native code (safe) with compiled Java code in a loop without a poll (not safe until it polls).
+- *"The JIT always keeps loops interruptible."* It does under the default G1, every 1,000 iterations, but Serial and Parallel let C2 remove the poll from counted loops [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). Once true for no collector: before Java 10 there was no loop strip mining, and counted loops ran without polls unless `UseCountedLoopSafepoints` put one on every iteration [Src: HotSpot jdk-9+181, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/opto/c2_globals.hpp). The myth comes from testing on the default collector.
+
+Questions that drill this section: [Q09.25](#q09-25), [Q09.27](#q09-27), [Q09.28](#q09-28).
 <!-- /TASK: SEC-M09-09 -->
 
 ## Summary
