@@ -1,11 +1,20 @@
 package dev.interview.jvm.m09.outputs;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.sun.management.OperatingSystemMXBean;
+import dev.interview.jvm.m09.s05.CacheChurnWorkload;
+import dev.interview.jvm.m09.support.GcLogLines;
+import dev.interview.jvm.m09.support.GcLogLines.Pause;
 import dev.interview.jvm.support.ChildJvm;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -14,6 +23,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 class Q09OutputsTest {
 
     private static final List<String> SMALL_HEAP = List.of("-Xms64m", "-Xmx64m");
+    private static final Pattern CYCLE_START = Pattern.compile("GC\\((\\d+)\\) Concurrent Mark Cycle$");
+    private static final long SERVER_CLASS_MEMORY = 1792L * 1024 * 1024;
 
     @ParameterizedTest(name = "{0}")
     @ValueSource(
@@ -41,6 +52,126 @@ class Q09OutputsTest {
         assertThat(result.lines().get(1)).isEqualTo("screen: reachable");
         assertThat(result.lines().get(2)).isEqualTo("cache entry: reachable");
         assertThat(result.lines().get(3)).isIn("captured local: collected", "captured local: reachable");
+    }
+
+    @Test
+    @DisplayName("Q09.09 · card-based collectors use 512-byte cards by default; ZGC has no card table")
+    void q09_09_cardSize() throws Exception {
+        for (String collector :
+                List.of("-XX:+UseSerialGC", "-XX:+UseParallelGC", "-XX:+UseG1GC", "-XX:+UseShenandoahGC")) {
+            var result = ChildJvm.run(Q09_10.class.getName(), List.of(collector, "-Xlog:gc+init"), List.of());
+            assertThat(result.lines())
+                    .as(collector)
+                    .anySatisfy(line -> assertThat(line).endsWith("CardTable entry size: 512"));
+        }
+        var zgc = ChildJvm.run(Q09_10.class.getName(), List.of("-XX:+UseZGC", "-Xlog:gc+init"), List.of());
+        assertThat(zgc.lines()).noneSatisfy(line -> assertThat(line).contains("CardTable"));
+    }
+
+    @Test
+    @DisplayName("Q09.09 · GCCardSizeInBytes changes the card size within 128 to 1024 bytes")
+    void q09_09_cardSizeFlag() throws Exception {
+        var larger = ChildJvm.run(
+                Q09_10.class.getName(),
+                List.of("-XX:+UseG1GC", "-XX:GCCardSizeInBytes=1024", "-Xlog:gc+init"),
+                List.of());
+        var tooLarge =
+                ChildJvm.run(Q09_10.class.getName(), List.of("-XX:+UseG1GC", "-XX:GCCardSizeInBytes=2048"), List.of());
+
+        assertThat(larger.lines()).anySatisfy(line -> assertThat(line).endsWith("CardTable entry size: 1024"));
+        assertThat(tooLarge.exitCode()).isNotZero();
+        assertThat(tooLarge.lines())
+                .contains("uint GCCardSizeInBytes=2048 is outside the allowed range [ 128 ... 1024 ]");
+    }
+
+    @Test
+    @DisplayName("Q09.10 · one CPU runs Serial, four run G1, ZGenerational is ignored, the CMS flag stops the JVM")
+    void q09_10() throws Exception {
+        long physical =
+                ManagementFactory.getPlatformMXBean(OperatingSystemMXBean.class).getTotalMemorySize();
+        assumeTrue(physical >= SERVER_CLASS_MEMORY, "the four-CPU run needs a machine with at least 1792 MB");
+
+        var one = q09_10Run("-XX:ActiveProcessorCount=1");
+        var four = q09_10Run("-XX:ActiveProcessorCount=4");
+        var zgc = q09_10Run("-XX:ActiveProcessorCount=4", "-XX:+UseZGC", "-XX:-ZGenerational");
+        var cms = q09_10Run("-XX:ActiveProcessorCount=4", "-XX:+UseConcMarkSweepGC");
+
+        assertThat(one.exitCode()).isZero();
+        assertThat(one.lines()).containsExactly("processors: 1", "collector: SERIAL");
+        assertThat(four.exitCode()).isZero();
+        assertThat(four.lines()).containsExactly("processors: 4", "collector: G1");
+        assertThat(zgc.exitCode()).isZero();
+        assertThat(zgc.lines())
+                .containsExactly(
+                        "OpenJDK 64-Bit Server VM warning: Ignoring option ZGenerational; support was removed in 24.0",
+                        "processors: 4",
+                        "collector: ZGC");
+        assertThat(cms.exitCode()).isEqualTo(1);
+        assertThat(cms.lines())
+                .containsExactly(
+                        "Unrecognized VM option 'UseConcMarkSweepGC'",
+                        "Error: Could not create the Java Virtual Machine.",
+                        "Error: A fatal exception has occurred. Program will exit.");
+    }
+
+    private static ChildJvm.Result q09_10Run(String... options) throws Exception {
+        return ChildJvm.run(Q09_10.class.getName(), List.of(options), List.of());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(
+            strings = {
+                "-XX:+UseParNewGC",
+                "-XX:CMSInitiatingOccupancyFraction=70",
+                "-XX:+UseCMSInitiatingOccupancyOnly",
+                "-XX:+CMSParallelRemarkEnabled",
+                "-XX:+CMSClassUnloadingEnabled"
+            })
+    @DisplayName("Q09.12 · CMS-era tuning flags are unrecognized in JDK 25, so the JVM does not start")
+    void q09_12_cmsTuningFlags(String option) throws Exception {
+        var result = ChildJvm.run(Q09_10.class.getName(), List.of("-XX:+UseG1GC", option), List.of());
+
+        assertThat(result.exitCode()).isNotZero();
+        assertThat(result.lines())
+                .first()
+                .satisfies(line -> assertThat(line)
+                        .startsWith("Unrecognized VM option '" + option.replaceFirst("^-XX:[+-]?", "")));
+    }
+
+    @Test
+    @DisplayName("Q09.15 · Remark and Cleanup carry their concurrent cycle's GC id; the cycle line is not a pause")
+    void q09_15_readingAG1Log() throws Exception {
+        var result = ChildJvm.run(
+                CacheChurnWorkload.class.getName(),
+                List.of("-XX:+UseG1GC", "-Xms128m", "-Xmx128m", "-Xlog:gc"),
+                List.of("40"));
+        assertThat(result.exitCode()).isZero();
+        List<Pause> pauses = result.lines().stream()
+                .map(GcLogLines::parse)
+                .flatMap(Optional::stream)
+                .toList();
+
+        assertThat(result.lines())
+                .filteredOn(line -> line.contains("Concurrent Mark Cycle"))
+                .isNotEmpty()
+                .allSatisfy(line -> assertThat(GcLogLines.parse(line)).isEmpty()); // concurrent, not a pause
+        assertThat(pauses).allSatisfy(pause -> assertThat(pause.capacityMb()).isEqualTo(128));
+        assertThat(pauses)
+                .filteredOn(pause -> pause.title().startsWith("Pause Young"))
+                .allSatisfy(pause -> assertThat(pause.afterMb()).isLessThanOrEqualTo(pause.beforeMb()));
+        // Each Remark and Cleanup carries the id of the concurrent cycle that the line before the cycle started.
+        int cycleId = -1;
+        for (String line : result.lines()) {
+            var cycleStart = CYCLE_START.matcher(line);
+            if (cycleStart.find()) {
+                cycleId = Integer.parseInt(cycleStart.group(1));
+            }
+            var pause = GcLogLines.parse(line);
+            if (pause.isPresent() && pause.get().title().matches("Pause (Remark|Cleanup)")) {
+                assertThat(pause.get().gcId()).as(line).isEqualTo(cycleId);
+            }
+        }
+        assertThat(pauses).anySatisfy(pause -> assertThat(pause.title()).startsWith("Pause Remark"));
     }
 
     private static List<String> with(String... options) {

@@ -1430,6 +1430,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/opto/c2_globals.hpp
 - https://openjdk.org/jeps/312
 - https://openjdk.org/jeps/374
+- https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/cmsHeap.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTable.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTableBarrierSet.inline.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/ByteArrayOutputStream.java
 
 ## 17 spring-transactions
 

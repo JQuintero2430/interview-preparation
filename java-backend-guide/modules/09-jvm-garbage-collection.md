@@ -2246,26 +2246,378 @@ The model counts slots, not nanoseconds: the point is which operation reads what
 <a id="q09-08"></a>
 ### Q09.08 · Concept · Concurrent marking and the tri-color invariant: the lost-object race, SATB and incremental update barriers
 
+A collector that marks live objects while the application keeps running can free an object the application still uses. Explain how, with the three marking colors, and how the two classic barriers, snapshot-at-the-beginning (SATB) and incremental update, prevent it. Which one does each HotSpot collector use?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Marking colors every object **white** (not reached), **grey** (reached, fields not scanned) or **black** (reached and scanned), and frees what is still white at the end. While marking runs concurrently, an object is lost only if the application does two things: it stores a reference to a white object into a black one, which the marker will not scan again, *and* it erases every path to that object from grey objects. A barrier breaks one of the two conditions. **SATB** records the old value of every overwritten reference (a pre-write barrier), so everything reachable when marking started stays visible; **incremental update** records the object a reference was stored into (a post-write barrier) so the marker scans it again. G1, Shenandoah and generational ZGC use SATB; CMS used incremental update, and CMS was removed in Java 14.
+
+**Full explanation.** The race needs both stores, which is why one barrier is enough ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)). In the lab's model, with root A → B → C: the marker scans A (A black, B grey), the application stores C into A and clears B's reference to C, and marking ends with C white although A still points at it; with either barrier, C ends marked [Lab: TriColorMarkingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/TriColorMarkingTest.java).
+
+| | SATB | Incremental update |
+|---|---|---|
+| Condition it breaks | the erased path: the overwritten value is queued for the marker | the store into a black object: the holder is scanned again |
+| Barrier | pre-write, reads the field's old value | post-write, notes the holder (CMS: dirties its card) |
+| Active when | only while marking runs; outside marking it returns at once | CMS: its card marks on every store, rescanned for marking |
+| Cost at the end of marking | small: nothing to rescan except queued values | the remark pause rescans everything dirtied since marking started |
+| Precision | objects that die during marking stay marked until the next cycle (**floating garbage**) | less floating garbage |
+| Java 25 | G1, Shenandoah, generational ZGC | none (CMS, removed in Java 14) |
+
+[Src: HotSpot jdk-25-ga, g1BarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.inline.hpp) [Src: HotSpot jdk-25-ga, shenandoahBarrierSet.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/shenandoahBarrierSet.hpp) [Src: HotSpot jdk-11+28, concurrentMarkSweepGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/concurrentMarkSweepGeneration.cpp) [Doc: JEP 439](https://openjdk.org/jeps/439) [Doc: JEP 363](https://openjdk.org/jeps/363)
+
+G1 states its choice: marking "takes a virtual snapshot of the heap at the time of the Concurrent Start pause", and objects that die during marking "are still considered live for the purpose of space reclamation", which buys "better latency during the Remark pause" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). That is the trade: SATB keeps the final stop-the-world step short and predictable, and pays in memory that is reclaimed one cycle late. Incremental update reclaims more per cycle but makes the remark pause grow with how much the application wrote during marking, which is the pause a latency-oriented collector most wants to bound.
+
+**Code.** The lab's model runs the same race with each barrier, then a second race in which B dies during marking:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s03/TriColorMarkingTest.java
+    @ParameterizedTest
+    @EnumSource(
+            value = Barrier.class,
+            names = {"SATB", "INCREMENTAL_UPDATE"})
+    @DisplayName("M09 §3 · an SATB or incremental-update barrier keeps the moved object marked")
+    void eitherBarrier_keepsTheObject(Barrier barrier) {
+        var marking = lostObjectRace(barrier);
+
+        Set<String> marked = marking.finishMarking();
+
+        assertThat(marked).containsAll(marking.reachableNow()).contains("C");
+    }
+
+    @Test
+    @DisplayName(
+            "M09 §3 · SATB keeps an object that died during marking (floating garbage); incremental update does not")
+    void satb_retainsFloatingGarbage() {
+        Set<String> withSatb = unlinkDuringMarking(Barrier.SATB);
+        Set<String> withIncrementalUpdate = unlinkDuringMarking(Barrier.INCREMENTAL_UPDATE);
+
+        assertThat(withSatb).contains("B"); // unreachable since the store, still marked live this cycle
+        assertThat(withIncrementalUpdate).doesNotContain("B");
+    }
+```
+
+The model is deterministic on purpose: the question is what each barrier does given the race, not whether a real JVM happens to produce the race during a test.
+
+**Follow-ups an interviewer will ask.**
+- *Why must both conditions hold?* If a grey object still has a path to the white one, the marker reaches it when it scans that grey object; if the white object was never stored into a black one, the application cannot be using it through a scanned object. Only both together hide a reachable object ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)) [Lab: TriColorMarkingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/TriColorMarkingTest.java).
+- *Does generational ZGC mark with load barriers?* Not any more. JEP 439 moved marking from load barriers to store barriers: "Unlike non-generational ZGC, Generational ZGC uses a snap shot at the beginning (SATB) marking algorithm", and its store barriers "report to-be-overwritten field values to the GC", only the first time a field is written within a marking cycle [Doc: JEP 439](https://openjdk.org/jeps/439). Its load barriers now only fix up relocated addresses ([Q09.16](#q09-16)).
+- *What does reading a `WeakReference` during marking have to do with SATB?* `get()` can hand the application an object that was not in the snapshot, so G1 queues the returned referent as if it were an overwritten value [Src: HotSpot jdk-25-ga, g1BarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.inline.hpp) ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)).
+- *Do barriers run in GC threads?* No: in the application's own threads, inside every reference store the interpreter or the JIT executes; G1's SATB barrier only checks a flag while marking is off, and fills a per-thread queue while it is on [Src: HotSpot jdk-25-ga, satbMarkQueue.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/satbMarkQueue.hpp).
+
+**Trap to avoid.** "Concurrent marking takes a snapshot, so it is exact." The snapshot is the reason it is *not* exact: SATB guarantees that nothing live is freed, and accepts that some garbage survives one more cycle.
+
+</details>
+
 <a id="q09-09"></a>
 ### Q09.09 · Concept · Card tables and remembered sets: how a young collection avoids scanning the whole old generation
+
+A young collection must find every reference into the young generation, including references from old objects. Scanning a multi-gigabyte old generation on every young pause would defeat the purpose. How do Serial, Parallel and G1 avoid it, and what does that cost the application?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** They make the application record where cross-generation references might be, at the moment it writes them. The heap is divided into **cards** of 512 bytes, each with one byte in a **card table**; a **post-write barrier** on every reference store marks the card of the updated field dirty. A Serial or Parallel young collection then treats only the objects on dirty old cards as extra roots. G1 goes one step further: it turns dirty cards into a **remembered set** for the regions it may collect, "the set of locations outside the collection set that contain references into the collection set". The cost is a barrier on every reference store, plus, in G1, refinement threads and the memory of the remembered sets.
+
+**Full explanation.** The card table is a byte array, one `uint8_t` per card, in which 0 means dirty; the plain barrier that Serial and Parallel use is a single store, `*byte = CardTable::dirty_card_val()`, into the byte for the field's address [Src: HotSpot jdk-25-ga, cardTable.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTable.hpp) [Src: HotSpot jdk-25-ga, cardTableBarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTableBarrierSet.inline.hpp). The barrier does not look at what was stored, so it costs the same for every store, and a young collection reads only the dirty cards of the old generation instead of all of it ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections), [Q09.04](#q09-04)). The card size is the flag `GCCardSizeInBytes`, 512 by default and limited to 128 to 1024 on 64-bit platforms [Src: HotSpot jdk-25-ga, gc_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gc_globals.hpp); the JVM logs it at start-up as `CardTable entry size: 512` under Serial, Parallel, G1 and Shenandoah, and ZGC logs no card table at all [Src: HotSpot jdk-25-ga, cardTable.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTable.cpp) [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java).
+
+G1 needs more than "this card may point somewhere young", because it collects old regions too, a few at a time. Its remembered set records, per region or group of regions, the cards elsewhere that hold references into it; the guide gives the reason for cards rather than exact fields: "often references close together reference objects close together" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). Recording works in three steps:
+
+1. **Filter in the barrier.** G1's post-write barrier does nothing when the field's card is young, because every young region is in every collection set and needs no record; otherwise its slow path dirties the card and puts it on a per-thread dirty card queue [Src: HotSpot jdk-25-ga, g1BarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.inline.hpp) ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)).
+2. **Refine concurrently.** Refinement threads scan queued cards and add remembered-set entries while the application runs; cards still queued when a pause starts are processed in the pause, within `-XX:G1RSetUpdatingPauseTimePercent` (10) of the pause goal [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+3. **Merge at the pause.** The Merge Heap Roots phase combines the remembered sets of the whole collection set into one, and Evacuate Collection Set treats those cards as roots [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html).
+
+G1 keeps remembered sets "always" for young regions and rebuilds those of old candidate regions only "between the Remark and Cleanup pause" of a marking cycle, which limits their memory to the regions it may actually collect ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). Generational ZGC solves the same problem with its own store barriers: "The set of old-to-young generation pointers is called the remembered set", entries are added by the store barrier's slow path, and that path is taken "just once per stored-to object field" between two young marking phases [Doc: JEP 439](https://openjdk.org/jeps/439).
+
+**Follow-ups an interviewer will ask.**
+- *Why one byte per card and not one bit?* A byte can be written with one plain store; setting a bit needs a read-modify-write, which is slower and races between threads writing neighbouring cards. The HotSpot type is `typedef uint8_t CardValue` [Src: HotSpot jdk-25-ga, cardTable.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTable.hpp).
+- *Can the card size be changed, and why would you?* `-XX:GCCardSizeInBytes=1024` doubles it (the lab's G1 run logs `CardTable entry size: 1024`), and 2048 stops the JVM with "outside the allowed range [ 128 ... 1024 ]" [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). Larger cards make the table smaller and each dirty card more expensive to scan; it is a knob for measured cases, not a default to change.
+- *What does a reference-heavy old generation cost G1?* Many cross-region references mean big remembered sets, more refinement work competing with request threads, and longer Merge Heap Roots phases; `-Xlog:gc+phases=debug` shows that time per pause ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+- *Is the card-marking barrier the same as the SATB barrier?* No. Card marking is a post-write barrier that runs all the time, for generations and regions; SATB is a pre-write barrier that runs only during concurrent marking. A G1 reference store during marking runs both ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers), [Q09.08](#q09-08)).
+
+**Trap to avoid.** "A young collection scans the old generation for references into the young one." It scans only the dirty cards (or, in G1, the remembered set), which is the whole reason the application pays for a write barrier.
+
+</details>
 
 <a id="q09-10"></a>
 ### Q09.10 · Output · Which collector does each JVM run: one CPU, four CPUs, `-XX:+UseZGC -XX:-ZGenerational`, `-XX:+UseConcMarkSweepGC`?
 
+`Q09_10` prints the processor count and the running collector, named by `RunningCollector.current()` from the `GarbageCollectorMXBean` names ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)). It is started four times with JDK 25 on a Linux machine with 16 GB of memory, with these options and no others: (a) `-XX:ActiveProcessorCount=1`; (b) `-XX:ActiveProcessorCount=4`; (c) `-XX:ActiveProcessorCount=4 -XX:+UseZGC -XX:-ZGenerational`; (d) `-XX:ActiveProcessorCount=4 -XX:+UseConcMarkSweepGC`. What does each run print, and with what exit code?
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/outputs/Q09_10.java
+    public static void main(String[] args) {
+        System.out.println("processors: " + Runtime.getRuntime().availableProcessors());
+        System.out.println("collector: " + RunningCollector.current());
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).**
+
+```text
+(a) exit 0
+processors: 1
+collector: SERIAL
+
+(b) exit 0
+processors: 4
+collector: G1
+
+(c) exit 0
+OpenJDK 64-Bit Server VM warning: Ignoring option ZGenerational; support was removed in 24.0
+processors: 4
+collector: ZGC
+
+(d) exit 1
+Unrecognized VM option 'UseConcMarkSweepGC'
+Error: Could not create the Java Virtual Machine.
+Error: A fatal exception has occurred. Program will exit.
+```
+
+With no collector flag, the JVM picks G1 only on a server-class machine (at least two processors and 1792 MB), so one processor gives Serial. `ZGenerational` is obsolete in Java 25, so it is ignored with a warning and ZGC runs in its only mode, generational. The CMS flag was removed, so the JVM refuses to start and `main` never runs. (The warning is the vendor's VM name; an Oracle JDK prints `Java HotSpot(TM)` instead of `OpenJDK`.)
+
+**Full explanation.** The lab runs `Q09_10` in a child JVM for each case and asserts these lines and exit codes exactly [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). One rule per run:
+
+- **(a) and (b): ergonomics.** "Garbage-First (G1) Collector on server-class machines, Serial Collector otherwise", where server-class means "two or more processors and physical memory larger than or equal to 1792 MB" [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). `-XX:ActiveProcessorCount` overrides the processor count the JVM detects [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java), and `availableProcessors()` reports the overridden count, as the first line of each run shows. In a container, the CPU limit plays the same role, which is [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)'s Production scenario.
+- **(c): an obsolete flag.** JEP 474 made generational the default mode in Java 23 and deprecated the option; JEP 490 removed the non-generational mode in Java 24 "by obsoleting the ZGenerational option", and an obsolete option is "accepted but ignored" with a warning [Doc: JEP 474](https://openjdk.org/jeps/474) [Doc: JEP 490](https://openjdk.org/jeps/490) [Doc: java 25 man page, obsolete options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#obsolete-java-options). The JEP also warns what comes next: the option "will expire in a future release, at which point it will not be recognized by the HotSpot JVM, which will refuse to start" [Doc: JEP 490](https://openjdk.org/jeps/490).
+- **(d): a removed flag.** CMS was removed in Java 14 [Doc: JEP 363](https://openjdk.org/jeps/363), and in Java 25 its flag is among the removed options, which result in "an error of: Unrecognized VM option" [Doc: java 25 man page, removed options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#removed-java-options). The JVM exits with status 1 before loading the main class, so a health check never gets a process to probe.
+
+The processor count in (c) and (d) is fixed by the option, so the output does not depend on the machine; the machine's memory matters only for (b), and the test skips that run on a machine with less than 1792 MB [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *What would (c) do on Java 21?* There, `-XX:+UseZGC` selected the non-generational mode and `-XX:+ZGenerational` was needed for the generational one [Doc: JEP 439](https://openjdk.org/jeps/439), so `-XX:-ZGenerational` simply confirmed the default. The same start script therefore means non-generational ZGC on 21, non-generational ZGC with deprecation warnings on 23 [Doc: JEP 474](https://openjdk.org/jeps/474), and generational ZGC with an "Ignoring option" warning on 24 and 25.
+- *And (d) on Java 14?* JEP 363 specified a warning, "Ignoring option UseConcMarkSweepGC; support was removed in <version>", after which "the VM will continue execution using the default collector" [Doc: JEP 363](https://openjdk.org/jeps/363). A flag that once degraded silently now stops the JVM ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one) has both stages).
+- *How do you confirm who chose the collector in a running service?* `-XX:+PrintFlagsFinal` shows the selection flag with the origin `{ergonomic}` when the JVM picked it and `{command line}` when it was given; `jcmd <pid> VM.flags` lists the flags in force; the first `-Xlog:gc` line says `Using G1` or `Using Serial` [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+- *What if (b) were run with `-XX:+UseG1GC -XX:+UseParallelGC`?* The JVM stops with "Multiple garbage collectors selected": one collector per JVM, fixed at start-up [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java).
+
+**Trap to avoid.** "G1 is the default since Java 9", so (a) prints G1. It is the default on server-class machines only, and a one-CPU JVM runs Serial in every LTS release up to 25 ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)).
+
+</details>
+
 <a id="q09-11"></a>
 ### Q09.11 · Trade-off · Throughput vs latency vs footprint: Serial, Parallel, G1, ZGC and Shenandoah, and when to change collector
+<!-- ledger: system-design-pdf-03-12 -->
+
+What do throughput, latency and footprint mean for a garbage collector, why can no collector win on all three, and how do you decide whether a service should move away from the collector it runs today?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** **Throughput** is the share of CPU time left to the application rather than spent on collection; **latency** is how long the application is stopped or slowed by the collector, per pause and in the tail; **footprint** is the memory the heap and the collector's own structures take. Doing collection work while the application runs shortens pauses but needs barriers in the application's code, collector threads on the same CPUs, and headroom in the heap, so it lowers throughput and raises footprint; doing it all in pauses gives the best throughput and the longest stops. Serial and Parallel sit at the throughput end, ZGC and Shenandoah at the latency end, and G1 in between. Change collector only when a measurement shows the current one misses a goal after the heap has been sized.
+
+**Full explanation.** The GC Tuning Guide expresses the two goals as flags: a pause goal, `-XX:MaxGCPauseMillis`, and a throughput goal, `-XX:GCTimeRatio=<n>`, which targets a GC share of 1/(1+n) of the time; footprint is the third pressure, the heap shrinking once both goals are met [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). The defaults show where each collector sits: Parallel aims at 1% of time in GC (`GCTimeRatio=99`) and uses no pause goal by default, while G1 accepts about 8% (`GCTimeRatio=12`) and aims at 200 ms pauses ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) [Doc: GC Tuning Guide 25, Parallel Collector](https://docs.oracle.com/en/java/javase/25/gctuning/parallel-collector1.html) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html) [Lab: TuningDefaultsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/TuningDefaultsTest.java).
+
+Each side of the trade, argued:
+
+- **For stop-the-world collection (Serial, Parallel).** All the work happens while nothing else runs, so there is no barrier beyond card marking, no concurrent thread, and no headroom for a cycle in progress. A batch job that only cares when it finishes gets the most work per CPU: the guide recommends Parallel when "peak application performance is the first priority" and "pauses of one second or longer are acceptable" [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html). The cost is a pause that grows with the live set, because the old generation is reclaimed only by full collections ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)).
+- **For concurrent collection (ZGC, Shenandoah).** Marking and compaction run while the application runs, so pauses stay short whatever the heap size: ZGC "provides max pause times under a millisecond, but at the cost of some throughput" [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html), and Shenandoah "trades concurrent cpu cycles and space for pause time improvements" [Doc: JEP 189](https://openjdk.org/jeps/189). The costs are load and store barriers in every request thread, collector threads competing for the same cores, and heap headroom "to allow allocations to be serviced while the GC is running" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). If the application allocates faster than the cycle reclaims, threads stall for memory instead of pausing, which is latency all the same ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)).
+- **G1, the compromise.** Young and mixed collections are pauses sized to a soft goal, marking is concurrent, and the barriers are cheaper than a concurrently compacting collector's: the guide's rule is G1 when "response time is more important than overall throughput" ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html).
+
+Footprint pulls against both. A larger heap makes collections rarer, which helps throughput, and gives a concurrent collector the headroom it needs, which helps latency; the price is memory, which in a container is a hard limit shared with everything outside the heap ([Q09.24](#q09-24), [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). Serial has the smallest footprint, which is why it suits a JVM with one CPU and a small heap.
+
+**When to change collector.** The guide's order is: let the JVM choose, then size the heap, and only then change collector [Doc: GC Tuning Guide 25, Available Collectors](https://docs.oracle.com/en/java/javase/25/gctuning/available-collectors.html). In practice:
+
+1. State the goal as a number: the latency objective at p99 or p99.9, or the batch's deadline.
+2. Measure the current collector against it with a GC log at production load: pause percentiles and maximum, GC overhead, `Pause Full` and `Evacuation Failure` lines ([Q09.15](#q09-15)).
+3. Fix the heap size and the allocation first; many "GC problems" disappear with the right heap or less garbage ([Q09.24](#q09-24), [Q09.26](#q09-26)).
+4. Switch only when a goal is still missed for a reason the other collector addresses: G1 pauses over the budget with a large live set → ZGC; a batch job losing time to concurrent work → Parallel; a single-CPU, small-heap process → Serial. Then load-test the switch, watching CPU and memory as well as pauses ([Q09.18](#q09-18) works through a G1-to-ZGC decision).
+
+**Follow-ups an interviewer will ask.**
+- *Is lower GC overhead always better latency?* No. Parallel can spend 1% of the time in GC as one multi-second pause every hour, which a latency objective counts as a failure; G1 can spend 8% in many short pauses that a p99 never sees. Overhead and pause distribution are separate measurements ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+- *Why does a low-latency collector sometimes make p99 worse?* Under CPU saturation, its concurrent threads and barriers take CPU from request threads, and allocation stalls appear when the cycle cannot keep up; neither shows as a long pause, both show as slow requests ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers), [Q09.17](#q09-17)).
+- *How does this relate to latency and throughput in system design?* It is the same tension at a smaller scale: work batched into one stop maximizes work per unit of resource and lengthens the worst wait, while work spread out keeps waits short at the price of overhead. The service-level version, with queues and batching, belongs to the system-design modules; here the collector is one of the queues.
+- *Should every service pick its collector explicitly?* Yes in production: the ergonomic choice depends on the machine or pod, so the same image can run Serial in one environment and G1 in another ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one), [Q09.10](#q09-10)).
+
+**Trap to avoid.** Ranking collectors as better or worse. Each one is a point on the same three axes, and the right one depends on the goal you can measure, not on the collector's newest release note.
+
+</details>
 
 <a id="q09-12"></a>
 ### Q09.12 · Difference · G1 vs CMS: what G1 replaced, why CMS was deprecated and removed, and what that means for old start scripts
+<!-- ledger: honeywell-optum-md-01-35 -->
+
+An older study guide asks: "How does G1 work, and why is it said to beat CMS for large heaps?" Correct the premise for Java 25, compare the two collectors, and say what happens to a service whose start script still carries CMS flags.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The premise is out of date: CMS was deprecated in Java 9 and removed in Java 14, so in Java 25 there is nothing to compare G1 with, and a CMS flag stops the JVM at start-up. Historically, CMS (Concurrent Mark Sweep) collected the old generation by marking concurrently and then **sweeping** without moving objects, which kept pauses short until fragmentation forced a long compacting full collection. G1 divides the heap into regions and reclaims old space by **evacuating** the regions with the most garbage in short pauses aimed at a pause-time goal, so it compacts as it goes. G1 was designed as CMS's successor, but "beats CMS" was never universal: the JEP that deprecated CMS conceded that for some applications CMS "might always outperform G1".
+
+**Full explanation.** The two designs, side by side:
+
+| | CMS (Java 8, removed in 14) | G1 (default on server-class machines since 9) |
+|---|---|---|
+| Heap layout | contiguous young and old generations | equal-size regions with roles (eden, survivor, old, humongous) |
+| Young collections | ParNew: parallel, stop-the-world copying | young evacuation pauses, sized to the pause goal |
+| Old reclamation | concurrent mark, then concurrent sweep into free lists; no compaction | concurrent mark, then mixed collections that evacuate the emptiest old regions |
+| Marking barrier | incremental update; remark rescans dirtied cards | SATB; short Remark |
+| Fragmentation | yes: free space in holes, until a compacting full collection | only per-region waste (humongous tails) |
+| When it falls behind | "concurrent mode failure", then a full stop-the-world collection | evacuation failure, then a full GC, parallel since Java 10 |
+
+[Src: HotSpot jdk-11+28, cmsHeap.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/cmsHeap.cpp) [Src: HotSpot jdk-11+28, compactibleFreeListSpace.hpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/compactibleFreeListSpace.hpp) [Src: HotSpot jdk-11+28, concurrentMarkSweepGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/concurrentMarkSweepGeneration.cpp) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Doc: JEP 307](https://openjdk.org/jeps/307)
+
+The large-heap argument comes from the fragmentation row ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)). CMS never moved old objects, so on a big heap that ran for days its free space broke into holes, and when a promotion found no hole large enough, the fallback was a stop-the-world compaction of the whole old generation, whose length grew with the heap. G1 copies live objects out of the regions it collects, so it compacts a few regions at a time and rarely needs the whole-heap fallback ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects), [Q09.13](#q09-13)).
+
+The removal was about engineering cost, not a benchmark. JEP 291 deprecated CMS in Java 9 to "reduce the maintenance burden of the GC code base and accelerate new development", noting that "the G1 garbage collector is intended, in the long term, to be a replacement for most uses of CMS", and listing as a risk that "for some applications CMS is a very good fit and might always outperform G1" [Doc: JEP 291](https://openjdk.org/jeps/291). JEP 363 removed it in Java 14 because "no credible contributors stepped up to take on the maintenance of CMS", and because the remaining collectors, "if they do not surpass CMS's performance, have a small enough overhead that it is now safe to remove CMS"; it also calls G1 "the intended successor to CMS since JDK 6" [Doc: JEP 363](https://openjdk.org/jeps/363). The fair modern comparison for a latency-sensitive service is G1 against ZGC ([Q09.18](#q09-18)).
+
+**What happens to an old start script.** In Java 25, `-XX:+UseConcMarkSweepGC` is a removed option and the JVM exits with "Unrecognized VM option" before `main` ([Q09.10](#q09-10)). The tuning flags that came with it fail the same way: the lab's JDK 25 rejects `-XX:+UseParNewGC`, `-XX:CMSInitiatingOccupancyFraction=70`, `-XX:+UseCMSInitiatingOccupancyOnly`, `-XX:+CMSParallelRemarkEnabled` and `-XX:+CMSClassUnloadingEnabled`, each with "Unrecognized VM option" [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). The migration the tuning guide gives for G1 is to remove the old GC options and set only the heap size and, if needed, the pause goal, because a fixed young size "practically disables pause-time control" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+
+**Follow-ups an interviewer will ask.**
+- *What is G1's counterpart of `CMSInitiatingOccupancyFraction`?* The Initiating Heap Occupancy Percent: G1 computes it adaptively by default, and `-XX:InitiatingHeapOccupancyPercent` is only its starting value unless `-XX:-G1UseAdaptiveIHOP` makes it fixed ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). Start without it, and fix it only when logs show marking starting too late.
+- *Was the Java 14 upgrade dangerous in the same way?* Differently: JEP 363 specified that the CMS flag would print a warning and "the VM will continue execution using the default collector" [Doc: JEP 363](https://openjdk.org/jeps/363), so a service could run G1 with CMS-era tuning flags it no longer obeyed. Today the failure is loud instead of silent.
+- *Does G1 never fragment?* It can still fail to place a humongous object, which needs contiguous free regions, and the tuning guide notes a full GC can then happen "before all Java heap memory has been exhausted" ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects), [Q09.14](#q09-14)) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+- *Which young collector did CMS use?* ParNew: in Java 11's sources the CMS heap pairs a `ParNewGeneration` with the CMS old generation and registers memory managers named `ParNew` and `ConcurrentMarkSweep` [Src: HotSpot jdk-11+28, cmsHeap.cpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/cmsHeap.cpp), the two names Java 8 GC dashboards show.
+
+**Trap to avoid.** Answering the question as asked, with a G1-versus-CMS benchmark story. In Java 25, CMS is not an option, and a CMS flag is a start-up failure; say so first, then explain the history.
+
+</details>
 
 <a id="q09-13"></a>
 ### Q09.13 · Concept · How G1 works: regions, the collection set, the pause-time goal, concurrent marking and mixed collections
 
+Walk through how G1 manages a heap from start-up to steady state: how the heap is laid out, what one pause collects, how it tries to meet `-XX:MaxGCPauseMillis`, and how old-generation space comes back without a full collection.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** G1 splits the heap into about 2048 equal **regions** (1 to 32 MB by default) and gives each a role: eden, survivor, old or humongous. Every pause evacuates a **collection set**: all young regions, plus, in **mixed** collections, the old regions with the most garbage, copying their live objects into free regions. It meets its soft pause goal mainly by choosing how many eden regions to allow. Old space is found by **concurrent marking**, started when old occupancy reaches the Initiating Heap Occupancy Percent and ended by short Remark and Cleanup pauses; the mixed collections that follow reclaim the emptiest old regions first, hence "Garbage-First". A full, whole-heap compaction is only the fallback when evacuation fails.
+
+**Full explanation.** One G1 life cycle, in the order the log shows it ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects) has each mechanism in full):
+
+1. **Regions.** Region size is the maximum heap divided by 2048, clamped to 1–32 MB and rounded up to a power of two, fixed at start-up: 1 MB for a 2 GB heap, 4 MB for 8 GB, 32 MB from 64 GB [Src: HotSpot jdk-25-ga, g1HeapRegion.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1HeapRegion.cpp) [Lab: G1RegionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1RegionsTest.java). Roles are assigned when a free region is handed out, so the generations are sets of regions whose sizes change after every pause [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html).
+2. **Young-only phase.** Allocation fills eden regions; when they are used up, a `Pause Young (Normal)` copies live objects into survivor or old regions by age. After each pause G1 predicts, from earlier pauses, how many eden regions the next one can collect within `MaxGCPauseMillis` (200 ms by default), between 5% and 60% of the heap [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html).
+3. **Remembered sets.** To copy objects out of a region without scanning the rest of the heap, G1 keeps, from the write barrier and refinement threads, the cards outside the collection set that point into it ([Q09.09](#q09-09)).
+4. **Concurrent marking.** When old occupancy reaches IHOP (adaptive by default), the next young pause is a `Concurrent Start`, and marking traces the whole heap concurrently with the SATB barrier ([Q09.08](#q09-08)). `Pause Remark` finishes marking, processes references, unloads classes and "reclaims completely empty regions"; `Pause Cleanup` decides whether space reclamation follows [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html).
+5. **Space reclamation.** One `Prepare Mixed` young pause, then `Pause Young (Mixed)` collections, each adding old candidate regions ranked by efficiency (little live data, few incoming references): at least a share sized by `G1MixedGCCountTarget` (8), more while the prediction fits the goal, and an optional part if time is left. The phase ends when what is left would free less than `G1HeapWastePercent` (5) of the heap ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)).
+6. **Fallback.** If a pause cannot find free regions to copy into, it logs `Evacuation Failure: Allocation`; if collection frees nothing, G1 runs `Pause Full (G1 Compaction Pause)`, a parallel in-place compaction of the whole heap [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Doc: JEP 307](https://openjdk.org/jeps/307).
+
+In the lab, a cache refreshed half at a time in a 128 MB heap logs the pauses in exactly this order, from `Pause Young (Normal)` through `Pause Young (Mixed)`, and the same workload with twice the live data ends in an evacuation failure and a full GC [Lab: G1CycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1CycleTest.java). [Q09.15](#q09-15) reads such a log line by line.
+
+Large objects follow their own path: an object larger than half a region is **humongous**, allocated directly in contiguous old regions, never copied by young or mixed pauses, and reclaimed when dead at Remark, at a full GC or, for primitive arrays only, at a young pause ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects), [Q09.14](#q09-14)).
+
+**Follow-ups an interviewer will ask.**
+- *Why "Garbage-First"?* Because mixed collections take the old regions with the most garbage first: they free the most space for the least copying, so the pause buys the most memory. The guide: G1 "reclaims space in the most efficient areas first (that is the areas that are mostly filled with garbage, therefore the name)" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html).
+- *Can you set `MaxGCPauseMillis=10` and get 10 ms pauses?* Often, at a price: G1 shrinks eden to meet the goal, so collections come far more often and objects are copied before they die. In the lab, a 1 ms goal turned 5 young pauses into 52 to 57 for the same work [Lab: G1CycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1CycleTest.java). The goal is also soft: G1 meets it "with high probability", never with certainty, and the full GC ignores it.
+- *What does G1 cost compared with Parallel?* The SATB and card barriers in application threads, refinement and marking threads, and remembered-set memory; in exchange, the old generation is reclaimed in bounded pieces instead of whole-heap pauses ([Q09.11](#q09-11)). Java 26 (not an LTS release) reduces G1's synchronization to raise its throughput [Doc: JEP 522](https://openjdk.org/jeps/522).
+- *Which options should a G1 service set?* The heap size and, if the default does not fit, the pause goal; fixing the young size with `-Xmn` or `-XX:NewRatio` "practically disables pause-time control" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+
+**Trap to avoid.** Describing G1 as "a concurrent collector". Its marking is concurrent; its copying, young and mixed, happens in stop-the-world pauses. That is the difference between G1 and ZGC ([Q09.16](#q09-16)).
+
+</details>
+
 <a id="q09-14"></a>
 ### Q09.14 · Production scenario · p99 latency jumps whenever a report endpoint runs; the G1 log shows humongous allocations and a full GC
 
+*As the interviewer frames it:* "A reporting service runs Java 25 with G1, `-Xmx4g` and no other GC options. Normal p99 across endpoints is 90 ms. Whenever someone runs the monthly export (it loads about 500,000 rows into an `ArrayList`, writes them as CSV into a `ByteArrayOutputStream`, and returns `toByteArray()` as the response body), p99 of *every* endpoint rises above 1 second for several minutes. The GC log for those minutes has many pauses with the cause `G1 Humongous Allocation` and one `Pause Full (G1 Compaction Pause)` of 1.4 s. Nothing else changed." What is happening, how do you prove it, and what do you change?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The export allocates arrays larger than half a G1 region. With `-Xmx4g`, regions are 2 MB, so every array over 1 MB is **humongous**: allocated directly in contiguous old regions, each allocation checked against the marking threshold, and, for the `ArrayList`'s `Object[]`, not reclaimable at young pauses. A `ByteArrayOutputStream` that grows by doubling, plus the final `toByteArray()` copy, produces a chain of ever larger humongous arrays. They fill old regions, trigger early concurrent cycles (the `G1 Humongous Allocation` causes) and, when no contiguous free regions are left, an evacuation failure and a full GC that stops every endpoint. Prove it with `Humongous regions` counts and the allocation site; fix it by streaming the CSV in chunks smaller than half a region.
+
+**Full explanation.**
+
+*Symptoms.* Latency rises on all endpoints, not only on the export, which points at something that stops the whole JVM. The timing follows one request type, and the GC log's causes name humongous allocations, ending in a full GC.
+
+*Ranked hypotheses.*
+1. **Humongous allocation churn from the export** (most likely, the log already names it). Region size for a 4 GB heap is 2 MB [Lab: G1RegionsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1RegionsTest.java), and an object strictly larger than half a region is humongous [Src: HotSpot jdk-25-ga, g1CollectedHeap.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1CollectedHeap.hpp). Two sources in this endpoint: `ByteArrayOutputStream` starts at 32 bytes and, when full, copies its buffer into one with the old capacity as preferred growth, that is, about double [Src: JDK 25, java.io.ByteArrayOutputStream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/ByteArrayOutputStream.java), so a 60 MB CSV passes through buffers of about 1, 2, 4, 8, 16, 32 and 64 MB, every one of them above 1 MB once its 16-byte header is counted, then `toByteArray()` copies the content once more [Src: JDK 25, java.io.ByteArrayOutputStream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/ByteArrayOutputStream.java); and the `ArrayList` grows its `Object[]` by half each time [Src: JDK 25, java.util.ArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ArrayList.java), which passes 1 MB at about 260,000 compressed references. Every humongous allocation checks IHOP and may force a Concurrent Start pause [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html); dead `byte[]`s can be reclaimed eagerly at young pauses, but dead `Object[]`s keep their regions until Remark or a full GC [Lab: HumongousAllocationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/HumongousAllocationTest.java). A humongous object also needs *contiguous* free regions, so a full GC can come "before all Java heap memory has been exhausted" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+2. **Ordinary old-generation exhaustion** (marking too late for a promotion burst, [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)'s Production scenario). It ends in the same full GC, but its log shows `Old regions` growing, not `Humongous regions`, and `G1 Evacuation Pause` causes.
+3. **Not GC at all**: the export saturating CPU, a connection pool or a lock. Then pause times would not account for the latency, which the comparison in the next step settles ([Q09.25](#q09-25)).
+
+*Confirming evidence.*
+- `-Xlog:gc,gc+heap=info` (switchable at run time with `jcmd <pid> VM.log`): the `Humongous regions: X->Y` line of each pause climbing while the export runs and high compared with `Old regions`; pause causes `(G1 Humongous Allocation)`; and before the full GC, a young pause with `(Evacuation Failure: Allocation)` [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html) [Lab: HumongousAllocationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/HumongousAllocationTest.java).
+- `-Xlog:gc+humongous=debug`: one line per humongous region with its size and whether it is an eager-reclaim candidate ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)).
+- The allocation site: a JFR recording with the default settings samples allocations with stack traces (`jdk.ObjectAllocationSample`), which should point at the export's `ByteArrayOutputStream.ensureCapacity` and `ArrayList.grow` frames. `jdk.ObjectAllocationOutsideTLAB` records every allocation made outside a TLAB, which includes every humongous one because TLABs are capped at half a region, but it is off in both shipped settings files (`default.jfc`, `profile.jfc`) and must be enabled for the recording [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp) [Src: HotSpot jdk-25-ga, g1CollectedHeap.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1CollectedHeap.hpp). [10](10-jvm-performance-and-troubleshooting.md) covers the recording.
+- The timeline: the full GC's 1.4 s and the cluster of humongous pauses line up with the latency spike and with the export's request log.
+
+*Fix.* In order of preference:
+1. **Stop building the report in one array.** Write rows to the response's `OutputStream` as they are produced, or keep the content in chunks each smaller than half a region, and page the query instead of loading 500,000 rows into one list. No object above 1 MB means no humongous allocation at all; [Exercise 09.3](#ex09-3) does exactly this and derives the chunk size from the region size the JVM reports, not from a constant.
+2. If the code cannot change soon: a larger `-XX:G1HeapRegionSize` raises the threshold (with 16 MB regions, only objects over 8 MB are humongous), at the cost of "more live objects to evacuate per region" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html), and it does not help with the 64 MB buffer; a larger heap buys free regions. Both treat the symptom.
+3. Not a fix: raising `MaxGCPauseMillis`, or moving the export to a different time. The first changes nothing about humongous allocation; the second moves the incident.
+
+*Prevention and monitoring.* Alert on any `Pause Full` and on `Humongous regions` above a share of the heap; add the export to a load test with GC logging on; review code for whole-response buffers (`ByteArrayOutputStream`, `StringBuilder`, `toByteArray()`, `readAllBytes()`) on endpoints whose output size depends on the data; for exports that grow with the business, generate the file asynchronously and stream it, so its size never meets the heap.
+
+**Follow-ups an interviewer will ask.**
+- *Would pre-sizing the `ByteArrayOutputStream` be enough?* It removes the doubling chain, but the buffer and the `toByteArray()` copy are each still a 60 MB humongous object, so the export still lands in old regions and can still trigger marking. Streaming removes the problem; pre-sizing makes it smaller.
+- *Why did other endpoints slow down before the full GC?* The early Concurrent Start pauses and the extra marking cycles take pause time and CPU from every request, and humongous regions are space the young generation cannot use, so young pauses come more often ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)).
+- *Would ZGC avoid this?* ZGC has its own large-object handling and no half-region rule, but a 64 MB transient buffer per request still costs allocation rate and headroom; switching collectors to hide an allocation pattern trades a known fix for an unmeasured change ([Q09.18](#q09-18)).
+- *How is this different from the traffic-peak full GC?* There, normal objects were promoted faster than marking could reclaim them; here, a single request type allocates objects that bypass the young generation altogether. The log separates them by the `Humongous regions` line and the pause causes ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)).
+
+**Trap to avoid.** "Increase the heap." A bigger heap also gets bigger regions, which helps only by accident, and leaves the per-request allocation pattern in place; find the allocation site first.
+
+</details>
+
 <a id="q09-15"></a>
 ### Q09.15 · Concept · Reading a G1 GC log: pause kinds, causes, heap before and after, and the numbers to compute from it
+
+Below is the start of a real G1 log from a small service-like workload (`-XX:+UseG1GC -Xms128m -Xmx128m -Xlog:gc:stdout:uptime,level,tags`, JDK 25). Explain what each part of a line means, what this log says about the application, and which numbers you would compute from a production log like it.
+
+```text
+[0.004s][info][gc] Using G1
+[0.044s][info][gc     ] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 29M->7M(128M) 5.425ms
+[0.065s][info][gc     ] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 57M->17M(128M) 4.687ms
+[0.080s][info][gc     ] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 71M->28M(128M) 5.009ms
+[0.095s][info][gc     ] GC(3) Pause Young (Normal) (G1 Evacuation Pause) 83M->40M(128M) 5.125ms
+[0.108s][info][gc     ] GC(4) Pause Young (Normal) (G1 Evacuation Pause) 92M->52M(128M) 4.246ms
+[0.120s][info][gc     ] GC(5) Pause Young (Normal) (G1 Evacuation Pause) 99M->62M(128M) 3.793ms
+[0.128s][info][gc     ] GC(6) Pause Young (Normal) (G1 Evacuation Pause) 104M->71M(128M) 2.108ms
+[0.136s][info][gc     ] GC(7) Pause Young (Concurrent Start) (G1 Evacuation Pause) 107M->78M(128M) 2.258ms
+[0.136s][info][gc     ] GC(8) Concurrent Mark Cycle
+[0.142s][info][gc     ] GC(9) Pause Young (Normal) (G1 Evacuation Pause) 109M->85M(128M) 1.605ms
+[0.147s][info][gc     ] GC(10) Pause Young (Normal) (G1 Evacuation Pause) 112M->91M(128M) 1.380ms
+[0.147s][info][gc     ] GC(8) Pause Remark 91M->67M(128M) 0.329ms
+[0.150s][info][gc     ] GC(11) Pause Young (Normal) (G1 Evacuation Pause) 91M->72M(128M) 1.208ms
+[0.155s][info][gc     ] GC(12) Pause Young (Normal) (G1 Evacuation Pause) 109M->80M(128M) 1.664ms
+[0.155s][info][gc     ] GC(8) Pause Cleanup 80M->80M(128M) 0.016ms
+[0.161s][info][gc     ] GC(13) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 111M->86M(128M) 2.248ms
+[0.161s][info][gc     ] GC(8) Concurrent Mark Cycle 24.794ms
+[0.165s][info][gc     ] GC(14) Pause Young (Mixed) (G1 Evacuation Pause) 113M->82M(128M) 2.150ms
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Each pause line gives, in order: when it ended (uptime), the collection id, the pause kind, the cause, the heap used before and after and the heap's capacity, and the pause duration. This log shows a G1 cycle from start to finish: young pauses whose floor (heap after) rises as the application builds long-lived data, a Concurrent Start when the old generation crossed the marking threshold, a concurrent mark that runs between young pauses, Remark and Cleanup pauses that carry the cycle's id, and then Prepare Mixed and Mixed pauses reclaiming old regions. From a production log you compute four numbers: allocation rate, the trend of the heap after young pauses, GC overhead, and pause percentiles with the maximum.
+
+**Full explanation.** The log above is the lab's `CacheChurnWorkload` (a 40 MB cache built, then refreshed half at a time) from one run on 2026-12-09 with JDK 25.0.5.1; times and sizes vary between runs [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). The fields of one line are [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s: the line is printed when the pause ends, the sizes are truncated to whole megabytes, and the duration does not include the time threads needed to reach the safepoint ([§9](#9-safepoints-and-time-to-safepoint)) [Src: HotSpot jdk-25-ga, gcTraceTime.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcTraceTime.cpp). Read top to bottom, the log tells this story:
+
+1. **`Using G1`**: the collector, here chosen on the command line. If a service's log says `Using Serial`, stop and read [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one) first.
+2. **GC(0)–GC(6), `Pause Young (Normal) (G1 Evacuation Pause)`**: eden was full. The heap after each pause rises, 7, 17, 28, 40, 52, 62, 71 MB: the cache's entries survive and are promoted, so the old generation grows by about 10 MB per pause. In a service at steady state, that floor should be flat; a floor that keeps rising for hours is a growing live set or a leak ([Q09.02](#q09-02)).
+3. **GC(7), `Pause Young (Concurrent Start)`**: an ordinary young pause that also starts marking, because old occupancy reached the IHOP. **GC(8) `Concurrent Mark Cycle`** is the cycle's id; that line and its closing line (`Concurrent Mark Cycle 24.794ms`) are concurrent work, not a pause.
+4. **GC(9), GC(10)**: young pauses *during* marking, with their own ids. Then **`GC(8) Pause Remark 91M->67M`**: the cycle's id again, so ids are not in time order; Remark freed 24 MB, the part of its job that "reclaims completely empty regions" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). **`GC(8) Pause Cleanup`** decided that space reclamation should follow.
+5. **GC(13) `Prepare Mixed`, GC(14) `Mixed`**: the mixed pause took old candidate regions as well as eden, and left the heap at 82 MB, below the Prepare Mixed pause's 86 MB, although the heap before it was higher.
+
+The lab asserts the structural facts this reading relies on: every Remark and Cleanup line carries the id of its `Concurrent Mark Cycle`, the cycle's lines do not parse as pauses, every young pause leaves at most what it found, and the capacity stays 128 MB with `-Xms` equal to `-Xmx` [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java); the order of the pause kinds is asserted in §5 [Lab: G1CycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1CycleTest.java).
+
+The four numbers, computed on this excerpt:
+
+| Number | How | Here |
+|---|---|---|
+| Allocation rate | heap before pause n+1 minus heap after pause n, over the time between the end of n and the start of n+1 (end minus duration) | GC(0) ended at 0.044 s with 7 MB; GC(1) started at about 0.060 s with 57 MB: about 50 MB in 16 ms, roughly 3 GB/s |
+| Heap after young pauses | the sequence of "after" values, ideally at the same point in the cycle | 7 → 78 MB in eight pauses: long-lived data accumulating |
+| GC overhead | sum of pause durations over elapsed time | 16 pauses, 43.3 ms in 0.165 s: about 26% |
+| Pause percentiles | p50, p99 and maximum of the durations | maximum 5.4 ms, every pause far below the 200 ms goal |
+
+A 26% overhead would be alarming in a service; here it is the price of a toy that does nothing but allocate into a heap only three times its cache. The same arithmetic over hours of production log is what [Exercise 09.1](#ex09-1) automates. The numbers to compare them with: the pause goal (200 ms by default) and the service's latency objective for the pauses, and G1's `GCTimeRatio` of 12, about 8%, for overhead ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+
+**Code.** The logging options that make this analysis possible in production, both clocks on every line, a size-bounded rotation, and region counts per pause:
+
+```bash
+java -Xlog:gc,gc+heap=info:file=gc-%p.log:time,uptime,level,tags:filecount=10,filesize=20m -jar app.jar
+```
+
+**Follow-ups an interviewer will ask.**
+- *What does `gc+heap=info` add?* For every pause, the regions per role before and after, for example `Eden regions: 50->0(54)`, `Old regions: 4->12`, `Humongous regions: 0->0` for GC(1) of this run; a rising old count between marking cycles is promotion, a rising humongous count is [Q09.14](#q09-14)'s pattern ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) [Lab: HumongousAllocationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/HumongousAllocationTest.java).
+- *Which lines should page someone?* `Pause Full`, `Evacuation Failure`, and pauses with the cause `G1 Humongous Allocation` in volume ([Q09.06](#q09-06), [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)).
+- *The pause log says 5 ms but the request waited 300 ms. How?* The duration covers the pause only; time-to-safepoint before it and non-GC safepoint operations are in `-Xlog:safepoint`, which belongs in the same production configuration ([§9](#9-safepoints-and-time-to-safepoint), [Q09.27](#q09-27)).
+- *Why not read the same numbers from the MXBeans?* You can, for totals: each `GarbageCollectorMXBean` exports a count and an accumulated time. But G1's `G1 Old Generation` bean counts only full collections, mixed pauses are counted under `G1 Young Generation`, and totals hide the percentiles, so the log stays the source for pause distributions ([Q09.06](#q09-06)).
+
+**Trap to avoid.** Reading `57M->17M` as "the old generation is 17 MB" or "40 MB was garbage collected from the old generation". The numbers are the whole heap; a young pause frees young garbage only, and the after-value mixes survivors, promoted objects and the old generation.
+
+</details>
 
 <!-- /TASK: QB-M09-02 -->
 
