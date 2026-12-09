@@ -1434,6 +1434,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTable.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTableBarrierSet.inline.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/ByteArrayOutputStream.java
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/HashMap.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/LinkedHashMap.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/CleanerImpl.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/PhantomCleanable.java
 
 ## 17 spring-transactions
 

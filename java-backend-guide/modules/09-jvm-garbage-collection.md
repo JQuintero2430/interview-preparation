@@ -2625,23 +2625,313 @@ java -Xlog:gc,gc+heap=info:file=gc-%p.log:time,uptime,level,tags:filecount=10,fi
 <a id="q09-16"></a>
 ### Q09.16 · Concept · How ZGC keeps pauses short: colored pointers, load barriers, concurrent relocation, and why it became generational
 
+ZGC promises pauses under a millisecond whether the heap is 1 GB or 1 TB, yet it compacts the heap, which means moving objects that application threads are using at that moment. How is that possible, what do "colored pointers" and "load barriers" have to do with it, and why did Java 21 make ZGC generational?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** ZGC does all expensive work (marking, relocation, fixing references) **concurrently**, and stops the application only for three short pauses per collection whose work does not grow with the heap or the live set. Concurrent relocation works because every reference stored in a heap field carries a few metadata bits, its **color**, and the JIT puts a **load barrier** after every load of a reference from the heap. When the color is stale, the barrier's slow path finds the object's new address, writes the healed reference back into the field and continues, so application threads fix the pointers they touch and the collector never needs a stop to update all of them. Before Java 21, ZGC collected the whole heap every cycle; JEP 439 split it into young and old generations because most objects die young, which lowers the risk of allocation stalls, the heap headroom and the CPU cost. Generational is the default since 23 and the only mode since 24.
+
+**Full explanation.** [§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes) has each mechanism in full; the answer an interviewer wants has four parts.
+
+1. **What the pauses still do.** ZGC's first JEP limited its stop-the-world phases "to root scanning, so GC pause times do not increase with the size of the heap or the live set" [Doc: JEP 333](https://openjdk.org/jeps/333), and Java 16 moved thread-stack scanning out of the pauses too, so a pause only flips a global variable and each thread fixes its own frames lazily [Doc: JEP 376](https://openjdk.org/jeps/376). In the lab, every pause line of a 512 MB ZGC heap was `Pause Mark Start`, `Pause Mark End` or `Pause Relocate Start`, and one run's pauses lasted 0.003 ms to 0.53 ms [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). The Java 25 Tuning Guide's claim is that ZGC does not stop application threads "for more than a millisecond" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html).
+2. **Colored pointers.** "In addition to an object address, a colored object pointer contains information used by the load barrier to determine if some action needs to be taken", for example because "the object might have been relocated" [Doc: JEP 333](https://openjdk.org/jeps/333). In generational ZGC only references stored in heap fields are colored, with "the metadata in the low-order bits of the pointer and the object address in the high-order bits"; references in registers and on stacks are plain addresses [Doc: JEP 439](https://openjdk.org/jeps/439).
+3. **Load barriers and self-healing.** The barrier's fast path is one check of the color. On a stale color, the slow path finds the object's new address and stores the corrected, good-colored reference back into the field with a compare-and-swap [Src: HotSpot jdk-25-ga, zBarrier.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zBarrier.inline.hpp), so "subsequent accesses to the same pointer do not trigger the slow path again for a while" [Doc: JEP 439](https://openjdk.org/jeps/439). The lab's model shows the two properties that matter: a field pays the slow path once per phase however often it is loaded, and threads racing on the same stale field all get the new address [Lab: LoadBarrierModelTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LoadBarrierModelTest.java). Because pointers are fixed lazily, ZGC can "reclaim and reuse memory during the relocation/compaction phase, before pointers pointing into the reclaimed/reused regions have been fixed" [Doc: JEP 333](https://openjdk.org/jeps/333); this is why it has three pauses where Shenandoah, which updates references in a separate phase, has four ([Q09.17](#q09-17)).
+4. **Why generational.** Single-generation ZGC "must collect all objects every time it runs", which works only "as long as there are sufficient resources (i.e., memory and CPU) available to ensure that ZGC can reclaim memory faster than the concurrently-running application threads consume it" [Doc: JEP 439](https://openjdk.org/jeps/439). Most of that work is wasted on long-lived objects, which is [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)'s generational hypothesis, so JEP 439 added a young generation collected on its own, with goals of "lower risks of allocation stalls, lower required heap memory overhead, and lower garbage collection CPU overhead", at the price of **store barriers** that maintain a remembered set of old-to-young fields [Doc: JEP 439](https://openjdk.org/jeps/439). The log then shows `Minor Collection` and `Major Collection` lines [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). Java 23 made it the default and Java 24 removed the old mode [Doc: JEP 474](https://openjdk.org/jeps/474) [Doc: JEP 490](https://openjdk.org/jeps/490).
+
+**Follow-ups an interviewer will ask.**
+- *Why can ZGC not use compressed oops?* The metadata bits live inside the 64-bit reference, and "ZGC always uses 64-bit object pointers" [Doc: JEP 439](https://openjdk.org/jeps/439); in the lab, `UseCompressedOops` is `false` under ZGC and `true` under G1 and Shenandoah [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java). Every reference field takes 8 bytes instead of 4, so a heap sized for G1 can be too small after a switch ([Q09.18](#q09-18)).
+- *What if the application allocates faster than ZGC frees?* There is no stop-the-world fallback: the allocating thread waits, logged as `Allocation Stall (<thread>)`, and the collection that starts then has the cause `(Allocation Stall)` [Src: HotSpot jdk-25-ga, zPageAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zPageAllocator.cpp) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). That wait is latency, but it is not in the pause statistics ([Q09.17](#q09-17)).
+- *Does generational ZGC have G1's humongous problem?* No: a page can be aged in place without copying, so a large object is allocated young and promoted cheaply if it lives [Doc: JEP 439](https://openjdk.org/jeps/439); compare G1's half-region rule in [Q09.14](#q09-14).
+- *Why do old ZGC processes show three times their memory in `ps`?* Non-generational ZGC mapped the heap at three virtual address ranges, so `ps` reported "around triple the amount of memory actually used"; generational ZGC does not multi-map [Doc: JEP 439](https://openjdk.org/jeps/439).
+
+**Trap to avoid.** "ZGC has no pauses" or "ZGC does not compact". It has three short pauses per collection, plus the time to reach each safepoint ([§9](#9-safepoints-and-time-to-safepoint)), and it compacts all the time; what it avoids is doing either in proportion to the heap while the application is stopped.
+
+</details>
+
 <a id="q09-17"></a>
 ### Q09.17 · Concept · Do concurrent collectors still stop the world? Their remaining pauses, allocation stalls and CPU cost
+<!-- ledger: architect-md-04-03 -->
+
+A colleague says: "We run a concurrent collector, so GC cannot be behind our latency spikes." G1 marks concurrently, and ZGC and Shenandoah also compact concurrently. What does each still do with the application stopped, what other ways can it slow requests down, and how do you line those events up with request latency?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Yes, all three stop the world. **G1** marks concurrently but copies objects in stop-the-world young and mixed pauses, and also stops for Remark and Cleanup. **ZGC** stops three times per collection (Mark Start, Mark End, Relocate Start), and **Shenandoah** two to four times (Init Mark, Final Mark, and Init and Final Update Refs when it moved objects), each short. On top of those, every pause includes the time to reach the safepoint; when a concurrent collector falls behind, ZGC makes allocating threads **stall** and Shenandoah runs a stop-the-world **degenerated** cycle or a full GC; and the concurrent work itself takes CPU and adds barriers to the application's code. Correlate by putting GC, safepoint and request logs on one timeline.
+
+**Full explanation.** "Concurrent" says where the *expensive* work runs, not that the application never stops. What remains, per collector:
+
+| | G1 | ZGC (generational) | Shenandoah |
+|---|---|---|---|
+| Regular pauses | `Pause Young` (normal, concurrent start, prepare mixed, mixed): evacuation; `Pause Remark`, `Pause Cleanup` | `Pause Mark Start`, `Pause Mark End`, `Pause Relocate Start` | `Pause Init Mark`, `Pause Final Mark`; `Pause Init Update Refs`, `Pause Final Update Refs` when objects moved |
+| What grows a pause | live data copied, roots and remembered sets scanned | roots only; stacks processed concurrently since Java 16 | roots scanned and updated |
+| When the cycle falls behind | evacuation failure, then `Pause Full` | the allocating thread waits: `Allocation Stall` | `Pause Degenerated GC`, then possibly `Pause Full` |
+
+Sources: [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Doc: JEP 376](https://openjdk.org/jeps/376) [Doc: JEP 189](https://openjdk.org/jeps/189) [Lab: G1CycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1CycleTest.java) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java).
+
+Four more ways a concurrent collector reaches request latency:
+
+1. **Time to safepoint.** Each pause starts with every Java thread reaching a safepoint, and that wait is not part of the GC log's pause time. In the lab, a `Pause Full` that G1 logged as 5.6 ms stopped the application for about 2 s, because one thread ran a loop without safepoint polls ([§9](#9-safepoints-and-time-to-safepoint)) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). Shenandoah's JEP lists time-to-safepoint issues as out of its scope [Doc: JEP 189](https://openjdk.org/jeps/189).
+2. **Allocation stalls and degenerated cycles.** If allocation outruns the cycle, ZGC's allocating threads wait, which shows up as slow requests and not as a pause; Shenandoah instead stops everybody to finish the cycle ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)). In the lab, one thread churning a 40 MB live set in a 128 MB heap stalled under ZGC and degenerated under Shenandoah in every run [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java).
+3. **CPU.** Concurrent GC threads share the cores with request threads; ZGC's original target was "no more than 15% application throughput reduction compared to using G1" [Doc: JEP 333](https://openjdk.org/jeps/333), and generational ZGC "runs two garbage collectors concurrently" [Doc: JEP 439](https://openjdk.org/jeps/439). Under a tight container CPU quota, that competition turns into request queueing ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)).
+4. **Barriers.** Reference stores run barrier code under all three collectors (card marking and SATB for G1, store barriers for generational ZGC), and ZGC and Shenandoah also put a barrier on every reference load, all in the application's own threads ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)) [Src: HotSpot jdk-25-ga, g1BarrierSet.inline.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1BarrierSet.inline.hpp) [Doc: JEP 439](https://openjdk.org/jeps/439). That is a throughput cost spread over all requests, not a spike.
+
+**Correlating with latency.** Log with wall-clock decorators so the lines can be matched to request timestamps: `-Xlog:gc*,safepoint:file=gc.log:time,uptime,level,tags` ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). Then, for the slow requests: (a) find a pause, stall or degenerated cycle whose time range overlaps them; (b) compare `Reaching safepoint` with the GC pause time for the same moment ([§9](#9-safepoints-and-time-to-safepoint)); (c) check that the slow requests started before or during the event, not long after it. Watch the metrics too: for ZGC and Shenandoah, the MXBeans named `… Cycles` report mostly concurrent time and the `… Pauses` beans report the stops, so a dashboard that adds them up reports concurrent work as pauses; in one lab run, ZGC's minor and major `Cycles` beans reported 16 ms and 23 ms while both `Pauses` beans reported 0 ms [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). [Q09.25](#q09-25) walks through the full diagnosis.
+
+**Follow-ups an interviewer will ask.**
+- *Is G1 a concurrent collector, then?* It is a mostly stop-the-world copying collector with concurrent marking; that distinction is the trap of [Q09.13](#q09-13). Generational Shenandoah's JEP puts it the other way round: its "principal improvement over G1" is that its young and mixed collections "are concurrent with the mutator" [Doc: JEP 404](https://openjdk.org/jeps/404).
+- *Which of these shows in `GarbageCollectorMXBean` pause metrics?* The pauses, for G1 and for the `Pauses` beans of ZGC and Shenandoah. ZGC's allocation stalls do not appear there; read the `Allocation Stall` log lines or the `ZAllocationStall` JFR event [Doc: JEP 377](https://openjdk.org/jeps/377) [Src: HotSpot jdk-25-ga, zPageAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zPageAllocator.cpp).
+- *Can a concurrent collector make p99 worse than G1?* Yes, under CPU saturation: barrier and GC-thread CPU comes out of the request threads' share, and stalls appear first at the traffic peak ([Q09.11](#q09-11), [Q09.18](#q09-18)).
+- *What stops the world that is not GC at all?* Other VM operations: thread dumps, deadlock detection, heap dumps, class redefinition; in the lab `Thread.getAllStackTraces()` logs a `ThreadDump` safepoint [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java) ([Q09.27](#q09-27)).
+
+**Trap to avoid.** Comparing collectors by their logged pause times alone. A ZGC log full of 0.1 ms pauses can coexist with seconds of allocation stalls and a time-to-safepoint problem; measure what the requests experience.
+
+</details>
 
 <a id="q09-18"></a>
 ### Q09.18 · Trade-off · p50 20 ms, p99 2 s: G1 or ZGC for a latency-sensitive service, and what to measure before switching
+<!-- ledger: architect-md-04-08 (data-storage-md-01-20) -->
+
+*As the interviewer frames it:* "A pricing API on Java 25 runs G1 with `-Xmx8g` on 4 cores. Median latency is 20 ms, p99 is 2 s. Someone proposes switching to ZGC because 'ZGC has sub-millisecond pauses'." Is this a GC problem at all, how do you decide between staying on G1 and moving to ZGC, and what do you measure before switching?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** First prove that GC explains the tail: a p99 of 2 s means at least 1% of requests take 2 s, and GC pauses explain that only if the log shows pauses of seconds often enough to delay 1% of requests. Line up pauses, safepoint times and slow requests on one timeline. If G1 is the cause, look at *why* the pauses are long (full GCs, evacuation failures, humongous allocations, a wrong heap size) and fix that first, because those are G1 fixes, not reasons to switch. Move to ZGC when the remaining G1 pauses still break the latency budget because of the live set G1 must copy, and when the service can pay ZGC's price: more CPU for concurrent work and barriers, heap headroom for allocation during a cycle, and 8-byte references. Then switch in a canary and measure stalls, CPU and memory as well as latency.
+
+**Full explanation.**
+
+*Is it GC?* Arithmetic first. For a pause to make a request take 2 s, the request must arrive within the first P − 2 s of a pause of length P (ignoring the queue the pause leaves behind). With 3 s pauses, each pause delays about 1 s worth of arrivals past 2 s, so reaching 1% of requests needs about 36 such pauses per hour, a multi-second pause every 100 s, which a GC log would make obvious. A queue that drains after each pause spreads the damage to more requests, so the real threshold is lower, but the shape stays: a 2 s p99 caused by GC leaves long pauses in the log. If the log shows nothing near 2 s, the tail is elsewhere: time-to-safepoint ([§9](#9-safepoints-and-time-to-safepoint), [Q09.27](#q09-27)), a connection pool or lock, a downstream call, CPU throttling ([Q09.25](#q09-25)). Neither collector fixes those.
+
+*If G1 is the cause, why are its pauses long?* Each log signature has a G1 fix:
+
+- `Pause Full (G1 Compaction Pause)` after `Evacuation Failure`: old space ran out; size the heap from the live set and check marking starts in time ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects), [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+- `(G1 Humongous Allocation)` causes: large arrays; chunk or stream them ([Q09.14](#q09-14)).
+- Young pauses long and frequent with a fixed `-Xmn` or `NewRatio`: those "practically disable pause-time control"; remove them [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+- Mixed pauses that track a large, busy old generation, with no full GCs and the heap sized right: this is the case G1's design cannot remove, because it copies live old objects with the application stopped ([Q09.13](#q09-13)).
+
+Both sides, argued:
+
+- **For staying on G1.** It is the default the JVM picks on such a machine ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)), it keeps compressed oops, it needs less headroom, and its barriers and concurrent work cost less CPU than a concurrently compacting collector's ([Q09.11](#q09-11)). Its pause goal (`MaxGCPauseMillis`, 200 ms by default) is soft, met "with high probability" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). If the fixes above bring the worst pauses inside the budget, switching only adds cost.
+- **For ZGC.** It does relocation concurrently, and its pauses do not grow with the heap or live set [Doc: JEP 333](https://openjdk.org/jeps/333); the Tuning Guide says it does not stop application threads "for more than a millisecond" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). In Java 25 it is generational, the only mode since 24 [Doc: JEP 490](https://openjdk.org/jeps/490). It wins when the latency budget is tighter than G1 can reliably keep with this live set. The costs: CPU (ZGC's original goal allowed up to 15% less throughput than G1 [Doc: JEP 333](https://openjdk.org/jeps/333)), heap headroom "to allow allocations to be serviced while the GC is running" [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html), no compressed oops [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java), and allocation stalls when the heap or CPU is short ([Q09.17](#q09-17)).
+
+*What to measure before switching.*
+
+1. The latency budget as a number (p99 or p99.9), and the request-latency distribution over time.
+2. From a G1 log under production load: pause percentiles and maximum per pause kind, every `Pause Full` and `Evacuation Failure`, GC overhead ([Q09.15](#q09-15)).
+3. Safepoint times (`-Xlog:safepoint`): if `Reaching safepoint` dominates, the collector is not the problem ([§9](#9-safepoints-and-time-to-safepoint)).
+4. The live set (heap after full or Remark pauses) and the allocation rate; together they size ZGC's heap ([Q09.24](#q09-24)).
+5. CPU headroom and throttling at peak: a concurrent collector needs spare cores ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)).
+
+Then run ZGC in a canary with `-Xlog:gc` and compare p99, CPU, RSS and the count of `Allocation Stall` lines against G1 on the same traffic.
+
+**Follow-ups an interviewer will ask.**
+- *Can I keep `-Xmx8g` when switching?* Not without measuring: references grow from 4 to 8 bytes, and ZGC needs headroom on top of the live set; the guide's main tuning knob is a bigger maximum heap [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). Measure the live set under ZGC, then size; `-XX:SoftMaxHeapSize` lets ZGC aim lower while keeping `-Xmx` as a reserve ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)).
+- *Old notes say "use ZGC with `-XX:+ZGenerational`" or quote ZGC pause figures of 10 ms. Still right?* No. In Java 25, `-XX:±ZGenerational` is obsolete and ignored, and the pause bound in the current Tuning Guide is about a millisecond [Doc: JEP 490](https://openjdk.org/jeps/490) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html). Quote only numbers you can source or measure.
+- *What about Shenandoah?* Same family, different trade: it keeps compressed oops, and when it falls behind it degenerates into stop-the-world work instead of stalling threads; its generational mode is a product option in 25, not the default [Doc: JEP 521](https://openjdk.org/jeps/521) ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)). Whether your JDK build ships it is a build choice ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)).
+- *Could lowering `MaxGCPauseMillis` be enough?* Sometimes, at a throughput cost: G1 shrinks the young generation and collects more often; in the lab a 1 ms goal turned 5 young pauses into 52 to 57 for the same work [Lab: G1CycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1CycleTest.java). It does not touch full GCs or time-to-safepoint.
+
+**Trap to avoid.** Switching collectors on the strength of a pause-time headline before showing that pauses explain the tail. A p99 that comes from a lock, a pool or a safepoint delay moves with you to ZGC, now on more memory and CPU.
+
+</details>
 
 <a id="q09-19"></a>
 ### Q09.19 · Difference · Strong, soft, weak and phantom references: when each is cleared, reference queues, and what each is for
+<!-- ledger: honeywell-optum-md-01-22 -->
+
+Java has four strengths of reference. For each of strong, soft, weak and phantom: when may the collector clear it, what does `get()` return, how does the program find out, and what is it for? Where does `WeakHashMap` fit?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A **strong** reference (an ordinary field or variable) keeps its object alive. A **soft** reference may be cleared whenever the collector chooses, and is guaranteed to be cleared before an `OutOfMemoryError`; HotSpot keeps soft referents by age, one second per free megabyte. A **weak** reference is cleared at the first collection that finds its referent reachable only weakly. A **phantom** reference never returns its referent (`get()` is always `null`) and is enqueued after the object is finalized and otherwise unreachable, so it only says "this object is gone". Any of the three reference objects can be registered with a `ReferenceQueue` to learn when it was cleared. Use soft for caches only with great care, weak for metadata about objects you do not own (as `WeakHashMap` does for its keys), and phantom, usually through `Cleaner`, for post-mortem cleanup.
+
+**Full explanation.** The levels and promises come from the `java.lang.ref` package and its classes; [§7](#7-reference-types-cleaner-and-the-end-of-finalization) has the mechanism and the lab evidence.
+
+| | Strong | Soft | Weak | Phantom |
+|---|---|---|---|---|
+| Reachability it defines | strongly reachable: no reference object on the path | softly reachable | weakly reachable | phantom reachable: finalized, and reachable only through a phantom reference |
+| When the collector clears it | never, while the path exists | at the collector's discretion; all cleared before `OutOfMemoryError` | as soon as the referent is weakly reachable, atomically with all other weak references to it | when the referent becomes phantom reachable |
+| `get()` | (the reference itself) | the referent until cleared | the referent until cleared | always `null` |
+| Queue | none | optional | optional | needed (a `null` queue means it is "never enqueued") |
+| Intended use | everything else | "memory-sensitive caches" | "canonicalizing mappings" that do not keep keys alive | "scheduling post-mortem cleanup actions" |
+
+Sources: [Doc: Java 25 API, java.lang.ref](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability) [Doc: Java 25 API, SoftReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/SoftReference.html) [Doc: Java 25 API, WeakReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/WeakReference.html) [Doc: Java 25 API, PhantomReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/PhantomReference.html).
+
+Three points separate an answer that has used them from one that has only read about them:
+
+- **Soft is a policy, not a promise.** The only rule is the one before `OutOfMemoryError`. HotSpot keeps a softly reachable object while its last `get()` is at most `free MB × SoftRefLRUPolicyMSPerMB` milliseconds old (1000 by default), with "free" measured against `-Xmx` on a server JVM [Src: HotSpot jdk-25-ga, referencePolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referencePolicy.cpp) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). In the lab, a 1 MiB soft referent survived five explicit collections under Serial, Parallel and G1, and with the flag at 0 it was cleared by the second [Lab: SoftReferencePolicyTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/SoftReferencePolicyTest.java). [Q09.22](#q09-22) is what that does to a cache.
+- **Weak has no policy.** The first collection that examines a weakly reachable referent clears it, which in a generational heap may be a while for an object already in the old generation ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). `WeakHashMap` holds each key through a weak reference and its values "by ordinary strong references" [Doc: Java 25 API, WeakHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/WeakHashMap.html); when to use it, and why a value that refers to its key keeps the entry forever, are [Q04.17](04-java-collections-internals.md#q04-17) and [Q04.18](04-java-collections-internals.md#q04-18).
+- **The queue is how cleanup learns about it, and it does not keep references alive.** "If a registered reference becomes unreachable itself, then it will never be enqueued" [Doc: Java 25 API, java.lang.ref](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/package-summary.html#reachability), so the program must hold its reference objects in a set or list until they come off the queue. Put the cleanup state (a handle, a key) in a subclass of the reference, never the referent. `Cleaner` does exactly that bookkeeping for phantom references and adds a thread to run the actions ([Q09.21](#q09-21)).
+
+In the lab, a weak reference to an object only it reaches is cleared and enqueued after a bounded number of collection requests, and `PhantomReference.get()` returns `null` even while the referent is strongly reachable [Lab: ReferenceTypesTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/ReferenceTypesTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Why does a phantom reference never return its object?* So that "a reclaimable object remains so" [Doc: Java 25 API, PhantomReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/PhantomReference.html): cleanup code that could reach the object could store it somewhere and resurrect it, which is exactly what made finalizers dangerous ([Q09.20](#q09-20)).
+- *How do I check whether a reference was cleared without keeping the object alive?* `refersTo(null)` [Final since Java 16]: `get()` returns a strong reference, which "may cause the garbage collector to treat it as strongly reachable until some later collection cycle" [Doc: Java 25 API, Reference.refersTo](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#refersTo(T)).
+- *Are soft references cleared in least-recently-used order?* The specification promises no order and only "encourages" a bias against recently used ones [Doc: Java 25 API, SoftReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/SoftReference.html). HotSpot's policy is per reference by age, and when the JVM is about to fail an allocation it switches to an "always clear" policy that drops all of them at once [Src: HotSpot jdk-25-ga, referenceProcessor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referenceProcessor.cpp) ([Q09.22](#q09-22)).
+- *Does the JLS define these?* No; the JLS "does not discuss weak references in any way" and leaves them to the API, while it does define finalization ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)) [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6).
+
+**Trap to avoid.** Ranking the four as "how soon the object is collected". Each is a different contract: soft is a memory policy, weak is identity-scoped bookkeeping, phantom is a death notice; picking by "strength" is how soft-reference caches and leaking `WeakHashMap`s get written.
+
+</details>
 
 <a id="q09-20"></a>
 ### Q09.20 · Concept · Finalization: when `finalize` ran, why at most once, resurrection, and why it is deprecated for removal
+<!-- ledger: core-java-pdf-02-12 (core-java-240-05-34), core-java-pdf-02-06, core-java-pdf-03-16, core-java-pdf-03-27 (core-java-pdf-03-64), core-java-pdf-01-46 (core-java-pdf-02-40) -->
+
+Older interview lists ask several questions about `Object.finalize`: what finalization is for, when the garbage collector calls `finalize`, how many times it can be called, whether an object that was collected can become reachable again, and whether `finalize` can run while the object is still reachable. Answer them for Java 25, and say why the mechanism is on its way out.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Finalization was a last-chance cleanup hook: before reclaiming an object whose class overrides `finalize`, the JVM calls that method once. It runs at an unspecified time after a collection finds the object unreachable, on a thread the JLS does not specify (in HotSpot, the single `Finalizer` thread), and possibly never. It runs **at most once** per object. A finalizer can store `this` somewhere and make the object reachable again (**resurrection**), but when it later dies a second time, `finalize` is not called again; once memory is actually reclaimed, nothing comes back. And "while still reachable": not in the JLS sense, but optimizations may end an object's reachability earlier than the source suggests, even while one of its methods is running. Finalization is deprecated for removal since Java 18 (JEP 421) because it is unpredictable, slow, unsafe and unnecessary; use try-with-resources, and `Cleaner` as a safety net.
+
+**Full explanation.** Each of the old questions, corrected:
+
+- **What it is for.** Releasing non-heap resources (native memory, file descriptors) held by an object that its user forgot to close. The JLS's rule: "Before the storage for an object is reclaimed by the garbage collector, the Java Virtual Machine will invoke the finalizer of that object" [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6). That purpose is better served by `close()`, which the program controls.
+- **When, and who calls it.** Not "the garbage collector calls `finalize`". The collector finds the object unreachable and marks it *finalizable*; the language "does not specify how soon a finalizer will be invoked", nor "which thread will invoke the finalizer", and finalizers "may be called in any order, or even concurrently" [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6). In HotSpot the JDK's `Finalizer` daemon thread takes finalizable objects from an internal queue and calls their `finalize` methods one at a time [Src: JDK 25, java.lang.ref.Finalizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Finalizer.java). There is no guarantee it runs at all: JEP 421 notes "the GC provides no guarantee that any finalizer will ever be called" [Doc: JEP 421](https://openjdk.org/jeps/421), and with `--finalization=disabled` "no finalizers are invoked" [Doc: java 25 man page, standard options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java).
+- **How many times.** "The `finalize` method is never invoked more than once by a Java virtual machine for any given object" [Doc: Java 25 API, Object.finalize](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#finalize()). The JLS tracks this with the attributes *unfinalized*, *finalizable* and *finalized* [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1).
+- **Resurrection.** The two old answers contradict each other because they mean different moments. Between "found unreachable" and "memory reclaimed", the finalizer runs with `this` in hand and may make the object "available again to other threads" [Doc: Java 25 API, Object.finalize](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#finalize()); once the memory has been reclaimed, there is no object left to reach. In the lab, a `Phoenix` whose `finalize` saves `this` in a static field is finalized and resurrected; dropped again, it becomes phantom reachable with its finalizer call count still at 1 [Lab: FinalizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java).
+- **Can it run while the object is reachable?** Not while it is *reachable* as the JLS defines it: "any object that can be accessed in any potential continuing computation from any live thread". But that definition is about future use, not about scope: "optimizing transformations of a program can be designed that reduce the number of objects that are reachable to be less than those which would naively be considered reachable", for example when a field's value lives in a register and the program "never access[es] the object again" [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). So a finalizer, or a `Cleaner`, can run while a method of the object is still executing on another thread, after its last use of `this`. Only references on the stack may be optimized this way, not references stored in the heap [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). `Reference.reachabilityFence(this)` [Final since Java 9] is the fix, keeping the object reachable "at least until after the invocation of this method" [Doc: Java 25 API, Reference.reachabilityFence](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)) ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)). And the different question "can a reachable object be garbage collected?" has the plain answer no ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)).
+
+**Why it is deprecated for removal.** `Object.finalize` [Deprecated for removal since Java 18 — use try-with-resources or java.lang.ref.Cleaner] [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). JEP 421 lists the flaws: "unpredictable latency", unconstrained behavior including resurrection, finalization that is "Always enabled" for every instance of a class with a finalizer, unspecified threading and ordering, security holes, and performance cost, including "increased pause times for throughput-oriented collectors" [Doc: JEP 421](https://openjdk.org/jeps/421). The cost starts at allocation: each new instance of a class with a finalizer is registered with `Finalizer.register` [Src: JDK 25, java.lang.ref.Finalizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ref/Finalizer.java), and its memory, with everything it reaches, survives at least one extra collection ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)). Finalization is still enabled by default in Java 25, and the JLS for Java SE 25 "allows finalization of class instances to be disabled in an implementation" [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6); JEP 421's plan is to disable it by default, then remove it [Doc: JEP 421](https://openjdk.org/jeps/421).
+
+**Follow-ups an interviewer will ask.**
+- *What happens to an exception thrown from `finalize`?* It "is ignored and finalization of that object terminates" [Doc: JLS 25 §12.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6); nothing is logged, so the resource silently stays open.
+- *How do I find out whether my service still depends on finalizers?* Run its load tests with `--finalization=disabled` and compare, as JEP 421 suggests, watching resources such as open file descriptors; in the lab, a child JVM started with the flag never ran a dropped object's finalizer and had no `Finalizer` thread [Doc: JEP 421](https://openjdk.org/jeps/421) [Lab: FinalizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/FinalizationTest.java). `jcmd <pid> GC.finalizer_info` shows what is waiting in a running JVM [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html).
+- *Why is a finalizer a security problem?* "A new instance of that class is eligible for finalization as soon as its constructor begins to execute", so a subclass's finalizer can capture an object whose constructor threw, a half-built object the class meant to reject [Doc: JEP 421](https://openjdk.org/jeps/421). The JLS adds that an object "is not finalizable until its constructor has invoked the constructor for `Object`" [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1), which is early in the constructor chain.
+- *Is a finalizer like a C++ destructor?* No: a destructor runs at a known point; a finalizer runs "after an indefinite delay" or never [Doc: Java 25 API, Object.finalize](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#finalize()). Java's deterministic equivalent is `close()` with try-with-resources ([06 §3](06-java-exceptions-strings-io.md#3-try-with-resources-suppressed-exceptions-and-chaining)).
+
+**Trap to avoid.** Answering the old questions as trivia ("called once, by the GC, can resurrect") without saying that finalization is deprecated for removal and that no new code should use it; the replacement is the part of the answer the interviewer is listening for ([Q09.21](#q09-21)).
+
+</details>
 
 <a id="q09-21"></a>
 ### Q09.21 · Design · Replace a finalizer: `AutoCloseable` plus a `Cleaner` safety net, and why the cleaning action must not capture the object
+<!-- ledger: core-java-pdf-03-27 -->
+
+A library class `NativeImage` wraps a native handle and frees it in `finalize`, "in case callers forget". Finalization is deprecated for removal, and callers do forget. Design the replacement: its API, how release happens on the normal path and on the forgotten path, what the cleaning action may and may not reference, and how you prove the forgotten path works.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Make the class `AutoCloseable` and make `close()` the normal release path, used with try-with-resources. Register the object with a shared `Cleaner` in the constructor, with a cleaning action that holds only the native handle (a static nested class or record, never a lambda that touches the object). `close()` calls `cleanable.clean()`, so the action runs exactly once whether `close()` or the cleaner gets there first. Fence `this` with `Reference.reachabilityFence` in methods that use the handle. The action must not reference the object because the cleaner holds the action strongly: an action that reaches the object keeps it reachable forever, so it never becomes phantom reachable and the action never runs. Finally, make the safety net log the leak, and test with `--finalization=disabled`.
+
+**Full explanation.** The design, piece by piece ([§7](#7-reference-types-cleaner-and-the-end-of-finalization) shows `TrackedResource`, a complete class built this way, with its tests):
+
+1. **Deterministic release first.** `close()` with try-with-resources releases the handle at a point the program controls ([06 §3](06-java-exceptions-strings-io.md#3-try-with-resources-suppressed-exceptions-and-chaining)). JEP 421 names try-with-resources as the replacement for anything opened and closed in one scope, and warns that cleaners, "like finalizers", "may suffer from unbounded delays" [Doc: JEP 421](https://openjdk.org/jeps/421). The cleaner is the net, not the plan.
+2. **One shared `Cleaner`.** Each cleaner owns a thread ("a daemon thread" for `Cleaner.create()`), and a slow action delays the others on the same cleaner [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html). A library keeps one in a `static final` field.
+3. **Cleaning state without the object.** The action is a static nested class or a record holding the handle number; a record nested in a class is implicitly static [Doc: JLS 25 §8.10](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10), so it cannot capture the outer instance.
+4. **Exactly once.** `close()` calls `cleanable.clean()`, which runs the action "at most once regardless of the number of calls to `clean`" [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html); in the lab, a resource closed twice releases its handle once [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java).
+5. **No early release while in use.** Every method that uses the handle ends with `Reference.reachabilityFence(this)` in a `finally` block, because the JIT may end `this`'s reachability after the last field read, and the cleaner could free the handle while the method still uses it [Doc: Java 25 API, Reference.reachabilityFence](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)) ([Q09.20](#q09-20)).
+6. **Make forgetting visible.** The action knows whether it ran from `close()` or from the cleaner: log a "leaked, released by Cleaner" warning with the resource id on the second path only. Forgotten closes then become a bug report instead of a silent cost. Using a closed object throws `IllegalStateException`. [Exercise 09.2](#ex09-2) builds and tests this version.
+7. **Retire the finalizer.** Remove `finalize`, then run the load tests with `--finalization=disabled` and watch the native resource count; anything that leaks only then still depended on finalization [Doc: JEP 421](https://openjdk.org/jeps/421).
+
+**Why the action must not capture the object.** Follow the references. The `Cleaner`'s implementation keeps every registration in a list of `PhantomCleanable` objects, and each registration holds its action in a field [Src: JDK 25, jdk.internal.ref.CleanerImpl](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/CleanerImpl.java) [Src: JDK 25, jdk.internal.ref.PhantomCleanable](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/PhantomCleanable.java). So the chain cleaner → registration → action is strong for as long as the cleaner lives. If the action refers to the object (a lambda that reads `this.handle`, an inner class, a method reference bound to `this`), the chain continues to the object, which therefore stays strongly reachable, never becomes phantom reachable, and is never cleaned. The Javadoc states it: "the cleaning action must not refer to the object being registered. If so, the object will not become phantom reachable and the cleaning action will not be invoked automatically", and it warns that a lambda "all too easily will capture the object reference" [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html). In the lab, `CapturingResource`, whose action is a lambda reading `this.handle`, was still reachable with its handle open after the same bounded collection requests that released an uncaptured `TrackedResource` [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java). That is a demonstration, not a proof; the proof is the reference chain above.
+
+**Proving the forgotten path.** A test creates an instance, drops it without `close()`, requests collections a bounded number of times, and waits on a latch or a counter in the stand-in for the native table, never on a sleep; the lab's test passed 3 of 3 runs that way [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java). A second test checks the capture rule structurally, by reflection on the action class's fields, because "never runs" cannot be proven by waiting ([Exercise 09.2](#ex09-2)).
+
+**Follow-ups an interviewer will ask.**
+- *Why not a phantom reference and my own queue thread?* That is what `Cleaner` already is: phantom references, a queue, a thread, and a list that keeps the references alive until processed [Src: JDK 25, jdk.internal.ref.CleanerImpl](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/CleanerImpl.java). Writing it again buys nothing unless the cleanup must be batched or run on a specific thread.
+- *Can resurrection happen with a `Cleaner`?* No: the action never receives the object, so "object resurrection is impossible" [Doc: JEP 421](https://openjdk.org/jeps/421); that is the design's safety advantage over `finalize` ([Q09.20](#q09-20)).
+- *What if the cleaning action throws?* Exceptions from cleaning actions are ignored [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html), so the action must catch and log its own failures.
+- *Is the safety net needed for off-heap memory from the FFM API?* Usually not: a confined or shared `Arena` frees its memory on `close()`, and `Arena.ofAuto()` already ties release to reachability ([08 §8](08-jvm-memory-and-class-loading.md#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)).
+
+**Trap to avoid.** Treating the `Cleaner` as the release mechanism. It runs only after a collection finds the object phantom reachable, which can be hours on a quiet heap; a design whose normal path depends on it has kept the finalizer's main flaw under a new name.
+
+</details>
 
 <a id="q09-22"></a>
 ### Q09.22 · Bug hunt · A `SoftReference` image cache keeps the heap full and turns every old collection into a long one
+
+A thumbnail service runs on G1 with `-Xmx4g`. Since this cache was added, heap use after collection never drops below 90%, old-generation collections are frequent and slow, and twice a day the GC log shows two `Pause Full` lines back to back, after which the cache's hit rate falls to zero and the service gets slower for minutes. The author's comment: "the JVM frees the thumbnails when memory is tight". Find the bugs.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/outputs/Q09_22.java
+    public static final class SoftThumbnailCache implements ThumbnailCache {
+
+        private final Map<String, SoftReference<byte[]>> cache = new HashMap<>();
+        private final Function<String, byte[]> loader;
+
+        public SoftThumbnailCache(Function<String, byte[]> loader) {
+            this.loader = loader;
+        }
+
+        @Override
+        public byte[] get(String key) {
+            SoftReference<byte[]> ref = cache.get(key);
+            byte[] thumbnail = ref == null ? null : ref.get();
+            if (thumbnail == null) {
+                thumbnail = loader.apply(key);
+                cache.put(key, new SoftReference<>(thumbnail));
+            }
+            return thumbnail;
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Four bugs. (1) The cache has no bound, and a soft reference is not one: HotSpot keeps a soft referent for one second per free megabyte of the maximum heap since its last use, so every thumbnail ever loaded stays until the heap is nearly full, and every old-generation collection must mark and move it. (2) When an allocation finally fails, G1 runs a full GC that keeps the soft referents, then a second full GC that clears **all** of them at once: two long pauses, then an empty cache and a burst of reloads. (3) Entries whose reference was cleared are never removed, so the map grows by one key and one `SoftReference` per thumbnail forever. (4) A `HashMap` shared by request threads without synchronization is a data race. The fix: a bounded cache with an explicit size (and expiry), safe for concurrent use, whose hit rate you measure.
+
+**Full explanation.**
+
+*Bug 1: no bound, and soft references do not provide one.* The `SoftReference` contract promises only that soft referents are cleared before an `OutOfMemoryError`, at the collector's discretion otherwise [Doc: Java 25 API, SoftReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/SoftReference.html). HotSpot's server policy keeps a softly reachable object while the time since its last `get()` is at most `(-Xmx − heap used after the last GC) in MB × SoftRefLRUPolicyMSPerMB` ms, 1000 ms per MB by default [Src: HotSpot jdk-25-ga, referencePolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/referencePolicy.cpp) ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)). With 3 GB free, a thumbnail nobody requests again is kept for about 3,000 seconds; as the cache fills the heap, the free space and the lifetime shrink together, so the heap settles near full. A thumbnail kept by the policy is live for the collector: marking traces it and compaction moves it, so every old-generation collection does work proportional to the cache ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections), [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)). In the lab, 300 different 256 KiB thumbnails, each requested once in a 128 MB heap, were all still held after an explicit collection, with at least 75 MB of heap in use, under Serial, Parallel and G1; the bounded cache below held 32 and used under 20 MB [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java).
+
+*Bug 2: they go all at once, at the worst moment.* When G1 cannot satisfy an allocation, it first runs a full collection under the normal policy, and if that frees too little, a second "maximal" full collection that clears all soft references ("Attempting maximal full compaction clearing soft references" in the `gc+ergo` log) [Src: HotSpot jdk-25-ga, g1CollectedHeap.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1CollectedHeap.cpp). In the lab, after the 300 thumbnails a 64 MB allocation produced exactly that pair, in 3 of 3 runs: `Pause Full (G1 Compaction Pause) 76M->76M(128M)` (everything kept), then `Pause Full (G1 Compaction Pause) 76M->1M(128M)` (everything cleared), and the cache held 0 of its 300 thumbnails afterwards [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). That is the twice-a-day incident: two full pauses, then a cold cache whose reloads allocate as fast as the service can, which fills the heap again.
+
+*Bug 3: the map never shrinks.* Clearing a soft reference does not remove the entry; the code replaces a cleared reference only when the same key is requested again. In the lab, the map still had 300 entries holding 0 thumbnails after the clearing [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). With unbounded keys (one per image id), the keys and empty `SoftReference` objects are a slow leak of their own; removing them would need a `ReferenceQueue` that the cache polls ([Q09.19](#q09-19)).
+
+*Bug 4: unsynchronized `HashMap`.* `HashMap` "is not synchronized", and concurrent structural modification must be synchronized externally [Doc: Java 25 API, HashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/HashMap.html). Request threads calling `get` concurrently race on `put`: a data race, with no guarantee about what any thread sees, whatever a test happens to show ([04 §3](04-java-collections-internals.md#3-hashmap-internals)).
+
+The fix: decide the bound in the code, in entries or bytes, evict by recency, and make the map safe for the threads that use it. The approach for a single-JVM cache without a library:
+
+1. Use an access-ordered `LinkedHashMap`, which keeps entries "from least-recently accessed to most-recently" and is "well-suited to building LRU caches" [Doc: Java 25 API, LinkedHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/LinkedHashMap.html) ([04 §4](04-java-collections-internals.md#4-ordered-and-special-purpose-maps)).
+2. Override `removeEldestEntry` to return `true` once the map is over its capacity, so each insertion past the bound evicts the least recently used entry.
+3. Load through `computeIfAbsent`, so a miss loads and inserts in one call.
+4. Because `LinkedHashMap` "is not synchronized" and, in access order, even `get` changes the order [Doc: Java 25 API, LinkedHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/LinkedHashMap.html), guard every call with one lock in a multi-threaded service, or use a concurrent cache library with size- and time-based eviction.
+5. Export the hit rate and the cache's size as metrics, so the bound is tuned from data.
+
+**Code.**
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/outputs/Q09_22.java
+    public static final class BoundedThumbnailCache implements ThumbnailCache {
+
+        private final Map<String, byte[]> cache;
+        private final Function<String, byte[]> loader;
+
+        public BoundedThumbnailCache(int capacity, Function<String, byte[]> loader) {
+            this.loader = loader;
+            this.cache = new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) {
+                    return size() > capacity;
+                }
+            };
+        }
+
+        @Override
+        public byte[] get(String key) {
+            return cache.computeIfAbsent(key, loader);
+        }
+    }
+```
+
+The lab's version is single-threaded on purpose, to measure memory; step 4 is what a service adds. With 32 entries of 256 KiB, the cache's share of the heap is fixed at 8 MiB, whatever the traffic.
+
+**Follow-ups an interviewer will ask.**
+- *Would `-XX:SoftRefLRUPolicyMSPerMB=0` fix it?* It changes the rate, not the shape: soft referents are then cleared at almost every collection that sees them (in the lab, by the second explicit collection) [Lab: SoftReferencePolicyTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/SoftReferencePolicyTest.java), so the cache becomes nearly useless, and the flag applies to every soft reference in the JVM, libraries included. It is also a start-up flag, not manageable at run time ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)).
+- *Would `WeakReference` values be better?* No: a thumbnail held only by the cache would be cleared at the next collection that sees it, so the cache would hit almost never. Weak references suit metadata keyed by objects someone else keeps alive ([Q09.19](#q09-19), [Q04.18](04-java-collections-internals.md#q04-18)).
+- *How would you have found this from the logs alone?* Heap after collection that climbs and stays near the maximum while traffic is flat, mixed or full collections that get longer as it climbs, and `-Xlog:gc+phases+ref=debug` showing large `SoftReference Discovered` counts; then a heap histogram (`jcmd <pid> GC.class_histogram`) dominated by `byte[]` and `SoftReference` [Lab: SoftReferencePolicyTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/SoftReferencePolicyTest.java) [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). The heap-dump workflow is [10](10-jvm-performance-and-troubleshooting.md)'s.
+- *Is there ever a good use for soft references?* A cache whose entries are expensive to rebuild, in a JVM whose other memory use is small and steady, where clearing everything at once is acceptable; even then an explicit bound is easier to reason about. The Javadoc's "memory-sensitive caches" describes the mechanism's intent, not a guarantee of good behavior [Doc: Java 25 API, SoftReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/SoftReference.html).
+
+**Trap to avoid.** Fixing only bug 3 with a `ReferenceQueue`. The map then shrinks correctly, but the heap still fills with thumbnails nobody asked for twice, and the double full GC still empties the cache at once; the bound is the fix.
+
+</details>
 
 <!-- /TASK: QB-M09-03 -->
 

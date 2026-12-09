@@ -25,6 +25,7 @@ class Q09OutputsTest {
     private static final List<String> SMALL_HEAP = List.of("-Xms64m", "-Xmx64m");
     private static final Pattern CYCLE_START = Pattern.compile("GC\\((\\d+)\\) Concurrent Mark Cycle$");
     private static final long SERVER_CLASS_MEMORY = 1792L * 1024 * 1024;
+    private static final Pattern HEAP_USED = Pattern.compile("heap used: (\\d+) MB");
 
     @ParameterizedTest(name = "{0}")
     @ValueSource(
@@ -172,6 +173,53 @@ class Q09OutputsTest {
             }
         }
         assertThat(pauses).anySatisfy(pause -> assertThat(pause.title()).startsWith("Pause Remark"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {"-XX:+UseSerialGC", "-XX:+UseParallelGC", "-XX:+UseG1GC"})
+    @DisplayName("Q09.22 · after a collection the soft cache still holds all 300 thumbnails, each requested once;"
+            + " the bounded cache holds 32")
+    void q09_22_softCacheKeepsEverything(String collector) throws Exception {
+        var soft = ChildJvm.run(Q09_22.class.getName(), List.of(collector, "-Xms128m", "-Xmx128m"), List.of("soft"));
+        var bounded =
+                ChildJvm.run(Q09_22.class.getName(), List.of(collector, "-Xms128m", "-Xmx128m"), List.of("bounded"));
+
+        assertThat(soft.lines()).singleElement().asString().startsWith("entries: 300, thumbnails held: 300, ");
+        assertThat(heapUsedMb(soft.lines().get(0))).isGreaterThanOrEqualTo(75); // 300 x 256 KiB
+        assertThat(bounded.lines()).singleElement().asString().startsWith("entries: 32, thumbnails held: 32, ");
+        assertThat(heapUsedMb(bounded.lines().get(0))).isLessThan(20);
+    }
+
+    @Test
+    @DisplayName("Q09.22 · under pressure G1 runs a full GC that keeps every soft thumbnail, then one that clears them"
+            + " all; the map keeps its 300 entries")
+    void q09_22_softCacheClearedAllAtOnce() throws Exception {
+        var result = ChildJvm.run(
+                Q09_22.class.getName(),
+                List.of("-XX:+UseG1GC", "-Xms128m", "-Xmx128m", "-Xlog:gc"),
+                List.of("soft", "pressure"));
+        assertThat(result.exitCode()).isZero();
+        List<String> reports = result.lines().stream()
+                .filter(line -> line.startsWith("entries: "))
+                .toList();
+        List<Pause> fullPauses = GcLogLines.pauses(result.lines()).stream()
+                .filter(pause -> pause.title().startsWith("Pause Full"))
+                .toList();
+
+        assertThat(reports).hasSize(2);
+        assertThat(reports.get(0)).startsWith("entries: 300, thumbnails held: 300, ");
+        assertThat(reports.get(1)).startsWith("entries: 300, thumbnails held: 0, ");
+        assertThat(fullPauses).hasSizeGreaterThanOrEqualTo(2);
+        Pause keptAll = fullPauses.get(fullPauses.size() - 2);
+        Pause clearedAll = fullPauses.get(fullPauses.size() - 1);
+        assertThat(keptAll.afterMb()).isGreaterThanOrEqualTo(75);
+        assertThat(clearedAll.afterMb()).isLessThan(10);
+    }
+
+    private static long heapUsedMb(String report) {
+        var matcher = HEAP_USED.matcher(report);
+        assertThat(matcher.find()).as(report).isTrue();
+        return Long.parseLong(matcher.group(1));
     }
 
     private static List<String> with(String... options) {
