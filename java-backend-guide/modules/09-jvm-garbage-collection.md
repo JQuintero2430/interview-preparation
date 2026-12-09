@@ -266,7 +266,7 @@ What to notice: a minor collection reads only the young spaces and copies only w
 |---|---|---|---|
 | Minor (young) | eden and the survivor spaces only | Serial, Parallel and G1: stop-the-world; generational ZGC: mostly concurrent ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)) | `Pause Young` in `-Xlog:gc`; the `Copy`, `PS Scavenge` and `G1 Young Generation` MXBeans |
 | Mixed | G1 only: the young regions plus a chosen set of old regions | stop-the-world, sized to the pause goal | `Pause Young (Mixed)`; counted by the `G1 Young Generation` MXBean |
-| Major | the old generation; in the GC Tuning Guide, "the entire heap" | depends on who says it | tools and blog posts; no HotSpot log line is called "major" |
+| Major | the old generation; in the GC Tuning Guide, "the entire heap" | depends on who says it | tools and blog posts; in HotSpot's logs only generational ZGC's `Major Collection`, both generations and mostly concurrent ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) |
 | Full | the whole heap, compacted | stop-the-world | `Pause Full (cause)`; the `MarkSweepCompact`, `PS MarkSweep` and `G1 Old Generation` MXBeans |
 
 [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Src: HotSpot jdk-25-ga, g1MonitoringSupport.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1MonitoringSupport.cpp) [Lab: GenerationsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s02/GenerationsTest.java)
@@ -1930,24 +1930,315 @@ Questions that drill this section: [Q09.25](#q09-25), [Q09.27](#q09-27), [Q09.28
 <!-- TASK: QB-M09-01 -->
 <a id="q09-01"></a>
 ### Q09.01 · Concept · What makes an object garbage: reachability from GC roots, objects not references, and cycles
+<!-- ledger: core-java-240-05-33, core-java-240-06-03, core-java-pdf-03-65, core-java-pdf-03-40, honeywell-optum-md-01-34 -->
+
+What is garbage collection for, and when exactly does an object become eligible for it? Is it the object or the reference that gets collected, and what happens to two objects that refer only to each other?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Garbage collection reclaims heap memory automatically, so a Java program never frees an object itself. The collector reclaims **objects**, never references: a reference is a value in a variable or field and disappears with its frame or its owner. An object becomes eligible when no chain of references from a **GC root** (a running thread's stack, a static field of a loaded class, a handle held by native code or by the JVM) reaches it, whatever the number of references pointing at it. So two objects that refer only to each other are garbage. *When* an eligible object is actually reclaimed is not specified, and `System.gc()` is only a request.
+
+**Full explanation.** The purpose comes from the JVM Specification: heap storage "is reclaimed by an automatic storage management system (known as a garbage collector); objects are never explicitly deallocated" [Doc: JVMS 25 §2.5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3). Because the program cannot free anything, it cannot free an object that is still in use or free the same object twice; the price is that the program does not decide when memory comes back.
+
+Eligibility is defined by the language. A **reachable** object "can be accessed in any potential continuing computation from any live thread"; an unreachable one cannot, and only unreachable objects may be reclaimed [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). HotSpot finds the reachable objects by **tracing**: start at the roots, follow every reference, mark what is reached; everything unmarked is garbage. The concrete roots in HotSpot (thread stacks with the JIT's oop maps, the class loader data graph that holds static fields, JNI and VM global handles, the code cache) are listed in [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) [Src: HotSpot jdk-25-ga, g1RootProcessor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1RootProcessor.cpp).
+
+Tracing settles the cycle question. A reference-counting collector frees an object when its count drops to zero, so a cycle keeps each member's count at one forever; a tracing collector never visits the cycle, because no path from a root leads to it. In the lab, two `Node`s linked to each other, created in a helper whose locals end when it returns, are collected after a bounded number of `System.gc()` requests [Lab: ReachabilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ReachabilityTest.java), and [Q09.03](#q09-03) shows the same under all five HotSpot collectors. The opposite holds too: an object no code will ever use again, but that a static map still reaches, is live and stays [Lab: ReachabilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ReachabilityTest.java).
+
+What the specifications leave out matters as much. Neither says when an unreachable object is reclaimed, which algorithm finds it, or that it is reclaimed before the program exits [Doc: JVMS 25 §2.5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3). `System.gc()` "suggests" a collection, and "there is no guarantee that this effort will recycle any particular number of unused objects, reclaim any particular amount of space, or complete at any particular time, if at all" [Doc: Java 25 API, Runtime.gc](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#gc()); with `-XX:+DisableExplicitGC`, HotSpot ignores it [Lab: ExplicitGcTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ExplicitGcTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Does setting a variable to `null` make its object eligible?* Only if that variable held the last path from a root. For a local it usually changes nothing: the JLS lets a compiler treat a stack reference that will not be read again as gone already [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). It does matter for references stored in the heap by a long-lived owner, such as the slots of an array-backed stack ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees), [Lab: ReachabilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ReachabilityTest.java)).
+- *Can an object become eligible while one of its methods is still running?* Yes. Reachability may end at the last use of a stack reference, before the variable's scope ends [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1); it matters when a cleanup action tied to the object frees a resource the method is still using, which is what `Reference.reachabilityFence` prevents ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)).
+- *Is an object reachable only through a `WeakReference` eligible?* Yes. Weak, soft and phantom references do not keep their referent strongly reachable; each kind is cleared at a different point ([§7](#7-reference-types-cleaner-and-the-end-of-finalization), [Q09.19](#q09-19)). That is how the lab observes collection at all.
+- *Once eligible, when is the memory reused?* At the first collection that examines the space the object is in. A dead object in the young generation goes at the next young collection; a dead object already in the old generation waits for an old, mixed or full collection ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections), [Q09.06](#q09-06)).
+
+**Trap to avoid.** Answering "when nothing references it any more". The rule is "when no root reaches it": a cycle has references and is garbage, a forgotten cache entry has one reference and is not.
+
+</details>
 
 <a id="q09-02"></a>
 ### Q09.02 · Concept · Does garbage collection prevent `OutOfMemoryError`? Leaks through live references, and what `System.gc()` really does
+<!-- ledger: core-java-pdf-01-44 -->
+
+A colleague says: "Java has a garbage collector, so a Java service cannot run out of memory unless the heap is simply too small. And if memory gets tight, calling `System.gc()` before a big allocation helps." What is right and wrong in that?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Garbage collection guarantees only that unreachable objects are reclaimed. It cannot free anything that is still reachable, so a program that keeps references it no longer needs (a static map never cleaned, a listener never removed, a class loader pinned by one stray reference, a `ThreadLocal` on a pooled thread) leaks memory and ends with `OutOfMemoryError` however good the collector is. `System.gc()` does not help either: it is a request the JVM may ignore, and the JVM already collects, soft references included, before it throws `OutOfMemoryError`.
+
+**Full explanation.** The Javadoc defines the error by the collector's failure: it is thrown when the JVM "cannot allocate an object because it is out of memory, and no more memory could be made available by the garbage collector" [Doc: Java 25 API, OutOfMemoryError](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/OutOfMemoryError.html). In HotSpot, an allocation that still fails after a collection throws it with the message `Java heap space` [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp). By then everything left on the heap is reachable [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1), so there are only two causes: the real working set does not fit, or something keeps growing the **live set** (the total size of reachable objects). A leak in Java is that second case: not memory nobody points to, as in C, but objects something still points to and nobody will use. The lab's `SessionRegistry` keeps a closed session alive through its static map until `close` removes it [Lab: ReachabilityTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ReachabilityTest.java); the other classic paths are listeners that capture their creator ([Q01.26](01-java-oop-fundamentals.md#q01-26)), class loaders kept by a single reference ([Q08.18](08-jvm-memory-and-class-loading.md#q08-18)) and `ThreadLocal` values on pooled threads ([11](11-concurrency-threads-and-jmm.md)).
+
+The colleague's second claim fails for three reasons. First, `System.gc()` "suggests" a collection with no guarantee of any result [Doc: Java 25 API, Runtime.gc](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#gc()). Second, the JVM does not need the hint: the allocation path collects before it gives up, and "all soft references to softly-reachable objects are guaranteed to have been cleared before the virtual machine throws an `OutOfMemoryError`" [Doc: Java 25 API, SoftReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/SoftReference.html). Third, when HotSpot honors the request under Serial, Parallel or G1, it runs a full stop-the-world collection of the whole heap, logged under G1 as `Pause Full (System.gc())` [Lab: ExplicitGcTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ExplicitGcTest.java), so the call adds pauses without adding memory.
+
+Two details complete the picture. The Parallel collector can give up earlier, with `GC overhead limit exceeded`, when more than 98% of the time goes to collection and less than 2% of the heap is recovered; in JDK 25 only Parallel implements that check, and G1 collects on until `Java heap space` [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Src: HotSpot jdk-25-ga, parallelScavengeHeap.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/parallel/parallelScavengeHeap.cpp). And one JDK component does depend on `System.gc()`: direct buffers, whose native memory is freed only after a collection finds their `ByteBuffer` objects unreachable, so `java.nio.Bits` calls `System.gc()` before it throws `Cannot reserve … bytes of direct buffer memory` [Src: JDK 25, java.nio.Bits](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/Bits.java); with `-XX:+DisableExplicitGC` the lab's quiet JVM fails on the ninth 1 MiB buffer under an 8 MB limit [Lab: ExplicitGcTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ExplicitGcTest.java). [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) has the mechanism and the incident.
+
+**Follow-ups an interviewer will ask.**
+- *How do you tell a leak from a heap that is too small?* Watch heap occupancy *after* each collection over hours at steady traffic: flat means the working set fits or does not, rising means a leak [Src: HotSpot jdk-25-ga, memAllocator.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp) ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) Failure modes). Finding the path from a root to the leaked objects in a heap dump is [10](10-jvm-performance-and-troubleshooting.md)'s.
+- *Can an `OutOfMemoryError` have nothing to do with the heap?* Yes: Metaspace, direct buffer memory and native threads each fail with their own message, and the collector helps only where a collection frees the owning object, as with direct buffers. [06 §4](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors) lists the kinds; [08 §1](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory) maps each to its memory area.
+- *Should a service catch `OutOfMemoryError` and continue?* It is an `Error`, thrown in whichever thread happened to allocate, so the state of the data structures that thread was updating is unknown [Doc: Java 25 API, OutOfMemoryError](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/OutOfMemoryError.html); [06 §4](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors) covers why the usual answer is to let the process die and restart, with a heap dump taken on the way ([10](10-jvm-performance-and-troubleshooting.md)).
+- *Is an unbounded cache keyed by request data a memory problem or a security problem?* Both: a client that controls the keys can grow the live set until the service fails, a denial of service no collector prevents [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). Bound it and expire its entries.
+
+**Trap to avoid.** "Java cannot leak memory because of the GC." The collector frees what is unreachable; a leak in Java is something reachable that should not be.
+
+</details>
 
 <a id="q09-03"></a>
 ### Q09.03 · Output · After this method returns, which of these objects can be collected: a cycle, a listener, a static cache entry, a captured local?
 
+`buildPage` creates four objects and watches each through a `WeakReference` (a reference that does not keep its object alive and reads as cleared once the object is collected, [§7](#7-reference-types-cleaner-and-the-end-of-finalization)). After it returns, `main` asks for ten collections and prints which objects are gone. The program is run with `-Xms64m -Xmx64m` and, in turn, each of `-XX:+UseSerialGC`, `-XX:+UseParallelGC`, `-XX:+UseG1GC`, `-XX:+UseZGC` and `-XX:+UseShenandoahGC`. `Node` is a class with one mutable `next` field (`linkTo` sets it). What does each run print?
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/outputs/Q09_03.java
+    static final Map<String, byte[]> REPORT_CACHE = new HashMap<>();
+    static final List<Runnable> LISTENERS = new ArrayList<>();
+
+    static final class Screen {
+        private final byte[] pixels = new byte[1024];
+
+        void open() {
+            LISTENERS.add(() -> repaint()); // the lambda calls an instance method, so it captures this Screen
+        }
+
+        void repaint() {
+            pixels[0]++;
+        }
+    }
+
+    static Map<String, WeakReference<Object>> buildPage() {
+        Node first = new Node("first");
+        Node second = new Node("second");
+        first.linkTo(second);
+        second.linkTo(first);
+
+        Screen screen = new Screen();
+        screen.open();
+
+        byte[] entry = new byte[1024];
+        REPORT_CACHE.put("report-1", entry);
+
+        byte[] draft = new byte[1024];
+        IntSupplier draftSize = () -> draft.length; // captures the local draft
+        draftSize.getAsInt();
+
+        Map<String, WeakReference<Object>> watched = new LinkedHashMap<>();
+        watched.put("cycle", new WeakReference<>(first));
+        watched.put("screen", new WeakReference<>(screen));
+        watched.put("cache entry", new WeakReference<>(entry));
+        watched.put("captured local", new WeakReference<>(draft));
+        return watched;
+    }
+
+    public static void main(String[] args) {
+        Map<String, WeakReference<Object>> watched = buildPage();
+        for (int i = 0; i < 10; i++) {
+            System.gc(); // a request: the JVM may ignore it
+        }
+        watched.forEach((name, reference) ->
+                System.out.println(name + ": " + (reference.refersTo(null) ? "collected" : "reachable")));
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The same four lines under every collector:
+
+```text
+cycle: collected
+screen: reachable
+cache entry: reachable
+captured local: collected
+```
+
+The cycle and the captured local were reachable only from `buildPage`'s frame, which is gone. The screen is reachable from a static list through the listener lambda that captured it, and the cache entry from a static map, so neither can be collected however many times the collector runs.
+
+**Full explanation.** Walk each object back to a root ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)):
+
+| Object | Path from a root after `buildPage` returns | Result |
+|---|---|---|
+| `first` ⇄ `second` | none: each refers to the other, but no frame, static field or handle refers to either | collected |
+| `screen` | class `Q09_03` → static `LISTENERS` → the lambda → its captured `this` → `screen` | reachable |
+| `entry` | class `Q09_03` → static `REPORT_CACHE` → the map's entry → `entry` | reachable |
+| `draft` | only the `draftSize` lambda captured it, and the lambda was itself a local of `buildPage` | collected |
+
+The two "reachable" lines are certain: a strongly reachable object is never reclaimed [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1), and the static fields stay reachable as long as their class's loader does [Doc: JLS 25 §12.6.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.2). The two "collected" lines depend on the JVM honoring at least one of the ten `System.gc()` requests, which the API does not promise [Doc: Java 25 API, Runtime.gc](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#gc()); HotSpot honors them by default under all five collectors. The lab runs the program in a child JVM under each collector and asserts the four lines exactly [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java); outside the test it printed the same lines in 3 of 3 runs per collector (2026-12-09, JDK 25.0.5.1).
+
+The listener is the instructive case. Nothing in `buildPage` stores `screen` anywhere, yet it survives, because the lambda `() -> repaint()` calls an instance method and so carries a reference to the `Screen` it was created in. A listener registered and never removed keeps its creator alive, with everything the creator holds: [Q01.26](01-java-oop-fundamentals.md#q01-26) is that incident with anonymous classes. The captured local is the opposite: a lambda copies the value of an effectively final local, but the lambda object is reachable only while something holds it, and here only a local did.
+
+**Follow-ups an interviewer will ask.**
+- *What changes with `-XX:+DisableExplicitGC`?* The ten requests are ignored, so the cycle and the captured local are collected only if some collection happens on its own; in this tiny program none does, and the lab's runs printed `reachable` for all four. The test asserts only the permitted set: the screen and the cache entry are `reachable`, and the other two may be either [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). Eligible is not the same as collected.
+- *How would you let the screen go?* Remove its listener when the screen closes (an explicit `close` that calls `LISTENERS.remove`), or register a listener that does not capture the screen. A weakly referenced listener list also works, but then a listener held by nothing else disappears silently ([§7](#7-reference-types-cleaner-and-the-end-of-finalization), [Q09.19](#q09-19)).
+- *Why does the program print with `refersTo(null)` and not `get() == null`?* `get()` would return a strong reference to the object under watch; `refersTo` tests the referent without creating one [Doc: Java 25 API, Reference.refersTo](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#refersTo(T)). The lab's `Collectable` helper uses it for the same reason ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)).
+
+**Trap to avoid.** Answering from reference counts ("the cycle has references, so it stays") or from scope ("all four were locals, so all four go"). Follow each object back to a root instead.
+
+</details>
+
 <a id="q09-04"></a>
 ### Q09.04 · Concept · The generational hypothesis: eden, survivors and the old generation, and why young collections are cheap
+
+Why do HotSpot's collectors split the heap into a young and an old generation? Describe eden, the survivor spaces and the old generation, and explain why a young collection of a full eden can take about a millisecond.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The split rests on the **weak generational hypothesis**: most objects die soon after they are allocated. New objects go into **eden**; a **young (minor) collection** copies the few that are still live into an empty **survivor space** and reuses all of eden at once; objects that keep surviving are moved to the **old generation**, which is collected far less often. A young collection costs roughly in proportion to what *survives*, not to how much was allocated, so an eden full of dead objects is emptied very quickly.
+
+**Full explanation.** The GC Tuning Guide states the hypothesis ("most objects survive for only a short period of time") and the consequence: a young collection's cost is "to the first order, proportional to the number of live objects being collected; a young generation full of dead objects is collected very quickly" [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html). The reason is the copying algorithm ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers), [Q09.07](#q09-07)): the collector follows references from the roots, copies each live young object it reaches, and never reads the dead ones. Two more pieces make it cheap. Old objects that point into the young generation are found through the **card table** (a byte per 512-byte card, dirtied by a write barrier on reference stores), so the young collection reads only the dirty parts of the old generation instead of all of it [Src: HotSpot jdk-25-ga, cardTable.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/cardTable.cpp). And allocation itself stays a pointer bump in eden, inside each thread's TLAB ([08 §3](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement)).
+
+The spaces, in Serial and Parallel: eden plus two survivor spaces form the young generation, "one survivor space is empty at any time", and after each young collection "eden and the source survivor space are empty" and the survivors swap roles [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html). By default each survivor is a tenth of the young generation (`-XX:SurvivorRatio=8`) and the young generation a third of the heap (`-XX:NewRatio=2`) [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). G1 keeps the same roles on fixed-size regions and sizes the young generation itself to meet its pause goal ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)); generational ZGC has a young and an old generation since Java 21 [Doc: JEP 439](https://openjdk.org/jeps/439). The lab shows the hypothesis paying off: hundreds of megabytes of short-lived arrays in a 64 MB heap give only young pauses under Serial, Parallel and G1, no full collection, and less than 1 MB of old-generation growth [Lab: GenerationsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s02/GenerationsTest.java). In one Serial run, a young pause with almost nothing alive (`27M->1M`) took about 1 ms, and one in which 25 MB survived (`26M->25M`) about 15 ms: same eden, same collector, different survivors ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)).
+
+The bet has a price when it is wrong. Objects that live through several young collections are copied each time and then promoted, and the old generation is reclaimed only by the expensive collections ([Q09.05](#q09-05), [Q09.06](#q09-06)).
+
+**Follow-ups an interviewer will ask.**
+- *Why two survivor spaces and not one?* Copying needs an empty destination. With two, the live objects of eden and of the current survivor are copied into the empty one, and both sources are then free in one piece; an object can age across several collections without ever being copied into a space that still holds garbage [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html).
+- *Does every new object start in eden?* "Most objects are initially allocated in eden" [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html). The best-known exception is G1's humongous objects, larger than half a region, which are allocated as "a sequence of contiguous regions in the old generation" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) [Lab: HumongousAllocationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/HumongousAllocationTest.java) ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects), [Q09.14](#q09-14)).
+- *What workloads break the hypothesis?* Medium-lived data: caches rebuilt periodically, batches held in memory, requests that wait on slow downstream calls. Their objects survive a few young collections and are promoted, and the old generation fills with garbage ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) Production scenario, [Q09.26](#q09-26)).
+- *Is the hypothesis part of Java?* No. Neither the JLS nor the JVMS mentions generations; they are HotSpot's design choice [Doc: JVMS 25 §2.5.3](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3).
+
+**Trap to avoid.** "A bigger eden means longer young pauses." The pause follows what survives; a bigger eden often lowers survival, because objects get more time to die between collections ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)).
+
+</details>
 
 <a id="q09-05"></a>
 ### Q09.05 · Concept · Tenuring and promotion: object age, `MaxTenuringThreshold`, survivor overflow and premature promotion
 
+How does HotSpot decide when an object moves from the young generation to the old one? What does `-XX:MaxTenuringThreshold` control, and what is premature promotion?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Each young collection that copies an object into a survivor space increments its **age**, kept in 4 bits of the object header. An object whose age has reached the current **tenuring threshold** is copied into the old generation instead: that move is **promotion** (or tenuring). `MaxTenuringThreshold` (15 by default) is only the cap; Serial and G1 recompute the threshold in force after every young collection and lower it when survivors fill more than half a survivor space, and objects that do not fit in the survivor space are promoted at once, whatever their age. **Premature promotion** is objects reaching the old generation before they die, where only the expensive collections can reclaim them.
+
+**Full explanation.** The decision is a single comparison in the copying loop. Serial's young collector copies an object into the to-survivor space if its age is below the tenuring threshold; if the age is not below it, or the survivor space has no room, it allocates the copy in the old generation; and it increments the age only of copies that stayed young [Src: HotSpot jdk-25-ga, defNewGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/defNewGeneration.cpp). The age field in the mark word is 4 bits wide, so the largest age is 15 [Src: HotSpot jdk-25-ga, markWord.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp) ([08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers)).
+
+The threshold in force comes from the **age table**, the bytes that survived at each age. After each young collection, Serial and G1 add up the ages from 1 upwards and stop at the first age whose running total exceeds the desired survivor size, `TargetSurvivorRatio` (50 by default) percent of a survivor space; the new threshold is that age, capped at `MaxTenuringThreshold` [Src: HotSpot jdk-25-ga, ageTable.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/ageTable.cpp) [Src: HotSpot jdk-25-ga, g1Policy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Policy.cpp). `MaxTenuringThreshold` accepts 0 to 16 [Src: HotSpot jdk-25-ga, gc_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gc_globals.hpp), and the man page calls it "the maximum tenuring threshold for use in adaptive GC sizing" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). Parallel, with its default adaptive sizing, starts from `InitialTenuringThreshold` (7) and moves the threshold with its own policy [Src: HotSpot jdk-25-ga, psScavenge.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/parallel/psScavenge.cpp).
+
+The lab shows both promotion routes under Serial ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). By age: 512 retained 1,000-byte arrays stay in the survivor spaces through five young collections at the default cap, and are in the old generation after five collections with `-XX:MaxTenuringThreshold=2`, where `gc+age` shows them at ages 1 and 2 and never 3. By overflow: about 6 MB of live young objects meeting 3.2 MB survivor spaces promote more than 2 MB in the first young collection, and the log reports `new threshold 1 (max threshold 15)` [Lab: GenerationsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s02/GenerationsTest.java).
+
+Why premature promotion hurts: an object promoted a few collections before it dies costs a copy into the old generation and then sits there as garbage until an old, mixed or full collection; enough of it and those collections run more often, up to the full-collection cliff ([Q09.06](#q09-06), [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) Failure modes). Its signature in `-Xlog:gc+age=trace` is a threshold stuck at 1 or 2 and old-generation occupancy after young collections that climbs with each one.
+
+**Code.** The two log selections that show promotion on any JVM:
+
+```bash
+java -Xlog:gc,gc+age=trace:file=gc-age.log -jar app.jar   # age table and "new threshold N (max threshold M)" per young GC
+java -Xlog:gc+heap=debug -jar app.jar                     # occupancy of each space before and after every collection
+```
+
+**Follow-ups an interviewer will ask.**
+- *What does `-XX:MaxTenuringThreshold=0` do?* The computed threshold is capped at 0, a new object's age is 0, and "age below threshold" is never true, so every object that survives its first young collection goes straight to the old generation [Src: HotSpot jdk-25-ga, ageTable.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/ageTable.cpp) [Src: HotSpot jdk-25-ga, defNewGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/defNewGeneration.cpp). The survivor spaces go unused.
+- *And 16?* It is one more than the largest age the header can hold, so age alone never promotes; survivor overflow still does [Src: HotSpot jdk-25-ga, gc_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gc_globals.hpp) [Src: HotSpot jdk-25-ga, defNewGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/defNewGeneration.cpp).
+- *The log shows `new threshold 1`. Should you raise `MaxTenuringThreshold`?* No: the threshold is already below the cap because survivors overflow the target size, and raising the cap changes nothing [Src: HotSpot jdk-25-ga, ageTable.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/ageTable.cpp). On Serial or Parallel, give the survivor spaces room (a larger young generation or a smaller `SurvivorRatio`); on G1, find out what keeps so much alive per collection, because G1 sizes its own young generation ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+- *Does tenuring exist in ZGC?* Yes, by region rather than one object at a time: generational ZGC evacuates young survivors, and regions not selected for evacuation "are aged in place", kept young as survivor regions or "promoted into the old generation" [Doc: JEP 439](https://openjdk.org/jeps/439) ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)).
+
+**Trap to avoid.** "Objects are promoted after 15 young collections." Fifteen is the maximum; the threshold in force is often 1 to 3 under load, and overflow promotes at any age.
+
+</details>
+
 <a id="q09-06"></a>
 ### Q09.06 · Difference · Minor vs major vs mixed vs full collections: what each collects, what stops, and why "major" is ambiguous
 
+An incident report says "the service had a major GC at 14:02". What could that mean? Compare minor, major, mixed and full collections: what each collects, whether it stops the application, and how each appears in a log or a monitoring bean.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A **minor** (young) collection collects eden and the survivor spaces only. A **mixed** collection, G1 only, is a young pause that also evacuates a chosen set of old regions. A **full** collection collects and compacts the whole heap with the application stopped. "**Major**" has no single meaning: in the GC Tuning Guide it is a collection of the entire heap, in Serial and Parallel days it meant the old-generation (full) collection, in generational ZGC it is a mostly concurrent collection of both generations, and in G1 the old generation is usually reclaimed by mixed collections that log as young pauses. So "a major GC at 14:02" must be translated into the collector's own log line before anyone draws a conclusion.
+
+**Full explanation.** What each kind collects and what it stops, per collector in Java 25:
+
+| Collector | Young only | Young + part of old | Whole heap |
+|---|---|---|---|
+| Serial, Parallel | `Pause Young`: stop-the-world copying | — | `Pause Full`: stop-the-world mark-compact |
+| G1 | `Pause Young (Normal)`, also `(Concurrent Start)` when it begins a concurrent mark | `Pause Young (Mixed)`: stop-the-world, sized to the pause goal | concurrent mark cycle with short `Remark` (which also reclaims completely empty regions) and `Cleanup` pauses; `Pause Full` only as a fallback |
+| ZGC (generational) | `Minor Collection`: mostly concurrent | — | `Major Collection`: mostly concurrent, both generations |
+| Shenandoah | young cycles in its generational mode | old cycles in its generational mode | concurrent cycle (`Pause Init Mark`, `Pause Final Mark` around concurrent phases); `Pause Degenerated GC` or `Pause Full` when it falls behind |
+
+[Lab: GenerationsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s02/GenerationsTest.java) [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java) [Lab: G1CycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1CycleTest.java) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html)
+
+The ambiguity of "major" has a history. The GC Tuning Guide defines a major collection as one "in which the entire heap is collected", lasting "much longer than minor collections" [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html). Under Serial and Parallel, the only way to reclaim the old generation was such a collection, so "major", "old" and "full" meant the same pause. G1 broke the equation: it reclaims old regions in mixed collections, which are young pauses that "also evacuate live objects of sets of old generation regions", and uses a full GC only "as backup" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). Generational ZGC reuses the word in its log for a collection of both generations that runs mostly concurrently and pauses only briefly ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). A ZGC "major collection" and a Serial "major collection" are therefore opposite experiences for the application.
+
+Monitoring beans add one more trap. G1's bean named `G1 Old Generation` counts only full collections, while mixed collections run under the young collector's scope and are counted by `G1 Young Generation` [Src: HotSpot jdk-25-ga, g1MonitoringSupport.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1MonitoringSupport.cpp); G1 in Java 25 also registers `G1 Concurrent GC` for its concurrent cycle, and ZGC registers separate `Cycles` and `Pauses` beans for minor and major collections ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java). A dashboard that plots "old GC count" from `G1 Old Generation` shows zero on a healthy G1 service that reclaims its old generation every few minutes, and one that sums ZGC's `Cycles` beans as "pause time" reports concurrent work as stopped time.
+
+**Follow-ups an interviewer will ask.**
+- *Which of these should page someone?* Any `Pause Full` line: under G1 it means the concurrent cycle and mixed collections could not keep up, and under any collector it is the longest pause the JVM takes ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections), [Q09.15](#q09-15)). In ZGC the equivalent alarm is an `Allocation Stall` line, and in Shenandoah a degenerated or full cycle ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)) [Lab: ZgcCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ZgcCycleTest.java) [Lab: ShenandoahCycleTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java).
+- *Is a minor collection free because it is "minor"?* No. Under Serial, Parallel and G1 it stops every application thread; it is short only when little survives [Lab: GenerationsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s02/GenerationsTest.java) ([Q09.04](#q09-04)).
+- *What triggers a full collection under Serial without any explicit call?* The old generation's free space no longer covers the expected promotion of the next young collection, so Serial runs a full collection instead; the lab's 30 MB live set in a 64 MB heap logs `Pause Full (Allocation Failure)` again and again [Src: HotSpot jdk-25-ga, serialHeap.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/serialHeap.cpp) [Lab: GenerationsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s02/GenerationsTest.java).
+- *Does `System.gc()` count as major?* Under Serial, Parallel and G1 it is a full collection by default, logged with the cause `System.gc()`; with `-XX:+ExplicitGCInvokesConcurrent` on G1 it becomes `Pause Young (Concurrent Start) (System.gc())` and a concurrent cycle [Lab: ExplicitGcTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ExplicitGcTest.java).
+
+**Trap to avoid.** Treating "major", "old" and "full" as synonyms. Name the collector and quote the pause kind from its log: `Pause Young (Mixed)`, `Pause Full (G1 Compaction Pause)` and ZGC's `Major Collection` are three different events.
+
+</details>
+
 <a id="q09-07"></a>
 ### Q09.07 · Difference · Mark-sweep vs mark-compact vs copying: fragmentation, what each costs, and where HotSpot uses each
+
+Compare the three classic ways a tracing collector reclaims memory. What does each cost, which one fragments the heap, and which of them do HotSpot's collectors use in Java 25?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** All three first mark the live objects. **Mark-sweep** then turns the gaps between live objects into free lists without moving anything: cheap per collection, but it reads the whole heap and leaves the free space in holes, which is **fragmentation**. **Mark-compact** slides the live objects together so free space is one block again, at the cost of several passes over the heap and a rewrite of every reference, all in a pause. **Copying** moves the live objects into an empty space as it finds them: its cost follows the live objects only, but it needs that empty space. In Java 25, young and mixed collections copy, Serial, Parallel and G1 full collections mark-compact, ZGC and Shenandoah copy concurrently, and no collector sweeps: the last one that did, CMS, was removed in Java 14.
+
+**Full explanation.** The comparison on the criteria that decide where each one fits:
+
+| | Mark-sweep | Mark-compact | Copying |
+|---|---|---|---|
+| Work grows with | live objects (mark), then the whole heap (sweep) | live objects, references and the heap (address-order walks) | live objects only |
+| Free space afterwards | holes, found through free lists | one block, pointer-bump allocation | the whole source space, pointer-bump allocation |
+| Extra space needed | none | none | an empty to-space or free regions |
+| Best when | moving is impossible or too costly | most of the space is live and must be defragmented | most of the space is dead (young objects) |
+
+[Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html) [Src: HotSpot jdk-25-ga, serialFullGC.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/serialFullGC.hpp) [Lab: SlotHeapTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java)
+
+The lab's slot model makes the costs concrete ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)): in a 64-slot heap of 2-slot objects, a sweep that frees every other object leaves 32 free slots whose largest hole is 2, so a 4-slot request fails; compacting the same heap leaves one 32-slot block and the request fits; evacuating a heap with 16 live objects copies 32 slots while the sweep visited all 64 [Lab: SlotHeapTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java).
+
+Where HotSpot uses each follows from the generational bet ([Q09.04](#q09-04)). Young objects are mostly dead, so copying them is cheap, and the survivor spaces are the to-space [Src: HotSpot jdk-25-ga, defNewGeneration.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/defNewGeneration.cpp). G1 copies old regions too, but only the ones it picks for being mostly garbage, region by region, so it needs free regions rather than half the heap: "G1 reclaims space mostly by using evacuation" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). A full collection must handle a heap that is mostly live with no spare space, so it compacts in place: Serial's is "a four-phase pointer forwarding algorithm" (mark, compute new addresses, adjust pointers, move) [Src: HotSpot jdk-25-ga, serialFullGC.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/serial/serialFullGC.hpp), and G1's full GC is "an in-place stop-the-world full heap compaction" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html); the lab sees the four phases in Serial's log and G1's `Phase 1: Mark live objects` to `Phase 4: Compact heap` [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java). CMS was HotSpot's mark-sweep old generation, with free lists and a long compacting fallback when fragmentation got too bad; it was deprecated in Java 9 and removed in Java 14 [Doc: JEP 291](https://openjdk.org/jeps/291) [Doc: JEP 363](https://openjdk.org/jeps/363) ([Q09.12](#q09-12)).
+
+**Code.** The slot model's three operations on the same fragmented heap, as the lab asserts them:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m09/s03/SlotHeapTest.java
+    @Test
+    @DisplayName("M09 §3 · mark-sweep frees half the heap in holes too small for a four-slot object")
+    void sweep_leavesFragmentedFreeSpace() {
+        int visited = heap.sweep(LIVE);
+
+        assertThat(visited).isEqualTo(64); // the sweep reads the whole heap, live or dead
+        assertThat(heap.freeSlots()).isEqualTo(32);
+        assertThat(heap.largestFreeRun()).isEqualTo(2);
+        assertThat(heap.allocate("big", 4)).isFalse(); // enough free space, no hole big enough
+    }
+
+    @Test
+    @DisplayName("M09 §3 · mark-compact slides live objects together, so the same request fits")
+    void compact_removesTheHoles() {
+        var forwarding = heap.compact(LIVE);
+
+        assertThat(forwarding)
+                .hasSize(16)
+                .containsEntry("o0", 0)
+                .containsEntry("o2", 2)
+                .containsEntry("o30", 30);
+        assertThat(heap.largestFreeRun()).isEqualTo(32);
+        assertThat(heap.bumpPointer()).isEqualTo(32); // allocation can bump from here
+        assertThat(heap.allocate("big", 4)).isTrue();
+    }
+```
+
+The model counts slots, not nanoseconds: the point is which operation reads what, and that compaction, unlike the sweep, leaves room for an object larger than any hole.
+
+**Follow-ups an interviewer will ask.**
+- *Why not copy the old generation too?* Copying costs what is live, and an old generation is mostly live; a copying old generation would also need an empty space as large as its live data. G1 copies only old "collection set candidate regions" chosen for "high collection efficiency" (little live data), a few per mixed collection [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html) ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)).
+- *Does fragmentation still exist in Java 25?* The classic kind, free space in unusable holes, went with CMS. What remains is per-region waste: a humongous object leaves the rest of its last region unusable "until the entire object is reclaimed" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html), and Parallel's per-thread promotion buffers "can cause a fragmentation effect" [Doc: GC Tuning Guide 25, Parallel Collector](https://docs.oracle.com/en/java/javase/25/gctuning/parallel-collector1.html).
+- *How do ZGC and Shenandoah copy without long pauses?* They copy while the application runs and use a load barrier so that a thread reading a reference to a moved object gets the new address ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers), [Q09.16](#q09-16)).
+- *What does moving objects cost the application besides the pause?* Every reference to a moved object must be updated, which a full collection does in its own pass, and every reference store in the application runs a write barrier so a young collection can find old-to-young references without reading the old generation ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections), [Q09.09](#q09-09)).
+
+**Trap to avoid.** "Copying is slow because it copies the whole heap." It copies only the live objects and never reads the dead ones, which is why it is the young generation's algorithm.
+
+</details>
 
 <!-- /TASK: QB-M09-01 -->
 

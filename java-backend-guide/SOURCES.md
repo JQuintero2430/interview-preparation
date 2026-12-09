@@ -1283,6 +1283,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 
 ## 09 jvm-garbage-collection
 
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/OutOfMemoryError.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#gc()
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/System.html#gc()
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java

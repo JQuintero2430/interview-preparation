@@ -2175,11 +2175,19 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
 - Done by: S20261209-0001-claudecode-cloud (main session)
 
 ### QB-M09-01 · M · Q09.01–Q09.07
-- Status: `todo` · Deps: SEC-M09-01, -02, -03 · needs: none
+- Status: `done` · Deps: SEC-M09-01, -02, -03 · needs: none
 - Files touched: `modules/09-jvm-garbage-collection.md` (region `QB-M09-01`), lab `m09/outputs/**` (main `Q09_mm` classes and their tests in `Q09OutputsTest`), `SOURCES.md`
 - Inputs: [M09](modules/M09.md) §5 rows Q09.01–Q09.07 and §3 (ledger rows and their Notes); STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
 - Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M09 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID; Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261209-0601-claudecode-cloud (main session)
+
+### HOUSE-15 · S · M09 §2 names table: ZGC does log "Major Collection" (found by QB-M09-01)
+- Status: `done` · Deps: QB-M09-01 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (§2 "The names of the collections" table, row Major, last cell; region `SEC-M09-02` text only), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: 09 §2 table (row "Major"), 09 §6 "Generations in ZGC" paragraph and its log block, [Q09.06](../modules/09-jvm-garbage-collection.md#q09-06), `ZgcCycleTest` (asserts `Major Collection (`).
+- Finding: §2's table says "no HotSpot log line is called 'major'", but generational ZGC logs `Major Collection (<cause>)` for a collection of both generations (§6 shows it, `ZgcCycleTest` asserts it, and QB-M09-01 observed it again on 2026-12-09 with JDK 25.0.5.1). The row's "What it collects" and "Pause" cells stay; only the "Where the word appears" cell is wrong.
+- Acceptance: the cell reads, in substance, "tools and blog posts; in HotSpot's logs only generational ZGC's `Major Collection` (both generations, mostly concurrent, §6)" with `[Lab: ZgcCycleTest]`; the "Major is the ambiguous one" paragraph stays consistent with Q09.06; Standard checks rows 5 and 6 for 09.
+- Done by: S20261209-0601-claudecode-cloud (main session)
 
 ### QB-M09-02 · M · Q09.08–Q09.15
 - Status: `todo` · Deps: SEC-M09-03, -04, -05, -08 · needs: none
