@@ -375,7 +375,6 @@ java -Xlog:gc -jar app.jar | grep -E 'Pause (Young|Full)'  # which kinds of coll
 Questions that drill this section: [Q09.04](#q09-04), [Q09.05](#q09-05), [Q09.06](#q09-06).
 
 ## 3. Collection algorithms: mark-sweep, mark-compact, copying, concurrent marking and barriers
-<!-- TASK: SEC-M09-03 -->
 ### The problem it solves
 
 Two services run the same code on the same 8 GB heap. The first, on an old Java 8 start script with `-XX:+UseConcMarkSweepGC`, ran for days with pauses of a few milliseconds and then, once a week, stopped for several seconds while its log said the old generation still had gigabytes free. The second runs a low-pause collector: it never pauses for long, yet it needs more CPU than the first for the same traffic, and when traffic spikes its threads slow down without any pause in the log. Neither behavior makes sense if "the GC" is one black box. The first collector freed memory without moving objects, so its free space broke into holes too small for the objects being promoted, and only a stop-the-world compaction could fix that. The second moves objects while the application runs, and pays for it with code that runs on every reference read or write in the application's own threads. This section explains the three ways of reclaiming memory (mark-sweep, mark-compact and copying), what each costs and where HotSpot uses each, then how a collector marks while the application keeps changing the object graph, and why that needs **barriers**: small pieces of code the JVM adds around reference loads and stores.
@@ -564,10 +563,8 @@ java -Xlog:gc,gc+phases=info -jar app.jar   # pause kinds plus the phases of eac
 - *"Mark-sweep-compact is how the JVM's GC works."* Once true for CMS's old generation, which swept without moving objects and kept its free space in free lists, until Java 14 [Src: HotSpot jdk-11+28, compactibleFreeListSpace.hpp](https://github.com/openjdk/jdk/blob/jdk-11%2B28/src/hotspot/share/gc/cms/compactibleFreeListSpace.hpp). Now: no Java 25 collector sweeps; young and mixed collections copy, full collections mark-compact, and ZGC and Shenandoah copy concurrently [Removed in Java 14] [Doc: JEP 363](https://openjdk.org/jeps/363) [Lab: AlgorithmLogsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s03/AlgorithmLogsTest.java). The phrase survives from Java 8-era tutorials.
 
 Questions that drill this section: [Q09.07](#q09-07), [Q09.08](#q09-08), [Q09.09](#q09-09).
-<!-- /TASK: SEC-M09-03 -->
 
 ## 4. HotSpot collectors and how the JVM picks one
-<!-- TASK: SEC-M09-04 -->
 ### The problem it solves
 
 A team moves an order service from an 8-core VM to Kubernetes, with the same image, the same start script and the same 1 GB heap, and sets the pod's CPU limit to one core because the service is mostly idle. The next week, p99 latency doubles at the same traffic, and the GC log, which nobody had read since the move, has a different first line: `Using Serial` instead of `Using G1`. Nothing in the deployment chose a collector; the JVM chose one at start-up from the CPUs and memory it saw, and the new pod looked like a small machine. A second team upgrades a service from Java 8 to 17 and copies the old start script with it; the JVM does not start at all, because the script still says `-XX:+UseConcMarkSweepGC`. Both incidents come from the same gap: not knowing which collectors a Java 25 JVM has, which one it runs when nobody says, and what an old flag does today. This section covers the six collectors of HotSpot in Java 25 and their design goals, the ergonomic rule that picks one, the selection flags and the retired ones, and the trade-off table used to choose.
@@ -738,10 +735,8 @@ jcmd <pid> VM.flags                                          # the flags in forc
 - *"`-XX:MaxRAM` (or `-Xmx`) decides whether the JVM is server-class."* The server-class test reads the processor count and the physical memory the JVM detects; in the lab `-XX:MaxRAM=1g` on a 16 GB machine still selected G1 [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp) [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java). The confusion comes from `MaxRAM`'s role in heap sizing, which is [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s.
 
 Questions that drill this section: [Q09.10](#q09-10), [Q09.11](#q09-11), [Q09.12](#q09-12).
-<!-- /TASK: SEC-M09-04 -->
 
 ## 5. G1 in depth: regions, remembered sets, mixed collections and humongous objects
-<!-- TASK: SEC-M09-05 -->
 ### The problem it solves
 
 A catalog service keeps 20 GB of product data in memory and runs on Parallel, the throughput collector of [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one). Young collections are short, because they copy only the few live young objects ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). But when the old generation fills, Parallel can only collect it in one piece: it stops every application thread, marks the whole old generation and compacts it, and the cost of that stop grows with the live data, all 20 GB of it ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)). The GC Tuning Guide states the limit plainly: "Parallel GC can compact and reclaim space in the old generation only as a whole" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). Every few hours the service stops for the length of that whole-heap collection, and every request in flight waits. Adding CPUs shortens the stop but does not remove it.
@@ -966,10 +961,8 @@ java -Xlog:gc+ergo+cset=debug -jar app.jar       # how many young and old region
 - *"The Tuning Guide's option names can be pasted as they are."* JDK 25 rejects `-XX:G1HeapReservePercent`, `-XX:MaxGCPauseTimeMillis`, `-XX:GCPauseTimeInterval` and `-XX:-G1EagerReclaimHumongousObjects`, all printed in the Java 25 G1 chapter; the real names are `G1ReservePercent`, `MaxGCPauseMillis` and `GCPauseIntervalMillis`, and eager reclaim has no switch [Lab: G1OptionNamesTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/G1OptionNamesTest.java) [Src: HotSpot jdk-25-ga, g1_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1_globals.hpp). The trap exists because documentation lags behind flag renames and removals, and an unrecognized option stops the JVM ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)).
 
 Questions that drill this section: [Q09.06](#q09-06), [Q09.09](#q09-09), [Q09.12](#q09-12), [Q09.13](#q09-13), [Q09.14](#q09-14), [Q09.15](#q09-15); hands-on: [Exercise 09.3](#ex09-3).
-<!-- /TASK: SEC-M09-05 -->
 
 ## 6. ZGC and Shenandoah: concurrent compaction, load barriers and generational modes
-<!-- TASK: SEC-M09-06 -->
 ### The problem it solves
 
 An ad-bidding service has 10 ms to answer each request, and its heap holds 40 GB of campaign data. On G1 ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)) its young pauses are short, but each mixed pause copies old regions while every request thread waits, and the cost of a pause follows the live data it copies and the references it must fix. The team lowers `MaxGCPauseMillis`, and G1 answers with more, smaller collections and less throughput, while the long tail stays. The fallback full GC, rare as it is, compacts all 40 GB in one stop.
@@ -1203,10 +1196,8 @@ jcmd <pid> VM.set_flag SoftMaxHeapSize 4294967296     # ZGC: lower the heuristic
 - *"Generational Shenandoah is the default in Java 25."* JEP 521 made the mode a product option without changing the default, which stays single-generation [Doc: JEP 521](https://openjdk.org/jeps/521) [Lab: LowLatencyFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s06/LowLatencyFlagsTest.java). The myth comes from JEP 404's stated intent to make it the default "in a future release" [Doc: JEP 404](https://openjdk.org/jeps/404).
 
 Questions that drill this section: [Q09.16](#q09-16), [Q09.17](#q09-17), [Q09.18](#q09-18); the latency-spike incident is [Q09.25](#q09-25).
-<!-- /TASK: SEC-M09-06 -->
 
 ## 7. Reference types, `Cleaner` and the end of finalization
-<!-- TASK: SEC-M09-07 -->
 ### The problem it solves
 
 A document-conversion service wraps each native image handle in a `NativeImage` class whose `finalize` method frees the handle "in case the caller forgets". The callers do forget, often, and nobody notices for a year, because the finalizer cleans up. Then traffic doubles. The service starts failing with "too many open files" from the native library, while the heap is only half full and GC pauses look normal. A thread dump shows the `Finalizer` thread busy inside one slow `finalize`, and `jcmd <pid> GC.finalizer_info` shows thousands of `NativeImage` objects waiting in the finalization queue. The design had three faults. The release depended on the garbage collector running, which happens when the *heap* needs memory, not when the *operating system* runs out of handles. Every finalizer ran on one thread, so one slow release delayed all the others. And a missing `close()` stayed invisible until the load changed. Next door, a team caches thumbnails in a `HashMap<String, SoftReference<byte[]>>` "so the JVM frees them when memory is tight", and every old-generation collection gets longer as the heap fills with images the JVM is in no hurry to drop. This section explains the tools Java gives for code that must react when an object dies: the reference types, `ReferenceQueue`, `Cleaner` and `Reference.reachabilityFence`. It also explains why finalization, the oldest of them, is on its way out of the platform.
@@ -1439,10 +1430,8 @@ java --finalization=disabled -jar app.jar        # test run without finalizers, 
 - *"A `Cleaner` releases the resource soon after the object is no longer used."* It runs after a collection finds the object phantom reachable, so cleaners "may suffer from unbounded delays", like finalizers [Doc: JEP 421](https://openjdk.org/jeps/421); a lambda that captures the object makes the delay infinite [Lab: CleanerTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s07/CleanerTest.java). The myth comes from tests like this section's, where explicit `System.gc()` requests on a nearly empty heap make the cleaner run almost at once.
 
 Questions that drill this section: [Q09.19](#q09-19), [Q09.20](#q09-20), [Q09.21](#q09-21), [Q09.22](#q09-22); [Exercise 09.2](#ex09-2) retires a finalizer.
-<!-- /TASK: SEC-M09-07 -->
 
 ## 8. Sizing and tuning: heap size, pause goals, containers and GC logs
-<!-- TASK: SEC-M09-08 -->
 ### The problem it solves
 
 A team moves an order service from a VM to a Kubernetes pod with a 2 GB memory limit and no JVM flags. The service now runs young collections several times a second and fails at the first traffic peak with `OutOfMemoryError: Java heap space`, while the pod's memory graph shows 1.5 GB unused. Nobody chose the heap size, so the JVM chose it: a quarter of the memory it sees, 512 MB [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java). The obvious fix, `-Xmx2g`, makes it worse: a week later the pod is killed by the kernel at peak with exit code 137, with no Java error and no heap dump, because the heap now leaves no room for the thread stacks, Metaspace, code cache and direct buffers that also live in the pod's 2 GB.
@@ -1705,10 +1694,8 @@ The last line is the cheap capacity check: it prints what a JVM would choose for
 - *"The pause in the GC log is how long the application stopped."* The duration on the pause line is measured from the pause's start, after every thread has reached the safepoint; the time spent getting there is not in it, and other operations stop the application too. `-Xlog:safepoint` (the replacement of `PrintGCApplicationStoppedTime`) shows the full stop [Doc: java 25 man page, Convert GC Logging Flags to Xlog](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog); [§9](#9-safepoints-and-time-to-safepoint) explains the gap. The confusion comes from Java 8 logs, where "Total time for which application threads were stopped" lines sat next to the GC lines.
 
 Questions that drill this section: [Q09.15](#q09-15), [Q09.23](#q09-23), [Q09.24](#q09-24), [Q09.25](#q09-25), [Q09.26](#q09-26); [Exercise 09.1](#ex09-1) builds the log summarizer.
-<!-- /TASK: SEC-M09-08 -->
 
 ## 9. Safepoints and time-to-safepoint
-<!-- TASK: SEC-M09-09 -->
 <!-- ledger: architect-md-04-05 -->
 ### The problem it solves
 
@@ -1919,15 +1906,16 @@ java -XX:+SafepointTimeout -XX:SafepointTimeoutDelay=100 -Xlog:safepoint -jar ap
 - *"The JIT always keeps loops interruptible."* It does under the default G1, every 1,000 iterations, but Serial and Parallel let C2 remove the poll from counted loops [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java). Once true for no collector: before Java 10 there was no loop strip mining, and counted loops ran without polls unless `UseCountedLoopSafepoints` put one on every iteration [Src: HotSpot jdk-9+181, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/opto/c2_globals.hpp). The myth comes from testing on the default collector.
 
 Questions that drill this section: [Q09.25](#q09-25), [Q09.27](#q09-27), [Q09.28](#q09-28).
-<!-- /TASK: SEC-M09-09 -->
 
 ## Summary
-<!-- TASK: CLOSE-M09 -->
-<!-- /TASK: CLOSE-M09 -->
+An object is garbage when no chain of references from a GC root reaches it: the locals of live threads' frames, the static fields of loaded classes, and the handles that native code and the JVM hold. Reachability decides, never a count of references, so a cycle that no root reaches is collected, while a closed session left in a static map stays forever. That is a memory leak in Java: a reference the program keeps and never uses, which no collector can free. `System.gc()` only suggests a collection (`-XX:+DisableExplicitGC` makes HotSpot ignore it), and setting a local variable to `null` changes nothing ([§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)). HotSpot divides the heap by age because most objects die young. New objects go to eden; a young (minor) collection copies the few survivors into a survivor space and reuses eden at once; objects that keep surviving are promoted to the old generation. A young collection costs in proportion to what survives, not to the size of eden, and under Serial, Parallel and G1 it is still a stop-the-world pause. `MaxTenuringThreshold` is only a cap: the threshold in force drops when survivors fill half a survivor space, and survivor overflow promotes objects of any age. The rate of promotion, not the rate of allocation, decides how often the expensive collections run, and "major GC" means a different event in each collector ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). Every algorithm first marks what is live. Mark-sweep frees the gaps in place and fragments the heap, mark-compact slides the live objects together in several passes, and copying moves only the live objects into empty space. In Java 25 young and mixed collections copy, full collections mark-compact, ZGC and Shenandoah copy concurrently, and no collector sweeps since CMS was removed in Java 14. Marking while the application runs can lose an object whose reference is stored into one the marker has already scanned, so barriers in the application's own threads record either the overwritten reference (SATB, used by G1, Shenandoah and ZGC) or the updated object (incremental update, CMS's choice); SATB keeps the objects that die during marking until the next cycle ([§3](#3-collection-algorithms-mark-sweep-mark-compact-copying-concurrent-marking-and-barriers)).
+
+Java 25 ships five product collectors, Serial, Parallel, G1, ZGC and Shenandoah, plus the experimental Epsilon, which never reclaims anything. With no collector flag the JVM picks G1 on a server-class machine (at least two processors and 1792 MB of physical memory) and Serial otherwise, so a container with one CPU runs Serial. Throughput, latency and footprint trade against each other: Serial and Parallel sit at the throughput end, ZGC and Shenandoah at the latency end, G1 between them, and a change of collector starts from a measurement, not from a reputation. CMS and `UseParallelOldGC` flags now stop the JVM from starting, while `ZGenerational` is ignored with a warning ([§4](#4-hotspot-collectors-and-how-the-jvm-picks-one)). G1 divides the heap into about 2048 equal regions of 1 to 32 MB. Each pause evacuates a collection set: every young region, plus, in the mixed collections that follow a concurrent marking cycle, the old regions with the most garbage; remembered sets let it move a region without scanning the rest of the heap. `MaxGCPauseMillis` (default 200) is a goal that G1 meets mainly by sizing eden, not a limit, and a full GC remains the fallback when an evacuation fails. An object larger than half a region (strictly more than half) is humongous: it is allocated directly in contiguous old regions and never copied, and a buffer that keeps doubling produces a chain of them, the classic cause of early marking cycles and full GCs ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)). ZGC and Shenandoah also move objects while the application runs. ZGC colors every reference stored in the heap and puts a load barrier after every reference load; its slow path finds a moved object's new address and heals the field, so ZGC stops the application only three short times per collection (Mark Start, Mark End, Relocate Start). It is generational by default since Java 23 and only generational since 24, so `-XX:-ZGenerational` changes nothing. The price is barrier work in the application's threads, CPU for the concurrent threads and heap headroom; when they fall behind, ZGC stalls the allocating threads and Shenandoah degenerates into a stop-the-world cycle or a full GC. Generational Shenandoah is a product option in Java 25 but not the default ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)).
+
+A soft reference is cleared when the collector chooses, and always before an `OutOfMemoryError`; HotSpot keeps a soft referent for one second per free megabyte since its last use, so a soft-reference cache fills the heap and then empties all at once. A weak reference is cleared at the first collection that finds only weak paths (a `WeakHashMap` holds only its keys weakly), and a phantom reference never returns its object and is enqueued once the object is gone. `finalize` runs late or never, at most once per object, and can resurrect its object; finalization is deprecated for removal since Java 18. Its replacement is `AutoCloseable` with try-with-resources, plus a `Cleaner` as the safety net, whose action must not capture the object, or it never runs ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)). With no heap flag, the maximum heap is a quarter of the container's memory limit (`MaxRAMPercentage`, default 25); setting `-Xmx` to the whole limit leaves no room for thread stacks, Metaspace, the code cache and direct buffers, and the kernel kills the process with exit code 137. Tuning goes in order: goals, memory size, the default collector, a measurement with the GC log under load, then one change at a time. `-Xlog:gc*` is cheap enough to keep on; a lower `MaxGCPauseMillis` shrinks the young generation and raises total GC time; and a bigger heap buys time between collections, not shorter pauses, because the live set and the allocation rate decide the pauses ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). A collection is only one of many VM operations, with thread dumps, heap dumps, class redefinition and deoptimization, that stop every Java thread at a safepoint. Threads stop at polls on method returns and loop back-edges, threads in native code already count as stopped, and the time to reach the safepoint comes before the pause and is missing from the GC log. One thread in a counted loop that C2 compiled without a poll (under Serial or Parallel, or with `-XX:-UseCountedLoopSafepoints`) makes every other thread wait, while G1's default keeps a poll every 1,000 iterations; `-Xlog:safepoint` shows the reaching time ([§9](#9-safepoints-and-time-to-safepoint)).
 
 ## Question bank
 
-<!-- TASK: QB-M09-01 -->
 <a id="q09-01"></a>
 ### Q09.01 · Concept · What makes an object garbage: reachability from GC roots, objects not references, and cycles
 <!-- ledger: core-java-240-05-33, core-java-240-06-03, core-java-pdf-03-65, core-java-pdf-03-40, honeywell-optum-md-01-34 -->
@@ -2240,9 +2228,6 @@ The model counts slots, not nanoseconds: the point is which operation reads what
 
 </details>
 
-<!-- /TASK: QB-M09-01 -->
-
-<!-- TASK: QB-M09-02 -->
 <a id="q09-08"></a>
 ### Q09.08 · Concept · Concurrent marking and the tri-color invariant: the lost-object race, SATB and incremental update barriers
 
@@ -2619,9 +2604,6 @@ java -Xlog:gc,gc+heap=info:file=gc-%p.log:time,uptime,level,tags:filecount=10,fi
 
 </details>
 
-<!-- /TASK: QB-M09-02 -->
-
-<!-- TASK: QB-M09-03 -->
 <a id="q09-16"></a>
 ### Q09.16 · Concept · How ZGC keeps pauses short: colored pointers, load barriers, concurrent relocation, and why it became generational
 
@@ -2933,9 +2915,6 @@ The lab's version is single-threaded on purpose, to measure memory; step 4 is wh
 
 </details>
 
-<!-- /TASK: QB-M09-03 -->
-
-<!-- TASK: QB-M09-04 -->
 <a id="q09-23"></a>
 ### Q09.23 · Concept · Heap sizing in containers: `-Xmx` vs `MaxRAMPercentage`, the 25% default, and the non-heap headroom
 <!-- ledger: architect-md-04-24, architect-md-08-05 -->
@@ -3253,8 +3232,6 @@ The fix: remove `-XX:-UseCountedLoopSafepoints` from `JAVA_OPTS`. G1's default t
 **Trap to avoid.** Blaming the thread that sleeps for a minute, or the one blocked on a lock, because they "never respond". Blocked threads are the easiest for a safepoint; the dangerous thread is the busiest one, running compiled code with no poll.
 
 </details>
-
-<!-- /TASK: QB-M09-04 -->
 
 ## Hands-on exercises
 
@@ -3599,7 +3576,6 @@ All twelve tests passed in each of three runs in this task.
 
 </details>
 
-<!-- TASK: EX-M09-02 -->
 <a id="ex09-2"></a>
 ### Exercise 09.2 · Retire a finalizer: `AutoCloseable` plus a `Cleaner` safety net
 
@@ -3798,9 +3774,7 @@ All six test methods (26 runs with the repetitions) passed in each of three runs
 **Tests:** [SafeNativeBufferTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex2/SafeNativeBufferTest.java).
 
 </details>
-<!-- /TASK: EX-M09-02 -->
 
-<!-- TASK: EX-M09-03 -->
 <a id="ex09-3"></a>
 ### Exercise 09.3 · Find and remove humongous allocations
 
@@ -4059,12 +4033,80 @@ All seven test methods (14 runs with the parameters) passed in each of three run
 **Tests:** [HumongousReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex3/HumongousReportTest.java).
 
 </details>
-<!-- /TASK: EX-M09-03 -->
 
 ## Check your understanding
-<!-- TASK: CLOSE-M09 -->
-<!-- /TASK: CLOSE-M09 -->
+**Explain it back.**
+1. To a teammate whose code-review checklist says "set references to `null` to help the GC" and who believes Java cannot leak memory: what a GC root is, why the collector traces instead of counting references, why a cycle is collected while a closed session in a static map is not, and what `System.gc()` actually promises.
+2. To a developer who sees `Pause Young (Normal) … 15ms` in the log and asks why a "minor" collection stops the application: eden, survivor spaces and promotion, why a young collection costs what survives rather than what was allocated, how the tenuring threshold in force differs from `MaxTenuringThreshold`, and why "major GC" needs translating into the collector's own log line.
+3. To an architect choosing between G1 and ZGC for a service with a 2-second p99: which collector the JVM picks without a flag and why, how G1's regions, collection sets, mixed collections and pause goal work, what ZGC's colored pointers and load barriers buy and what they cost, and what to measure before switching.
+4. To a library author who still overrides `finalize` to release native handles and keeps decoded images in a `SoftReference` map: when a finalizer runs, why only once, what resurrection does, why finalization is deprecated for removal, how `AutoCloseable` plus a `Cleaner` replaces it, why the cleaning action must not capture the object, and why soft references are not a cache policy.
+5. To an SRE whose pod is OOM-killed with exit code 137 while the heap graph looks healthy: how the JVM sizes the heap from the container limit, what else lives in the process outside the heap, how to choose `MaxRAMPercentage`, and which GC log numbers (allocation rate, heap after young pauses, GC overhead, pause percentiles) show whether the heap is right.
+6. To an on-call engineer whose request traces show a 600 ms stop while the GC log reports a 3 ms pause: what a safepoint is, which operations besides GC need one, how threads reach it, why a counted loop can hold everyone up and why the collector in use matters, and what `-Xlog:safepoint` adds to the GC log.
+
+**Flashcards.**
+
+<details><summary>Two objects refer only to each other, and nothing else refers to either. Can they be collected?</summary>
+
+Yes: HotSpot traces from GC roots instead of counting references, and a cycle that no root reaches is garbage ([Q09.01](#q09-01)).
+
+</details>
+
+<details><summary>Does a larger eden make each young collection take longer?</summary>
+
+Not by itself: a young collection costs in proportion to what survives, and a larger eden often lowers survival because objects get more time to die ([Q09.04](#q09-04)).
+
+</details>
+
+<details><summary>With <code>-XX:MaxTenuringThreshold=15</code>, is an object promoted after exactly 15 young collections?</summary>
+
+No: 15 is the cap. The threshold in force drops when survivors fill more than half a survivor space, and objects that do not fit in the survivor space are promoted at any age ([Q09.05](#q09-05)).
+
+</details>
+
+<details><summary>Java 25, no collector flag, a container that sees one CPU. Which collector runs?</summary>
+
+Serial: the JVM picks G1 only on a server-class machine, at least two processors and 1792 MB of physical memory ([Q09.10](#q09-10)).
+
+</details>
+
+<details><summary>G1 with 2 MB regions allocates a 1.5 MB <code>byte[]</code>. Does it go to eden?</summary>
+
+No: anything larger than half a region is humongous, allocated directly in contiguous old regions and never copied ([Q09.14](#q09-14)).
+
+</details>
+
+<details><summary>Does ZGC ever stop the world?</summary>
+
+Yes: three short pauses per collection (Mark Start, Mark End, Relocate Start), each preceded by the time to reach the safepoint, and allocating threads stall when the collector falls behind ([Q09.17](#q09-17)).
+
+</details>
+
+<details><summary>What does <code>PhantomReference.get()</code> return?</summary>
+
+Always `null`, so that a reclaimable object stays reclaimable; cleanup state is kept beside the reference, as `Cleaner` does ([Q09.19](#q09-19)).
+
+</details>
+
+<details><summary>Why must a <code>Cleaner</code> action never capture the object it cleans up after?</summary>
+
+The cleaner holds the action strongly, so an action that reaches the object keeps it reachable forever, and the action never runs ([Q09.21](#q09-21)).
+
+</details>
+
+<details><summary>A pod has a 2 GiB memory limit and the JVM has no heap flag. What is the maximum heap?</summary>
+
+512 MB: a quarter of the limit (`MaxRAMPercentage`, default 25) ([Q09.23](#q09-23)).
+
+</details>
+
+<details><summary>The GC log shows a 3 ms pause, but the application stopped for 600 ms. Where did the rest go?</summary>
+
+To time-to-safepoint: one thread in a loop without a poll kept the others waiting before the pause began; `-Xlog:safepoint` shows it as the reaching time ([Q09.28](#q09-28)).
+
+</details>
 
 ## Connections
-<!-- TASK: CLOSE-M09 -->
-<!-- /TASK: CLOSE-M09 -->
+- **Builds on:** [08. JVM memory and class loading § 1. Runtime data areas](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), whose GC-root paragraph [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) turns into tracing, and whose non-heap areas are the headroom of [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs); [§ 2. Object layout](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers), the mark word whose age bits drive [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)'s promotion and the compressed oops that [Q09.24](#q09-24) loses above 32 GB; [§ 3. Allocation](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement), the TLAB bump allocation whose rate [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) turns into collections and whose outside-TLAB path G1 turns into [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)'s humongous objects; [§ 5. Class loaders](08-jvm-memory-and-class-loading.md#5-class-loaders-delegation-identity-custom-loaders-and-leaks) and [Q08.18](08-jvm-memory-and-class-loading.md#q08-18), the loader leak that [Q09.02](#q09-02) counts among the live-reference leaks; [01. OOP fundamentals § 7. Inheritance, composition and `Object`](01-java-oop-fundamentals.md#7-inheritance-composition-and-object), where `finalize` is one of `Object`'s methods and [§7](#7-reference-types-cleaner-and-the-end-of-finalization) explains why it is going; [04. Collections internals § 4. Ordered and special-purpose maps](04-java-collections-internals.md#4-ordered-and-special-purpose-maps) and [Q04.18](04-java-collections-internals.md#q04-18), the `WeakHashMap` whose weak keys [§7](#7-reference-types-cleaner-and-the-end-of-finalization)'s reference machinery explains; [06. Exceptions, strings and I/O § 3. try-with-resources](06-java-exceptions-strings-io.md#3-try-with-resources-suppressed-exceptions-and-chaining), the normal release path that [Q09.21](#q09-21)'s `Cleaner` only backs up; [§ 4. The JVM's errors](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors), the `OutOfMemoryError` kinds that [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) traces to what the collector tried first; [07. Modern language features § 10. Migration paths from Java 8 to 25](07-java-modern-language-features.md#10-migration-paths-from-java-8-to-25), whose start-script cleanup includes the collector and logging flags that [§4](#4-hotspot-collectors-and-how-the-jvm-picks-one) and [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) show removed or renamed.
+- **Read next:** [10. JVM performance and troubleshooting](10-jvm-performance-and-troubleshooting.md), because it finds what this module explains: the heap dump and dominator tree that locate [Q09.02](#q09-02)'s leaking reference, `jcmd`, `jstat` and JFR next to the GC log of [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs), native memory tracking for the non-heap headroom, and the JIT's loop optimizations behind [§9](#9-safepoints-and-time-to-safepoint)'s missing polls.
+- **Uses these ideas later:** [11. Threads and the JMM](11-concurrency-threads-and-jmm.md) (the `ThreadLocal` values on pooled threads that [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) lists as a live-reference leak, and the unsynchronized `HashMap` of [Q09.22](#q09-22)); [14. Virtual threads](14-concurrency-virtual-threads.md) (virtual-thread stacks kept as heap objects, which [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees) says are not GC roots); [27. Redis](27-redis.md) and [40. Distributed systems fundamentals](40-distributed-systems-fundamentals.md) (a GC pause longer than a lock's lease, the follow-up of [Q09.25](#q09-25), and the fencing tokens that make it safe); [44. Observability: logging, metrics and SLOs](44-observability-logging-metrics-slos.md) (the p50 and p99 that [Q09.18](#q09-18) and [Q09.25](#q09-25) reason with, and GC metrics on a dashboard); [45. OpenTelemetry](45-opentelemetry.md) (the traces that show where a slow request spent its time once the GC and safepoint logs of [Q09.25](#q09-25) rule the JVM out); [49. Containers, Kubernetes and AWS](49-containers-kubernetes-and-aws.md) (the pod memory and CPU limits from which [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) derives the heap and the GC thread counts).
+- **Comparisons:** [Angular guide, 05. Modules, memory and modern features § 4. Garbage collection and memory leaks](../../angular-fullstack-guide/modules/05-js-modules-memory-modern-features.md#4-garbage-collection-and-memory-leaks), where JavaScript engines also trace from roots and V8 splits the heap the way [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) does, with a young generation whose survivors are copied and an old one that is mark-compacted; a forgotten interval there plays the part of [§1](#1-reachability-gc-roots-and-what-a-collector-guarantees)'s static map. [§ 5. Weak references](../../angular-fullstack-guide/modules/05-js-modules-memory-modern-features.md#5-weak-references-weakmap-weakset-weakref-and-finalizationregistry), whose `WeakRef` and `FinalizationRegistry` match `WeakReference` and `Cleaner` in [§7](#7-reference-types-cleaner-and-the-end-of-finalization): in both languages the callback runs some time after a collection or never, so explicit disposal (`using` there, try-with-resources here) stays the real release path, and JavaScript has no counterpart of the finalizer that could resurrect its object.
