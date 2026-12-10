@@ -2345,3 +2345,11 @@ Each session entry (RUN.md §11): Session, Harness, Model, capabilities, U at st
 - Open questions for Jorge: none.
 - Session end: S20261210-1013-claudecode-cloud. E ≈ 0 + 0.75 + 0.75 + 3.75 ≈ 5.3% (estimate, cloud Opus borrowed row). Open UNVERIFIED = 0. G1, G2 and T1 ticked.
 - Next session should: read STATE.
+
+## Session S20261210-1201-claudecode-cloud
+
+- Session: S20261210-1201-claudecode-cloud · Harness: Claude Code (cloud scheduled task) · Model: not recorded (standing note) · docker: no (`perl -e 'alarm 20; exec @ARGV or exit 127' docker info` exit 1) · vision: yes (`pdftoppm` present; not needed) · U at start: 0% · RESETS: 17:01 (2026-12-10 12:01 America/Bogota + 5 h). Mode: Normal. Costs: borrowed cloud Opus row (S 0.75, M 1.88, L 3.75).
+- Restart reconciliation: STATE `In progress: none`; the last LOG entry (S20261210-1013) has its session-end line; STATE, TASKS.md and files agree; gates unchanged (G1, G2, T1 ticked). RESETS 17:01 differs from the previous entry's 15:13, so no calibration sample. Toolchain: `java -version` → 25.0.5.1; `mvn -q -f java-backend-guide/labs/pom.xml -pl java-language -am validate` → exit 0. The clone was at `origin/main` (5904f1f).
+- FIX-M09-01 (S) · REVIEW-M09 findings 1, 2, 4, 6, 7 (details in [REVIEW-M09](reviews/REVIEW-M09.md) Resolutions). New basis: GC Tuning Guide 25 "Available Collectors" (Serial quote, `curl`), jdk-9+181 `globals.hpp` (no `PrintGCDateStamps`) and `arguments.cpp` (`-XX:+PrintGC is deprecated` warning), both read via raw.githubusercontent.com.
+  Files: `modules/09-jvm-garbage-collection.md` (l.61, l.72, l.405, l.570, l.621, l.627, l.714, l.733, l.1203, l.1439, l.1449, l.1494, l.1500, Summary, Q09.12 Short answer and follow-up), `SOURCES.md` (09 block: jdk-9+181 `globals.hpp`), `_meta/reviews/REVIEW-M09.md`, `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`.
+  Checks: `grep -n 'JEP 52[23]' modules/09-…` → l.717 and l.940 only (both Version notes); row 5 `check-links --planned` → "All links resolve.", exit 0; row 6 `module-stats` → 09 flags none.

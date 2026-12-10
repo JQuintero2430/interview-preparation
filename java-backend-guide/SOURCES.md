@@ -1418,6 +1418,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-the-jdk_java_options-launcher-environment-variable
 - https://www.oracle.com/java/technologies/javase/8u191-relnotes.html
 - https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/runtime/arguments.cpp
+- https://github.com/openjdk/jdk/blob/jdk-9+181/hotspot/src/share/vm/runtime/globals.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shenandoah/mode/shenandoahSATBMode.cpp
 - https://www.oracle.com/java/technologies/javase/10-relnote-issues.html
 - https://github.com/openjdk/jdk/blob/jdk-10+46/src/hotspot/share/gc/g1/g1Arguments.cpp
 - https://github.com/openjdk/jdk/blob/jdk-11+28/src/hotspot/share/runtime/arguments.cpp

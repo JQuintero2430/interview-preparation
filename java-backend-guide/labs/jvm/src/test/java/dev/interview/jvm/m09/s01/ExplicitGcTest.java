@@ -1,16 +1,20 @@
 package dev.interview.jvm.m09.s01;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import dev.interview.jvm.support.ChildJvm;
+import dev.interview.jvm.support.PrintedFlags;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class ExplicitGcTest {
@@ -43,6 +47,24 @@ class ExplicitGcTest {
                 .noneSatisfy(line -> assertThat(line).contains("Pause Full"));
     }
 
+    // HotSpot jdk-25-ga, shenandoahSATBMode.cpp: SHENANDOAH_ERGO_ENABLE_FLAG(ExplicitGCInvokesConcurrent), so the
+    // man page's "can be enabled only with the -XX:+UseG1GC option" does not hold for Shenandoah. Added by FIX-M09-02.
+    @ParameterizedTest(name = "{0} → {1}")
+    @CsvSource({
+        "-XX:+UseSerialGC, false",
+        "-XX:+UseParallelGC, false",
+        "-XX:+UseG1GC, false",
+        "-XX:+UseZGC, false",
+        "-XX:+UseShenandoahGC, true"
+    })
+    @DisplayName("M09 §1 · ExplicitGCInvokesConcurrent is off by default, except under Shenandoah, which turns it on")
+    void explicitGcInvokesConcurrent_isOnByDefaultOnlyUnderShenandoah(String collector, boolean expected)
+            throws Exception {
+        Map<String, PrintedFlags.Flag> flags = flagsOrSkip(collector);
+
+        assertThat(flags.get("ExplicitGCInvokesConcurrent").value()).isEqualTo(Boolean.toString(expected));
+    }
+
     @ParameterizedTest(name = "{0}")
     @ValueSource(strings = {"-XX:+UseSerialGC", "-XX:+UseParallelGC", "-XX:+UseG1GC"})
     @DisplayName("M09 §1 · direct buffers cycle through an 8 MB limit, but fail with -XX:+DisableExplicitGC")
@@ -56,6 +78,15 @@ class ExplicitGcTest {
         assertThat(disabled.lines())
                 .containsExactly("OutOfMemoryError: Cannot reserve 1048576 bytes of direct buffer memory"
                         + " (allocated: 8388608, limit: 8388608)");
+    }
+
+    private static Map<String, PrintedFlags.Flag> flagsOrSkip(String collector) throws Exception {
+        try {
+            return PrintedFlags.of(with(SMALL_HEAP, collector));
+        } catch (IllegalStateException failed) {
+            assumeFalse(failed.getMessage().contains("Unrecognized VM option"), "collector not built into this JDK");
+            throw failed;
+        }
     }
 
     private static long[] counts(String... options) throws Exception {

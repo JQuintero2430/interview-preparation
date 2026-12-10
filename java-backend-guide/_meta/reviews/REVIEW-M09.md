@@ -31,4 +31,4 @@ A1–A6; B1–B7, B9–B13, B15 (boundaries to 04, 06, 08, 10, 11, 14, 27, 40, 4
 
 ## Resolutions
 
-(filled in by the FIX tasks)
+- FIX-M09-01 (S20261210-1201-claudecode-cloud): findings 1, 2, 4, 6, 7 resolved. (1) JEP 522/523 now only in the §4 and §5 Version notes: the §4 table cell for Serial quotes the GC Tuning Guide ("relatively efficient because there is no communication overhead between threads") and its Sources line drops JEP 523; the §4 Production scenario, the §4 misconception and the Q09.12 follow-up point at the §4 Version notes instead. (2) §8 Mental model states line counts with JEP 271 and `GcLogFormatTest`; the Summary says `gc*` adds about a dozen lines per pause and `-Xlog:async` moves file writes. (4) stop-the-world glossed at l.72, JIT at l.61 (link 10), p99 at l.570 (link 44). (6) Summary and Q09.12 Short answer: "aiming at about 2048 … clamped to 1–32 MB". (7) Markers at first mention: CMS (l.405), `finalize` (l.1203, with JEP 421), `PrintGCDateStamps` [Removed in Java 9] (l.1439, jdk-9+181 `globals.hpp` has no such flag), `-XX:+PrintGC` (l.1494) and `PrintGCDetails` (l.1500), both with jdk-9+181 `arguments.cpp`.
