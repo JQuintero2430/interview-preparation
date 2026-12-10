@@ -2276,18 +2276,18 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
 - Done by: S20261210-1201-claudecode-cloud (main session)
 
 ### FIX-M09-02 · M · `ExplicitGCInvokesConcurrent` is not G1-only (REVIEW-M09 finding 3)
-- Status: `in_progress` · Deps: REVIEW-M09 · needs: none
+- Status: `done` · Deps: REVIEW-M09 · needs: none
 - Files touched: `modules/09-jvm-garbage-collection.md` (§1 l.72 and l.181 sentences), `labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ExplicitGcTest.java` (one new test), `SOURCES.md` (09 block, if a source URL is added), `_meta/reviews/REVIEW-M09.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: REVIEW-M09 finding 3; `ExplicitGcTest`; `support.PrintedFlags`; HotSpot `jdk-25-ga` Shenandoah sources (find where the heuristics set the flag ergonomically, for a `[Src:]` tag if found).
 - Acceptance: a test asserts `ExplicitGCInvokesConcurrent` is `true` under `-XX:+UseShenandoahGC` and `false` under Serial, Parallel, ZGC (Shenandoah part assumption-skipped if the JDK lacks it), green in 3 of 3 runs; l.181 and l.72 corrected with `[Lab:]` (and `[Src:]` if found); the G1 statements stay; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261210-1201-claudecode-cloud (main session)
 
 ### FIX-M09-03 · S · `UnloadProbe` paces with `Thread.sleep` (REVIEW-M09 finding 5)
-- Status: `todo` · Deps: REVIEW-M09 · needs: none
+- Status: `done` · Deps: REVIEW-M09 · needs: none
 - Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m09/s04/UnloadProbe.java`, `_meta/reviews/REVIEW-M09.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: REVIEW-M09 finding 5; `UnloadProbe`, its test (`CollectorSelectionTest` or the §4 unload test), `s07/GcPolling` (pattern, read-only); 09 §4 text citing the unload test (must stay true).
 - Acceptance: no `Thread.sleep` in `UnloadProbe`; the wait is a bounded condition (for example `ReferenceQueue.remove(timeout)` between `System.gc()` requests); the unload test passes in 5 of 5 runs under every collector it runs; `grep -rn Thread.sleep labs/jvm/src/test/java/dev/interview/jvm/m09` → 0; Standard checks rows 3, 4.
-- Done by: 
+- Done by: S20261210-1201-claudecode-cloud (main session)
 
 ## Phase D: source removal tasks (RUN.md §10.2, gate G2)
 

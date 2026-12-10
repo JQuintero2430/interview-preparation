@@ -32,8 +32,7 @@ public final class UnloadProbe {
     }
 
     // A separate method, so no local variable of main keeps the loader or the class reachable.
-    private static WeakReference<Class<?>> loadInThrowAwayLoader(ReferenceQueue<Class<?>> cleared)
-            throws Exception {
+    private static WeakReference<Class<?>> loadInThrowAwayLoader(ReferenceQueue<Class<?>> cleared) throws Exception {
         URL classes = Path.of(UnloadProbe.class
                         .getProtectionDomain()
                         .getCodeSource()
