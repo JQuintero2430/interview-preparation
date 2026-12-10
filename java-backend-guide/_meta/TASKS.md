@@ -2239,7 +2239,7 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
 - Done by: S20261210-1003-claudecode-cloud (main session)
 
 ### HOUSE-16 · S · Incoming links to 09 narrowed to their sections (found by CLOSE-M09)
-- Status: `todo` · Deps: CLOSE-M09 · needs: none
+- Status: `done` · Deps: CLOSE-M09 · needs: none
 - Files touched: `modules/01-java-oop-fundamentals.md`, `modules/02-java-equality-immutability-records.md`, `modules/04-java-collections-internals.md`, `modules/05-java-lambdas-streams-optional.md`, `modules/06-java-exceptions-strings-io.md`, `modules/07-java-modern-language-features.md`, `modules/08-jvm-memory-and-class-loading.md` (link targets and link text only, at the sentences listed below), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: [M09](modules/M09.md) §2 "Incoming promises"; the 09 section headings; the sentences below (line numbers as of 2026-12-10; find each by its quoted words if they moved).
 - Finding: every in-text link into 09 from modules 01–08 targets the module file without an anchor. CLOSE-M09 checked each promise against the module: every one lands on a section that answers it (none is broken or unanswered), so only the targets need narrowing. Section anchors: §1 `#1-reachability-gc-roots-and-what-a-collector-guarantees`, §2 `#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections`, §4 `#4-hotspot-collectors-and-how-the-jvm-picks-one`, §5 `#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects`, §6 `#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes`, §7 `#7-reference-types-cleaner-and-the-end-of-finalization`.
@@ -2251,10 +2251,10 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
   - → §6: 08 §2 l.313 (ZGC, "scalable low-latency" collector).
   - Unchanged (module-level by design): 04 Connections l.3464, 07 Connections l.4371, 08 header `Leads to` l.5, 08 Connections `Read next` l.4009.
 - Acceptance: each listed link targets its section anchor (link text `09 § N`, as HOUSE-14 did); nothing else in those sentences changes except the second link of 08 l.62; `grep -c '09-jvm-garbage-collection.md)' modules/0[1-8]*.md` counts only the four unchanged links; Standard checks rows 5 and 6.
-- Done by: 
+- Done by: S20261210-1013-claudecode-cloud (main session)
 
 ### HOUSE-17 · S · `ShenandoahCycleTest` degenerated-cycle child can thrash past its 60 s limit (found by CLOSE-M09)
-- Status: `todo` · Deps: CLOSE-M09 · needs: none
+- Status: `in_progress` · Deps: CLOSE-M09 · needs: none
 - Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java` (the `degeneratedCycles_withoutHeadroom` test only), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the test and `m09/s06/LiveSetChurn` (read-only main); `support.ChildJvm` (read-only, 60 s limit); 09 §6 text that cites the test (must stay true).
 - Finding: in CLOSE-M09's first full build (2026-12-10, row 8 without Docker, 4 CPUs) `degeneratedCycles_withoutHeadroom` failed with `IllegalStateException: dev.interview.jvm.m09.s06.LiveSetChurn did not finish in 60 s` (`-XX:+UseShenandoahGC -Xmx128m`, 40 MB live, 2,000 MB allocated). The same test passed in 2.5 s in two standalone runs right after, and in every earlier full build, so the child sometimes thrashes in degenerated and full cycles instead of finishing. The claim it proves (degenerated cycles without headroom) is not in doubt; the workload is too long for its failure mode.

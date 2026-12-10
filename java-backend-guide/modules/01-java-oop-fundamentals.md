@@ -734,7 +734,7 @@ A field named like an inherited one hides it, not overrides it [Doc: JLS 25 §8.
 - `toString()`: a readable form for logs. `getClass()`: the runtime class.
 - `equals` and `hashCode`: logical equality, one contract (→ [02](02-java-equality-immutability-records.md)).
 - `clone()`: `protected`, a field-for-field shallow copy; it throws `CloneNotSupportedException` unless the class implements `Cloneable`, a marker interface that declares no method [Src: `Object.clone` and `Cloneable` Javadoc, Java 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Cloneable.html). Prefer a copy constructor ([§4](#4-classes-objects-references-and-pass-by-value)).
-- `finalize()` [Deprecated for removal since Java 18 — use try-with-resources or `java.lang.ref.Cleaner`]: it may run late or never [Doc: JEP 421](https://openjdk.org/jeps/421) (→ [09](09-jvm-garbage-collection.md)).
+- `finalize()` [Deprecated for removal since Java 18 — use try-with-resources or `java.lang.ref.Cleaner`]: it may run late or never [Doc: JEP 421](https://openjdk.org/jeps/421) (→ [09 § 7](09-jvm-garbage-collection.md#7-reference-types-cleaner-and-the-end-of-finalization)).
 - `wait`, `notify`, `notifyAll`: the monitor's condition queue (→ [11](11-concurrency-threads-and-jmm.md)).
 
 ### Code
@@ -1535,7 +1535,7 @@ Tests: [Lab: WrappersTest](../labs/java-language/src/test/java/dev/interview/jav
 
 ### Failure modes and operations
 
-A `Long` accumulator unboxes and reboxes on every `+=`, and above 127 `valueOf` reaches `new Long` [Src: JDK 25, java.lang.Long], so a hot loop can churn short-lived objects. Measure before changing anything: allocation is covered in [09](09-jvm-garbage-collection.md), profiling in [10](10-jvm-performance-and-troubleshooting.md). A missing map key into an `int` is the common unboxing NPE [Lab: WrappersTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s13/WrappersTest.java); the stack trace points at a line with no visible dereference.
+A `Long` accumulator unboxes and reboxes on every `+=`, and above 127 `valueOf` reaches `new Long` [Src: JDK 25, java.lang.Long], so a hot loop can churn short-lived objects. Measure before changing anything: allocation is covered in [09 § 2](09-jvm-garbage-collection.md#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections), profiling in [10](10-jvm-performance-and-troubleshooting.md). A missing map key into an `int` is the common unboxing NPE [Lab: WrappersTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s13/WrappersTest.java); the stack trace points at a line with no visible dereference.
 
 > [!IMPORTANT]
 > **Production scenario: order lookup works in tests and fails for real customers.** *As the interviewer frames it:* "All tests pass. In production, lookups return nothing for almost every customer, with no exception."
