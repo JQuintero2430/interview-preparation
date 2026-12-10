@@ -2938,21 +2938,321 @@ The lab's version is single-threaded on purpose, to measure memory; step 4 is wh
 <!-- TASK: QB-M09-04 -->
 <a id="q09-23"></a>
 ### Q09.23 · Concept · Heap sizing in containers: `-Xmx` vs `MaxRAMPercentage`, the 25% default, and the non-heap headroom
+<!-- ledger: architect-md-04-24, architect-md-08-05 -->
+
+A service moves into Kubernetes pods with a 2 GiB memory limit. How does the JVM decide the heap size if nobody sets one, how do `-Xmx` and `-XX:MaxRAMPercentage` differ, and how much of the 2 GiB should the heap get?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** With no heap flag, the JVM takes the memory it can see, which in a container is the cgroup's memory limit, and makes the maximum heap a quarter of it (`MaxRAMPercentage`, default 25), so a 2 GiB pod gets a 512 MB heap; very small limits (under about 250 MB) get half instead, and the initial heap is 1.5625%. `-Xmx` sets an absolute size and overrides the percentages; `MaxRAMPercentage` scales with whatever limit the pod has, so one image fits every pod size. The heap must never take the whole limit, because thread stacks, Metaspace, the code cache, direct buffers and the collector's own tables live outside it and count against the same limit. Start around 50 to 75% and settle the number by measuring the non-heap memory under load.
+
+**Full explanation.** The rules come from [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs); this answer puts them in the order an interviewer expects.
+
+1. **What the JVM sees.** The man page defines the available memory as "the minimum of the machine's physical memory and any constraints set by the environment (e.g. container)" [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java). On Linux, HotSpot reads the container's limit from the cgroup when one is set [Src: HotSpot jdk-25-ga, os_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp), and Kubernetes turns the container's memory limit into exactly that: "The memory limit defines a memory limit for that cgroup" [Doc: Kubernetes docs, Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/). Container detection is `-XX:+UseContainerSupport`, on by default [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java).
+2. **The default computation.** A quarter of that memory (`-XX:MaxRAMPercentage=25`), never below a small heap of about 125 MB; if half the memory (`-XX:MinRAMPercentage=50`) is itself below that small heap, the heap is the half; the initial heap is `-XX:InitialRAMPercentage`, 1.5625% [Doc: java 25 man page, advanced GC options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-garbage-collection-options-for-java) [Src: HotSpot jdk-25-ga, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp). In the lab, with `-XX:MaxRAM` standing in for the limit: 2 GB gives a 512 MB maximum and a 32 MB initial heap, 300 MB gives the 125 MB floor, 200 MB gives 100 MB [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java).
+3. **`-Xmx` versus the percentage.** `-Xmx` (an alias of `-XX:MaxHeapSize`) is an absolute number and wins over any percentage; with `-Xmx300m` and `-XX:MaxRAMPercentage=75` together, the heap is 300 MB [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java) [Lab: HeapSizingTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/HeapSizingTest.java). That is the difference that matters in operations: with `-Xmx` baked into the image, raising the pod's limit from 2 to 4 GiB changes nothing in the JVM; with `-XX:MaxRAMPercentage=75`, the same image gets 1.5 GB in the first pod and 3 GB in the second.
+4. **The headroom.** The limit covers the whole process. On Linux/x64 each platform thread reserves a 1 MB stack, the code cache can reach 240 MB, Metaspace has no limit by default, and direct buffers are sized by the JVM unless `-XX:MaxDirectMemorySize` says otherwise ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s budget table) [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java) [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java). Kubernetes adds one more: files in a memory-backed `emptyDir` volume count as the container's memory use [Doc: Kubernetes docs, Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/). At 75% of 2 GiB, 512 MB remains for all of that, which 200 threads and a full code cache would nearly use up; at 75% of 8 GiB, 2 GB remains, because most non-heap costs do not grow with the limit. So the right percentage rises with the pod size, and "25 to 30% headroom" is a rule of thumb to start from, not a JVM fact. The number comes from Native Memory Tracking on the real service under load ([10](10-jvm-performance-and-troubleshooting.md)).
+
+When the heap is too big for the limit, the process is killed from outside with exit code 137, with no `OutOfMemoryError` and no heap dump; [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s Production scenario walks through that incident.
+
+**Code.** Checking what a JVM will choose for a given limit, without deploying it, and what a running pod actually uses:
+
+```bash
+# What the JVM would pick for a 2 GiB limit (MaxRAM stands in for the cgroup limit here):
+java -XX:MaxRAM=2g -XX:+PrintFlagsFinal -version | grep -E ' (MaxHeapSize|InitialHeapSize|MaxRAMPercentage) '
+# The same with the recommended flag:
+java -XX:MaxRAM=2g -XX:MaxRAMPercentage=75 -XX:+PrintFlagsFinal -version | grep ' MaxHeapSize '
+# Inside the pod: what the JVM read from the cgroup, and the flags in force
+java -Xlog:os+container=trace -version
+jcmd <pid> VM.flags
+```
+
+**Follow-ups an interviewer will ask.**
+- *Does the JVM size from the pod's memory request or its limit?* The limit. The request "is mainly used during (Kubernetes) Pod scheduling", while the limit becomes the cgroup's limit [Doc: Kubernetes docs, Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/), which is what the JVM reads. A pod with no memory limit therefore sizes its heap from the node's memory, a quarter of a machine shared with every other pod on it.
+- *Is this new?* Container detection and the `*RAMPercentage` flags arrived in Java 10 and were backported to 8u191; older Java 8 builds sized the heap from the host's memory, which is where the "the JVM ignores containers" folklore comes from ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) Version notes) [Doc: JDK 10 release notes](https://www.oracle.com/java/technologies/javase/10-relnote-issues.html) [Doc: JDK 8u191 release notes](https://www.oracle.com/java/technologies/javase/8u191-relnotes.html). `-XX:MaxRAMFraction` from those days is unrecognized in 25 and stops the JVM [Lab: LegacyGcFlagsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/LegacyGcFlagsTest.java).
+- *Should `-Xms` equal the maximum?* For a latency-sensitive service that owns its memory, yes, with `-XX:+AlwaysPreTouch`: growth and first-touch page faults then happen at start-up, and a heap that does not fit fails at start-up rather than at the first peak [Lab: TuningDefaultsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/TuningDefaultsTest.java). Where footprint matters more, leave the initial size low ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+- *Does the CPU limit matter for memory?* Indirectly: GC thread counts follow the processors the JVM sees, and each thread has a stack; the bigger effect is on pause times ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) [Lab: GcThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcThreadsTest.java). How pods get their limits is [49](49-containers-kubernetes-and-aws.md)'s.
+
+**Trap to avoid.** "Set `-Xmx` to the container limit so the JVM uses all of it." The limit is for the process, the heap is part of the process, and the kernel, not the JVM, enforces it.
+
+</details>
 
 <a id="q09-24"></a>
 ### Q09.24 · Trade-off · "Give it a bigger heap": when it helps, when it makes pauses longer, and what live set and allocation rate decide
+<!-- ledger: architect-md-04-04, architect-md-04-07 -->
+
+A service on Java 25 has GC trouble: collections are frequent, and once in a while a long pause. Someone proposes doubling the heap. When does a bigger heap help, when does it make pauses longer or change nothing, and which two numbers should decide it?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A bigger heap buys *time between collections*: eden fills less often, so young collections are rarer, request data has more time to die before it is collected, fewer objects are promoted, and the old generation fills more slowly. It does not shorten a pause, because a pause's cost tracks what is live, not how big the heap is. It helps when the heap is small for the **live set** (the data that is reachable at any moment) plus the **allocation rate**. It does not help when the live set keeps growing (a leak only fails later), and it can make the rare pauses longer: a Serial or Parallel full collection has more heap to process, and above about 32 GB references stop being compressed. Under G1 the pause length follows the live data and the pause goal more than the heap size; under ZGC pauses do not grow with the heap at all. Measure the live set and the allocation rate from the GC log first.
+
+**Full explanation.** Three quantities decide what a heap size does ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) has the mechanism):
+
+| Quantity | Read it from | What it decides |
+|---|---|---|
+| Allocation rate | heap before pause n+1 minus heap after pause n, over the time between ([Q09.15](#q09-15)) | how often eden fills, so how often young collections run |
+| Live set | heap after a full collection, or after a G1 Remark ([Q09.15](#q09-15)) | the minimum the heap must hold, and what every old-generation collection has to mark and move |
+| Survival and promotion | heap after successive young pauses; `-Xlog:gc+age` | how fast the old generation fills, so how often old, mixed or full collections come |
+
+A young pause costs, to a first approximation, what it copies: "the costs of such collections are, to the first order, proportional to the number of live objects being collected" [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html). A bigger eden does not add live objects at collection time, because data that dies young is dead either way; it only spaces the collections out, and the extra time lets more medium-lived data die before anyone copies it.
+
+*When it helps.* The heap is small for the traffic: collections are frequent, and objects that would die are promoted because a collection catches them alive. In the lab, the same request traffic (1,000 requests in flight, each keeping 8 KiB until it ends) ran 59 young and 2 full collections in a 128 MB Serial heap with a 32 MB young generation, and 11 young and no full collection with a 512 MB heap whose default young generation is a third of it [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). Under ZGC, a bigger heap is the main tuning knob, because it gives concurrent collection time to finish before allocation runs out of room ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)) [Doc: GC Tuning Guide 25, The Z Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/z-garbage-collector1.html).
+
+*When it makes the rare pauses longer.* If promoted garbage still reaches the old generation, a bigger heap lets more of it pile up before the full collection that clears it. In the lab, with 3,000 requests in flight (more than the 32 MB young generation's survivors could hold), a 128 MB Serial heap ran 41 full collections of about 16 ms on average, each compacting `122M->24M`; a 1 GB heap with the same young generation ran 3, of about 63 ms each, each compacting `1016M->64M` (three runs, 2026-12-10) [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). Total full-GC time fell; the worst pause quadrupled. For a batch job that is a win; for a service with a p99 objective it may be the wrong trade. The guide's general statement is that "a very large young generation may maximize throughput, but does so at the expense of footprint, promptness, and pause times" [Doc: GC Tuning Guide 25, Garbage Collector Implementation](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-collector-implementation.html).
+
+*Where the source's simple version is wrong.* "Bigger heap, longer pauses" is a statement about stop-the-world old collections. G1 does not size its young pauses from the heap: it sizes the young generation to meet the pause goal (`MaxGCPauseMillis`, 200 ms by default) and reclaims old regions a few at a time in mixed collections, so its pauses track the live objects it copies and the goal ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects), [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). ZGC's pauses do not increase with the heap or live-set size [Doc: JEP 333](https://openjdk.org/jeps/333). The heap size still matters to G1 when it falls back to a full GC, which is a whole-heap stop ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)).
+
+*When it changes nothing, or hurts elsewhere.*
+- **A growing live set.** A leak in a bigger heap fails later, with a bigger heap dump; the heap after each full collection keeps climbing either way ([Q09.02](#q09-02)).
+- **Pauses that are not GC.** Time-to-safepoint and non-GC safepoints are unaffected by the heap ([§9](#9-safepoints-and-time-to-safepoint), [Q09.25](#q09-25)).
+- **The container.** Heap comes out of the same limit as everything else ([Q09.23](#q09-23)).
+- **The 32 GB line.** Past `4GB * ObjectAlignmentInBytes`, HotSpot stops compressing references, so a heap just above 32 GB can hold less than one just below it ([Q08.07](08-jvm-memory-and-class-loading.md#q08-07)).
+
+The decision, then: compute live set and allocation rate from the log. If the heap after full collections is a small fraction of the maximum and collections are infrequent, the heap is not the problem. If it is close to the maximum, or promotion is driven by frequent young collections, a bigger heap is the cheapest fix, provided the worst single pause it produces still fits the latency objective.
+
+**Follow-ups an interviewer will ask.**
+- *How big, then?* The Tuning Guide's order is goals first, then a maximum heap "unless you know that you need a heap greater than the default", then let ergonomics adapt ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) [Doc: GC Tuning Guide 25, Ergonomics](https://docs.oracle.com/en/java/javase/25/gctuning/ergonomics.html). In practice: the live set, plus room for the allocation between old-generation cycles (G1) or during a concurrent cycle (ZGC), then confirm with a GC log under production load.
+- *Would a bigger young generation alone do the same?* For Serial and Parallel, often, and the man page recommends 25 to 50% of the heap for them; for G1, do not fix it, because a fixed young size "practically disables pause-time control" ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java) [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html).
+- *And a smaller heap?* Footprint goes down and collections come more often. The collectors' ergonomics already shrink the heap once the pause and throughput goals are met ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)); forcing it lower trades CPU for memory.
+- *What is the cheapest way to cut allocation rate instead?* Find the allocation sites with a JFR recording and fix the biggest one (a per-request buffer, a boxed stream); [10](10-jvm-performance-and-troubleshooting.md) covers the profiling.
+
+**Trap to avoid.** Answering "a bigger heap means longer pauses" or "a bigger heap fixes GC" without naming the collector and the numbers. The honest answer is conditional: it trades frequency for the size of the occasional full collection, and only the live set and allocation rate tell you which side of the trade you are on.
+
+</details>
 
 <a id="q09-25"></a>
 ### Q09.25 · Production scenario · API latency spikes with low CPU: proving or ruling out GC with logs, percentiles and safepoint data
+<!-- ledger: architect-md-04-02, architect-md-04-06; architect-md-05-30, architect-md-01-22 -->
+
+*As the interviewer frames it:* "Our order API on Java 25 (G1, 4 GiB heap, pods with 2 CPUs) has p99 spikes from 120 ms to 900 ms several times an hour. Average latency barely moves, and the CPU graph stays around 30%. One engineer says 'it can't be GC, CPU is low'; another wants to switch to ZGC. How do you prove or rule out GC, and what do you do in each case?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Low average CPU proves nothing: a stop-the-world pause of a few hundred milliseconds is invisible in a CPU graph averaged over a minute, and while it lasts the application threads are not using CPU at all. Line up three timelines on the same clock: request latency percentiles, the GC log, and the safepoint log. If the slow requests coincide with long `Pause` lines, it is the collector; if they coincide with safepoints whose `Reaching safepoint` is long while the GC pause is short, it is time-to-safepoint; if neither shows a stop at those moments, it is not the JVM, and the usual suspects are CPU throttling, a pool or lock, or a downstream call. Fix the cause the evidence names; a collector switch fixes only the first case.
+
+**Full explanation.**
+
+*Symptoms.* Tail spikes with a flat average mean a few requests are delayed a lot, which is what a stop-the-world event does: every request in flight at that moment waits for it. Averages and CPU graphs hide such events, so only percentiles over short windows show them ([44](44-observability-logging-metrics-slos.md) covers why). The CPU graph is misleading in both directions. GC worker threads do use CPU during a pause, but a 400 ms pause on 2 CPUs is at most 0.8 CPU-seconds, about 0.7% of one minute of a 2-CPU pod, so the sampled average barely moves (arithmetic). And a pod that hit its CPU limit is paused by the kernel ("the kernel waits before allowing that cgroup to resume execution") [Doc: Kubernetes docs, Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/), which also looks like low CPU on an averaged graph.
+
+*Ranked hypotheses.*
+1. **A long GC pause.** A full collection, an evacuation failure, a humongous-allocation burst ([Q09.14](#q09-14)) or long mixed pauses. Most likely on a G1 service with 4 GiB and no logs read yet.
+2. **Time-to-safepoint or a non-GC safepoint.** A short GC pause preceded by a long wait for one thread, or a thread dump or heap inspection that stops everything ([§9](#9-safepoints-and-time-to-safepoint)). Likely if the GC log alone has already been checked and "looked fine".
+3. **CPU throttling.** GC worker threads and request threads both stall when the pod has used its CPU quota for the period; GC thread counts follow the processors the JVM sees ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+4. **Not the JVM.** Connection-pool exhaustion, a lock, a slow downstream; these delay only the requests that use the resource, not every request in flight.
+
+*Confirming evidence.*
+- **The GC log with wall-clock time** (`-Xlog:gc*,safepoint:file=…:time,uptime,level,tags`, [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s configuration, switchable at run time with `jcmd <pid> VM.log`). For each spike, the pause lines within a second of it: kind, cause, duration. A `Pause Full` or a pause close to 800 ms at the spike's timestamp is hypothesis 1 confirmed [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework). The duration on a pause line leaves out the time to reach the safepoint [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+- **The safepoint lines at the same timestamps.** `Total` is how long the application was stopped; a large `Reaching safepoint` with a small `At safepoint` is hypothesis 2; a `ThreadDump`, `FindDeadlocks` or `GC_HeapInspection` operation names a non-GC stop [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp) [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java). [Q09.27](#q09-27) reads the line field by field.
+- **The `gc,cpu` line of the pause** (`User=… Sys=… Real=…`, part of `-Xlog:gc*`) [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java). With 2 workers, `Real` far above `User` divided by 2 says the workers were waiting rather than working: throttling or a busy node (hypothesis 3), confirmed by the pod's throttling metrics ([49](49-containers-kubernetes-and-aws.md)).
+- **Pause arithmetic.** Sum of stopped time per minute and the pause percentiles ([Q09.15](#q09-15)); if stopped time cannot account for the number of slow requests, part of the tail is elsewhere ([Q09.18](#q09-18) does this arithmetic for a p99).
+- **Inside the process,** JDK Flight Recorder's default settings already record `jdk.GarbageCollection`, and `jdk.SafepointBegin` above 10 ms, so a recording started during an incident shows the same stops with stack context ([10](10-jvm-performance-and-troubleshooting.md)) [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc). Third-party log viewers such as GCViewer or GCeasy plot the same log; they read what the JVM wrote and add nothing the log does not have.
+
+*Fix, by what the evidence says.*
+- GC pauses: fix the pause kind, not the collector. Full GCs after evacuation failures need a heap sized for the live set and the allocation rate ([Q09.24](#q09-24), [Q09.26](#q09-26)); humongous causes need chunked allocations ([Q09.14](#q09-14)); long young pauses with a fixed `-Xmn` need that flag removed ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). Only when G1's remaining mixed or young pauses still break the objective is ZGC the next step ([Q09.18](#q09-18)).
+- Time-to-safepoint: find the late thread and its loop ([Q09.28](#q09-28)); stop agents from taking thread dumps on a timer ([§9](#9-safepoints-and-time-to-safepoint)).
+- Throttling: raise the CPU limit or lower the GC threads to what the quota can run ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs), [49](49-containers-kubernetes-and-aws.md)).
+- Not the JVM: the evidence moves to traces and pool metrics ([45](45-opentelemetry.md)).
+
+*Prevention and monitoring.* Keep `-Xlog:gc*,safepoint` with both clocks on in every environment ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)); export stopped time per minute and the maximum pause as metrics next to p99 latency; alert on `Pause Full` and on `Reaching safepoint` above a threshold; and load-test any change of collector or heap on percentiles, not only on averages.
+
+**Follow-ups an interviewer will ask.**
+- *A trace shows a 500 ms span whose child spans add up to 100 ms. Could the other 400 ms be GC?* Yes, among other causes (work that is not instrumented, queueing, serialization). A stop-the-world pause shows up as the *same* gap in every span that was open at that moment, across unrelated requests, and it lines up with a pause or safepoint line in the log; a slow downstream or a queue shows in some requests only. Correlate on timestamps; instrumentation gaps are [45](45-opentelemetry.md)'s.
+- *Can a GC pause break a distributed lock?* Yes: a thread that holds a lock with a 500 ms lease and is stopped for 900 ms resumes believing it still holds the lock, while another process has taken it. The JVM cannot prevent that; the protocol must, with fencing tokens that the protected resource checks ([27](27-redis.md), [40](40-distributed-systems-fundamentals.md)). This is why lease lengths are compared with the worst pause in the log, not the typical one.
+- *Would ZGC have avoided the spikes?* Only if they were GC pauses whose length comes from copying live data; it does nothing for time-to-safepoint or throttling, and adds CPU cost and its own stall mode ([Q09.17](#q09-17), [Q09.18](#q09-18)).
+- *The GC log was off when it happened. What now?* Turn it on in the running JVM with `jcmd <pid> VM.log` [Doc: java 25 man page, unified logging](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework) and wait for the next spike; the past incident stays unexplained, which is the argument for logging by default.
+
+**Trap to avoid.** Treating low average CPU as proof that GC is innocent, or a short GC pause in the log as proof that the JVM did not stop. Only the safepoint log measures the whole stop, and only timestamps tie it to the slow requests.
+
+</details>
 
 <a id="q09-26"></a>
 ### Q09.26 · Production scenario · At 10x traffic the old generation fills and pauses stack up: an allocation storm traced through the GC log
+<!-- ledger: architect-md-02-15 -->
+
+*As the interviewer frames it:* "A checkout service handles 300 requests per second with GC pauses nobody notices. During a sale, traffic goes to 3,000 per second. Within minutes, young pauses get longer, the heap after each young pause keeps climbing, and then full collections start, each one stalling every request. Code and heap size are unchanged. Explain the mechanism from the GC log, and what you would change."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Ten times the traffic means ten times the allocation rate, so young collections run ten times as often, and ten times as many requests in flight at any moment, so each young collection finds ten times as much request data still alive. When that live data no longer fits in the survivor space, the excess is promoted at once, the tenuring threshold drops to 1, and the old generation fills with request data that dies a moment later. The heap after each young pause climbs, young pauses get longer because they copy more, and when the old generation is full a full collection (or, under G1, an evacuation failure and then a full GC) stops everything. The log shows each step. The fixes reduce the live data per collection: a heap and young generation sized for peak, less allocation per request, and shorter request lifetimes.
+
+**Full explanation.**
+
+*Symptoms.* Pauses that worsen with load, with no change in code, point at the relation between allocation, object lifetime and heap size, not at a bug. A climbing "after" value across young pauses is the signature of promotion ([Q09.15](#q09-15)).
+
+*Ranked hypotheses.*
+1. **Survivor overflow at peak** (premature promotion, [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). Requests in flight are the arrival rate multiplied by how long each request takes: 300 per second at 100 ms is about 30 open requests; 3,000 per second at the same latency is about 300, and more if latency itself rises (arithmetic). Each open request's data is live at a collection, so the bytes a young collection must copy grow with traffic.
+2. **A leak or a growing cache exposed by traffic.** Also a climbing floor, but the heap after *full* collections climbs too, and it does not come back down after the sale.
+3. **The peak changes something else**: a per-request buffer that becomes humongous ([Q09.14](#q09-14)), or time-to-safepoint behind longer pauses ([Q09.25](#q09-25)).
+
+*Confirming evidence.* `-Xlog:gc,gc+age=debug` (or `-Xlog:gc*`) before and during the peak. The lab reproduces the mechanism with a fixed young generation so that the numbers are easy to read: Serial, a 128 MB heap with a 32 MB young generation (3.2 MB per survivor space), and requests that each keep 8 KiB until they finish and allocate 32 KiB of temporary garbage. At 100 requests in flight every young pause looked like this:
+
+```text
+[debug][gc,age] GC(0) Desired survivor size 1671168 bytes, new threshold 15 (max threshold 15)
+[info ][gc    ] GC(0) Pause Young (Allocation Failure) 26M->2M(124M) 1.380ms
+[debug][gc,age] GC(1) Desired survivor size 1671168 bytes, new threshold 15 (max threshold 15)
+[info ][gc    ] GC(1) Pause Young (Allocation Failure) 27M->2M(124M) 1.061ms
+```
+
+At 1,000 in flight, the same work per request:
+
+```text
+[debug][gc,age] GC(0) Desired survivor size 1671168 bytes, new threshold 1 (max threshold 15)
+[info ][gc    ] GC(0) Pause Young (Allocation Failure) 26M->6M(124M) 4.276ms
+[debug][gc,age] GC(1) Desired survivor size 1671168 bytes, new threshold 1 (max threshold 15)
+[info ][gc    ] GC(1) Pause Young (Allocation Failure) 31M->9M(124M) 4.809ms
+…
+[info ][gc    ] GC(27) Pause Young (Allocation Failure) 118M->97M(124M) 3.509ms
+[info ][gc    ] GC(28) Pause Full (Allocation Failure) 122M->13M(124M) 14.636ms
+```
+
+(one run each, 2026-12-10, JDK 25.0.5.1, uptime decorators removed). Reading it: the threshold is 1 at every young pause, because 8 MiB of live request data cannot fit the 1.6 MB the survivor space aims for (`TargetSurvivorRatio`, [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)); the heap after each young pause climbs by about 3 MB, which is promoted request data; each young pause costs several times as much, because it copies more; and when the old generation is full, a full collection reclaims almost all of it (`122M->13M`), because the promoted requests had long since finished. Over the run, the 100-in-flight version used 23 ms of young-pause time and no full collection; the 1,000-in-flight version 166 ms and 2 full collections for about the same number of young pauses. The test asserts the shape: threshold 15 everywhere at low load, 1 everywhere at peak, no full collection at low load and at least one at peak, and more than three times the young-pause time, green in 3 of 3 runs [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java).
+
+Under G1, the same pressure takes G1's path: it sizes the young generation and its survivor regions itself, so the numbers differ, but when promotion outruns marking and mixed collections, the log shows `Evacuation Failure` and then `Pause Full (G1 Compaction Pause)` ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects), [Q09.06](#q09-06)). The questions to ask the log are the same: is the floor after young pauses rising, how much survives each young pause, and does the old generation empty at the full collection (promoted garbage) or not (a leak)?
+
+*Fix.*
+1. **Size for the peak, not the average.** A heap and young generation that hold the peak's in-flight data keep it in the young generation; in the lab, the same 1,000-in-flight traffic in a 512 MB heap ran no full collection ([Q09.24](#q09-24)) [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java). Under G1, give it the heap and leave young sizing to it ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+2. **Allocate less per request.** Allocation rate sets how often collections run, so per-request garbage (copies of payloads, boxed streams, string building for logs nobody reads) is the lever that scales with traffic; a JFR allocation profile finds the sites ([10](10-jvm-performance-and-troubleshooting.md)).
+3. **Shorten request lifetimes, and cap them.** Data held while waiting on a slow downstream is live at every collection; timeouts and bounded concurrency (admission control, bulkheads) cap the in-flight count, and therefore the live young data ([40](40-distributed-systems-fundamentals.md)).
+4. **Scale out before the heap is the bottleneck.** More instances divide the in-flight data; that is the capacity plan, not a GC flag.
+
+*Prevention and monitoring.* Load-test at peak traffic with the GC log on and compare the heap after young pauses, the threshold and promotion per pause with normal load; alert on `Pause Full` and on a heap-after-young-pause trend; plot allocation rate (from the log or JFR) per request alongside the request rate, so a code change that doubles allocation per request is visible before the next sale.
+
+**Follow-ups an interviewer will ask.**
+- *Why does latency make it worse?* Requests in flight are rate times duration, so a slow downstream at the same traffic raises the live data per collection, which lengthens the pauses, which raises latency: a feedback loop. [§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections) calls it out in its failure modes.
+- *Would raising `MaxTenuringThreshold` help?* No: the threshold in force is computed from what fits in the survivor space, and the log already shows 1; the maximum is not the limit here ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)).
+- *How is this different from the start-up cache that filled the old generation?* That incident ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)'s Production scenario) is one burst of medium-lived data at a refresh, unrelated to traffic; this one is steady promotion that scales with traffic and stops when the peak ends.
+- *How do you tell promoted garbage from a leak in one log?* Look at the heap after each full collection: promoted request data is reclaimed (`122M->13M` here), a leak is not, and its floor rises from one full collection to the next ([Q09.02](#q09-02)).
+
+**Trap to avoid.** Blaming the collector, or tuning `MaxGCPauseMillis` or the tenuring threshold, before computing allocation rate and promotion per young pause at peak. The log tells you how much survives each collection; that number, not a flag, is what the fix has to change.
+
+</details>
 
 <a id="q09-27"></a>
 ### Q09.27 · Concept · Safepoints and time-to-safepoint: what stops the world besides GC, how threads reach a safepoint, and `-Xlog:safepoint`
+<!-- ledger: architect-md-04-05 -->
+
+What is a safepoint, which operations need one besides garbage collection, how do running threads get to it, what is time-to-safepoint, and how do you see all of it in a Java 25 log?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A safepoint is a state in which every Java thread is stopped at a point where the JVM knows exactly where its references are, so the VM thread can run an operation that must not race with Java code. Stop-the-world GC phases need one, and so do thread dumps, deadlock detection, heap dumps and class histograms, class redefinition and deoptimization. The VM thread arms a poll; interpreted and compiled code check it at method returns and loop back-edges, threads in native code or blocked already count as stopped. **Time-to-safepoint** is the time from arming until the last thread stops; one thread in a loop without a poll makes everyone wait. `-Xlog:safepoint` prints one line per safepoint with the operation's name, the reaching time, the time at the safepoint and the total; the old `-XX:+PrintSafepointStatistics` no longer exists.
+
+**Full explanation.** [§9](#9-safepoints-and-time-to-safepoint) has the mechanism and the lab; the parts an interviewer probes:
+
+- **The guarantee.** In HotSpot's words, at a safepoint "All Java threads are running in native, blocked in OS or stopped at safepoint" [Src: HotSpot jdk-25-ga, safepoint.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.hpp). No Java code can change a reference or a frame, so a collector can scan roots and move objects, and a thread dump can walk stacks that hold still.
+- **What runs at one.** Each such job is a named VM operation. JDK 25's list holds every collector's pauses and non-GC work such as `ThreadDump`, `FindDeadlocks`, `HeapDumper`, `GC_HeapInspection`, `RedefineClasses` and `DeoptimizeAll` [Src: HotSpot jdk-25-ga, vmOperation.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperation.hpp). In the lab, `Thread.getAllStackTraces()` logged a `ThreadDump` safepoint and `ThreadMXBean.findDeadlockedThreads()` a `FindDeadlocks` one, in a JVM that collected nothing [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java).
+- **How threads get there.** Interpreted code checks the poll at branches and returns; compiled code reads a polling page that faults when armed; a thread in native code is not waited for and blocks only when it returns to Java; blocked threads are already safe [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp). C2 removes the poll from *counted* loops (an `int` index with a known bound) unless `-XX:+UseCountedLoopSafepoints` is on, and the default depends on the collector: G1, ZGC and Shenandoah keep a poll every 1,000 iterations through loop strip mining, Serial and Parallel do not [Src: HotSpot jdk-25-ga, loopnode.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/loopnode.cpp) [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+- **Time-to-safepoint.** The threads that stopped first sit idle while the VM waits for the last one, so the application's stop is TTSP plus the operation plus restarting. In the lab, a C2-compiled counted loop under Serial held a `System.gc()` safepoint for about 2 s against 0.11 ms with strip mining on [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+- **Handshakes.** Since Java 10, many operations that used to stop every thread stop one at a time: a thread-local handshake runs a callback on each target thread "without performing a global VM safepoint" [Doc: JEP 312](https://openjdk.org/jeps/312). They still wait for the target to reach a poll, and `-Xlog:handshake` logs them ([§9](#9-safepoints-and-time-to-safepoint)).
+
+**Reading the log.** One line per safepoint, at info level on the `safepoint` tag [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp):
+
+```text
+[0.288s][info][safepoint] Safepoint "G1CollectFull", Time since last: 272215995 ns, Reaching safepoint: 99967 ns, At safepoint: 4493895 ns, Leaving safepoint: 57365 ns, Total: 4651227 ns, Threads: 2 runnable, 11 total
+```
+
+The operation name says what stopped the world; `Reaching safepoint` is TTSP; `At safepoint` is the operation, which for a GC is the pause the GC log shows; `Total` is the whole stop; `Threads: 2 runnable` counts the threads still running at the first check, the ones the VM had to wait for; many short `Time since last` values in a row are a safepoint storm [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java). The Java 8 flags `PrintGCApplicationStoppedTime` and `PrintGCApplicationConcurrentTime` both map to this tag [Doc: java 25 man page, Convert GC Logging Flags to Xlog](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#convert-gc-logging-flags-to-xlog); `-XX:+PrintSafepointStatistics`, which the old answer recommends, was deprecated in 11, expired in 13, and stops a Java 25 JVM as an unrecognized option; its replacement is `-Xlog:safepoint+stats` [Src: HotSpot jdk-11+28, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-11+28/src/hotspot/share/runtime/arguments.cpp) [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java).
+
+**Code.** The production configuration that keeps both logs, and the diagnostic flags for a staging run that name the late thread ([§9](#9-safepoints-and-time-to-safepoint) explains each):
+
+```bash
+java -Xlog:gc*,safepoint:file=/var/log/app/gc-%p.log:time,uptime,level,tags:filecount=10,filesize=20m -jar app.jar
+# Staging only (not in the man page): print the threads that have not stopped after 100 ms, and per-operation statistics
+java -XX:+SafepointTimeout -XX:SafepointTimeoutDelay=100 -Xlog:safepoint,safepoint+stats -jar app.jar
+```
+
+**Follow-ups an interviewer will ask.**
+- *Does `-Xlog:gc*` include the safepoint lines?* No: `gc*` selects tag sets that contain `gc`, and `safepoint` is a separate tag, so a Java 8 configuration migrated to `-Xlog:gc*` alone silently loses the stopped-time lines; name both [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java).
+- *Does a thread blocked in a long JNI or database driver call delay the safepoint?* Not while it is in native code: the VM does not wait for it, and it stops when it returns to Java [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp). The thread that delays a safepoint is running compiled Java code without a poll.
+- *Do ZGC and Shenandoah need safepoints?* Yes, for their short pauses (`ZMarkStartYoung`, `ShenandoahInitMark` and others in the operation list); they keep the work inside each one small, and process thread stacks concurrently ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes), [Q09.17](#q09-17)). Their safepoints wait for slow threads like any other.
+- *Is it safe to call `ThreadMXBean.dumpAllThreads` from a health check?* It is a global safepoint every time, so a check every few seconds adds stops that each wait for the slowest thread; use JFR's sampling instead ([§9](#9-safepoints-and-time-to-safepoint), [10](10-jvm-performance-and-troubleshooting.md)).
+
+**Trap to avoid.** Saying "safepoints are GC pauses". A safepoint is the mechanism that stops threads; GC is one of its users, the stop includes the time to get there, and only `-Xlog:safepoint` measures it.
+
+</details>
 
 <a id="q09-28"></a>
 ### Q09.28 · Bug hunt · The GC pause was 3 ms but the application stopped for 600 ms: find the loop that delays the safepoint
+<!-- ledger: architect-md-04-05 -->
+
+A quote service runs on G1. To "squeeze out throughput", its start script was copied from a tuning post:
+
+```bash
+JAVA_OPTS="-XX:+UseG1GC -Xmx2g -XX:-UseCountedLoopSafepoints -Xlog:gc,safepoint:file=gc.log:time,uptime"
+```
+
+Since then, every few minutes all request threads freeze at once for about 600 ms. The GC log shows young pauses of 3 ms at those moments, and the safepoint line next to each says `Reaching safepoint: 598000000 ns, At safepoint: 3100000 ns … Threads: 1 runnable`. Besides the request threads, the service runs these three background threads (the lab's version of them):
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m09/outputs/Q09_28.java
+    // Monte Carlo estimate: the share of simulated paths whose loss falls in the worst 5%.
+    public static double lossProbability(int paths, long seed) {
+        long state = seed;
+        long losses = 0;
+        for (int path = 0; path < paths; path++) {
+            state = state * 6364136223846793005L + 1442695040888963407L; // next pseudo-random step
+            if ((state >>> 33) % 100 < 5) {
+                losses++;
+            }
+        }
+        return (double) losses / paths;
+    }
+
+    private static void refreshCaches() {
+        try {
+            while (true) {
+                Thread.sleep(60_000);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void writeAudit() {
+        synchronized (AUDIT_LOCK) {
+            try {
+                AUDIT_LOCK.wait();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+```
+
+A scheduler thread named `risk-job` calls `lossProbability(1_500_000_000, seed)`; `cache-refresher` runs `refreshCaches()`; `audit-writer` runs `writeAudit()`. Which thread delays the safepoint, why, and what is the fix?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The `risk-job` thread, inside the `for (int path = 0; path < paths; path++)` loop. It is a counted loop (an `int` index, a stride of one, a bound fixed before the loop starts), so C2 compiles it without a safepoint poll unless `UseCountedLoopSafepoints` is on, and the start script turned it off. When a young collection is requested, every other thread stops within microseconds and then waits until the risk job's 1.5-billion-iteration loop ends or the method returns: that wait is the 598 ms of `Reaching safepoint`, and the 3 ms GC pause comes after it. The sleeping and waiting threads are not the problem, because blocked threads already count as stopped. The fix: delete `-XX:-UseCountedLoopSafepoints`, which restores G1's default of a poll every 1,000 iterations.
+
+**Full explanation.** Work from the log line to the code:
+
+1. **The stop is not the collector's.** `At safepoint` (3.1 ms) is the pause the GC log reports; `Reaching safepoint` (598 ms) is the time-to-safepoint, almost the whole `Total` ([Q09.27](#q09-27)). The collector is fast; something kept the VM from starting it.
+2. **One thread was late.** `Threads: 1 runnable` means one thread was still running when the VM first checked; every other Java thread was already stopped or safe [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp).
+3. **Which thread could keep running?** Not `cache-refresher`: a sleeping thread is blocked, and "blocked threads" are safe and cannot leave the blocking call until the operation ends. Not `audit-writer`: waiting on a monitor is the same case [Src: HotSpot jdk-25-ga, safepoint.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/safepoint.cpp). Only `risk-job` is running Java code.
+4. **Why that loop has no poll.** C2 keeps a safepoint in loops that are not counted loops and removes it from counted loops unless `UseCountedLoopSafepoints` is set [Src: HotSpot jdk-25-ga, loopnode.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/loopnode.cpp). `lossProbability`'s loop is the textbook counted loop, and its body has no call that could carry a poll. G1 turns the flag on with `LoopStripMiningIter=1000` "to offer better pause time guarantees" [Src: HotSpot jdk-25-ga, g1Arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1Arguments.cpp); `-XX:-UseCountedLoopSafepoints` on the command line takes that away.
+5. **Why "every few minutes".** The stop happens only when a safepoint is requested while the risk job is inside the loop; how long it lasts depends on how much of the loop is left, which is why the stops vary in length and cluster around the job's schedule.
+
+The lab runs exactly these threads in a child JVM under G1, waits until `risk-job` has used 50 ms of CPU, and calls `System.gc()`. With the copied flag: `Pause Full (System.gc()) 4M->1M(10M) 8.623ms` in the GC log, and `Safepoint "G1CollectFull", … Reaching safepoint: 2864777904 ns, At safepoint: 8819448 ns, … Total: 2873621422 ns, Threads: 1 runnable, 14 total` in the safepoint log, with `System.gc()` returning after 2,874 ms; without the flag, reaching took 0.1 ms (one run each, 2026-12-10; the lab's loop is longer than the scenario's, so its stop is longer). The test asserts more than 300 ms of reaching time and over 90% of the stop with the flag, one runnable thread, a GC pause under a tenth of the stop, and at least ten times less reaching time without the flag; and with `-XX:+SafepointTimeout -XX:SafepointTimeoutDelay=200` the JVM names `"risk-job"` as the thread that did not reach the safepoint and names neither of the other two; green in 3 of 3 runs [Lab: Q09OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java).
+
+The fix: remove `-XX:-UseCountedLoopSafepoints` from `JAVA_OPTS`. G1's default then strip-mines the loop: "Safepoints are kept in the outer loop while the inner loop can execute at full speed", with 1,000 iterations per inner loop [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java). Then confirm with the same log: `Reaching safepoint` back in microseconds at the risk job's run times.
+
+**Follow-ups an interviewer will ask.**
+- *How would you find the thread if the code were not in front of you?* Run a staging copy with `-XX:+SafepointTimeout -XX:SafepointTimeoutDelay=100`: the JVM prints the threads that have not reached the safepoint after the delay, by name and state ([§9](#9-safepoints-and-time-to-safepoint)); then a CPU profile of that thread names the method ([10](10-jvm-performance-and-troubleshooting.md)). Naming threads is what makes this output useful.
+- *What if the service must run Parallel for throughput?* Then the default is no poll in counted loops, and the same stall appears without any flag; add both `-XX:+UseCountedLoopSafepoints` and `-XX:LoopStripMiningIter=1000`, because the first alone polls on every iteration, and measure the throughput you gave back ([§9](#9-safepoints-and-time-to-safepoint)'s Production scenario) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+- *Why did the GC log look healthy?* Its pause duration is measured from the start of the operation, after every thread has stopped, so the 598 ms of waiting is in no GC line; only the safepoint log has it ([§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) [Lab: TimeToSafepointTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/TimeToSafepointTest.java).
+- *Would ZGC avoid the stall?* No: ZGC's pauses are safepoints too, and it enables the same counted-loop polls; with the flag turned off it would wait for the loop the same way ([Q09.27](#q09-27)) [Src: HotSpot jdk-25-ga, zArguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/z/zArguments.cpp).
+
+**Trap to avoid.** Blaming the thread that sleeps for a minute, or the one blocked on a lock, because they "never respond". Blocked threads are the easiest for a safepoint; the dangerous thread is the busiest one, running compiled code with no poll.
+
+</details>
 
 <!-- /TASK: QB-M09-04 -->
 

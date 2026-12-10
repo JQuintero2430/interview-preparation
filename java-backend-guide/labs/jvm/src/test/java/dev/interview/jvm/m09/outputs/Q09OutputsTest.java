@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.sun.management.OperatingSystemMXBean;
 import dev.interview.jvm.m09.s05.CacheChurnWorkload;
+import dev.interview.jvm.m09.s09.SafepointLogLine;
 import dev.interview.jvm.m09.support.GcLogLines;
 import dev.interview.jvm.m09.support.GcLogLines.Pause;
 import dev.interview.jvm.support.ChildJvm;
@@ -26,6 +27,9 @@ class Q09OutputsTest {
     private static final Pattern CYCLE_START = Pattern.compile("GC\\((\\d+)\\) Concurrent Mark Cycle$");
     private static final long SERVER_CLASS_MEMORY = 1792L * 1024 * 1024;
     private static final Pattern HEAP_USED = Pattern.compile("heap used: (\\d+) MB");
+    private static final Pattern TRAFFIC = Pattern.compile("young=(\\d+) full=(\\d+) young ms=(\\d+) full ms=(\\d+)");
+    private static final List<String> FIXED_YOUNG_128M = List.of("-XX:+UseSerialGC", "-Xms128m", "-Xmx128m", "-Xmn32m");
+    private static final long MS = 1_000_000L;
 
     @ParameterizedTest(name = "{0}")
     @ValueSource(
@@ -214,6 +218,120 @@ class Q09OutputsTest {
         Pause clearedAll = fullPauses.get(fullPauses.size() - 1);
         assertThat(keptAll.afterMb()).isGreaterThanOrEqualTo(75);
         assertThat(clearedAll.afterMb()).isLessThan(10);
+    }
+
+    @Test
+    @DisplayName("Q09.24 · the same traffic in a four times larger heap runs a fifth of the young collections and no"
+            + " full collection")
+    void q09_24_largerHeapCollectsLessOften() throws Exception {
+        Traffic small = traffic(FIXED_YOUNG_128M, 1000, 40_000);
+        Traffic large = traffic(List.of("-XX:+UseSerialGC", "-Xms512m", "-Xmx512m"), 1000, 40_000);
+
+        assertThat(small.full()).isPositive();
+        assertThat(large.full()).isZero();
+        assertThat(large.young() * 3).isLessThan(small.young());
+    }
+
+    @Test
+    @DisplayName("Q09.24 · with promoted garbage piling up, a 1 GB heap runs far fewer full collections than a 128 MB"
+            + " heap, and each one takes longer")
+    void q09_24_largerHeapLongerFullCollections() throws Exception {
+        Traffic small = traffic(FIXED_YOUNG_128M, 3000, 400_000);
+        Traffic large = traffic(List.of("-XX:+UseSerialGC", "-Xms1g", "-Xmx1g", "-Xmn32m"), 3000, 400_000);
+
+        assertThat(large.full()).isPositive();
+        assertThat(large.full() * 5).isLessThan(small.full());
+        assertThat(large.fullMillis() / large.full()).isGreaterThan(small.fullMillis() / small.full());
+    }
+
+    @Test
+    @DisplayName("Q09.26 · ten times the requests in flight overflows the survivors: tenuring threshold 1, longer young"
+            + " pauses and full collections; one tenth keeps threshold 15 and no full collection")
+    void q09_26_requestsInFlightOverflowSurvivors() throws Exception {
+        var options = new ArrayList<>(FIXED_YOUNG_128M);
+        options.add("-Xlog:gc+age=debug");
+        var normal = ChildJvm.run(Q09_26.class.getName(), options, List.of("100", "40000"));
+        var peak = ChildJvm.run(Q09_26.class.getName(), options, List.of("1000", "40000"));
+        Traffic normalTraffic = Traffic.of(normal.lines());
+        Traffic peakTraffic = Traffic.of(peak.lines());
+
+        assertThat(normal.lines())
+                .filteredOn(line -> line.contains("new threshold"))
+                .isNotEmpty()
+                .allSatisfy(line -> assertThat(line).contains("new threshold 15 "));
+        assertThat(peak.lines())
+                .filteredOn(line -> line.contains("new threshold"))
+                .isNotEmpty()
+                .allSatisfy(line -> assertThat(line).contains("new threshold 1 "));
+        assertThat(normalTraffic.full()).isZero();
+        assertThat(peakTraffic.full()).isPositive();
+        assertThat(peakTraffic.youngMillis()).isGreaterThan(normalTraffic.youngMillis() * 3);
+    }
+
+    @Test
+    @DisplayName("Q09.28 · with -XX:-UseCountedLoopSafepoints the risk job holds G1's safepoint for hundreds of"
+            + " milliseconds while the pause itself is short; without the flag it does not")
+    void q09_28_riskLoopDelaysTheSafepoint() throws Exception {
+        var withFlag = riskService("-XX:-UseCountedLoopSafepoints");
+        var withoutFlag = riskService();
+        SafepointLogLine late = gcSafepoint(withFlag);
+        SafepointLogLine prompt = gcSafepoint(withoutFlag);
+        Pause pause = GcLogLines.pauses(withFlag.lines()).getFirst();
+
+        assertThat(late.reachingNanos()).isGreaterThan(300 * MS);
+        assertThat(late.reachingShare()).isGreaterThan(0.9);
+        assertThat(late.runnableThreads()).isEqualTo(1);
+        assertThat(pause.millis() * MS * 10).isLessThan(late.totalNanos());
+        assertThat(prompt.reachingNanos() * 10).isLessThan(late.reachingNanos());
+    }
+
+    @Test
+    @DisplayName("Q09.28 · SafepointTimeout names the risk job; the sleeping and waiting threads are already safe")
+    void q09_28_safepointTimeoutNamesTheRiskJob() throws Exception {
+        var result =
+                riskService("-XX:-UseCountedLoopSafepoints", "-XX:+SafepointTimeout", "-XX:SafepointTimeoutDelay=200");
+
+        assertThat(result.lines())
+                .anySatisfy(line -> assertThat(line).contains("[warning][safepoint] # \"risk-job\""))
+                .noneSatisfy(line -> assertThat(line).contains("\"cache-refresher\""))
+                .noneSatisfy(line -> assertThat(line).contains("\"audit-writer\""));
+    }
+
+    private static ChildJvm.Result riskService(String... flags) throws Exception {
+        var options = new ArrayList<>(List.of("-XX:+UseG1GC", "-Xmx64m", "-Xlog:gc,safepoint"));
+        options.addAll(List.of(flags));
+        var result = ChildJvm.run(Q09_28.class.getName(), options, List.of());
+        assertThat(result.exitCode()).as(String.join("\n", result.lines())).isZero();
+        return result;
+    }
+
+    private static SafepointLogLine gcSafepoint(ChildJvm.Result result) {
+        return result.lines().stream()
+                .map(SafepointLogLine::parse)
+                .flatMap(Optional::stream)
+                .filter(line -> line.operation().equals("G1CollectFull"))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private static Traffic traffic(List<String> options, int inFlight, int requests) throws Exception {
+        var result = ChildJvm.run(
+                Q09_26.class.getName(), options, List.of(String.valueOf(inFlight), String.valueOf(requests)));
+        assertThat(result.exitCode()).isZero();
+        return Traffic.of(result.lines());
+    }
+
+    // The summary line Q09_26 prints after its run.
+    private record Traffic(long young, long full, long youngMillis, long fullMillis) {
+        static Traffic of(List<String> lines) {
+            var matcher = TRAFFIC.matcher(lines.getLast());
+            assertThat(matcher.matches()).as(lines.getLast()).isTrue();
+            return new Traffic(
+                    Long.parseLong(matcher.group(1)),
+                    Long.parseLong(matcher.group(2)),
+                    Long.parseLong(matcher.group(3)),
+                    Long.parseLong(matcher.group(4)));
+        }
     }
 
     private static long heapUsedMb(String report) {

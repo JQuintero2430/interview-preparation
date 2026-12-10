@@ -1413,6 +1413,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html
 - https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/
+- https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-serviceability-options-for-java
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-the-jdk_java_options-launcher-environment-variable
 - https://www.oracle.com/java/technologies/javase/8u191-relnotes.html
