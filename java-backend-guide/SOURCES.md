@@ -1445,6 +1445,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1VMOperations.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1VMOperations.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/jfr/metadata/metadata.xml
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/System.LoggerFinder.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html#close()
 
 ## 17 spring-transactions
 

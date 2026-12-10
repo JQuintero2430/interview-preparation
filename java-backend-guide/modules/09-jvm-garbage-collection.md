@@ -3602,6 +3602,202 @@ All twelve tests passed in each of three runs in this task.
 <!-- TASK: EX-M09-02 -->
 <a id="ex09-2"></a>
 ### Exercise 09.2 · Retire a finalizer: `AutoCloseable` plus a `Cleaner` safety net
+
+**Problem.** A library you maintain wraps off-heap memory in `NativeBuffer`. It frees its block in `finalize`, "in case the caller forgets". [§7](#7-reference-types-cleaner-and-the-end-of-finalization) explains why that has to go: `Object.finalize` is deprecated for removal, the free waits for a collection, every finalizer shares one thread, and nobody learns that a caller forgot. Replace it with `SafeNativeBuffer`, which a caller closes with try-with-resources. A `Cleaner` still frees the block if the caller forgets, and when it does, it logs the leak so the forgotten `close()` gets fixed. [Q09.21](#q09-21) is the interview version of this design; here you build it and prove each property with a test. This is the class you are given:
+
+```java
+package dev.interview.jvm.m09.ex2;
+
+// The legacy class the exercise retires. It frees its block in finalize "in case the caller forgets": the free
+// waits for a collection, runs on the single Finalizer thread, and never tells anyone that a caller forgot.
+public class NativeBuffer {
+
+    private final ResourceRegistry registry;
+    private final long id;
+
+    public NativeBuffer(ResourceRegistry registry, int capacity) {
+        this.registry = registry;
+        this.id = registry.allocate(capacity);
+    }
+
+    public long id() {
+        return id;
+    }
+
+    public void put(int index, byte value) {
+        registry.put(id, index, value);
+    }
+
+    public byte get(int index) {
+        return registry.get(id, index);
+    }
+
+    @Override
+    @SuppressWarnings("removal")
+    protected void finalize() {
+        registry.free(id);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex2/NativeBuffer.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex2/NativeBuffer.java)</sub>
+
+`ResourceRegistry` (given) stands in for the native allocator, the way `HandleTable` does in [§7](#7-reference-types-cleaner-and-the-end-of-finalization). `allocate(capacity)` returns a block id, `put` and `get` read and write the block, and `free(id)` counts the frees, so a test can see a leak (0 frees) or a double free (2). `awaitFree(id, limit)` waits for the first free, and `put` or `get` on a freed block throws, the way native memory would crash or, worse, not crash [Lab: ResourceRegistry](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex2/ResourceRegistry.java).
+
+**Constraints.** JDK only: `java.lang.ref.Cleaner`, `Reference.reachabilityFence` and `System.Logger`, no logging library and no `finalize`. One `Cleaner` for the whole class, because each cleaner owns a thread [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html). The public API stays `id()`, `put(index, value)` and `get(index)`, plus `close()`. Tests never sleep: a test that needs the collector requests a collection at most 20 times and waits on `awaitFree` after each request, the bounded polling of [§7](#7-reference-types-cleaner-and-the-end-of-finalization).
+
+**Acceptance criteria.**
+- [ ] (1) `SafeNativeBuffer` implements `AutoCloseable`, and `close()` frees the block exactly once, even when it is called twice or from two threads at the same moment (both calls return, one free).
+- [ ] (2) It registers a `Cleaner` action whose state is a static nested class holding only what the free needs: a test inspects the action class by reflection and finds it static, with no field of type `SafeNativeBuffer` (or of a type that could hold one).
+- [ ] (3) A buffer that is never closed is freed by the `Cleaner`, exactly once, after it becomes unreachable (bounded `System.gc()` requests, the registry's free count).
+- [ ] (4) The safety net logs a warning, `buffer <id> leaked, released by Cleaner`, that names the buffer id, and the `close()` paths (once, twice, try-with-resources, two threads) never log it.
+- [ ] (5) Using a closed buffer throws `IllegalStateException`; the solution explains why `Reference.reachabilityFence(this)` is needed in the methods that use the block, in the shape of the `Reference` Javadoc's example.
+
+<details><summary>Hint 1</summary>
+
+`Cleanable.clean()` already gives you "exactly once": the action "is invoked at most once regardless of the number of calls to `clean`" [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html). So `close()` does not free anything itself; it calls `clean()`. Then the only question for criterion (4) is how the action knows who called it. Give the action object a flag that `close()` sets before calling `clean()`.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Read the field types of the action class, not its source. An inner class gets a hidden field for its enclosing buffer, and so does a lambda that reads a buffer field: on JDK 25.0.5.1 they showed up as `final Probe Probe$Inner.this$0` and `private final Probe Probe$$Lambda/0x….arg$1` in a throwaway probe (observed 2026-12-10). That field is exactly the reference that keeps the buffer reachable. For criterion (3), allocate the buffer in a separate helper method that returns only the id, so no local of the test method holds the buffer. For criterion (4), `System.getLogger` is backed by `java.util.logging` when no other `LoggerFinder` is installed [Doc: Java 25 API, System.LoggerFinder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/System.LoggerFinder.html), so a test can add a `Handler` to the `java.util.logging.Logger` of the same name.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Make release an explicit operation with a single implementation, the `Release` action, and give it two callers: `close()` on the normal path and the `Cleaner` on the forgotten one. `Cleanable.clean()` decides which caller runs it, so the exactly-once logic is the JDK's and not yours. The action carries two flags, one saying the owner closed the buffer, the other saying the block is gone, and it reads nothing from the buffer itself.
+
+1. **The action is a static nested class.** `Release` holds the registry, the block id and two `volatile` flags. Being static, it has no hidden reference to the enclosing instance, so the buffer can become phantom reachable. It cannot be a record here, because its flags change after construction. The rule it obeys is the Javadoc's: "the cleaning action must not refer to the object being registered. If so, the object will not become phantom reachable and the cleaning action will not be invoked automatically" [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html).
+2. **Register in the constructor.** The constructor allocates the block, builds the `Release`, keeps a reference to it (the buffer may reference its action; only the reverse is forbidden), and registers `this` with the shared `CLEANER`.
+3. **`close()` marks, then cleans.** It sets `closedByOwner`, then calls `cleanable.clean()`. In the JDK, `clean()` runs the action only if it is the call that removes the registration from the cleaner's list (`if (list.remove(this)) { … performCleanup(); }`) [Src: JDK 25, jdk.internal.ref.PhantomCleanable](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/PhantomCleanable.java). So a second `close()`, a concurrent `close()` and a late `Cleaner` all find nothing to do.
+4. **The action logs only for the forgotten path.** `run()` sets `released`, logs a warning when `closedByOwner` is false, then frees the block. Logging before the free means that a test waiting for the free also sees the log record.
+5. **Use checks the flag and fences `this`.** `put` and `get` throw `IllegalStateException` when `released` is set, and end with `Reference.reachabilityFence(this)` in a `finally` block. `close()` also ends with a fence, for the reason after the code.
+
+```java
+package dev.interview.jvm.m09.ex2;
+
+import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
+
+// The replacement for NativeBuffer. close() frees the block deterministically, exactly once; the Cleaner is only a
+// safety net for a caller who forgets close(), and when it fires it logs the leak.
+public final class SafeNativeBuffer implements AutoCloseable {
+
+    // One Cleaner, so one thread, for every buffer of the library.
+    private static final Cleaner CLEANER = Cleaner.create();
+    private static final System.Logger LOG = System.getLogger(SafeNativeBuffer.class.getName());
+
+    private final ResourceRegistry registry;
+    private final long id;
+    private final Release release;
+    private final Cleaner.Cleanable cleanable;
+
+    public SafeNativeBuffer(ResourceRegistry registry, int capacity) {
+        this.registry = registry;
+        this.id = registry.allocate(capacity);
+        this.release = new Release(registry, id);
+        this.cleanable = CLEANER.register(this, release);
+    }
+
+    public long id() {
+        return id;
+    }
+
+    public void put(int index, byte value) {
+        try {
+            release.checkOpen();
+            registry.put(id, index, value);
+        } finally {
+            // The fields are read before the call; without the fence this object could become unreachable there,
+            // and the Cleaner could free the block while put() is still writing to it.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    public byte get(int index) {
+        try {
+            release.checkOpen();
+            return registry.get(id, index);
+        } finally {
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    @Override
+    public void close() {
+        try {
+            release.closedByOwner();
+            cleanable.clean(); // runs Release at most once, whoever gets there first and however many times
+        } finally {
+            // Keeps this reachable until clean() has unregistered the action, so the Cleaner can never run it in
+            // the middle of close() and log a leak that is not one.
+            Reference.reachabilityFence(this);
+        }
+    }
+
+    // Static nested: it has no hidden reference to the SafeNativeBuffer, which therefore can become phantom
+    // reachable. It holds only what the free needs, the registry and the block id.
+    static final class Release implements Runnable {
+
+        private final ResourceRegistry registry;
+        private final long id;
+        private volatile boolean closedByOwner;
+        private volatile boolean released;
+
+        Release(ResourceRegistry registry, long id) {
+            this.registry = registry;
+            this.id = id;
+        }
+
+        void closedByOwner() {
+            closedByOwner = true;
+        }
+
+        void checkOpen() {
+            if (released) {
+                throw new IllegalStateException("buffer " + id + " is closed");
+            }
+        }
+
+        @Override
+        public void run() {
+            released = true;
+            if (!closedByOwner) {
+                LOG.log(
+                        System.Logger.Level.WARNING,
+                        "buffer {0} leaked, released by Cleaner: close() was never called",
+                        Long.toString(id));
+            }
+            registry.free(id);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex2/SafeNativeBuffer.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex2/SafeNativeBuffer.java)</sub>
+
+**Why the fences.** The `Reference` Javadoc shows the race with a class `Resource` whose bookkeeping lives in a static `externalResourceArray`, indexed by an `int myIndex` field. Its `action()` reads `int i = this.myIndex;`, commented as the "last use of 'this' Resource in action()", then calls `Resource.update(externalResourceArray[i])`, and calls `Reference.reachabilityFence(this)` in a `finally` block. The Javadoc explains that the VM "can move the loading of values from the object's fields to occur earlier", after which the object "becomes unreachable, and the method can continue running using the obtained values". A caller such as `new Resource().action()` holds no other reference, so a cleanup thread could free the external resource while `update` is still using it [Doc: Java 25 API, Reference.reachabilityFence](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)). `put` has the same shape: it reads `this.registry` and `this.id`, and the rest of the work uses only those values. Without the fence, `new SafeNativeBuffer(registry, 16).put(0, x)` could end the buffer's reachability inside `registry.put`, and the `Cleaner` thread could free the block the write is using. The fence in `close()` covers a quieter race. `close()` reads `this.release` and `this.cleanable`, and nothing after that needs `this`. Without the fence the `Cleaner` could find the buffer phantom reachable during `close()` and run the action on its own thread. The free would still happen once, but the action might not see `closedByOwner` and could log a leak that is not one. The fence keeps the buffer reachable until `clean()` has removed the registration. The `Reference` Javadoc also gives it a memory guarantee: "Actions in a thread prior to calling `reachabilityFence(x)` *happen-before* the garbage collector clears any reference to `x`" [Doc: Java 25 API, Reference.reachabilityFence](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)). No test asserts either race, because whether the JIT ends reachability early depends on compilation ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)); the fences rest on the specification. The Javadoc's alternative, `synchronized (this)` around every access, also works [Doc: Java 25 API, Reference.reachabilityFence](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Reference.html#reachabilityFence(java.lang.Object)), but it would make every `put` take a lock.
+
+**How each criterion is met** [Lab: SafeNativeBufferTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex2/SafeNativeBufferTest.java). Each test uses its own `ResourceRegistry`, and the logging tests listen on the `java.util.logging` logger named after `SafeNativeBuffer` through a recording `Handler`. They filter records by buffer id, because a buffer leaked by another test can be logged at any later time.
+- (1) `Ex09.2 · (1) close() frees the block exactly once, however many times it is called`: a buffer used inside try-with-resources and closed once more inside the block is freed once. `Ex09.2 · (1) two threads closing at once both return, and the block is freed once`: two platform threads wait on one latch and then both call `close()`. Both joins finish within 5 seconds and the free count is 1, in each of 20 repetitions (`@RepeatedTest(20)`).
+- (2) `Ex09.2 · (2) the cleaning action is a static nested class with no field that can reach the buffer`: exactly one nested class of `SafeNativeBuffer` implements `Runnable`. It is static, and its declared field types are only `ResourceRegistry`, `long` and `boolean`: no `SafeNativeBuffer`, no `Object`, no `Runnable`.
+- (3) `Ex09.2 · (3) a buffer nobody closes is freed once by the Cleaner after it becomes unreachable`: a helper allocates a buffer, writes to it and returns only its id. Within at most 20 collection requests the registry reports the free, and the count is 1.
+- (4) `Ex09.2 · (4) the safety net logs a leak warning that names the buffer id`: after the `Cleaner` frees a forgotten buffer, exactly one record mentions that buffer. Its level is `WARNING` and its message is `buffer <id> leaked, released by Cleaner: close() was never called`. `Ex09.2 · (4) close() never logs the warning: single, repeated, try-with-resources or concurrent`: four buffers closed in those four ways, followed by a collection request, leave no leak record.
+- (5) `Ex09.2 · (5) a closed buffer refuses put and get with IllegalStateException`: after `close()`, both `put` and `get` throw `IllegalStateException` with the message `buffer <id> is closed`, and the block was freed once. The fence half of the criterion is the explanation above.
+
+All six test methods (26 runs with the repetitions) passed in each of three runs in this task (2026-12-10, JDK 25.0.5.1).
+
+**Alternative approach:** if the resource is off-heap memory, let the FFM API own it ([08 §8](08-jvm-memory-and-class-loading.md#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)). Back each buffer with a `MemorySegment` from its own `Arena.ofShared()`, and make `close()` close the arena. After a successful close, "all the memory segments associated with it can no longer be accessed", and the backing memory is released; an access to a segment of a closed arena throws `IllegalStateException` [Doc: Java 25 API, Arena](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html) [Doc: Java 25 API, Arena.close](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html#close()). `Arena.ofAuto()` instead frees the memory when the garbage collector finds its segments unreachable, a built-in `Cleaner`-style release with no `close()` [Doc: Java 25 API, Arena](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html). **Trade-offs:** the arena gives you the liveness checks and the release for free, and it also refuses to close while a segment "is being accessed concurrently, e.g. by a downcall method handle", which this exercise's buffer does not handle (see the second follow-up). But `Arena.close()` is deliberately "not idempotent": a second close always throws `IllegalStateException` [Doc: Java 25 API, Arena.close](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html#close()). A wrapper whose callers may close twice still needs its own once-only guard, and no arena kind reports a forgotten close. The `Cleaner` design fits any resource (file descriptors, sockets, native handles from JNI) and adds the leak report. For plain off-heap memory, wrap a shared arena in a class like this one: `close()` calls `clean()`, and the action closes the arena.
+
+**Interviewer follow-ups.**
+- *The leak log says which buffer leaked, but not who forgot to close it.* Record the allocation site. Create a `Throwable` in the constructor, store it in `Release` (never in the buffer's other state), and pass it as the log record's throwable, so the warning prints the stack of the code that allocated the buffer. Filling in a stack trace on every allocation costs time and memory, so enable it with a system property in tests and staging, or sample one allocation in N in production. Store it in `Release`, not in a field of the buffer, because only the action is still alive when the leak is reported.
+- *One thread calls `close()` while another is inside `put()`.* The `released` check and the write are two steps, so the write can pass the check and then hit a freed block. In this lab that is the registry's "use after free" `IllegalStateException`; in native code it is a crash or silent corruption. Either make use and close mutually exclusive (a read-write lock: `put` and `get` take the read lock, `close()` the write lock), or count users and let `close()` fail while the count is non-zero, which is what a shared arena does when a segment is being accessed concurrently [Doc: Java 25 API, Arena.close](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html#close()). Which one fits depends on whether `close()` may wait for users or must fail fast.
+- *How do you make sure nothing in the codebase still leaks?* Turn the warning into a test failure. Install the same kind of recording handler from a JUnit extension, request a collection at the end of each test class, wait for the `Cleaner` with a bounded poll, and fail the class if any leak record appeared. Run the load tests with `--finalization=disabled` while the legacy `NativeBuffer` still exists ([§7](#7-reference-types-cleaner-and-the-end-of-finalization)), so that any caller still relying on its finalizer shows up as a growing block count.
+- *Why not free in `close()` directly and keep the `Cleaner` only for leaks?* Then two code paths free the same block, and you have to coordinate them yourself: an `AtomicBoolean` to stop a double free, and a way to unregister the action after a normal close so that it does not fire later. `clean()` already does both: it removes the registration and runs the action once, on the calling thread [Src: JDK 25, jdk.internal.ref.PhantomCleanable](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/PhantomCleanable.java). "The most efficient use is to explicitly invoke the `clean` method when the object is closed or no longer needed" [Doc: Java 25 API, Cleaner](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ref/Cleaner.html).
+
+**Tests:** [SafeNativeBufferTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex2/SafeNativeBufferTest.java).
+
+</details>
 <!-- /TASK: EX-M09-02 -->
 
 <!-- TASK: EX-M09-03 -->
