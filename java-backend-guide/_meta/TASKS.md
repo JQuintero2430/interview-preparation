@@ -2254,15 +2254,15 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
 - Done by: S20261210-1013-claudecode-cloud (main session)
 
 ### HOUSE-17 · S · `ShenandoahCycleTest` degenerated-cycle child can thrash past its 60 s limit (found by CLOSE-M09)
-- Status: `in_progress` · Deps: CLOSE-M09 · needs: none
+- Status: `done` · Deps: CLOSE-M09 · needs: none
 - Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m09/s06/ShenandoahCycleTest.java` (the `degeneratedCycles_withoutHeadroom` test only), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the test and `m09/s06/LiveSetChurn` (read-only main); `support.ChildJvm` (read-only, 60 s limit); 09 §6 text that cites the test (must stay true).
 - Finding: in CLOSE-M09's first full build (2026-12-10, row 8 without Docker, 4 CPUs) `degeneratedCycles_withoutHeadroom` failed with `IllegalStateException: dev.interview.jvm.m09.s06.LiveSetChurn did not finish in 60 s` (`-XX:+UseShenandoahGC -Xmx128m`, 40 MB live, 2,000 MB allocated). The same test passed in 2.5 s in two standalone runs right after, and in every earlier full build, so the child sometimes thrashes in degenerated and full cycles instead of finishing. The claim it proves (degenerated cycles without headroom) is not in doubt; the workload is too long for its failure mode.
 - Acceptance: the child does far less allocation once degeneration is proven (for example a smaller total for the 128 MB run, enough to log `Pause Degenerated GC (` in 3 of 3 manual runs), same assertions; the test passes in 10 of 10 consecutive `surefire:test -Dtest='ShenandoahCycleTest'` runs and in one full row-8 build; spotless (row 4); 09 §6 still matches what the test shows.
-- Done by: 
+- Done by: S20261210-1013-claudecode-cloud (main session)
 
 ### REVIEW-M09 · L
-- Status: `todo` · Deps: CLOSE-M09 · needs: none
+- Status: `in_progress` · Deps: CLOSE-M09 · needs: none
 - Files touched: `_meta/reviews/REVIEW-M09.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: RUN.md §4 (independent review); the module file; [M09](modules/M09.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
 - Acceptance: run in a session different from every `Done by` session of M09's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M09; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
