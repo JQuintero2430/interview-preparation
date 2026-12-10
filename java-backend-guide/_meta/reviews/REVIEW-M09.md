@@ -1,0 +1,34 @@
+# REVIEW-M09
+
+- Route: a fresh read-only subagent (general-purpose, model sonnet), launched by S20261210-1013-claudecode-cloud, a session different from every `Done by` of M09's module tasks (PLAN-M09 S20261206-1801 … CLOSE-M09 S20261210-1003; this session ran only HOUSE-16 and HOUSE-17 before it). Per RUN.md §4 it received only these inputs: `modules/09-jvm-garbage-collection.md`, `_meta/modules/M09.md`, `_meta/QUALITY-BAR.md` and `STYLE-GUIDE.md` (plus the lab files the module links, to check claims). It was told not to edit files and not to run `mvn`.
+- Date: 2026-12-10. Module state: CLOSEd by CLOSE-M09 (S20261210-1003); incoming links narrowed by HOUSE-16. 0 `TASK:` markers, 9 sections, 28 Q, 3 Ex, 3 Production scenario questions.
+- Commands the reviewer ran (summary):
+  - `module-stats.mjs` → 09: 28 Q, 3 Ex, mix Concept 13, Difference 4, Trade-off 3, Production scenario 3, Output 2, Bug hunt 2, Design 1; flags none. `check-links.mjs --planned` → all links resolve.
+  - QUALITY-BAR greps: TASK 0; D1 28 × 5; every Q anchored and linked from the body; ≥ 2 follow-ups each; Framework vs language 2, Version notes 8, Production scenario 7, Security 5, Mermaid 11 each with "What to notice"; 7 subsections × 9; Contents 14 = 15 − 1.
+  - Snippet script: 31 Excerpts (lines found in order in their lab files), 14 Completes (byte-identical), 0 Partial, 0 unmarked.
+  - 168 module URLs vs SOURCES.md `09` block → 0 missing; plan §3 ledger rows all covered.
+  - `grep Thread.sleep` m09 labs → 1 in test sources (finding 5), 1 in main (`outputs/Q09_28`, the behavior under test).
+  - Ex09.1/.2/.3 criteria ↔ `Ex09.n · (k)` tests (12 + 7 + 7) one to one; Q09.03 and Q09.10 Short answers equal their test assertions.
+  - `/opt/jdk-25/bin/java` runs: ~35 `PrintFlagsFinal` defaults, flag ranges, 10 retired flags, collector selection, region-size rounding → match. `curl` of GC Tuning Guide 25, java 25 man page, 28 JEPs, `default.jfc`/`profile.jfc`, 86 HotSpot/JDK `jdk-25-ga` source files; 201 tagged quotations checked (25 non-literal: whitespace or paraphrase, none wrong). About 60 claims sampled; one technical error (finding 3).
+- Main-session spot checks (S20261210-1013): finding 3 (`java -XX:+UseShenandoahGC -XX:+PrintFlagsFinal -version` → `ExplicitGCInvokesConcurrent = true {product} {ergonomic}`; l.181 reads "(G1 only)"), finding 1 (JEP 523 at l.621, l.714, l.733 and JEP 522 at l.2489, outside Version notes), finding 2 (l.1449 "costs little to keep running"; the Summary sentence), finding 5 (`s04/UnloadProbe.java:22` `Thread.sleep(20)`), finding 6 (also Q09.12 Short answer l.2471 "about 2048 equal regions").
+- **Verdict: CHANGES_REQUIRED** (0 BLOCKER · 0 MAJOR · 5 MINOR · 2 NIT) → FIX-M09-01 (findings 1, 2, 4, 6, 7), FIX-M09-02 (finding 3), FIX-M09-03 (finding 5). No rejection.
+
+## Findings (transcribed from the reviewer's report)
+
+1. **MINOR** · STYLE-GUIDE §4.2/§6 (Java 26/27 only in Version notes), M09 header · JEP 523 cited outside Version notes at l.621 (§4 trade-off table cell), l.714 (§4 Production scenario reasoning, "Java 27 removes this trap"), l.733 (Misconceptions, "Java 27 changes that"); JEP 522 at l.2489 (Q09.12 follow-up, "Java 26 … reduces G1's synchronization"). l.717 and l.940 (Version notes) already carry both. Fix: delete these sentences or replace them with a link to the §4 Version notes; for l.621 cite the Tuning Guide or JEP 248 for Serial's footprint advantage instead of JEP 523.
+2. **MINOR** · C1, M09 §8 ("verify any overhead claim or drop it"), F1 · l.1449 (§8 Mental model) "It costs little to keep running" and the Summary "`-Xlog:gc*` is cheap enough to keep on" have no basis beyond a line count (l.1692). Fix: say what is verified (one line per collection, about a dozen with `gc*`; `-Xlog:async` moves file writes off the logging threads), or measure in `GcLogFormatTest` and cite it; the Summary keeps only what the body teaches.
+3. **MINOR** · technical correctness · l.181 says `-XX:+ExplicitGCInvokesConcurrent` is "(G1 only)", and l.72 quotes the man page ("can be enabled only with the -XX:+UseG1GC option"). On JDK 25.0.5.1 Shenandoah sets it ergonomically (`PrintFlagsFinal` → `true {ergonomic}`; `-Xlog:gc` "Heuristics ergonomically sets -XX:+ExplicitGCInvokesConcurrent"); Serial, Parallel, ZGC default false. Fix: l.181 "honored by G1; Shenandoah turns it on by default"; at l.72 note that the man page's G1-only wording does not hold for Shenandoah, with a `[Lab:]` assertion added to `ExplicitGcTest` (or a source line found in `jdk-25-ga`). The G1 Production scenario, the Q09.03 follow-up and best practice l.199 stay as they are.
+4. **MINOR** · B14 / STYLE-GUIDE §3 · terms not glossed at first use: "stop-the-world" (l.61, never defined), "p99" (l.570; Q09.25 also uses it), "JIT" (l.61; glossed only at l.1745). Fix: inline glosses at first use, with links (p99 → 44, JIT → 10).
+5. **MINOR** · C10 / STYLE-GUIDE §7.5 · `labs/jvm/src/test/java/dev/interview/jvm/m09/s04/UnloadProbe.java:22` paces `System.gc()` requests with `Thread.sleep(20)`. Fix: wait on a condition with a bound (`ReferenceQueue.remove(timeout)` on a reference to the loader, as `s07/GcPolling` does), no sleep.
+6. **NIT** · F1 / D2 accuracy · Summary paragraph 2 "G1 divides the heap into about 2048 equal regions of 1 to 32 MB" (and the Q09.12 Short answer l.2471, main-session addition) contradicts §5's own table (128 regions at `-Xmx128m`, 4,096 at 128 GB). Fix: "aims at about 2048 regions, with the region size clamped to 1–32 MB".
+7. **NIT** · C4 (status marker at first mention) · `Object.finalize` first at l.1203, marker at l.1272; CMS first at l.405, marker at l.547; `PrintGCDateStamps`/`PrintGCDetails` first at l.1437/l.1500, marker at l.1670. Fix: put each marker on the first mention.
+
+Uncertain, not counted: Q09.03/Q09.10 code marked `// Excerpt of …` with the `main` signature (valid Excerpts, checker passed); B13: §3–§6 have no Security item (no security dimension found); timing-ratio assertions in `TimeToSafepointTest` and Q09.24/26 have wide margins (H1/H2 not run by the reviewer; covered by HOUSE-17's full build, exit 0); Summary "Java 25 ships five product collectors" assumes a build with Shenandoah (§4 says builds can omit it).
+
+## Checked and fine (reviewer's summary)
+
+A1–A6; B1–B7, B9–B13, B15 (boundaries to 04, 06, 08, 10, 11, 14, 27, 40, 44, 49 are links); C1–C3, C5–C9, C11 (~1,300 basis tags, no `[Unverified:]`; "in the lab" sentences spot-checked against `ExplicitGcTest`, `CollectorSelectionTest`, `G1RegionsTest`, `HumongousAllocationTest` incl. 524272/524273, `ZgcCycleTest`, `TimeToSafepointTest`); D1–D9 (Q09.14 checked in full for D9); E1–E4; F1–F4 (except finding 6); G1/G2 (no harmful repetition; breadth gate and incoming promises from 01, 04, 06, 07, 08 answered); H3–H5.
+
+## Resolutions
+
+(filled in by the FIX tasks)

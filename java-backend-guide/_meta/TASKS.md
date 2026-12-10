@@ -2262,10 +2262,31 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
 - Done by: S20261210-1013-claudecode-cloud (main session)
 
 ### REVIEW-M09 · L
-- Status: `in_progress` · Deps: CLOSE-M09 · needs: none
+- Status: `done` · Deps: CLOSE-M09 · needs: none
 - Files touched: `_meta/reviews/REVIEW-M09.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: RUN.md §4 (independent review); the module file; [M09](modules/M09.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
 - Acceptance: run in a session different from every `Done by` session of M09's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M09; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
+- Done by: S20261210-1013-claudecode-cloud (a fresh read-only general-purpose subagent on sonnet, in a session other than every M09 module-task `Done by`; the main session transcribed its verdict into [REVIEW-M09](reviews/REVIEW-M09.md): CHANGES_REQUIRED, 0 BLOCKER · 0 MAJOR · 5 MINOR · 2 NIT → FIX-M09-01, FIX-M09-02, FIX-M09-03; no rejection)
+
+### FIX-M09-01 · S · Prose fixes from REVIEW-M09 (findings 1, 2, 4, 6, 7)
+- Status: `todo` · Deps: REVIEW-M09 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md`, `SOURCES.md` (09 block, only if a new URL is cited), `_meta/reviews/REVIEW-M09.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [REVIEW-M09](reviews/REVIEW-M09.md) findings 1, 2, 4, 6, 7; STYLE-GUIDE §3, §4.2, §6; the lines named there (find them by their quoted words if they moved).
+- Acceptance: JEP 522/523 appear only in Version notes (`grep -n 'JEP 52[23]'` lines all inside `Version notes` callouts or the Sources lines of those sections); no "costs little"/"cheap enough" without a basis; stop-the-world, p99, JIT glossed at first use with links; Summary and Q09.12 Short answer say "aims at about 2048 regions" with the size clamp; each deprecated/removed marker at first mention; Standard checks rows 5 and 6.
+- Done by: 
+
+### FIX-M09-02 · M · `ExplicitGCInvokesConcurrent` is not G1-only (REVIEW-M09 finding 3)
+- Status: `todo` · Deps: REVIEW-M09 · needs: none
+- Files touched: `modules/09-jvm-garbage-collection.md` (§1 l.72 and l.181 sentences), `labs/jvm/src/test/java/dev/interview/jvm/m09/s01/ExplicitGcTest.java` (one new test), `SOURCES.md` (09 block, if a source URL is added), `_meta/reviews/REVIEW-M09.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M09 finding 3; `ExplicitGcTest`; `support.PrintedFlags`; HotSpot `jdk-25-ga` Shenandoah sources (find where the heuristics set the flag ergonomically, for a `[Src:]` tag if found).
+- Acceptance: a test asserts `ExplicitGCInvokesConcurrent` is `true` under `-XX:+UseShenandoahGC` and `false` under Serial, Parallel, ZGC (Shenandoah part assumption-skipped if the JDK lacks it), green in 3 of 3 runs; l.181 and l.72 corrected with `[Lab:]` (and `[Src:]` if found); the G1 statements stay; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: 
+
+### FIX-M09-03 · S · `UnloadProbe` paces with `Thread.sleep` (REVIEW-M09 finding 5)
+- Status: `todo` · Deps: REVIEW-M09 · needs: none
+- Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m09/s04/UnloadProbe.java`, `_meta/reviews/REVIEW-M09.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M09 finding 5; `UnloadProbe`, its test (`CollectorSelectionTest` or the §4 unload test), `s07/GcPolling` (pattern, read-only); 09 §4 text citing the unload test (must stay true).
+- Acceptance: no `Thread.sleep` in `UnloadProbe`; the wait is a bounded condition (for example `ReferenceQueue.remove(timeout)` between `System.gc()` requests); the unload test passes in 5 of 5 runs under every collector it runs; `grep -rn Thread.sleep labs/jvm/src/test/java/dev/interview/jvm/m09` → 0; Standard checks rows 3, 4.
 - Done by: 
 
 ## Phase D: source removal tasks (RUN.md §10.2, gate G2)
