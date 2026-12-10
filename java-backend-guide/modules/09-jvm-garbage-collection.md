@@ -3803,6 +3803,262 @@ All six test methods (26 runs with the repetitions) passed in each of three runs
 <!-- TASK: EX-M09-03 -->
 <a id="ex09-3"></a>
 ### Exercise 09.3 · Find and remove humongous allocations
+
+**Problem.** A billing service runs G1 with a 128 MB heap, so its regions are 1 MB ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)). Its export endpoint returns a CSV report of about 600 KB, built by the class below on every request. [Q09.14](#q09-14) is what this pattern does to a large service under load. Here you reproduce it in a lab: prove from the GC log that the endpoint allocates humongous arrays, then redesign the builder so that it allocates none, and prove that from the same log. This is the class you are given:
+
+```java
+package dev.interview.jvm.m09.ex3;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+
+// The given code: the whole report in one byte[] per request. ByteArrayOutputStream at least doubles its buffer when
+// it is full, and toByteArray() copies the content into one more array of the exact size.
+public class ReportBuilder {
+
+    public byte[] build(Report report) {
+        var buffer = new ByteArrayOutputStream();
+        try {
+            CsvReportWriter.write(report, buffer);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return buffer.toByteArray();
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ReportBuilder.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ReportBuilder.java)</sub>
+
+The other given classes stay as they are. `Report` holds the rows, and `Report.sample(rows)` builds deterministic test data in which every line is 307 bytes, so 2,000 rows plus the header make 614,030 bytes. `CsvReportWriter.write(report, out)` renders a report into any `OutputStream` [Lab: Report](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/Report.java) [Lab: CsvReportWriter](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/CsvReportWriter.java).
+
+**Constraints.** JDK only. `CsvReportWriter` does not change: the redesign changes how the bytes are stored, not what they are. The caller still gets the whole report in memory, with its size known before the first byte is sent, because the endpoint sets `Content-Length`. No array the redesign allocates may be humongous at the region size of the JVM it runs in, and that limit is read from the JVM, not hard-coded for one heap size. The tests read the logs of child JVMs started with `-XX:+UseG1GC -Xms128m -Xmx128m -XX:G1HeapRegionSize=1m -Xlog:gc,gc+heap=info,gc+humongous=debug`, written to a file. Each child serves the 2,000-row report 300 times and sends every result to a checksum instead of a socket [Lab: ReportWorkload](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex3/ReportWorkload.java).
+
+**Acceptance criteria.**
+- [ ] (1) With `ReportBuilder`, the child JVM's log shows humongous allocations: pauses that start with humongous regions, and humongous objects the size of the report and of the stream's internal buffer.
+- [ ] (2) `ChunkedReportBuilder` stores the same bytes in a list of chunks, each of which, with its array header, stays within half a region, and its output is byte-identical to `ReportBuilder`'s for the same report (in-process, for 0 to 10,000 rows).
+- [ ] (3) The same child-JVM run with `ChunkedReportBuilder` logs no humongous allocation: every pause starts with 0 humongous regions, there is no humongous-object line, and no pause has the cause `G1 Humongous Allocation`.
+- [ ] (4) The chunk limit is derived from the region size the running JVM reports (`HotSpotDiagnosticMXBean.getVMOption("G1HeapRegionSize")`), not hard-coded: tested at 1 MB and 4 MB regions, plus the case where G1 is not running.
+- [ ] (5) The solution explains, with [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)'s rules, why a 600 KB array is humongous at 1 MB regions and not at 2 MB, and what else would have worked (a larger region size, pooling) and what each costs. A test shows 2 MB regions absorbing the 600 KB report but not one twice as large.
+
+<details><summary>Hint 1</summary>
+
+`toByteArray()` is not the only large array here. Open `ByteArrayOutputStream` in the JDK's `src.zip` and follow `ensureCapacity`: how long is the internal buffer once the 614,030 bytes are written? Then apply [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)'s rule to each array, header included. `-Xlog:gc+humongous=debug` prints every humongous region with the size of the object in it, so the log can confirm your arithmetic.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+What makes an array humongous is its own size, not the total: 614,030 bytes in three arrays of 256 KB are three ordinary allocations. So write an `OutputStream` that never grows an array: when the current chunk is full, it starts a new one. Start small, so that a one-row report does not allocate a 256 KB chunk, and double up to a limit. For the limit, §5's `G1Regions.currentRegionSize()` reads the region size from the running JVM and returns 0 when G1 is not running; decide what 0 should mean.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Two facts decide the design. First, the humongous arrays are buffers, not data the service needs in one piece: whoever consumes the report reads it front to back. Second, G1's rule applies to each object, not to the total. So keep the content in memory but split its storage: an `OutputStream` that writes into a list of chunks, each well below half a region, and a builder that hands it to the unchanged `CsvReportWriter`.
+
+1. **Find the humongous arrays first.** Run the given builder with the options of the constraints. Each `gc+humongous=debug` line names a humongous region and the size of the object that starts in it, computed as the object's size in words times the word size [Src: HotSpot jdk-25-ga, g1YoungCollector.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1YoungCollector.cpp). In the lab the humongous regions held objects of exactly two sizes (2026-12-10, JDK 25.0.5.1): 614,048 bytes and 690,192 bytes [Lab: HumongousReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex3/HumongousReportTest.java). The first is the `toByteArray()` copy: 614,030 bytes plus the 16-byte array header ([08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers)), rounded up to 8 bytes. The second is the stream's own buffer. It starts at 32 bytes and, when a write does not fit, grows to `oldLength + max(minGrowth, prefGrowth)` with the old length as the preferred growth [Src: JDK 25, java.io.ByteArrayOutputStream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/ByteArrayOutputStream.java) [Src: JDK 25, jdk.internal.util.ArraysSupport](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/util/ArraysSupport.java). The header and the first row need 337 bytes, more than double 32, so the buffer becomes exactly 337 bytes, and doubling from there ends at 337 × 2¹¹ = 690,176 bytes. Both arrays are over half of a 1 MB region; the buffers before them in the chain (345,088 bytes and smaller) are ordinary allocations.
+2. **Cap each chunk at a quarter of a region.** Why not half? The threshold is "strictly more than half a region" for the whole object [Src: HotSpot jdk-25-ga, g1CollectedHeap.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1CollectedHeap.hpp), so a `byte[]` whose *length* is half a region is humongous because of its header; in §5's lab the longest ordinary `byte[]` is 16 bytes shorter than half a region [Lab: HumongousAllocationTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s05/HumongousAllocationTest.java). A quarter leaves room for any header, and since region sizes are powers of two ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)), so is the limit: 256 KB at 1 MB regions.
+3. **Grow chunks without copying.** The first chunk is 8 KB and each next one doubles up to the limit, so a small report allocates little and a large one reaches the limit after six chunks (8 + 16 + … + 256 KB). Unlike `ByteArrayOutputStream`, a full chunk is never copied: the stream starts a new one.
+4. **Read the limit from the JVM.** `ChunkSizing.fromRunningJvm()` passes `G1Regions.currentRegionSize()`, which reads `G1HeapRegionSize` from `HotSpotDiagnosticMXBean`, to `forRegion` ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)). Zero means G1 is not running and no region rule applies; the fallback is 256 KB, a quarter of G1's smallest region, so the same code stays safe if the service later moves to G1 with any region size.
+5. **Hand the content out without joining it.** `ChunkedBytes` gives `size()` for the `Content-Length` header and `writeTo(OutputStream)` for the body, writing the chunks in order and only the filled part of the last one. It deliberately has no `toByteArray()`: that one method would bring the humongous array back.
+
+```java
+package dev.interview.jvm.m09.ex3;
+
+import dev.interview.jvm.m09.s05.G1Regions;
+
+// How large the chunks of a ChunkedOutputStream may grow. The first chunk is small, each next one doubles, and none
+// exceeds maxChunkLength: a quarter of the G1 region, far below the half-region threshold even with the array header.
+public record ChunkSizing(int firstChunkLength, int maxChunkLength) {
+
+    static final int FIRST_CHUNK_LENGTH = 8 * 1024;
+    // A quarter of G1's smallest region (1 MB): never humongous, whatever region size G1 would pick.
+    static final int WITHOUT_G1 = 256 * 1024;
+
+    public ChunkSizing {
+        if (firstChunkLength <= 0 || maxChunkLength < firstChunkLength) {
+            throw new IllegalArgumentException(
+                    "need 0 < first <= max, got " + firstChunkLength + ", " + maxChunkLength);
+        }
+    }
+
+    // The region size this JVM reports; 0 means G1 is not running, so no region size applies.
+    public static ChunkSizing fromRunningJvm() {
+        return forRegion(G1Regions.currentRegionSize());
+    }
+
+    public static ChunkSizing forRegion(long regionBytes) {
+        if (regionBytes <= 0) {
+            return new ChunkSizing(FIRST_CHUNK_LENGTH, WITHOUT_G1);
+        }
+        int quarter = Math.toIntExact(regionBytes / 4);
+        return new ChunkSizing(Math.min(FIRST_CHUNK_LENGTH, quarter), quarter);
+    }
+
+    int nextLength(int previousLength) {
+        return (int) Math.min(2L * previousLength, maxChunkLength);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ChunkSizing.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ChunkSizing.java)</sub>
+
+```java
+package dev.interview.jvm.m09.ex3;
+
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+// An in-memory OutputStream that never copies and never allocates an array longer than the sizing's maximum: when a
+// chunk is full it starts a new one, twice as long as the last, up to the maximum.
+public final class ChunkedOutputStream extends OutputStream {
+
+    private final ChunkSizing sizing;
+    private final List<byte[]> chunks = new ArrayList<>();
+    private byte[] current;
+    private int position;
+    private long size;
+
+    public ChunkedOutputStream(ChunkSizing sizing) {
+        this.sizing = sizing;
+        this.current = new byte[sizing.firstChunkLength()];
+        chunks.add(current);
+    }
+
+    @Override
+    public void write(int b) {
+        ensureRoom();
+        current[position++] = (byte) b;
+        size++;
+    }
+
+    @Override
+    public void write(byte[] bytes, int offset, int length) {
+        Objects.checkFromIndexSize(offset, length, bytes.length);
+        int copied = 0;
+        while (copied < length) {
+            ensureRoom();
+            int step = Math.min(length - copied, current.length - position);
+            System.arraycopy(bytes, offset + copied, current, position, step);
+            position += step;
+            copied += step;
+        }
+        size += length;
+    }
+
+    // A snapshot of what was written so far; write nothing more after taking it.
+    public ChunkedBytes toChunkedBytes() {
+        return new ChunkedBytes(chunks, size);
+    }
+
+    private void ensureRoom() {
+        if (position == current.length) {
+            current = new byte[sizing.nextLength(current.length)];
+            chunks.add(current);
+            position = 0;
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ChunkedOutputStream.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ChunkedOutputStream.java)</sub>
+
+```java
+package dev.interview.jvm.m09.ex3;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.util.List;
+
+// The content of a ChunkedOutputStream: its chunks in order and the number of bytes written. Only the last chunk can
+// be partly filled.
+public final class ChunkedBytes {
+
+    private final List<byte[]> chunks;
+    private final long size;
+
+    ChunkedBytes(List<byte[]> chunks, long size) {
+        this.chunks = List.copyOf(chunks);
+        this.size = size;
+    }
+
+    public long size() {
+        return size;
+    }
+
+    // The length of every array allocated, which is what decides whether G1 sees a humongous object.
+    public List<Integer> chunkCapacities() {
+        return chunks.stream().map(chunk -> chunk.length).toList();
+    }
+
+    public void writeTo(OutputStream out) throws IOException {
+        long remaining = size;
+        for (byte[] chunk : chunks) {
+            int length = (int) Math.min(chunk.length, remaining);
+            out.write(chunk, 0, length);
+            remaining -= length;
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ChunkedBytes.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ChunkedBytes.java)</sub>
+
+```java
+package dev.interview.jvm.m09.ex3;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+
+// The redesign: the same CSV, kept in chunks that each stay below half a G1 region.
+public final class ChunkedReportBuilder {
+
+    private final ChunkSizing sizing;
+
+    public ChunkedReportBuilder(ChunkSizing sizing) {
+        this.sizing = sizing;
+    }
+
+    public ChunkedBytes build(Report report) {
+        var out = new ChunkedOutputStream(sizing);
+        try {
+            CsvReportWriter.write(report, out);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return out.toChunkedBytes();
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ChunkedReportBuilder.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex3/ChunkedReportBuilder.java)</sub>
+
+**Why 600 KB is humongous at 1 MB regions and not at 2 MB.** G1's threshold is half a region, compared with the object's whole size [Src: HotSpot jdk-25-ga, g1CollectedHeap.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1CollectedHeap.hpp). With 1 MB regions the threshold is 524,288 bytes, and the report's array (614,048 bytes with its header) is over it. So it is allocated directly in an old region of its own, and the remaining 434,528 bytes of that region are unusable until it dies ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)). G1 also checks the marking threshold at every humongous allocation and "may force a Concurrent Start young collection immediately" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-g1-garbage-collector1.html). Because it is a primitive array, eager reclaim can free it at the next young pause ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)), which is why this lab's pauses end with 0 or 1 humongous regions. With 2 MB regions the threshold is 1,048,576 bytes. Both the 614,048-byte result and the 690,192-byte buffer are under it, so they are ordinary young allocations that die young like the rest of the request's garbage ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). In the lab, the same 300 requests at 2 MB regions logged no humongous region at all [Lab: HumongousReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex3/HumongousReportTest.java).
+
+**What else would have worked, and what it costs.**
+- *A larger region size* (`-XX:G1HeapRegionSize=2m`) fixes this report without a code change, as the test shows. But it moves the threshold rather than removing it: in the lab a 4,000-row report (1,228,030 bytes, with a 1,380,352-byte internal buffer) is humongous again at 2 MB regions [Lab: HumongousReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex3/HumongousReportTest.java). The flag also changes every region in the heap: the 128 MB heap has 64 regions instead of 128, and the tuning guide warns that "larger regions may mean more live objects to evacuate per region" [Doc: GC Tuning Guide 25, Garbage-First Garbage Collector Tuning](https://docs.oracle.com/en/java/javase/25/gctuning/garbage-first-garbage-collector-tuning.html). A JVM-wide setting is a heavy tool for one endpoint's allocation pattern.
+- *Pooling*: keep a few large buffers and reuse them across requests. The humongous allocations then happen once, when the pool fills, and the buffers stay in old regions for the life of the JVM: no churn and no marking-threshold checks per request. The costs are design costs. The memory is held even when no export runs, including each buffer's unusable region tail. A bounded pool makes a request wait, or allocate anyway, when every buffer is in use. A report larger than the buffer needs a fallback. And a buffer returned twice, or used after it was returned, can send one customer's data in another customer's response: the use-after-free bug that a garbage collector exists to prevent. A pool fits when buffer sizes have a fixed maximum and concurrency is bounded; this report grows with the data.
+- *Pre-sizing the `ByteArrayOutputStream`* removes the growth chain but not the problem: the buffer and its `toByteArray()` copy are each still as large as the report ([Q09.14](#q09-14)).
+
+**How each criterion is met** [Lab: HumongousReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex3/HumongousReportTest.java). The child-JVM tests write the log to a file in a `@TempDir` and parse two kinds of line: `Humongous regions: X->Y` (X is the count when the pause starts) and the `gc+humongous` debug line with the object size.
+- (1) `Ex09.3 · (1) the given ReportBuilder allocates humongous arrays under G1 with 1 MB regions`: at least one pause starts with humongous regions, and the debug lines include an object of 614,030 bytes plus header (the result) and one of 690,176 bytes plus header (the buffer). In the lab run that this account was written from, every pause started with between 8 and 27 humongous regions.
+- (2) `Ex09.3 · (2) ChunkedReportBuilder writes exactly the bytes ReportBuilder returns`: for 0, 1, 2,000, 4,000 and 10,000 rows, `size()` equals the length of `ReportBuilder`'s array and `writeTo` produces the same bytes. `Ex09.3 · (2) every chunk, with its array header, stays below half a region`: for a 10,000-row report (about 3 MB) at 1, 2, 4 and 32 MB regions, the builder allocates more than one chunk, and §5's `G1Regions.isHumongous(capacity + 16, region)` is false for every chunk.
+- (3) `Ex09.3 · (3) the same run with ChunkedReportBuilder logs no humongous allocation`: every `Humongous regions` line starts at 0, there is no humongous-object line, and no line contains `G1 Humongous Allocation`.
+- (4) `Ex09.3 · (4) the chunk limit follows the region size the JVM reports: 1 MB and 4 MB regions`: a child JVM (`ChunkSizeProbe`, 10,000 rows) prints `region=1048576`, `maxChunk=262144`, `largestChunk=262144` with 1 MB regions, and `region=4194304`, `maxChunk=1048576`, `largestChunk=1048576` with 4 MB regions. `Ex09.3 · (4) without G1 the limit falls back to a quarter of G1's smallest region`: under `-XX:+UseSerialGC` it prints `region=0` and a limit of 262144.
+- (5) `Ex09.3 · (5) 2 MB regions absorb the 600 KB report, but not a report twice as large`: §5's model says 614,046 bytes is humongous at 1 MB and not at 2 MB, and the child JVM with 2 MB regions logs no humongous allocation for 2,000 rows and logs them for 4,000. The explanation is the paragraph above.
+
+All seven test methods (14 runs with the parameters) passed in each of three runs in this task (2026-12-10, JDK 25.0.5.1).
+
+**Alternative approach:** stream the report. Pass the response's `OutputStream` straight to `CsvReportWriter`, and nothing is buffered at all: the memory a request uses no longer depends on the report's size. With the JDK's `HttpServer`, a response length of 0 in `sendResponseHeaders` means "chunked transfer encoding is used and an arbitrary amount of data may be sent" [Doc: Java 25 API, HttpExchange.sendResponseHeaders](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpExchange.html#sendResponseHeaders(int,long)). **Trade-offs:** the size is not known before the body starts, so there is no `Content-Length`, which this exercise's constraints require. A failure halfway through can no longer change the status code that was already sent, so the client receives a truncated body and must detect it. And the request holds its connection and thread while rows are rendered at the speed the client reads. Streaming is the better default for exports whose size grows with the business ([Q09.14](#q09-14)); the chunked buffer fits when the size must be known first or the response must be retryable as a whole.
+
+**Interviewer follow-ups.**
+- *Why not a constant 256 KB chunk?* It would pass every criterion except (4): G1's smallest region is 1 MB ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)), so 256 KB is never humongous. Deriving the limit buys fewer, larger chunks on large heaps (8 MB chunks at 32 MB regions) and keeps the rule visible in the code. If a reviewer prefers the constant, it is a defensible choice; what matters is that the reason is written next to it.
+- *The downstream API only accepts a `byte[]`.* Then the humongous array comes back at that boundary, so move the boundary instead. Many APIs also accept an `InputStream`, and a `SequenceInputStream` over one `ByteArrayInputStream` per chunk "represents the logical concatenation" of them without copying [Doc: Java 25 API, SequenceInputStream](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/SequenceInputStream.html). If the API truly needs one array, size the regions for it and accept the cost described above.
+- *How do you keep it from coming back?* Make criterion (3) a regression test for the endpoint: run its load test with `-Xlog:gc+heap` and fail the build if any pause starts with humongous regions. In production, alert on the same line ([Q09.14](#q09-14)).
+- *What does chunking cost?* A 16-byte header per chunk, and the unused tail of the last chunk: at most 256 KB with 1 MB regions, garbage in the young generation that the next young pause discards with the rest of the request ([§2](#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). A write that crosses a chunk boundary becomes two copies. `ByteArrayOutputStream` copies more: every growth copies the whole buffer, and `toByteArray()` copies everything once more [Src: JDK 25, java.io.ByteArrayOutputStream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/ByteArrayOutputStream.java).
+
+**Tests:** [HumongousReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex3/HumongousReportTest.java).
+
+</details>
 <!-- /TASK: EX-M09-03 -->
 
 ## Check your understanding

@@ -1448,6 +1448,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/System.LoggerFinder.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/foreign/Arena.html#close()
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/util/ArraysSupport.java
+- https://docs.oracle.com/en/java/javase/25/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpExchange.html#sendResponseHeaders(int,long)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/SequenceInputStream.html
 
 ## 17 spring-transactions
 
