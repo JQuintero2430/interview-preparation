@@ -2,7 +2,7 @@
 
 Human-facing dashboard, one row per module. Updated by `CLOSE`, `SYLLABUS-REVISE` and `DELETE` tasks. The job's working memory is in `_meta/`: [STATE](_meta/STATE.md) (where the job stands), [TASKS](_meta/TASKS.md) (queue), [ROADMAP](_meta/ROADMAP.md) (phases and module order), [GATES](_meta/GATES.md) (decisions for Jorge), [LOG](_meta/LOG.md) (session log).
 
-**Last updated:** 2026-12-10 (CLOSE-M09, S20261210-1003-claudecode-cloud: row 09 `planned` → `closed`)
+**Last updated:** 2026-12-10 (HOUSE-18, S20261210-1801-claudecode-cloud: row 09 `closed` → `done`, row 10 `planned` → `writing`)
 
 ## Phases
 
@@ -33,8 +33,8 @@ Status values: `planned`, `planning`, `writing`, `closed`, `reviewed`, `done` (c
 | 06 | [`java-exceptions-strings-io`](modules/06-java-exceptions-strings-io.md) | core | done | 26/26 Q · 3/3 Ex |
 | 07 | [`java-modern-language-features`](modules/07-java-modern-language-features.md) | core | done | 26/26 Q · 3/3 Ex |
 | 08 | [`jvm-memory-and-class-loading`](modules/08-jvm-memory-and-class-loading.md) | core | done | 26/26 Q · 3/3 Ex |
-| 09 | [`jvm-garbage-collection`](modules/09-jvm-garbage-collection.md) | core | closed | 28/28 Q · 3/3 Ex |
-| 10 | [`jvm-performance-and-troubleshooting`](modules/10-jvm-performance-and-troubleshooting.md) | core | planned | 0/30 Q · 0/3 Ex |
+| 09 | [`jvm-garbage-collection`](modules/09-jvm-garbage-collection.md) | core | done | 28/28 Q · 3/3 Ex |
+| 10 | [`jvm-performance-and-troubleshooting`](modules/10-jvm-performance-and-troubleshooting.md) | core | writing | 0/30 Q · 0/3 Ex |
 | 11 | [`concurrency-threads-and-jmm`](modules/11-concurrency-threads-and-jmm.md) | core | planned | 0/30 Q · 0/4 Ex |
 | 12 | [`concurrency-locks-atomics-collections`](modules/12-concurrency-locks-atomics-collections.md) | core | planned | 0/30 Q · 0/4 Ex |
 | 13 | [`concurrency-executors-and-completablefuture`](modules/13-concurrency-executors-and-completablefuture.md) | core | planned | 0/28 Q · 0/4 Ex |
