@@ -1439,6 +1439,12 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/LinkedHashMap.html
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/CleanerImpl.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/ref/PhantomCleanable.java
+- https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/GarbageCollectionNotificationInfo.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/GcInfo.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1GCPauseType.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1VMOperations.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1VMOperations.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/jfr/metadata/metadata.xml
 
 ## 17 spring-transactions
 

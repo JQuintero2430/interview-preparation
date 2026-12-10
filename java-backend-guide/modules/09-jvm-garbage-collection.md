@@ -3258,10 +3258,346 @@ The fix: remove `-XX:-UseCountedLoopSafepoints` from `JAVA_OPTS`. G1's default t
 
 ## Hands-on exercises
 
-<!-- TASK: EX-M09-01 -->
 <a id="ex09-1"></a>
 ### Exercise 09.1 · A GC-log summarizer
-<!-- /TASK: EX-M09-01 -->
+
+**Problem.** After every incident review, someone on your team opens a G1 log by hand, scrolls through a few thousand lines and computes the same numbers [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) lists: how many pauses, how long, what the 99th percentile is, how fast the application allocates, and whether anything alarming happened (a full GC, an evacuation failure, humongous allocations). Write `GcLogSummary.parse(Stream<String>)`, which reads the output of `-Xlog:gc` from a JDK 25 G1 JVM and returns a summary that answers those questions, so a script or a CI job can run it on every load-test log. One line of input looks like this (from the lab, 2026-12-10, JDK 25.0.5.1):
+
+```text
+[0.183s][info][gc] GC(11) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 107M->77M(128M) 1.747ms
+```
+
+**Constraints.** JDK only: regular expressions and records, no log-analysis library. The input is `-Xlog:gc` with the default decorators `uptime,level,tags`; a `time` decorator in front may be present, and lines without an uptime cannot be timed, so they are not read as pauses. The parser reads each line once and never throws because of a line's content: a log cut off mid-line, a line from another tag set (`gc,start`, `gc,heap`) or a JVM warning is counted and skipped. The pause kinds are a closed set, so they are an enum, and each kind of alarm is one rule that a new rule can join without touching the others. The tests use real logs from child JVMs with `-XX:+UseG1GC -Xms128m -Xmx128m` (or 64 MB) and the workloads of [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects), plus fixtures copied from lab runs.
+
+**Acceptance criteria.**
+- [ ] (1) It reports the collector from the `Using …` line and every pause with its GC id, kind (Young Normal, Young Concurrent Start, Young Prepare Mixed, Young Mixed, Remark, Cleanup, Full), cause, heap before, after and capacity, end uptime and duration; lines it does not recognize are counted, never fatal.
+- [ ] (2) It reports the pause count, the total and maximum pause time, and the nearest-rank p99 of the pause durations.
+- [ ] (3) It reports the allocation rate, from each pause's heap after to the next pause's heap before over the running time between them, and the GC overhead, the share of the elapsed time spent in pauses.
+- [ ] (4) On the log of a real child JVM running a fixed G1 workload with `-Xmx128m`, the number of pauses it parses equals the number of pause lines a plain regular expression counts, and no pause ends with more heap used than it began with.
+- [ ] (5) It flags pauses caused by a humongous allocation, evacuation failures (with the reason G1 printed) and full collections as findings with their GC ids.
+
+<details><summary>Hint 1</summary>
+
+Look at the seven pause kinds side by side in [Q09.15](#q09-15)'s log: what is between `Pause` and the heap sizes? For young pauses, a kind in parentheses and then a cause in parentheses; for Remark and Cleanup, nothing; for Full, only a cause. And a young pause that failed to evacuate adds one more parenthesis at the end. Match the fixed outer shape first (`GC(id) Pause <title> … <before>M-><after>M(<capacity>M) <ms>ms`), then parse the middle part separately. Watch the cause `System.gc()`: it contains parentheses itself.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+For the allocation rate, the heap only grows between pauses because the application allocates, and it shrinks only inside pauses. So the allocation between two consecutive pauses is "before of the next" minus "after of the previous", over the time from the end of the previous pause to the *start* of the next one, which the log gives you as its end uptime minus its duration. Should "consecutive" mean consecutive young pauses? Look at what a Remark line between them does to the heap.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Split the job in two: reading one line, which is all regular expressions and no state, and summarizing, which is arithmetic over the list of pauses. Then every number in criteria (2), (3) and (5) is a small method over that list, and each can be tested with hand-made lines whose expected values are computed on paper.
+
+1. **The shape of a pause line.** HotSpot builds a young pause's title as `Pause Young (<kind>) (<cause>)`, followed by ` (Evacuation Failure: <reason>)` when evacuation failed, where the reason is `Allocation`, `Pinned` or both joined by ` / ` [Src: HotSpot jdk-25-ga, g1YoungCollector.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1YoungCollector.cpp). The kinds G1 prints for young pauses are `Normal`, `Prepare Mixed`, `Concurrent Start` and `Mixed` [Src: HotSpot jdk-25-ga, g1GCPauseType.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1GCPauseType.hpp). `Pause Remark` and `Pause Cleanup` are logged with no cause [Src: HotSpot jdk-25-ga, g1VMOperations.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1VMOperations.hpp) [Src: HotSpot jdk-25-ga, g1VMOperations.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1VMOperations.cpp), because the line writer prints ` (<cause>)` only when there is one, then the sizes in whole megabytes and the duration with three decimals [Src: HotSpot jdk-25-ga, gcTraceTime.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcTraceTime.cpp). `Pause Full` carries its cause, for example `G1 Compaction Pause` or `System.gc()` [Src: HotSpot jdk-25-ga, g1CollectedHeap.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/g1/g1CollectedHeap.cpp) [Src: HotSpot jdk-25-ga, gcCause.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcCause.cpp).
+2. **Two patterns, not one.** The outer pattern anchors on what every pause line ends with (sizes and duration) and captures the title and the rest between them. A second pattern reads that rest: empty, or `(cause)` optionally followed by `(Evacuation Failure: reason)`. Its cause group is lazy and the whole pattern is anchored at both ends, so `(System.gc())` is read as the cause `System.gc()` rather than stopping at the first `)`.
+3. **Kinds as an enum.** `PauseKind` maps each exact title to a constant. A title the enum does not know, such as the `Pause Young (Allocation Failure)` that Serial and Parallel print (observed 2026-12-10, JDK 25.0.5.1), makes the line unrecognized instead of guessing.
+4. **One pass, counted lines.** A private `Reader` takes each line: it keeps the largest uptime seen (the stretch of the JVM's life the log covers), then tries pause, collector and concurrent-phase in that order, and counts everything else. `Concurrent Mark Cycle` and `Concurrent Undo Cycle` lines are recognized but are not pauses ([§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)).
+5. **The numbers.** Count, total and maximum are stream reductions. The nearest-rank p99 sorts the durations and takes the one at rank ⌈0.99 × n⌉, so it is always a pause that happened, never an interpolated value. The GC overhead is the total pause time over the elapsed time. The allocation rate sums, over every pair of consecutive pauses, the growth from one pause's "after" to the next pause's "before", and divides by the running time between them: the next pause's start (its end uptime minus its duration, because the line is printed when the pause ends, [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) minus the previous pause's end.
+6. **Findings as rules.** `FindingRule` is a Strategy written as an enum: each constant inspects one pause and returns a detail or nothing, and `findings()` applies every rule to every pause in log order.
+
+```java
+package dev.interview.jvm.m09.ex1;
+
+import java.util.Arrays;
+import java.util.Optional;
+
+// The pause titles G1 prints in JDK 25, after "Pause ": four young kinds, the two pauses of a concurrent
+// cycle, and the full collection.
+public enum PauseKind {
+    YOUNG_NORMAL("Young (Normal)"),
+    YOUNG_CONCURRENT_START("Young (Concurrent Start)"),
+    YOUNG_PREPARE_MIXED("Young (Prepare Mixed)"),
+    YOUNG_MIXED("Young (Mixed)"),
+    REMARK("Remark"),
+    CLEANUP("Cleanup"),
+    FULL("Full");
+
+    private final String title;
+
+    PauseKind(String title) {
+        this.title = title;
+    }
+
+    public String title() {
+        return title;
+    }
+
+    public boolean isYoung() {
+        return title.startsWith("Young");
+    }
+
+    static Optional<PauseKind> fromTitle(String title) {
+        return Arrays.stream(values()).filter(kind -> kind.title.equals(title)).findFirst();
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/PauseKind.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/PauseKind.java)</sub>
+
+```java
+package dev.interview.jvm.m09.ex1;
+
+import java.util.Optional;
+
+// One pause line. HotSpot prints it when the pause ends, so uptimeSeconds is the end of the pause.
+// cause is empty for Remark and Cleanup, which print none; evacuationFailure holds the reason G1 printed
+// ("Allocation", "Pinned" or both) when a young pause could not evacuate everything.
+public record Pause(
+        int gcId,
+        PauseKind kind,
+        String cause,
+        Optional<String> evacuationFailure,
+        double uptimeSeconds,
+        long beforeMb,
+        long afterMb,
+        long capacityMb,
+        double millis) {
+
+    public double startSeconds() {
+        return uptimeSeconds - millis / 1000;
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/Pause.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/Pause.java)</sub>
+
+```java
+package dev.interview.jvm.m09.ex1;
+
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+// Reads single lines of -Xlog:gc output with the uptime decorator, for example
+// "[0.183s][info][gc] GC(11) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 107M->77M(128M) 1.747ms".
+final class GcLogLine {
+
+    private static final Pattern UPTIME = Pattern.compile("\\[(\\d+(?:\\.\\d+)?)s]");
+    private static final Pattern COLLECTOR = Pattern.compile("(?:^|] )Using (\\S+)$");
+    private static final Pattern CONCURRENT = Pattern.compile("GC\\(\\d+\\) Concurrent ");
+    private static final Pattern PAUSE = Pattern.compile(
+            "GC\\((\\d+)\\) Pause (Young \\([^)]+\\)|Remark|Cleanup|Full)(.*?) (\\d+)M->(\\d+)M\\((\\d+)M\\) (\\d+\\.\\d+)ms$");
+    // What follows the title: nothing, or "(cause)", optionally followed by "(Evacuation Failure: reason)".
+    // The lazy cause group lets a cause that itself contains parentheses, "System.gc()", match whole.
+    private static final Pattern CAUSE = Pattern.compile("^ \\((.*?)\\)(?: \\(Evacuation Failure: (.+)\\))?$");
+
+    private GcLogLine() {}
+
+    static OptionalDouble uptime(String line) {
+        Matcher m = UPTIME.matcher(line);
+        return m.find() ? OptionalDouble.of(Double.parseDouble(m.group(1))) : OptionalDouble.empty();
+    }
+
+    static Optional<String> collector(String line) {
+        Matcher m = COLLECTOR.matcher(line);
+        return m.find() ? Optional.of(m.group(1)) : Optional.empty();
+    }
+
+    static boolean isConcurrentPhase(String line) {
+        return CONCURRENT.matcher(line).find();
+    }
+
+    // Empty when the line is not a complete pause line: no uptime, an unknown title, or a cause part that
+    // does not have the expected shape.
+    static Optional<Pause> pause(String line) {
+        Matcher m = PAUSE.matcher(line);
+        OptionalDouble uptime = uptime(line);
+        if (!m.find() || uptime.isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<PauseKind> kind = PauseKind.fromTitle(m.group(2));
+        Optional<Matcher> cause = causeOf(m.group(3));
+        if (kind.isEmpty() || cause.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new Pause(
+                Integer.parseInt(m.group(1)),
+                kind.get(),
+                cause.get().group(1),
+                Optional.ofNullable(cause.get().group(2)),
+                uptime.getAsDouble(),
+                Long.parseLong(m.group(4)),
+                Long.parseLong(m.group(5)),
+                Long.parseLong(m.group(6)),
+                Double.parseDouble(m.group(7))));
+    }
+
+    // Remark and Cleanup print no cause; the empty matcher then reports an empty cause and no failure.
+    private static Optional<Matcher> causeOf(String rest) {
+        Matcher m = CAUSE.matcher(rest.isEmpty() ? " ()" : rest);
+        return m.matches() ? Optional.of(m) : Optional.empty();
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/GcLogLine.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/GcLogLine.java)</sub>
+
+```java
+package dev.interview.jvm.m09.ex1;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Optional;
+import java.util.stream.Stream;
+
+// A summary of a G1 log written with -Xlog:gc and the default decorators (uptime,level,tags).
+// elapsedSeconds is the largest uptime seen on any line: the stretch of the JVM's life the log covers.
+public record GcLogSummary(
+        Optional<String> collector,
+        List<Pause> pauses,
+        int concurrentLines,
+        int unrecognizedLines,
+        double elapsedSeconds) {
+
+    public GcLogSummary {
+        pauses = List.copyOf(pauses);
+    }
+
+    public static GcLogSummary parse(Stream<String> lines) {
+        Reader reader = new Reader();
+        lines.forEach(reader::accept);
+        return reader.summary();
+    }
+
+    public int pauseCount() {
+        return pauses.size();
+    }
+
+    public double totalPauseMillis() {
+        return pauses.stream().mapToDouble(Pause::millis).sum();
+    }
+
+    public double maxPauseMillis() {
+        return pauses.stream().mapToDouble(Pause::millis).max().orElse(0);
+    }
+
+    // Nearest-rank percentile: the smallest duration with at least 99% of the pauses at or below it.
+    public double p99PauseMillis() {
+        double[] sorted = pauses.stream().mapToDouble(Pause::millis).sorted().toArray();
+        if (sorted.length == 0) {
+            return 0;
+        }
+        int rank = (int) Math.ceil(0.99 * sorted.length);
+        return sorted[rank - 1];
+    }
+
+    // Share of the elapsed time the application was stopped for these pauses (safepoint reach time excluded).
+    public double gcOverhead() {
+        return elapsedSeconds == 0 ? 0 : totalPauseMillis() / 1000 / elapsedSeconds;
+    }
+
+    // MB allocated per second of running time, from each pause's "after" to the next pause's "before".
+    // Every pause counts, not only young ones: Remark and Cleanup also change the heap's used size.
+    public double allocationRateMbPerSecond() {
+        double allocatedMb = 0;
+        double runningSeconds = 0;
+        for (int i = 1; i < pauses.size(); i++) {
+            Pause previous = pauses.get(i - 1);
+            Pause next = pauses.get(i);
+            allocatedMb += Math.max(0, next.beforeMb() - previous.afterMb());
+            runningSeconds += Math.max(0, next.startSeconds() - previous.uptimeSeconds());
+        }
+        return runningSeconds == 0 ? 0 : allocatedMb / runningSeconds;
+    }
+
+    public List<Finding> findings() {
+        return pauses.stream()
+                .flatMap(pause -> Arrays.stream(FindingRule.values()).flatMap(rule -> rule.check(pause).stream()))
+                .toList();
+    }
+
+    // Accumulates one line at a time; a line it cannot read is counted, never thrown.
+    private static final class Reader {
+        private Optional<String> collector = Optional.empty();
+        private final List<Pause> pauses = new ArrayList<>();
+        private int concurrentLines;
+        private int unrecognizedLines;
+        private double elapsedSeconds;
+
+        void accept(String line) {
+            GcLogLine.uptime(line).ifPresent(uptime -> elapsedSeconds = Math.max(elapsedSeconds, uptime));
+            Optional<Pause> pause = GcLogLine.pause(line);
+            if (pause.isPresent()) {
+                pauses.add(pause.get());
+            } else if (collector.isEmpty() && GcLogLine.collector(line).isPresent()) {
+                collector = GcLogLine.collector(line);
+            } else if (GcLogLine.isConcurrentPhase(line)) {
+                concurrentLines++;
+            } else {
+                unrecognizedLines++;
+            }
+        }
+
+        GcLogSummary summary() {
+            return new GcLogSummary(collector, pauses, concurrentLines, unrecognizedLines, elapsedSeconds);
+        }
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/GcLogSummary.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/GcLogSummary.java)</sub>
+
+```java
+package dev.interview.jvm.m09.ex1;
+
+import java.util.Optional;
+
+// Strategy: each rule looks at one pause and either reports it or not. Adding a rule is adding a constant.
+public enum FindingRule {
+    HUMONGOUS_ALLOCATION {
+        @Override
+        Optional<String> detail(Pause pause) {
+            return Optional.of(pause.cause()).filter("G1 Humongous Allocation"::equals);
+        }
+    },
+    EVACUATION_FAILURE {
+        @Override
+        Optional<String> detail(Pause pause) {
+            return pause.evacuationFailure();
+        }
+    },
+    FULL_COLLECTION {
+        @Override
+        Optional<String> detail(Pause pause) {
+            return Optional.of(pause.cause()).filter(cause -> pause.kind() == PauseKind.FULL);
+        }
+    };
+
+    abstract Optional<String> detail(Pause pause);
+
+    Optional<Finding> check(Pause pause) {
+        return detail(pause).map(detail -> new Finding(this, pause.gcId(), detail));
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/FindingRule.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/FindingRule.java)</sub>
+
+A `Finding` is a record of the rule, the GC id and the detail ([Finding.java](../labs/jvm/src/main/java/dev/interview/jvm/m09/ex1/Finding.java)). `GcLogLine` is package-private: the public surface is `GcLogSummary`, `Pause`, `PauseKind`, `Finding` and `FindingRule`, so the patterns can change without breaking a caller.
+
+Why every pause and not only young pauses for the allocation rate: in [Q09.15](#q09-15)'s log, `GC(8) Pause Remark 91M->67M` sits between two young pauses and frees 24 MB. Between `GC(10)` (after: 91 MB) and `GC(11)` (before: 91 MB), a young-only calculation sees no allocation at all, while the application allocated 24 MB after Remark (67 → 91 MB). The fixture of criterion (3) is built so that the two methods give different answers.
+
+**How each criterion is met** [Lab: GcLogSummaryTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex1/GcLogSummaryTest.java) [Lab: GcLogSummaryRealLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex1/GcLogSummaryRealLogTest.java). The fixture lines are copied from lab runs on JDK 25.0.5.1 (2026-12-08 and 2026-12-10); the real-log tests run M09 §5's `CacheChurnWorkload` and `HumongousProbe` in child JVMs and assert invariants of any run, never a pause count or a duration (STYLE-GUIDE §7.5).
+- (1) `Ex09.1 · (1) the collector and every G1 pause kind, with id, cause, heap sizes and duration`: a ten-line excerpt of a 40 MB `CacheChurnWorkload` run gives the collector `G1`, the kinds Concurrent Start, Normal, Remark, Normal, Cleanup, Prepare Mixed, Mixed in log order, the first pause as `Pause[gcId=7, kind=YOUNG_CONCURRENT_START, cause=G1 Evacuation Pause, evacuationFailure=Optional.empty, uptimeSeconds=0.159, beforeMb=107, afterMb=79, capacityMb=128, millis=2.258]`, two concurrent lines and no unrecognized line. `Ex09.1 · (1) Remark has no cause, a System.gc() cause keeps its parentheses, Full is read`: `Pause Remark` gives an empty cause, `Pause Full (System.gc())` the cause `System.gc()`, and a line with the `time` decorator in front still yields uptime 0.063. `Ex09.1 · (1) lines it cannot read are counted, never fatal`: seven lines (an empty line, the program's own output, a `gc,start` line, a `gc,task` line that starts with "Using 3 workers", a line cut off mid-size, a Serial-style `Pause Young (Allocation Failure)` and a pause line without uptime) give no pause, no collector and an unrecognized count of 7, with no exception.
+- (2) `Ex09.1 · (2) count, total, maximum and nearest-rank p99 of the pause durations`: 100 pauses of 1 to 100 ms in shuffled order give a count of 100, a total of 5,050 ms, a maximum of 100 ms and a p99 of 99 ms (rank ⌈99⌉ = 99); for ten pauses, rank ⌈9.9⌉ = 10, so the p99 is the maximum; an empty log gives 0.
+- (3) `Ex09.1 · (3) allocation rate between consecutive pauses and the share of time spent paused`: four 10 ms pauses with running gaps of 0.5, 0.25 and 0.25 s and growth of 50, 25 and 25 MB give 100 MB/s; the third pause is a Remark that frees 7 MB. A final `gc,heap,exit` line at 4.000 s makes the elapsed time 4 s, so 40 ms of pauses is an overhead of 0.01.
+- (4) `Ex09.1 · (4) on a real G1 log it reads every pause line, and no pause ends with more heap than it began`: in three repetitions, a 40 MB `CacheChurnWorkload` with `-XX:+UseG1GC -Xms128m -Xmx128m -Xlog:gc` gives `Using G1`, as many pauses as lines matching `Pause .* \d+M->\d+M\(\d+M\) \d+\.\d+ms$`, at least one, each with after ≤ before, exactly one unrecognized line (the workload's own `entries=40000`), a positive allocation rate and an overhead between 0 and 1.
+- (5) `Ex09.1 · (5) humongous-caused pauses, evacuation failures and full collections are findings`: [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)'s five lab lines give, in order, humongous findings for GC(0) and GC(2), an evacuation failure `Allocation` for GC(2) and a full collection `G1 Compaction Pause` for GC(3), while the healthy cycle of criterion (1) gives none. `Ex09.1 · (5) an evacuation failure keeps the reason G1 printed, pinned regions included`: a line with `(Evacuation Failure: Allocation / Pinned)`, the combined form the source prints, keeps `G1 Evacuation Pause` as the cause and `Allocation / Pinned` as the finding's detail. `Ex09.1 · (5) a real evacuation failure and the full GC after it are findings, in that order`: an 80 MB `CacheChurnWorkload` in 128 MB, which [§5](#5-g1-in-depth-regions-remembered-sets-mixed-collections-and-humongous-objects)'s `G1CycleTest` already shows ending in evacuation failure, gives an `Allocation` failure whose GC id is lower than that of the `G1 Compaction Pause` full collection. `Ex09.1 · (5) a real humongous allocation that starts a pause is a finding`: `HumongousProbe` allocating 600 KB arrays with 1 MB regions in a 64 MB heap gives at least one humongous finding.
+
+All twelve tests passed in each of three runs in this task.
+
+**Alternative approach:** read the same data inside the process instead of from text. A `NotificationListener` on each `GarbageCollectorMXBean` receives a `GarbageCollectionNotificationInfo` per collection, with the collector's name, the action, the cause and a `GcInfo` that holds the duration and the memory usage before and after, per pool [Doc: GarbageCollectionNotificationInfo, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/GarbageCollectionNotificationInfo.html) [Doc: GcInfo, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/GcInfo.html). Or record with JDK Flight Recorder and read `jdk.GarbageCollection` events, whose fields are the GC id, the collector's name, the cause, `sumOfPauses` and `longestPause` [Src: JDK 25, JFR metadata.xml](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/jfr/metadata/metadata.xml). **Trade-offs:** the log parser works on any log, after the fact, from any JVM, including one that crashed, and needs no code in the service; its price is that it depends on text HotSpot may reword (the evacuation-failure wording changed twice between Java 17 and 25, see the first follow-up) and that it sees whole megabytes. The MXBean listener and JFR give typed values in bytes and nanoseconds and survive rewording, but only for a process you can change or record. In practice: logs for incident review and load-test gates, MXBeans for the live metrics a dashboard shows ([10](10-jvm-performance-and-troubleshooting.md) teaches JFR and the tools).
+
+**Interviewer follow-ups.**
+- *The logs come from Java 17 and Java 21 services. What breaks?* The evacuation-failure rule. Java 17 printed a separate line, `GC(n) To-space exhausted`, inside the pause and so before the pause line itself [Src: HotSpot jdk-17-ga, g1CollectedHeap.cpp](https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/gc/g1/g1CollectedHeap.cpp); this parser counts it as unrecognized. Java 21 appends ` (Evacuation Failure)` to the pause title with no reason [Src: HotSpot jdk-21-ga, g1YoungCollector.cpp](https://github.com/openjdk/jdk/blob/jdk-21-ga/src/hotspot/share/gc/g1/g1YoungCollector.cpp); the cause pattern here requires `Evacuation Failure: <reason>`, so such a line would be read with the failure folded into its cause and no finding. Make the reason optional in the cause pattern, add a line matcher that remembers the GC ids of `To-space exhausted` lines and attaches them to the pause with the same id when it arrives, and add fixtures of real Java 17 and 21 lines to the tests, because guessing a log format is how parsers go wrong.
+- *How would you make it work for Serial and Parallel?* Their young pauses are titled `Pause Young` followed directly by the cause, for example `Pause Young (Allocation Failure) 18M->1M(61M) 0.927ms` (observed 2026-12-10, JDK 25.0.5.1), so "Young (Allocation Failure)" is not a kind. Read the `Using …` line first and pick a per-collector title table (one more Strategy), instead of growing one regular expression for every collector; ZGC and Shenandoah need their own model anyway, because most of their work is concurrent and their pauses are not the interesting numbers ([§6](#6-zgc-and-shenandoah-concurrent-compaction-load-barriers-and-generational-modes)).
+- *The p99 says 3 ms, but users saw a 400 ms stop.* A pause line measures the pause, from the moment all threads are stopped; the time threads needed to reach the safepoint is not in it ([§9](#9-safepoints-and-time-to-safepoint)), and non-GC safepoint operations do not appear in `-Xlog:gc` at all. Add `-Xlog:safepoint` and summarize the "Reaching safepoint" and "At safepoint" times the same way; [Q09.25](#q09-25) walks through proving or ruling out GC as the cause of a spike.
+- *Can this run as a gate in CI?* Yes, and that is the point of the findings: run the load test with `-Xlog:gc:file=gc.log` (no rotation, [§8](#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)), parse it, and fail the build on any full collection or evacuation failure and on a p99 above the service's pause budget. Compare the allocation rate with the previous build's: a jump with the same traffic is a code change that allocates more, found before production.
+
+**Tests:** [GcLogSummaryTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex1/GcLogSummaryTest.java), [GcLogSummaryRealLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/ex1/GcLogSummaryRealLogTest.java).
+
+</details>
 
 <!-- TASK: EX-M09-02 -->
 <a id="ex09-2"></a>

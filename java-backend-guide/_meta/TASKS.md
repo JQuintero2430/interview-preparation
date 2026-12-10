@@ -2211,11 +2211,11 @@ Appended by PLAN-M09 (S20261206-1801-claudecode-cloud). Plan: [M09](modules/M09.
 - Done by: S20261210-0001-claudecode-cloud (main session)
 
 ### EX-M09-01 · M · Ex09.1 · A GC-log summarizer
-- Status: `todo` · Deps: SEC-M09-02, -05, -08 · needs: none
+- Status: `done` · Deps: SEC-M09-02, -05, -08 · needs: none
 - Files touched: `modules/09-jvm-garbage-collection.md` (region `EX-M09-01`), lab `m09/ex1/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
 - Inputs: [M09](modules/M09.md) §6 row Ex09.1; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses.
 - Acceptance: QUALITY-BAR E1 anatomy; every M09 §6 criterion has a test `@DisplayName("Ex09.1 · …")` and every such test maps to a criterion (E2); a criterion that depends on GC timing keeps the fallback M09 §6 states if it is not green in 3 of 3 runs; the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261210-0601-claudecode-cloud (main session)
 
 ### EX-M09-02 · M · Ex09.2 · Retire a finalizer: `AutoCloseable` plus a `Cleaner` safety net
 - Status: `todo` · Deps: SEC-M09-01, -07 · needs: none
