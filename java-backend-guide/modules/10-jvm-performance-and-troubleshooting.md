@@ -742,15 +742,246 @@ java -XX:AOTCache=app.aot -XX:AOTMode=on -cp app.jar com.example.App
 Questions that drill this section: [Q10.06](#q10-06), [Q10.07](#q10-07), [Q10.08](#q10-08).
 
 ## 4. Microbenchmarking with JMH, and why naive timing lies
-<!-- TASK: SEC-M10-04 -->
 ### The problem it solves
+
+A developer rewrites a hot method that sums order lines with a stream as a plain loop. To prove it is worth merging, they write a `main` method that calls the old version once, then the new one once, each between two `System.nanoTime()` calls, and get a 40× speed-up. The change ships, and the service's latency does not move. Nothing was wrong with the arithmetic; the experiment measured something else. The old version ran first, in the interpreter, while the JVM was still loading classes; the new one ran second, partly compiled. And if the new version's result had not been used, the JIT could have removed the work altogether.
+
+How far apart two timings of the same code can be is easy to show. In the lab, a probe timed the same `checksum` call over an `int[]` of 200,000 elements twelve times in a row. Across 7 runs the first round took a median of 2.83 ms and the last 0.17 ms, about 17 times less, with no code change in between; in 5 of the 7 runs a later round (in the run shown under Code, the third) was slower still than the first, because the JVM was compiling and replacing code while the rounds ran (7 manual runs, 2026-12-11, 4 CPUs; the test asserts only that every round ran and printed a time) [Lab: NaiveTimingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/NaiveTimingTest.java). A single timing taken at the wrong moment can show any ratio. **JMH**, the Java Microbenchmark Harness, is the OpenJDK project's tool for building, running and analysing benchmarks of Java code [Doc: JMH 1.37 README](https://github.com/openjdk/jmh/blob/1.37/README.md), and it exists because these mistakes are easy to make and hard to see.
+
 ### Mental model
+
+Back to the warehouse of [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation). A consultant wants to know how long one procedure takes, and times the first box of the morning with a stopwatch. That box was handled by a clerk reading the binder; an hour later a machine does it, and the stopwatch never saw the machine. Worse, the expert who builds the machines is lazy in a clever way: if nobody ever collects a procedure's result, the machine skips the procedure, and if the same question always comes in with the same numbers, the machine prints the answer it worked out once. The stopwatch then times a machine that does nothing.
+
+JMH is a fair trial protocol. Each trial runs in a freshly built warehouse (a **fork**, a new JVM), so machines built for one procedure do not shape the next. The clock starts only after a long enough morning for the machines to be built (**warm-up iterations**), then many repetitions are timed (**measurement iterations**). Every result must be handed to an inspector who keeps it (the **`Blackhole`**), and the inputs come from a drawer the expert cannot see into (a **`@State`** object), so nothing can be skipped or precomputed. The report says how sure it is (the **error**).
+
+```mermaid
+flowchart LR
+    B["benchmark JAR or test class path"] --> F1["fork 1: new JVM"]
+    F1 --> W1["warm-up iterations (discarded)"] --> M1["measurement iterations (kept)"]
+    B --> F2["fork 2: new JVM"]
+    F2 --> W2["warm-up iterations (discarded)"] --> M2["measurement iterations (kept)"]
+    M1 --> S["score = mean of all kept iterations"]
+    M2 --> S
+    S --> E["± error: 99.9% confidence interval"]
+```
+
+What to notice: JMH does not make the JIT behave; it makes the experiment fair (fresh JVMs, discarded warm-up, consumed results, opaque inputs) and tells you how uncertain the result is.
+
+The traps a hand-written timing loop falls into, and what JMH does against each:
+
+| Trap | What the JVM does | JMH's defence |
+|---|---|---|
+| No warm-up | the first calls run in the interpreter and C1 code, later ones in C2 code ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)) | warm-up iterations, discarded from the score |
+| Timing loop inside `main` | the long-running loop is compiled with on-stack replacement, a different compiled version from the one ordinary calls use ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)) | the generated harness calls the benchmark method, so it is compiled as a normal method |
+| Unused result | dead-code elimination removes the work | returned values go to a `Blackhole`; explicit `Blackhole.consume` for several values |
+| Constant input | constant folding computes the result once | inputs read from non-final fields of `@State` objects |
+| Repetitions inside the benchmark | unrolling and hoisting across iterations make one operation look cheaper the more you repeat it | one operation per `@Benchmark` call; JMH does the looping |
+| Several benchmarks in one JVM | one benchmark's type profile shapes the code of the next ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)) | each benchmark runs in its own forks |
+| GC pauses | a collection lands in whichever variant is running when the heap fills | many iterations and forks, an error estimate, `-prof gc` to show allocation |
+| Timer resolution | `nanoTime` changes less often than every nanosecond | operations are counted over a whole iteration, not timed one by one |
+
+Rows: [Doc: JMH samples 08 to 12, 1.37](https://github.com/openjdk/jmh/tree/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples) [Src: JDK 25, System.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java); each row is detailed below.
+
 ### How it actually works
+
+**Why a hand-written timer lies.** Every trap in the table is the JIT doing its job. Warm-up is [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)'s subject: code moves from the interpreter to C1 and then to C2 as counters cross thresholds, so the same call gets faster while you time it, and a long loop in `main` is compiled by on-stack replacement into a version entered at the loop header, which is not the version later calls of the method run. Dead-code elimination and constant folding are [§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)'s optimizations seen from the other side. The JMH samples name them: a computation whose result is not used is "optimized away", and a computation whose inputs the JVM can predict can be moved "outside of the internal JMH loop", which is why inputs must come from non-final instance fields of state objects [Doc: JMHSample_08_DeadCode](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_08_DeadCode.java) [Doc: JMHSample_10_ConstantFold](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_10_ConstantFold.java). Looping inside the benchmark to "amortize the call overhead" makes it worse: the sample that does it reports a per-addition cost that falls as the repetition count grows, until it is below what the hardware can do, because the loop is unrolled and the measured operation hoisted out of it [Doc: JMHSample_11_Loops](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_11_Loops.java). Running several benchmarks in one JVM mixes their profiles: two implementations of one interface measured one after the other turn a monomorphic call site into a bimorphic one, and the second measurement, and a repeat of the first, are slower for reasons that have nothing to do with the code under test [Doc: JMHSample_12_Forking](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_12_Forking.java).
+
+The clock itself has limits. `System.nanoTime()` "can only be used to measure elapsed time"; it "provides nanosecond precision, but not necessarily nanosecond resolution", with no promise beyond being at least as good as `currentTimeMillis()`, whose granularity "depends on the underlying operating system", in units of tens of milliseconds on many systems [Src: JDK 25, System.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java). So timing one fast call, with either clock, measures the timer more than the call.
+
+**What JMH generates.** A benchmark is a public method annotated `@Benchmark`. At compile time JMH's annotation processor (`jmh-generator-annprocess`) writes a harness class for each benchmark method in a `jmh_generated` package and lists them in `META-INF/BenchmarkList`; the generated stub for the default modes reads `System.nanoTime()` once, calls the benchmark method in a loop until the harness says the iteration time is over, passes every returned value to a `Blackhole`, counts the calls, and reads the clock once more [Src: JMH 1.37, `DeadCodeBenchmark_returned_jmhTest` generated by the lab build](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/DeadCodeBenchmark.java). That loop is where the timer-resolution and per-call overhead problems go away: the clock is read twice per iteration, not twice per call.
+
+**Forks, iterations, modes.** Without annotations or options, JMH 1.37 runs each benchmark in 5 forks, each with 5 warm-up iterations and 5 measurement iterations of 10 s, on 1 thread, in `Throughput` mode [Src: JMH 1.37, Defaults.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/Defaults.java). A fork is a new JVM: forking stops profiles from mixing, and "aggregates the results across several JVM launches", which is the only way to see run-to-run variance (one JVM can settle on a different compiled shape from another) [Doc: JMHSample_13_RunToRun](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_13_RunToRun.java). In the lab, two forks of one benchmark recorded two different process IDs, neither of them the test JVM's [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java). The four modes are `Throughput` (operations per unit of time), `AverageTime` (time per operation, the inverse with a different aggregation), `SampleTime` (randomly samples the time of individual calls, and reports percentiles such as `p0.99` [Src: JMH 1.37, SampleTimeResult.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/results/SampleTimeResult.java)) and `SingleShotTime` (one call per iteration, "useful to estimate the 'cold' performance") [Src: JMH 1.37, Mode.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Mode.java).
+
+**State and fixtures.** A class annotated `@State` holds the benchmark's inputs. Its scope says who shares an instance: `Scope.Thread`, one instance per worker thread; `Scope.Benchmark`, one instance shared by all threads; `Scope.Group`, one instance per thread group of an asymmetric benchmark [Src: JMH 1.37, Scope.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Scope.java). `@Setup` and `@TearDown` methods run outside the measured time at a `Level`: `Trial` (the default: once per fork's run of the benchmark), `Iteration`, or `Invocation`, around every single call, which the Javadoc fences with four warnings and limits to benchmarks taking more than a millisecond per call, because timestamping every call distorts the result [Src: JMH 1.37, Level.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Level.java) [Src: JMH 1.37, Setup.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Setup.java). `@Param` on a state field runs the benchmark once per listed value (input sizes, implementations).
+
+**Results and the `Blackhole`.** Returning a value is enough for one result: the generated stub consumes it [Doc: JMHSample_08_DeadCode](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_08_DeadCode.java). For several results, the method takes a `Blackhole` parameter and calls `consume` for each, or combines them into one return value [Doc: JMHSample_09_Blackholes](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_09_Blackholes.java). The lab ran the two variants of `Math.log(x)`, one discarding the result and one returning it: the discarded one scored more than three times less time per operation in each test run, which the test asserts as a deliberately wide margin [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java); a longer manual run (2 forks × 5 iterations of 1 s, 2026-12-11) gave 0.268 ± 0.004 ns/op against 5.145 ± 0.113 ns/op, the first being the cost of an empty call.
+
+How a `Blackhole` keeps a value alive has changed. JMH 1.37 first checks whether the JVM accepts `-XX:CompileCommand=blackhole,…`; if it does, it starts each fork with `-XX:+UnlockExperimentalVMOptions` and a compile command that makes `Blackhole.consumeCompiler` a *compiler blackhole*, and prints a note asking for "extra caution" and for comparisons made only in the same Blackhole mode; otherwise it falls back to a Java implementation that the JIT is told not to inline [Src: JMH 1.37, CompilerHints.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/CompilerHints.java). In HotSpot 25 the `blackhole` compile command [Experimental in Java 25: -XX:+UnlockExperimentalVMOptions] applies only to static, `void`, empty methods, and C2 replaces such a call with a node that keeps the arguments alive and does nothing else, so the computation must happen but no call is made [Src: HotSpot jdk-25-ga, compilerOracle.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilerOracle.cpp) [Src: HotSpot jdk-25-ga, library_call.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/library_call.cpp). On the lab's JDK 25, JMH printed `Blackhole mode: compiler (auto-detected…)`; with the Java fallback forced (`-Djmh.blackhole.mode=FULL_DONTINLINE`) the returning `Math.log` benchmark scored 6.010 ± 0.087 ns/op instead of 5.145 (one manual run each, 2026-12-11), which is exactly why JMH warns against comparing across modes.
+
+**The score and its error.** For time-based modes the score is the mean of all measurement iterations of all forks, and the error is the half-width of a 99.9% confidence interval computed with Student's t distribution: t × standard deviation / √n. With two samples or fewer JMH reports no error at all (`NaN`) [Src: JMH 1.37, Result.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/results/Result.java) [Src: JMH 1.37, AbstractStatistics.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/util/AbstractStatistics.java); in the lab, two measurement iterations in one fork gave a `NaN` error and three gave a finite one [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java). Read two scores together with their errors: when the intervals overlap, this run has not shown a difference; when they are far apart, it has shown one on this machine, with this JVM and these inputs, and nothing more.
+
+**Profilers.** `-prof <name>` (or `addProfiler` in the API) attaches a profiler to every fork. JMH 1.37 ships `gc`, `stack`, `comp`, `cl`, `jfr`, `async`, `mempool`, `pauses`, `safepoints` and, the Linux `perf`-based `perf`, `perfnorm`, `perfasm` and `perfc2c`, plus `xperfasm` (Windows) and `dtraceasm` (DTrace); `-lprof` lists the profilers and exits [Src: JMH 1.37, ProfilerFactory.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/profile/ProfilerFactory.java). The one to use first is `gc`: it reads the JVM's per-thread allocated-bytes counter around each iteration and reports `gc.alloc.rate.norm`, bytes allocated per operation, which, unlike time, does not depend on machine speed; when nothing at all was allocated it omits the line [Src: JMH 1.37, GCProfiler.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/profile/GCProfiler.java). In the lab, summing 1,000 numbers from an `int[]` allocated less than one byte per operation and reducing a `List<Integer>` with `stream().reduce(0, Integer::sum)` more than 1,000 [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java); the manual run measured 15,896 B/op, close to one small object per element, because every partial sum above 127 is a new `Integer` (the cache covers -128 to 127 [Src: JDK 25, Integer.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Integer.java); [01 §13](01-java-oop-fundamentals.md#13-wrappers-autoboxing-and-the-integer-cache)). That is the allocation [05 §6](05-java-lambdas-streams-optional.md#6-primitive-streams-flatmap-mapmulti-and-reduce-vs-collect) warns about, now measured; where it comes from in a real service is [§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)'s allocation profiling.
+
+**How to run JMH in a project.** The README's recommended setup is a separate Maven project, generated from the `jmh-java-benchmark-archetype`, that depends on the application's JARs and builds a self-contained `target/benchmarks.jar`; running benchmarks inside an existing project or an IDE is possible but "setup is more complex and the results are less reliable", and the IDE's environment is "uncontrolled" [Doc: JMH 1.37 README](https://github.com/openjdk/jmh/blob/1.37/README.md). Either way the annotation processor must run when the benchmarks compile, or no harness classes and no `BenchmarkList` exist. This guide's lab instead starts benchmarks from JUnit tests through `org.openjdk.jmh.runner.Runner`, with short iterations and assertions on structure only: that verifies behavior (what is removed, what allocates, what forks), never speed.
+
+**What a microbenchmark answers.** It measures the cost of one operation under controlled, repeated, warmed-up conditions: which of two ways to build a key allocates less, whether a cache lookup costs nanoseconds or microseconds. It cannot tell you a service's latency under load, where queueing, contention, I/O, GC under the real allocation rate and the real mix of call-site types dominate; that takes a load test against the real service and a profile of production ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control), with percentiles and dashboards in [44](44-observability-logging-metrics-slos.md) and cross-tier bottleneck drills in [54](54-architect-production-scenarios.md)).
+
+| Criterion | Naive `nanoTime` loop | JMH benchmark | Load test | Production profile (JFR, async-profiler) |
+|---|---|---|---|---|
+| Warm-up control | none: rounds mix interpreter, C1 and C2 code | warm-up iterations discarded, forks | the test's ramp-up; the service warms as in production | the service is already warm, except right after a deploy |
+| Protection against dead code and constant folding | none | `Blackhole`, `@State` inputs | not an issue: real requests use their results | not an issue |
+| Realism | low: one call shape, one JVM state | low by design: one operation, isolated | high for the scenario scripted | highest: real traffic, real data |
+| Answers | nothing reliable | "how much does this operation cost, and how sure are we?" | "what latency and throughput at this load, and where does it saturate?" | "where does this service spend CPU and allocation now?" |
+| Cost | cheap, and misleading | moderate: careful writing and a review | high: an environment, scenarios and test data | low once the tooling is in place; data only after the code ships |
+
 ### Code
+
+The approach: check each claim of this section by running JMH itself from a test, through `Runner`, with short settings, and assert only what does not depend on the machine: that a result exists, that one variant allocates and the other does not, that two forks are two processes, and one deliberately wide ratio for dead code.
+
+1. Write the naive timer as a child main and run it in its own JVM, to show the round-to-round spread.
+2. Write each benchmark as a small class in test sources, with its inputs in a `@State` object.
+3. Build JMH options in one place (`ShortRuns`): one fork, two warm-up and three measurement iterations of 300 ms, the report written to a temporary file.
+4. Run, read `RunResult`s, and assert structure.
+
+The naive timer every team writes once:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s04/NaiveTimingProbe.java
+    public static void main(String[] args) {
+        int[] data = new int[SIZE];
+        for (int i = 0; i < SIZE; i++) {
+            data[i] = i % 1_000;
+        }
+        long sink = 0;
+        for (int round = 1; round <= ROUNDS; round++) {
+            long start = System.nanoTime();
+            sink += checksum(data);
+            long elapsed = System.nanoTime() - start;
+            System.out.println("round " + round + " " + elapsed);
+        }
+        System.out.println("sink " + sink); // uses the results, so the JIT cannot drop the calls
+    }
+```
+
+What it printed in one run (2026-12-11, nanoseconds; rounds 5 to 11 cut, all between 158,632 and 179,250):
+
+```text
+round 1 2793029
+round 2 370287
+round 3 2881022
+round 4 1560591
+round 12 158662
+```
+
+The dead-code pair. The input is a non-final field of the state object, so neither variant can be folded; only the use of the result differs:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s04/DeadCodeBenchmark.java
+@State(Scope.Thread)
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+public class DeadCodeBenchmark {
+
+    private double x = Math.PI;
+
+    @Benchmark
+    public void discarded() {
+        Math.log(x); // the result is unused: C2 may remove the call entirely
+    }
+
+    @Benchmark
+    public double returned() {
+        return Math.log(x); // JMH consumes the returned value in a Blackhole
+    }
+}
+```
+
+The allocation pair, with the inputs built by a `Trial`-level `@Setup`, outside the measured time:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s04/AllocationBenchmark.java
+    @Param({"1000"})
+    private int size;
+
+    private int[] array;
+    private List<Integer> boxed;
+
+    @Setup
+    public void fill() {
+        array = IntStream.range(0, size).toArray();
+        boxed = IntStream.range(0, size).boxed().toList();
+    }
+
+    @Benchmark
+    public long primitiveLoop() {
+        long sum = 0;
+        for (int value : array) {
+            sum += value;
+        }
+        return sum;
+    }
+
+    @Benchmark
+    public Integer boxedStream() {
+        return boxed.stream().reduce(0, Integer::sum); // each partial sum above 127 is a new Integer
+    }
+```
+
+Running it from a test with the `gc` profiler and asserting bytes per operation, which is stable across machines where time is not:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java
+    void gcProfilerSeparatesAllocatingCode(@TempDir Path workDir) throws Exception {
+        Collection<RunResult> results = new Runner(ShortRuns.of(AllocationBenchmark.class, workDir)
+                        .addProfiler("gc")
+                        .build())
+                .run();
+
+        assertThat(bytesPerOperation(results, "primitiveLoop")).isLessThan(1.0);
+        assertThat(bytesPerOperation(results, "boxedStream")).isGreaterThan(1_000.0);
+    }
+```
+
+The summary JMH printed for both classes in a longer manual run (`java -cp <test class path> org.openjdk.jmh.Main 'DeadCodeBenchmark|AllocationBenchmark' -f 2 -wi 3 -w 1s -i 5 -r 1s -prof gc`, 2026-12-11, 4 CPUs; `gc.alloc.rate`, `gc.count` and `gc.time` lines cut). `Cnt` is 10 because 2 forks × 5 iterations were kept; the cut `gc.count` lines showed 118 collections during the boxed stream's measurement and none during the loop's:
+
+```text
+Benchmark                                           (size)  Mode  Cnt      Score     Error  Units
+AllocationBenchmark.boxedStream                       1000  avgt   10      3.734 ±   0.229  us/op
+AllocationBenchmark.boxedStream:gc.alloc.rate.norm    1000  avgt   10  15896.026 ±   0.002   B/op
+AllocationBenchmark.primitiveLoop                     1000  avgt   10      0.046 ±   0.001  us/op
+AllocationBenchmark.primitiveLoop:gc.alloc.rate.norm  1000  avgt   10     ≈ 10⁻³             B/op
+DeadCodeBenchmark.discarded                            N/A  avgt   10      0.268 ±   0.004  ns/op
+DeadCodeBenchmark.returned                             N/A  avgt   10      5.145 ±   0.113  ns/op
+```
+
+In a real project the README's commands build and run the uber-JAR; the options are those of `java -jar target/benchmarks.jar -h` [Doc: JMH 1.37 README](https://github.com/openjdk/jmh/blob/1.37/README.md) [Src: JMH 1.37, CommandLineOptions.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/options/CommandLineOptions.java):
+
+```bash
+# Generate a benchmark project, build it, run it
+mvn archetype:generate -DinteractiveMode=false -DarchetypeGroupId=org.openjdk.jmh \
+    -DarchetypeArtifactId=jmh-java-benchmark-archetype -DgroupId=org.sample -DartifactId=test -Dversion=1.0
+cd test && mvn clean verify
+# Run matching benchmarks: 3 forks, 5 warm-up and 5 measurement iterations, GC profiler, JSON results for CI
+java -jar target/benchmarks.jar 'SumBenchmark' -f 3 -wi 5 -i 5 -prof gc -rf json -rff results.json
+# List the profilers this machine supports
+java -jar target/benchmarks.jar -lprof
+```
+
 ### Failure modes and operations
+
+- **A benchmark that measures nothing.** A result left unused, an input stored in a `static final` constant or a local literal, or a loop around the operation inside the benchmark all let C2 remove or hoist the work, and the score looks excellent [Doc: JMHSample_10_ConstantFold](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_10_ConstantFold.java) [Doc: JMHSample_11_Loops](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_11_Loops.java). The symptom is a time per operation close to an empty method's (about 0.27 ns in the lab's manual run) or one that falls as the input grows. Evidence: an empty `baseline` benchmark next to the real one, and, for the doubtful cases, the generated code (`-prof perfasm` on Linux).
+- **One fork, or forks turned off.** With `-f 1` the result reflects one JVM's compiled shape, and the error says nothing about run-to-run variance; with `-f 0` the benchmarks share the harness JVM and their profiles mix [Doc: JMHSample_12_Forking](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_12_Forking.java) [Doc: JMHSample_13_RunToRun](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_13_RunToRun.java). Keep several forks for any number you will act on.
+- **Reading scores without errors.** Two scores whose intervals overlap are not a result. Too few iterations give no error at all (`NaN` with two samples or fewer) [Src: JMH 1.37, AbstractStatistics.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/util/AbstractStatistics.java) [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java), and a large error is a finding in itself: noise from the machine, or a benchmark whose behavior changes between iterations (a growing collection, a cache that fills).
+- **A noisy machine.** Other processes, a laptop on battery, CPU frequency changes and a CI runner shared with other jobs all move the score; the README calls the IDE an "uncontrolled environment" for the same reason [Doc: JMH 1.37 README](https://github.com/openjdk/jmh/blob/1.37/README.md). The error bar catches only the noise that varies inside the run. Compare variants in the same session on the same machine, and treat a number from a CI runner as a trend, not a fact.
+- **Comparing across Blackhole modes or JVMs.** The same benchmark scored 5.145 ns/op with compiler blackholes and 6.010 ns/op with the Java fallback (manual runs, 2026-12-11), and JMH itself says the difference "can be very significant" [Src: JMH 1.37, CompilerHints.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/CompilerHints.java). A stored baseline from another JDK, or from a machine where compiler blackholes were not detected, is not comparable; record the header lines (`# VM version`, `# Blackhole mode`) with every result.
+- **`Level.Invocation` on a fast method.** A setup around every call means a timestamp around every call; for calls below a millisecond the timer and the synchronization dominate what is measured [Src: JMH 1.37, Level.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Level.java).
+- **A benchmark that is too clean.** A benchmark that feeds one implementation through an interface measures an inlined monomorphic call; production, with three implementations at that call site, runs a virtual call ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)). Likewise a benchmark with a small, cache-friendly input hides memory effects. Choose `@Param` values and inputs from production shapes.
+- **Under load, a microbenchmark is silent.** It runs one operation on an idle machine, so it says nothing about contention, queueing, pool sizes or GC under the real allocation rate; JMH can run several threads (`-t`) [Src: JMH 1.37, CommandLineOptions.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/options/CommandLineOptions.java), which shows contention on one shared object, not a service's behavior. That is a load test's job (the trade-off table above).
+- **Configuration, observability and deployment.** JMH 1.37 on Java 24 and later prints a `sun.misc.Unsafe` deprecation warning in every fork, because JMH uses those memory-access methods and the JDK warns on their first use since Java 24 [Doc: JEP 498](https://openjdk.org/jeps/498); it is noise, not a benchmark problem. Machine-readable results (`-rf json -rff <file>`) let CI keep a history per benchmark, which is the useful form of a benchmark in a pipeline: a trend on one dedicated machine, reviewed by a person, rather than a pass/fail threshold on a shared runner. Benchmarks belong in their own Maven module or project, so they never ship in the application JAR [Doc: JMH 1.37 README](https://github.com/openjdk/jmh/blob/1.37/README.md).
+
 ### Best practices and anti-patterns
+
+- Do write benchmarks with JMH, never with a `nanoTime` loop in `main`, because the loop mixes interpreter, C1 and C2 code in its rounds (about 17 times apart in the lab) and has no protection against dead-code elimination or constant folding [Lab: NaiveTimingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/NaiveTimingTest.java) [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java).
+- Do return the result of every `@Benchmark` method, or `consume` each value in a `Blackhole`, because an unused result lets the JIT delete the work being measured [Doc: JMHSample_08_DeadCode](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_08_DeadCode.java).
+- Do keep inputs in non-final fields of a `@State` object, filled in `@Setup`, because literals and `static final` constants let the JIT fold the computation into a constant [Doc: JMHSample_10_ConstantFold](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_10_ConstantFold.java).
+- Do measure one operation per call and let JMH loop, because a loop inside the benchmark is unrolled and hoisted and makes the operation look cheaper the more it repeats [Doc: JMHSample_11_Loops](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_11_Loops.java).
+- Do keep several forks and enough iterations for an error, and report every score with its error and the JVM and Blackhole mode lines, because one JVM's compiled shape is not the next one's and two scores without errors cannot be compared [Doc: JMHSample_13_RunToRun](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_13_RunToRun.java) [Src: JMH 1.37, AbstractStatistics.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/util/AbstractStatistics.java).
+- Do run `-prof gc` on every benchmark and read `gc.alloc.rate.norm` before the time, because bytes per operation is structural and machine-independent, while time is neither, and allocation is usually what a "faster" variant really removed [Src: JMH 1.37, GCProfiler.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/profile/GCProfiler.java) [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java).
+- Do benchmark with production-shaped inputs (`@Param` sizes, the real mix of implementations behind an interface), because a monomorphic, cache-sized benchmark measures code that production never runs ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)).
+- Do start from a profile of the real service, and benchmark only what the profile shows to be hot, because a micro-optimization of code that takes 0.1% of the time cannot move latency, however good its benchmark looks ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)).
+- Do not use `Level.Invocation` for operations shorter than a millisecond, because the per-call timestamps and synchronization become the measurement [Src: JMH 1.37, Level.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Level.java).
+
+The section has no **Security:** item: a benchmark runs on a developer's or a benchmark machine with synthetic inputs, and the only shipped artifact it could affect, the application JAR, is kept free of it by the separate-module practice above.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M10-04 -->
+
+- *"More iterations fix a bad benchmark."* They make a wrong number more precise: a benchmark whose result is discarded measures an empty method in every iteration, and a smaller error only makes it more convincing [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java) [Doc: JMHSample_08_DeadCode](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_08_DeadCode.java). The myth comes from statistics, where more samples reduce noise; here the error is not noise but a different experiment.
+- *"JMH results transfer to production."* A JMH score is the cost of one operation in an isolated, warmed-up JVM on one machine; production adds contention, the real allocation rate and GC, I/O and the real type mix at call sites, so a 2× win in a benchmark can be 0% of a request's latency [Doc: JMH 1.37 README](https://github.com/openjdk/jmh/blob/1.37/README.md) ("we only promise to make avoiding [pitfalls] easier, not avoiding them completely"). The belief comes from treating a careful tool as a guarantee; JMH makes the measurement honest, not relevant.
+- *"`Blackhole` makes the code slower, so the result is wrong."* Consuming a value costs something, and the cost differs between compiler blackholes and the Java fallback (5.1 vs 6.0 ns/op for the lab's `Math.log` in manual runs); it is the price of measuring work that is actually done, and it is the same for every variant measured in the same mode [Src: JMH 1.37, CompilerHints.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/CompilerHints.java). The alternative, letting the result go unused, measures nothing at all. The myth comes from seeing the `Blackhole` as instrumentation added to the code rather than as the part that makes the code exist.
+- *"`System.nanoTime()` is precise to the nanosecond."* Its precision is the nanosecond, its resolution is not promised beyond `currentTimeMillis()`'s, and it measures only elapsed time inside one JVM [Src: JDK 25, System.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java). The confusion between precision (the unit) and resolution (how often the value changes) is the source; JMH sidesteps it by timing whole iterations.
+- *"Warm-up is a fixed number of calls, say 10,000."* When a method reaches each tier depends on per-tier thresholds, the compile queue and the number of compiler threads ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)), and in the lab a later round was sometimes slower than the first because code was still being replaced [Lab: NaiveTimingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/NaiveTimingTest.java). JMH's warm-up is time-based (10 s per iteration by default) [Src: JMH 1.37, Defaults.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/Defaults.java), and the iteration scores, not a call count, show when the score has settled. The myth survives from old `CompileThreshold` folklore about the non-tiered JVM.
+
+Questions that drill this section: [Q10.09](#q10-09), [Q10.10](#q10-10), [Q10.11](#q10-11). Exercise: [Exercise 10.1](#ex10-1).
 
 ## 5. The diagnostic command-line tools: `jcmd`, `jstack`, `jmap`, `jstat` and `jinfo`
 <!-- TASK: SEC-M10-05 -->
