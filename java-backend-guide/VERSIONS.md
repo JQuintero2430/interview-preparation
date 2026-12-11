@@ -228,8 +228,14 @@ Each JEP's Status and Release fields were read from its page on 2026-12-11 (SEC-
 | 317 | Experimental Java-Based JIT Compiler (Graal) | Closed / Delivered | 10 | removed by 410 (Linux/x64 only while it existed) |
 | 410 | Remove the Experimental AOT and JIT Compiler | Closed / Delivered | 17 | `jaotc` and the Graal JIT gone; the experimental JVMCI interface is kept |
 | 544 | Ahead-of-Time Code Compilation | Completed | 28 (not LTS) | not in 25; Version notes only |
+| 310 | Application Class-Data Sharing | Closed / Delivered | 10 | application classes can be archived; the JEP's `-XX:+UseAppCDS` is an unrecognized option in 25 (observed 2026-12-11, SEC-M10-03) |
+| 341 | Default CDS Archives | Closed / Delivered | 12 | `lib/server/classes.jsa` used by default (`-Xshare:auto`); `-Xshare:off` disables it (lab `m10/s03/CdsArchiveTest`) |
+| 350 | Dynamic CDS Archives | Closed / Delivered | 13 | `-XX:ArchiveClassesAtExit` writes a top-layer archive (lab `m10/s03/CdsArchiveTest`) |
+| 483 | Ahead-of-Time Class Loading & Linking | Closed / Delivered | 24 (not LTS) | AOT cache with `-XX:AOTMode=record`/`create` and `-XX:AOTCache`; JAR-only class path; refused cache → warning and run without it by default (lab `m10/s03/AotCacheTest`); the page notes `AOTMode=on` becomes `required` in 27 |
+| 514 | Ahead-of-Time Command-Line Ergonomics | Closed / Delivered | 25 | one-step `-XX:AOTCacheOutput` (lab `m10/s03/AotCacheTest`) |
+| 515 | Ahead-of-Time Method Profiling | Closed / Delivered | 25 | method profiles stored by the training run; the 25 man page still calls profiles future work (lab `m10/s03/AotProfileTest`) |
 
-Sources: https://openjdk.org/jeps/165 , https://openjdk.org/jeps/197 , https://openjdk.org/jeps/295 , https://openjdk.org/jeps/317 , https://openjdk.org/jeps/410 , https://openjdk.org/jeps/544 , https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java .
+Sources: https://openjdk.org/jeps/165 , https://openjdk.org/jeps/197 , https://openjdk.org/jeps/295 , https://openjdk.org/jeps/317 , https://openjdk.org/jeps/410 , https://openjdk.org/jeps/544 , https://openjdk.org/jeps/310 , https://openjdk.org/jeps/341 , https://openjdk.org/jeps/350 , https://openjdk.org/jeps/483 , https://openjdk.org/jeps/514 , https://openjdk.org/jeps/515 , https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache , https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java .
 
 ### Value-based classes and value objects (from openjdk.org JEP and release pages, checked 2026-11-08)
 

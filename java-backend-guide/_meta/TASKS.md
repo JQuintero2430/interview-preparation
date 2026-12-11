@@ -2313,11 +2313,11 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261211-0601-claudecode-cloud (main session; tests first, then the two main classes; JIT-dependent tests green 5 of 5)
 
 ### SEC-M10-03 · M · §3 Warm-up and start-up: class data sharing and the ahead-of-time cache
-- Status: `todo` · Deps: SEC-M10-02 · needs: none
+- Status: `done` · Deps: SEC-M10-02 · needs: none
 - Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (region `SEC-M10-03`), lab `m10/s03/**`, `VERSIONS.md` (append JEPs 310, 341, 350, 483, 514, 515 to the JEPs table only), `SOURCES.md`
 - Inputs: [M10](modules/M10.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §3; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; the JMH 1.37 `-sources.jar` from Maven Central for JMH claims; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the tool man pages, the Troubleshooting Guide and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M10 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M10 §2 linked, not re-taught; every named test exists and passes (JIT-, timing- and benchmark-dependent tests green in 3 of 3 runs before they are kept, per M10 §1 "Nondeterminism"); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261211-1201-claudecode-cloud (main session; parser test first, then the main class; child-JVM tests green 4 of 4)
 
 ### SEC-M10-04 · M · §4 Microbenchmarking with JMH, and why naive timing lies
 - Status: `todo` · Deps: SEC-M10-03 · needs: none

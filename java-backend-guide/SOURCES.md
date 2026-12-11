@@ -1459,9 +1459,14 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-options-for-java
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#application-class-data-sharing
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#code-heap-state-analytics
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#manually-creating-cds-archives
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#restrictions-on-class-path-and-module-path
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-cds-archives
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html
 - https://docs.oracle.com/javase/8/docs/technotes/tools/unix/java.html
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html
@@ -1482,6 +1487,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compileTask.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compiler_globals.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/interpreter/templateTable.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceKlass.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/bytecodeInfo.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/c2_globals.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp
@@ -1495,12 +1501,23 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Arrays.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/vm/annotation/IntrinsicCandidate.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc
+- https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/NativeImageBasics.md
+- https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/OptimizationsAndPerformance.md
+- https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/README.md
+- https://github.com/spring-projects/spring-boot/blob/v4.1.2/documentation/spring-boot-docs/src/docs/antora/modules/reference/pages/packaging/aot-cache.adoc
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/context/support/DefaultLifecycleProcessor.java
 - https://openjdk.org/groups/hotspot/docs/HotSpotGlossary.html
 - https://openjdk.org/jeps/165
 - https://openjdk.org/jeps/197
 - https://openjdk.org/jeps/295
+- https://openjdk.org/jeps/310
 - https://openjdk.org/jeps/317
+- https://openjdk.org/jeps/341
+- https://openjdk.org/jeps/350
 - https://openjdk.org/jeps/410
+- https://openjdk.org/jeps/483
+- https://openjdk.org/jeps/514
+- https://openjdk.org/jeps/515
 - https://openjdk.org/jeps/544
 
 ## 17 spring-transactions

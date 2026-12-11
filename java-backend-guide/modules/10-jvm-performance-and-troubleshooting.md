@@ -505,15 +505,241 @@ Inlining and deoptimization have no security dimension of their own: the JIT can
 Questions that drill this section: [Q10.02](#q10-02), [Q10.03](#q10-03), [Q10.04](#q10-04).
 
 ## 3. Warm-up and start-up: class data sharing and the ahead-of-time cache
-<!-- TASK: SEC-M10-03 -->
 ### The problem it solves
+
+An order service runs on pods with one CPU each. A new pod takes many seconds before its readiness probe passes, and when it starts taking traffic its p99 latency is several times that of a pod that has been up for an hour. Two different costs are stacked here. **Start-up** is the work before the application can answer at all: finding, reading, parsing, verifying and linking thousands of classes, running their static initializers, and the framework's own scanning and wiring. **Warm-up** is the work after that, until the code runs at full speed: the interpreter profiles, then C1 and C2 compile, as [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) and [§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization) describe. Both are paid again by every JVM, although most applications start the same way every time; JEP 483 builds on exactly that observation: "applications tend to repeat themselves, often doing essentially the same thing every time they start" [Doc: JEP 483](https://openjdk.org/jeps/483).
+
+HotSpot can move part of both costs out of the start: **class data sharing (CDS)** keeps classes in an already-parsed form in an archive file, and the **ahead-of-time (AOT) cache** of Java 24 and 25 keeps them loaded and linked, together with method profiles from a training run. In the lab, a small program that uses streams, lambdas and a record logged 895 class loads with sharing turned off, none of them from an archive; with the JDK's default CDS archive, 843 of its 882 class loads came from the archive; with an AOT cache made by one training run, all 945 did, the application's own classes and lambdas included [Lab: CdsArchiveTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/CdsArchiveTest.java) [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). The whole run took a median of 101 ms, 62 ms and 34 ms in the three modes (wall time of the child JVM, 7 runs each, 2026-12-11, 4 CPUs; the tests assert where classes come from, never a time).
+
 ### Mental model
+
+Back to the warehouse of [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation), which is rebuilt from scratch every morning. Before the first box can move, someone unpacks the procedure binders, translates them into the house format and files them on the shelves: that is start-up. Then the day's tallies slowly show which procedures matter, and the expert builds machines for them: that is warm-up. **CDS** is a delivery of binders already translated into the house format, so they only need to be put on the shelf. The **AOT cache** is a delivery of the shelving unit fully assembled, with yesterday's tally sheets in the drawer, so the expert can start building machines in the first hour. The deliveries are made for one warehouse: if the layout changed (another JDK, another class path, another heap configuration), the warehouse refuses them and unpacks from scratch.
+
+In HotSpot terms, an archive file holds class metadata in the form the JVM uses in memory, and the JVM maps the file instead of parsing class files. A **training run** is a run of the application whose only purpose is to record what it loads and what it executes; the cache made from it is valid only for runs that are "essentially similar" [Doc: JEP 483](https://openjdk.org/jeps/483).
+
+```mermaid
+flowchart LR
+    subgraph Cold["cold start, every JVM"]
+        direction LR
+        R["read and parse class files"] --> L["load and link"] --> P["interpret and profile"] --> J["JIT-compile hot methods"]
+    end
+    subgraph AOT["with an AOT cache (Java 25)"]
+        direction LR
+        T["training run (record)"] --> C["AOT configuration"] --> A["assembly (create)"] --> F[("app.aot: classes loaded and linked, method profiles")]
+        F --> Prod["each production run: classes available at once, JIT starts from the stored profiles"]
+    end
+```
+
+What to notice: the cache moves the parsing, loading, linking and first profiling from every start to one training run, and it says nothing about compiled code: the production run still compiles every hot method itself, only sooner.
+
 ### How it actually works
+
+Nothing here changes what a program does. The JLS and JVMS leave the JVM free to decide when classes are loaded and linked, which is why JEP 483 can say the application "observes classes being loaded and linked as if the JVM did that work at the exact moment requested — though unaccountably fast" [Doc: JEP 483](https://openjdk.org/jeps/483); class loading, linking and initialization themselves are [08 §4](08-jvm-memory-and-class-loading.md#4-class-loading-linking-and-initialization), and the first-call cost of each lambda call site is [05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final). Every archive, flag and message below is HotSpot's.
+
+**What start-up spends its time on.** JEP 483 lists it: scanning JAR files and reading and parsing class files; loading the parsed data into class objects and linking them, "which involves verifying bytecodes and resolving symbolic references, which in turn may involve instantiating lambda objects"; running static initializers; and, in a framework application, the framework's own discovery of annotated components [Doc: JEP 483](https://openjdk.org/jeps/483). CDS removes the reading and parsing; the AOT cache also removes the loading and linking. Static initializers still run in the production JVM, and so does the framework's wiring.
+
+**Class data sharing and the default archive.** A CDS archive holds class metadata after parsing, in a format the JVM maps into memory; its read-only part can be shared by several JVMs on one machine [Doc: java 25 man page, Application Class Data Sharing](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#application-class-data-sharing). Since Java 12 the JDK build creates a default archive [Doc: JEP 341](https://openjdk.org/jeps/341), `lib/server/classes.jsa`, which "contains about 1300 core library classes that are used by most applications", and the JVM uses it unless `-Xshare:off` is given [Doc: java 25 man page, Using CDS archives](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-cds-archives). `-Xshare:auto`, the default, uses shared data "if possible"; `-Xshare:on` fails when it cannot and "should not be used in production environments" [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java). `-Xlog:class+load` says where each class came from: `shared objects file` for a static archive, `shared objects file (top)` for a dynamic one, a `file:` URL for a class path entry, `jrt:/<module>` for the JDK's run-time image [Src: HotSpot jdk-25-ga, instanceKlass.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceKlass.cpp). In the lab, `java.lang.Object` came from `shared objects file` by default and from `jrt:/java.base` with `-Xshare:off`, while the application class came from its JAR in both runs [Lab: CdsArchiveTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/CdsArchiveTest.java).
+
+**Application classes: AppCDS and dynamic archives.** JEP 310 (Java 10) let the built-in platform and application class loaders, and custom loaders, use archived classes, so application classes could be archived too [Doc: JEP 310](https://openjdk.org/jeps/310). The man page describes three ways to make such an archive, each based on a trial run of the application: `-Xshare:dump` with a class list recorded by `-XX:DumpLoadedClassList` (a *static* archive that replaces the default one), `-XX:ArchiveClassesAtExit=<file>` (a *dynamic* archive written when the JVM exits), and `jcmd <pid> VM.cds static_dump|dynamic_dump` against a running JVM; `-XX:+AutoCreateSharedArchive` with `-XX:SharedArchiveFile` creates a dynamic archive on the first run and uses it on the next ones [Doc: java 25 man page, Manually Creating CDS Archives](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#manually-creating-cds-archives). A dynamic archive (JEP 350, Java 13) is a layer on top of the default archive: it holds only the classes the base archive does not, and it records CRC values of the base layer, so it is disabled when the base archive differs [Doc: JEP 350](https://openjdk.org/jeps/350). In the lab, after a run with `-XX:ArchiveClassesAtExit=app.jsa`, the next run with `-XX:SharedArchiveFile=app.jsa` loaded the application class and its nested record from `shared objects file (top)` and `java.lang.Object` from the base archive [Lab: CdsArchiveTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/CdsArchiveTest.java). The man page now steers new users elsewhere: the dynamic archive "supports fewer optimizations than available for the static CDS archive. If the full set of CDS/AOT optimizations are desired, consider using the AOT cache" [Doc: java 25 man page, Using CDS archives](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-cds-archives).
+
+**The AOT cache: training, assembly, production.** JEP 483 (Java 24) extends CDS so that the cache stores classes "after reading, parsing, loading, and linking them" [Doc: JEP 483](https://openjdk.org/jeps/483). The man page names the three phases: *training*, which runs the application "with a representative work-load" and saves what it observed in an AOT configuration file; *assembly*, which turns the configuration into the cache; and *production*, which runs with the cache [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache). In Java 24 that took two commands, `-XX:AOTMode=record -XX:AOTConfiguration=app.aotconf` and then `-XX:AOTMode=create -XX:AOTConfiguration=app.aotconf -XX:AOTCache=app.aot`, and the second "doesn't run the application, it just creates the cache" [Doc: JEP 483](https://openjdk.org/jeps/483). Java 25 adds the one-step form, `-XX:AOTCacheOutput=app.aot`, which splits one invocation into a training run and a cache creation in a second JVM, with a temporary configuration file it deletes afterwards [Doc: JEP 514](https://openjdk.org/jeps/514). The lab ran both forms: the two-step `create` printed nothing from the application, and in both cases the production run loaded the application's classes from `shared objects file` [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java).
+
+What makes the cache more than an archive is *linking* ahead of time. When `-XX:AOTMode` is used (and the one-step form uses it internally), `-XX:+AOTClassLinking` is enabled automatically and allows "more advanced optimizations (such as ahead-of-time resolution of invokedynamic instructions)" [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache). The lab shows the effect on lambdas: without a cache, each lambda class of the application was spun at run time (its source is the defining class), while with the cache every one of them came from `shared objects file`, and no class at all was read from a JAR or generated [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). JEP 483's own measurements, on JDK 23 and 24, give the size of the effect on real programs: Spring PetClinic 3.2.0, which loads about 21,000 classes, started in 4.486 s without a cache and 2.604 s with one, and of that gain most came from the parsing CDS already did, while for a small stream program most came from loading and linking [Doc: JEP 483](https://openjdk.org/jeps/483).
+
+**Method profiles in the cache (Java 25).** JEP 515 stores in the cache the method profiles the training run collected, so that "the JIT compiler [can] generate native code immediately upon application startup, rather than having to wait for profiles to be collected"; profiling continues in production, "since an application's behavior in production can diverge from what was observed in training" [Doc: JEP 515](https://openjdk.org/jeps/515). It needs no new option: the same training run records them. In HotSpot 25's compilation policy, a method that reached tier 4 in training and has a stored profile skips tier 3, the fully profiling C1 tier, and goes to tier 2 (C1 with limited profiling) while it waits to be compiled at tier 4 [Src: HotSpot jdk-25-ga, compilationPolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.cpp). The lab shows exactly that: a hot `checksum` method was compiled first at tier 3 in a cold JVM and first at tier 2, never at tier 3, with a cache trained on a longer run of the same program; the diagnostic flag `AOTReplayTraining` was set to `true` ergonomically with the cache and `false` without it [Lab: AotProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotProfileTest.java). The Java 25 man page has not caught up: it still says the cache "currently contains Java classes and heap objects" and that profiles may come "in future JDK releases" [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache); JEP 515 is delivered in 25, and the lab is the evidence. No compiled code is stored in 25: that is JEP 544, targeted at Java 28 ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) Version notes).
+
+**When the cache is refused.** The training run and every later run "must be essentially similar" [Doc: JEP 483](https://openjdk.org/jeps/483):
+
+| Rule (JEP 483, man page) | What the lab showed |
+|---|---|
+| Same JDK release, same OS and CPU architecture | not tested (one JDK per lab) |
+| Class path identical to the training one, or the training one with entries appended at the end | an extra JAR in front: `shared class paths mismatch`; an extra JAR at the end: cache used (one manual run, 2026-12-11) |
+| Class path entries are JAR files only, not directories | a training run on a class directory ended with "non-empty directory" and no cache file |
+| A JAR "modified after the archive is generated" cannot be used | a JAR whose timestamp moved one minute: "timestamp has changed" |
+| Same module options; no `--add-opens`, `--add-exports`, `--patch-module` and similar; no JVMTI agents that rewrite classes | not tested |
+| A different garbage collector is allowed | a cache trained under G1 served every class under Serial, Parallel and Shenandoah (one manual run each, 2026-12-11) |
+
+Rows: [Doc: JEP 483](https://openjdk.org/jeps/483) [Doc: java 25 man page, restrictions on class path and module path](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#restrictions-on-class-path-and-module-path) [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). One condition hides behind the collector exception: the compressed-pointer mode of [08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers) must be the same. A run with `-Xmx32g`, which turns compressed oops off, refused a cache trained with the default heap ("The saved state of UseCompressedOops and UseCompressedClassPointers is different from runtime") [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java), and so did a ZGC run with that same cache, while a cache trained under ZGC was used under ZGC (one manual run each, 2026-12-11; JEP 483 still lists ZGC as unsupported, which was true of Java 24).
+
+What the JVM does on a refusal depends on `-XX:AOTMode`. The default, `auto`, prints the reason and continues without the cache, which the man page calls "the recommended mode for production environments"; `-XX:AOTMode=on` prints an error and exits, "a 'fail-fast' debugging aid" [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache). The lab adds one detail the documents do not spell out: after a refused cache, the run loaded no class at all from an archive, not even `java.lang.Object`, because the AOT cache takes the place of the default CDS archive (with `-XX:AOTCache` the JVM loads that file "as the AOT cache", and only without it "a default CDS archive from the JDK installation directory" [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache)); a broken cache leaves the JVM slower than no cache option at all [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). `-Xlog:aot` explains a refusal step by step, and the man page recommends `-XX:AOTMode=auto -Xlog:aot` to check a command line [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache).
+
+**What a training run must do.** The cache helps only "insofar as the training run does similar things as production runs": JEP 483 recommends a run that configures the application fully and exercises "typical production code paths", for example a separate training main class or a set of short smoke tests, and warns against large test suites, which put classes in the cache that production never loads [Doc: JEP 483](https://openjdk.org/jeps/483). Profiles follow the same rule: only methods that ran hot in training have one ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization) explains why a profile of the wrong traffic is worse than a late one). The one-step form has a memory cost: the assembly JVM "uses its own Java heap with the same size as the heap used for the training run", so the environment needs twice the heap; JEP 514 recommends the two-step form when that does not fit, or when training should run on a small instance and assembly on a large one [Doc: JEP 514](https://openjdk.org/jeps/514).
+
+**GraalVM Native Image** is a different product, not a JVM option: its builder analyzes the application under a "closed-world assumption" ("no new elements can be added at run time, for example, through class loading") and compiles it into a native executable that "starts in milliseconds" with "no warmup" [Doc: GraalVM Native Image, NativeImageBasics.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/NativeImageBasics.md) [Doc: GraalVM Native Image, README.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/README.md). Packaging a Spring Boot application that way is [21](21-spring-boot-actuator-and-operations.md)'s subject.
+
 ### Code
+
+The approach: let the JVM report where every class came from. Each lab run writes `-Xlog:class+load` to its own file, a small parser classifies the `source:` of each line, and the tests assert the origin of named classes and the absence of whole origins, never a start-up time. The surefire class path is made of directories, which the AOT cache rejects, so the tests pack the probe into a JAR and start `java` themselves.
+
+1. Write the probe's classes into `app.jar` (`AppJar`), and start every JVM in a temporary directory with the container's `*_OPTIONS` variables removed (`JavaProcess`).
+2. Make the archive or cache with the documented commands: `-XX:ArchiveClassesAtExit`, `-XX:AOTCacheOutput`, or `AOTMode=record` then `create`.
+3. Run the probe again with the archive or cache and `-Xlog:class+load:file=…`, plus a cold run for comparison.
+4. Assert the origins; for refusals, assert the JVM's message and that the classes came from the JAR.
+
+The parser's whole decision is the `source:` text, in the format HotSpot prints it [Src: HotSpot jdk-25-ga, instanceKlass.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/instanceKlass.cpp):
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/s03/ClassLoadLine.java
+    public Origin origin() {
+        return switch (source) {
+            case TOP_LAYER -> Origin.ARCHIVE_TOP_LAYER;
+            case ARCHIVE -> Origin.ARCHIVE;
+            default -> fileOrigin(source);
+        };
+    }
+
+    private static Origin fileOrigin(String source) {
+        if (source.startsWith("jrt:/")) {
+            return Origin.JDK_IMAGE;
+        }
+        if (source.startsWith("file:")) {
+            return source.endsWith("/") ? Origin.DIRECTORY : Origin.JAR_FILE;
+        }
+        return Origin.GENERATED;
+    }
+```
+
+The one-step cache, compared with a cold run of the same JAR:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java
+    void oneStepCache_servesApplicationClasses() throws Exception {
+        JavaProcess.Result training = train();
+        JavaProcess.Result cold = JavaProcess.runLoggingClassLoads(dir, List.of("-cp", "app.jar", APP));
+        JavaProcess.Result cached = JavaProcess.runLoggingClassLoads(dir, PRODUCTION);
+
+        assertThat(training.output()).anySatisfy(line -> assertThat(line).startsWith("AOTCache creation is complete"));
+        assertThat(originOf(cached, APP)).isEqualTo(Origin.ARCHIVE);
+        assertThat(originOf(cached, APP + "$Order")).isEqualTo(Origin.ARCHIVE);
+        assertThat(ClassLoadLine.parseAll(cached.classLoads()))
+                .filteredOn(line -> line.className().startsWith(APP + "$$Lambda"))
+                .isNotEmpty()
+                .allSatisfy(lambda -> assertThat(lambda.origin()).isEqualTo(Origin.ARCHIVE));
+        assertThat(ClassLoadLine.countByOrigin(cold.classLoads())).containsKeys(Origin.JAR_FILE, Origin.GENERATED);
+        assertThat(ClassLoadLine.countByOrigin(cached.classLoads()))
+                .doesNotContainKeys(Origin.JAR_FILE, Origin.GENERATED);
+        assertThat(cached.output()).isEqualTo(cold.output());
+    }
+```
+
+What the training run printed, and three class-load lines from a cold run and from a cached run (one manual run of the same program, 2026-12-11; package shortened, paths cut). The `Picked up JAVA_TOOL_OPTIONS` line comes from the assembly JVM, to which the launcher passes its options through that variable:
+
+```text
+Temporary AOTConfiguration recorded: app.aot.config
+Launching child process /opt/jdk-25/bin/java to assemble AOT cache app.aot using configuration app.aot.config
+Picked up JAVA_TOOL_OPTIONS: -Djava.class.path=app.jar -XX:AOTCacheOutput=app.aot -XX:AOTConfiguration=app.aot.config -XX:AOTMode=create
+Reading AOTConfiguration app.aot.config and writing AOTCache app.aot
+AOTCache creation is complete: app.aot 10711040 bytes
+Removed temporary AOT configuration file app.aot.config
+
+cold:   [0.026s][info][class,load] app.StartupApp source: file:/…/app.jar
+cold:   [0.027s][info][class,load] java.util.stream.IntPipeline source: jrt:/java.base
+cold:   [0.035s][info][class,load] app.StartupApp$$Lambda/0x0000000099040428 source: app.StartupApp
+cached: [0.013s][info][class,load] java.util.stream.IntPipeline source: shared objects file
+cached: [0.029s][info][class,load] app.StartupApp source: shared objects file
+cached: [0.029s][info][class,load] app.StartupApp$$Lambda/0x800000023 source: shared objects file
+```
+
+A refusal is a few lines on standard output, at warning and error level, and then the program runs normally:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java
+    void classPathMismatch_runsWithoutAnyArchive() throws Exception {
+        train();
+        Files.copy(dir.resolve("app.jar"), dir.resolve("other.jar"));
+
+        JavaProcess.Result run =
+                JavaProcess.runLoggingClassLoads(dir, List.of("-XX:AOTCache=app.aot", "-cp", "other.jar:app.jar", APP));
+
+        assertThat(run.text()).contains("shared class paths mismatch");
+        assertThat(originOf(run, APP)).isEqualTo(Origin.JAR_FILE);
+        assertThat(ClassLoadLine.countByOrigin(run.classLoads())).doesNotContainKey(Origin.ARCHIVE);
+    }
+```
+
+```text
+[0.014s][warning][aot] The name of app classpath [1] does not match: expected 'app.jar', got 'other.jar'
+[0.014s][error  ][aot] An error has occurred while processing the AOT cache. Run with -Xlog:aot for details.
+[0.014s][error  ][aot] shared class paths mismatch (hint: enable -Xlog:class+path=info to diagnose the failure)
+[0.014s][error  ][aot] Unable to map shared spaces
+```
+
+The profile effect, read from `-XX:+PrintCompilation` with the parser of [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) (`standardTiers` keeps the non-OSR compilations that installed code for `WarmupApp::checksum`):
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotProfileTest.java
+    void cachedProfile_skipsTier3() throws Exception {
+        List<Integer> cold = standardTiers(List.of());
+        List<Integer> cached = standardTiers(List.of("-XX:AOTCache=app.aot"));
+
+        assertThat(cold).first().isEqualTo(3);
+        assertThat(cached).first().isEqualTo(2);
+        assertThat(cached).doesNotContain(3);
+    }
+```
+
+```text
+cold:   29   49       3       app.WarmupApp::checksum (35 bytes)
+cold:   31   68       4       app.WarmupApp::checksum (35 bytes)
+cached: 27   72       2       app.WarmupApp::checksum (35 bytes)
+cached: 30   88       4       app.WarmupApp::checksum (35 bytes)
+```
+
+(One manual run each, 2026-12-11, package shortened; in 3 of 5 cached runs the short program ended before the tier-4 compilation, which is why the test asserts only the first tier and the absence of tier 3.)
+
+On a real service the commands are the documented ones (the `java` man page and JEPs 483 and 514); the training command should run a representative workload and then exit:
+
+```bash
+# One step (Java 25): training run, then the cache is assembled in a second JVM
+java -XX:AOTCacheOutput=app.aot -cp app.jar com.example.App
+# Two steps: train on a small instance, assemble where memory is plentiful
+java -XX:AOTMode=record -XX:AOTConfiguration=app.aotconf -cp app.jar com.example.App
+java -XX:AOTMode=create -XX:AOTConfiguration=app.aotconf -XX:AOTCache=app.aot -cp app.jar
+# Production, with the reasons for any refusal in the log
+java -XX:AOTCache=app.aot -Xlog:aot -cp app.jar com.example.App
+# CI check of the exact production command line: exits if the cache cannot be used
+java -XX:AOTCache=app.aot -XX:AOTMode=on -cp app.jar com.example.App
+```
+
 ### Failure modes and operations
+
+- **The cache is refused and nobody notices.** With the default `AOTMode=auto` a refused cache costs only a few log lines, and the service starts, slower than before: in the lab the refused run loaded nothing from any archive, the default CDS archive included [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). The usual causes are the rules of the table above: a class path assembled in a different order (a launcher script that lists a directory of JARs, for example), a JAR rebuilt or touched after training (the check is on the file, so identical contents with a new timestamp are enough), a different JDK update in the runtime image than in the build stage, or an option added by the platform (a JVMTI agent that rewrites classes, `--add-opens`) [Doc: JEP 483](https://openjdk.org/jeps/483). Evidence: `[aot]` lines at `error` level in the service's standard output, the `-Xlog:aot` detail, and the absence of `shared objects file` in a `-Xlog:class+load` sample. Prevention: a CI step that starts the exact production command line with `-XX:AOTMode=on`, which exits when the cache cannot be used [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java).
+- **A heap or collector change between training and production.** Compressed pointers must be in the same mode in both runs, so a production heap of 32 GB or more, or ZGC in production with a cache trained under G1, makes the cache unusable [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). The trap is training with a small default heap on a build machine and running with a large `-Xmx` in production. Train with the production JVM options.
+- **A training run that exercises nothing.** A training run that only starts the application and exits caches the start-up classes but no request-handling classes and no request-path profiles, so the first requests still pay for loading and profiling them; JEP 483's advice is a run that "fully configure[s] itself and exercise[s] typical production code paths" [Doc: JEP 483](https://openjdk.org/jeps/483). The opposite mistake, a training run driven by a full test suite, fills the cache with classes production never loads.
+- **The one-step command runs out of memory in CI.** The assembly JVM uses a heap of the same size as the training run's, so `-XX:AOTCacheOutput` with `-Xmx4g` needs room for two 4 GB heaps; the two-step workflow avoids it [Doc: JEP 514](https://openjdk.org/jeps/514).
+- **Start-up and warm-up compete for the same CPUs.** Class loading, static initialization, the framework's wiring and the JIT compiler threads all run in the first seconds; on a one-CPU container they queue behind each other, so both phases stretch ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) covers compiler threads). JEP 515 notes that JIT work "is inherently parallel, so the wall-clock time for warmup can be short when enough hardware resources" are available [Doc: JEP 515](https://openjdk.org/jeps/515). The cache removes loading, linking and the first profiling; it does not remove compilation, and a CPU limit sized for the steady state is often too small for the first minute.
+- **Configuration, observability and deployment.** The cache belongs to one JDK release, one OS and CPU architecture and one application [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache), so it is a build artifact: created in the image build with the same JDK and the same command line as production, and recreated on every JDK update and every application release. It is a large file (10.7 MB for the lab's small program; JEP 483 reports 130 MB for PetClinic [Doc: JEP 483](https://openjdk.org/jeps/483)), which counts against image size. Start-up time is best observed per pod age next to latency ([44](44-observability-logging-metrics-slos.md) owns the dashboards), and readiness and startup probes belong to [49](49-containers-kubernetes-and-aws.md).
+
+> [!IMPORTANT]
+> **Production scenario: every deploy makes the autoscaler panic.** *As the interviewer frames it:* "After each deploy of a checkout service, p99 latency is several times its usual value for about a minute and CPU on the new pods is pinned. The autoscaler reacts by adding pods, which are slow too, and the spike lasts longer than the deploy. The pods are healthy and the readiness probe passes. What is happening, and what do you change?"
+> **Reasoning.** Slowness that depends on pod age, on code that is fast an hour later, points at warm-up rather than at the code or a dependency: the new JVMs run the request path in the interpreter and at tier 3 while the compiler threads compete with request threads for the same CPUs ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)), and each pod also loads and links the request-path classes on its first requests. Confirm it before fixing it: plot p99 and CPU by pod age (pods older than a few minutes should be normal); run `jcmd <pid> Compiler.queue` on a new pod during the spike, where a long queue means the JIT is behind ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)); a JFR recording of the first minute has `jdk.Compilation` events (in the default settings only compilations over 1,000 ms are recorded [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc)). Rule out the other age-dependent causes with the same breakdown: connection pools and caches that fill lazily, and a heap that is still growing ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). The autoscaler makes it worse because it scales on CPU, and a warming pod is CPU-bound by design. Fixes, cheapest first: let a pod become ready only after a short burst of realistic warm-up requests, and ramp the traffic a new pod receives ([49](49-containers-kubernetes-and-aws.md) owns readiness probes and traffic shifting); ship an AOT cache trained on a realistic workload, which removes class loading and linking and lets hot methods skip the profiling tier ([Lab: AotProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotProfileTest.java)); give pods more CPU than the steady state needs, at least for start-up; ignore the first minutes of a pod's CPU in the autoscaling signal. Prevention: track p99 by pod age as a release metric, and check in CI that the production command line can use the cache (`-XX:AOTMode=on`).
+
+> [!NOTE]
+> **Framework vs language.** The archives, the AOT cache, the training run and every flag and message here are HotSpot's; the JLS and JVMS only allow the JVM to load and link classes earlier than a program asks for them, which is why a cache cannot change results [Doc: JEP 483](https://openjdk.org/jeps/483). Spring Boot 4.1 documents a workflow on top: extract the executable JAR with `java -Djarmode=tools -jar my-app.jar extract`, run the extracted application once with `-XX:AOTCacheOutput=app.aot -Dspring.context.exit=onRefresh`, then start it with `-XX:AOTCache=app.aot`; it recommends the AOT cache on Java 25 and CDS (`-XX:ArchiveClassesAtExit`) before, and says the cache must be used "with the extracted form of the application, otherwise it has no effect" [Doc: Spring Boot 4.1.2 reference, AOT Cache (source)](https://github.com/spring-projects/spring-boot/blob/v4.1.2/documentation/spring-boot-docs/src/docs/antora/modules/reference/pages/packaging/aot-cache.adoc). That property is Spring Framework's: when the context finishes refreshing, the lifecycle processor calls `Runtime.getRuntime().halt(0)` [Src: Spring Framework v7.0.10, DefaultLifecycleProcessor.java](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/context/support/DefaultLifecycleProcessor.java), so such a training run records start-up, not requests. Boot's AOT processing, buildpacks and native images are [21](21-spring-boot-actuator-and-operations.md).
+
+> [!NOTE]
+> **Version notes.** Java 8 and 9: CDS exists for the JDK's own classes only ("Currently CDS only allows the bootstrap class loader to load archived classes") [Doc: JEP 310](https://openjdk.org/jeps/310); before Java 12, outside the Windows installer, users had to run `java -Xshare:dump` themselves to get an archive [Doc: JEP 341](https://openjdk.org/jeps/341). Java 10: application class-data sharing [Final since Java 10, JEP 310], then enabled with `-XX:+UseAppCDS` [Doc: JEP 310](https://openjdk.org/jeps/310), a flag Java 25 rejects as unrecognized (observed 2026-12-11). Java 11: `-Xshare:auto` became the default for the server VM [Doc: JEP 341](https://openjdk.org/jeps/341). Java 12: a default CDS archive ships with the JDK [Final since Java 12, JEP 341]. Java 13: dynamic archives with `-XX:ArchiveClassesAtExit` [Final since Java 13, JEP 350]. Java 24 (not an LTS release): the AOT cache with class loading and linking [Final since Java 24, JEP 483]. Java 25 (default): one-step cache creation with `-XX:AOTCacheOutput` [Final since Java 25, JEP 514] and method profiles in the cache [Final since Java 25, JEP 515]. Java 27 (not an LTS release): `-XX:AOTMode=on` is renamed `-XX:AOTMode=required` (update note on JEP 483) [Doc: JEP 483](https://openjdk.org/jeps/483). Java 28 (not an LTS release): compiled code in the cache, JEP 544 ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)).
+
 ### Best practices and anti-patterns
+
+- Do measure start-up and warm-up separately (time to ready, and p99 by pod age after ready), because they have different causes and different fixes: class loading and initialization for the first, profiling and compilation for the second [Doc: JEP 483](https://openjdk.org/jeps/483) [Doc: JEP 515](https://openjdk.org/jeps/515).
+- Do keep the default CDS archive on: never ship `-Xshare:off`, because in the lab it turned 843 archived class loads into 0 and the same program took about 60% longer [Lab: CdsArchiveTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/CdsArchiveTest.java); and do not ship `-Xshare:on`, which the man page reserves for testing [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java).
+- Do build the AOT cache in the same pipeline step that builds the image, with the same JDK, class path (JAR files only) and JVM options as production, because any difference makes the JVM refuse it [Doc: JEP 483](https://openjdk.org/jeps/483) [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). Do not copy a cache between JDK updates or application releases.
+- Do drive the training run with a realistic, short workload (a training main or smoke tests that call the main request paths), because the cache and its profiles only cover what training ran, and a large test suite fills it with classes production never loads [Doc: JEP 483](https://openjdk.org/jeps/483) [Doc: JEP 515](https://openjdk.org/jeps/515).
+- Do run production with the default `AOTMode` and check compatibility in CI with `-XX:AOTMode=on`, because `auto` keeps a service starting when the cache is refused while `on` turns the refusal into a failed build step [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache) [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java).
+- Do alert on `[aot]` error lines in start-up logs, because a refused cache also loses the default CDS archive and the service then starts slower than with no cache at all [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java).
+- Do not fix warm-up with `-XX:TieredStopAtLevel=1` or by making the service "ready" before it has seen traffic, because the first gives up C2 for the life of the JVM ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)) and the second moves the cost onto real users; warm up with realistic requests before readiness, and keep the profile honest ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)).
+- **Security:** Do store archive and cache files where only the deployment can write them, read-only in the image, because the JVM maps their contents as class metadata; the man page says that "to guarantee the security and proper operation of CDS, the user must ensure that the CDS archive files used by Java applications cannot be modified without proper authorization", and offers `-XX:+VerifySharedSpaces` only as a CRC check for accidental damage [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M10-03 -->
+
+- *"CDS is only for the JDK's own classes."* Once true: until Java 10, only the bootstrap class loader could use archived classes [Doc: JEP 310](https://openjdk.org/jeps/310). Now: application classes can be archived with a static or dynamic archive, and the AOT cache holds them loaded and linked; in the lab the application class and its lambdas came from the cache [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java) [Changed in Java 10: AppCDS, JEP 310]. The myth survives because the only archive most people ever use, without knowing it, is the JDK's default one.
+- *"The AOT cache compiles Java to native code."* In Java 25 it stores classes already loaded and linked, and method profiles; the JIT still compiles every hot method in each production JVM, only earlier [Doc: JEP 483](https://openjdk.org/jeps/483) [Doc: JEP 515](https://openjdk.org/jeps/515) [Lab: AotProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotProfileTest.java). Storing compiled code is JEP 544, targeted at Java 28, not an LTS release [Doc: JEP 544](https://openjdk.org/jeps/544). The name invites the confusion, and so did `jaotc`, the experimental ahead-of-time compiler of Java 9 to 16 ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)).
+- *"Start-up and warm-up are the same problem."* Start-up ends when the application can answer; warm-up ends when it answers at full speed. CDS and the class part of the AOT cache shorten the first; the profiles in the cache, warm-up traffic and CPU headroom shorten the second [Doc: JEP 483](https://openjdk.org/jeps/483) [Doc: JEP 515](https://openjdk.org/jeps/515). The two are confused because both show up as "the new pod is slow", and a readiness probe that passes early hides start-up cost inside warm-up.
+- *"A native image is always faster."* A GraalVM native image starts in milliseconds with no warm-up, but it is built under a closed-world assumption, so nothing can be added at run time through class loading [Doc: GraalVM Native Image, NativeImageBasics.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/NativeImageBasics.md), and its compiler has no run-time profile unless a profile-guided build supplies one: GraalVM's own advice for throughput is to build an instrumented image, run it, and rebuild with the profile [Doc: GraalVM Native Image, OptimizationsAndPerformance.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/OptimizationsAndPerformance.md). It is the right trade for short-lived processes and fast scaling; for a long-running service the JVM's profile-guided C2 ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)) is the reason to measure before choosing. The myth comes from start-up benchmarks, which are where native images shine.
+- *"If the cache does not fit, the JVM just ignores it, so a stale cache is harmless."* The JVM does continue, but in the lab the refused run used no archive at all, not even the default CDS archive [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). The belief comes from JEP 483's "issues a warning and ignores the cache", which is true and incomplete.
+
+Questions that drill this section: [Q10.06](#q10-06), [Q10.07](#q10-07), [Q10.08](#q10-08).
 
 ## 4. Microbenchmarking with JMH, and why naive timing lies
 <!-- TASK: SEC-M10-04 -->
