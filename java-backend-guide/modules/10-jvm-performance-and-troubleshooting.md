@@ -28,7 +28,6 @@
 - [Connections](#connections)
 
 ## 1. How the JVM runs your code: the interpreter, C1, C2 and tiered compilation
-<!-- TASK: SEC-M10-01 -->
 <!-- ledger: core-java-240-01-11 -->
 ### The problem it solves
 
@@ -253,18 +252,257 @@ The JIT has no security dimension of its own: the diagnostic commands above that
 - *"Once compiled, a method's code is final."* Compiled code is replaced and retired all the time: the tier-3 version is made not entrant as soon as the tier-4 version exists, OSR versions are invalidated, and a failed speculation sends execution back to the interpreter [Lab: TieredCompilationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java) ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)). The myth comes from treating the JIT like a static compiler that runs once.
 
 Questions that drill this section: [Q10.01](#q10-01), [Q10.02](#q10-02), [Q10.05](#q10-05), [Q10.06](#q10-06).
-<!-- /TASK: SEC-M10-01 -->
 
 ## 2. What the JIT does: inlining, devirtualization, intrinsics and deoptimization
-<!-- TASK: SEC-M10-02 -->
 ### The problem it solves
+
+A payment service calls `fees.calculate(order)` through a `FeeCalculator` interface on every request. For two years there is one implementation, and the call never shows up in a profile. Then a plugin system arrives with two more calculators for new markets, and after the next deploy the same call site appears among the hottest frames of the CPU profile, although no line of the calling code changed. In another service, a hot validation method runs at full speed for hours and then, each time a rare error path runs, its latency jumps for a while before it recovers.
+
+Both stories are the same mechanism. C2 does not compile the code you wrote; it compiles what the profile says usually happens: one receiver class at this call, never this branch, this method small enough to copy into its caller. When the profile stays true, those bets remove calls, checks and allocations. When it stops being true, the call site is compiled the slow, general way, or the compiled code is thrown away and execution falls back to the interpreter. In the lab, an interface call site that saw one or two receiver classes had their methods copied into the caller, while three classes in equal shares left an ordinary virtual call [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java), and taking a branch that had never been taken discarded the compiled method on the spot [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java).
+
 ### Mental model
+
+Go back to the warehouse of [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation). The expert who builds the dedicated machine looks at the tallies and makes bets: "every box so far went to the same three shelves, so the machine will only know those three"; "the fragile-goods step was never needed, so the machine leaves it out and keeps a red button for that case". The machine is faster because it does less. When a box arrives for a fourth shelf, or a fragile box comes along, someone presses the red button: the box goes back to the employee with the binder, the tally gets a new mark, and later the expert builds a new machine that knows about the new case.
+
+In HotSpot terms, the bets are **speculative optimizations** made from the profile; the red button is an **uncommon trap**, a call that C2 places on every path it assumed would not run; pressing it is **deoptimization**: the compiled frame is turned back into interpreter frames and execution continues in the interpreter at the same bytecode, with the same values. The most important bet is **inlining**, copying a callee's body into its caller, because only code C2 can see in one piece can be optimized as a whole. Turning a virtual call into a direct, inlinable one is **devirtualization**.
+
+```mermaid
+sequenceDiagram
+    participant I as Interpreter and C1 (profile)
+    participant C2 as C2 compiler
+    participant Code as Compiled code
+    I->>C2: hot method, branch never taken, one receiver class
+    C2->>Code: install code with an uncommon trap on the unexpected paths
+    Note over Code: hot calls run fast
+    Code->>Code: the unexpected branch is taken
+    Code->>I: uncommon trap: frame rebuilt as interpreter frames
+    Note over I: code made not entrant, profile updated
+    I->>C2: hot again, with the new profile
+    C2->>Code: recompiled, the branch is now real code
+```
+
+What to notice: the fast code is a bet on the profile, and losing the bet costs one deoptimization and a recompilation, never a wrong result.
+
 ### How it actually works
+
+Everything in this section is HotSpot's design: the JVMS leaves how bytecode is executed to the implementor ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)), so the flags, limits and messages below are HotSpot 25's and may differ in another JVM.
+
+**Inlining, and why it comes first.** A call is a boundary for the optimizer: C2 cannot see what the callee does with an argument, so it must assume the worst. After inlining, the callee's code is part of the caller's graph, and constant folding, null-check and range-check elimination, escape analysis and loop optimizations can work across what used to be a call. Escape analysis is the clearest case, measured in [08 §3](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement): a temporary object passed to an inlined method was never allocated, and the same object passed to a method kept out of line with `-XX:CompileCommand=dontinline` was allocated on every iteration [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). The man page describes `-XX:+Inline` as "enabled by default to increase performance" [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java).
+
+**How C2 decides.** The size that counts is bytecode bytes (what `javap -c` shows), not source lines. A call site is *frequent* when it runs at least `InlineFrequencyRatio` (0.25) times per invocation of its caller; for a frequent site the limit is `FreqInlineSize`, otherwise `MaxInlineSize` [Src: HotSpot jdk-25-ga, bytecodeInfo.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/bytecodeInfo.cpp) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). The man page gives the two limits as 35 bytes for "a cold method" and, for "a hot method", a platform-dependent value shown as 325 [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java); C2 also stops at `MaxInlineLevel` (15) nested calls and inlines a recursive call at most `MaxRecursiveInlineLevel` (1) deep [Src: HotSpot jdk-25-ga, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/c2_globals.hpp). At a cold site, a callee that already has compiled code above a size derived from `InlineSmallCode` is refused as "already compiled into a medium method" [Src: HotSpot jdk-25-ga, bytecodeInfo.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/bytecodeInfo.cpp). C1 has a simpler rule: one limit, `C1MaxInlineSize` (35), whatever the frequency [Src: HotSpot jdk-25-ga, c1_GraphBuilder.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/c1/c1_GraphBuilder.cpp) [Src: HotSpot jdk-25-ga, c1_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/c1/c1_globals.hpp).
+
+The decisions are visible with `-XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining`; the man page says the flag "has to be used together with" the unlock flag [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java), and options it unlocks "are not supported" [Doc: java 25 man page, advanced options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-options-for-java). The two compilers word their decisions differently, which tells them apart in one log:
+
+| Decision | C1 (tier 3) prints | C2 (tier 4) prints |
+|---|---|---|
+| small callee inlined | `inline` | `inline (hot)` |
+| callee over the size limit | `failed to inline: callee is too large` | `failed to inline: hot method too big` (frequent site) or `failed to inline: too big` |
+| intrinsic used | `intrinsic` | `(intrinsic)` |
+| virtual call left as a call | `failed to inline: no static binding` | `failed to inline: virtual call` |
+
+Rows: the message strings [Src: HotSpot jdk-25-ga, bytecodeInfo.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/bytecodeInfo.cpp) [Src: HotSpot jdk-25-ga, doCall.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp) [Src: HotSpot jdk-25-ga, library_call.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/library_call.cpp) [Src: HotSpot jdk-25-ga, c1_GraphBuilder.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/c1/c1_GraphBuilder.cpp). In the lab, an 8-byte callee and a 384-byte callee on the same hot path got every one of the first three rows: both compilers inlined the small one, both refused the large one, and both replaced `System.arraycopy` with an intrinsic [Lab: InliningTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/InliningTest.java); the last row is the probe of the next paragraph [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java).
+
+**Devirtualization from the type profile.** `invokevirtual` and `invokeinterface` select the method from the receiver's runtime class, which HotSpot implements with dispatch tables ([01 §8](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch)); a call through a table cannot be inlined, because the target is unknown at compile time. The interpreter and tier-3 code record, per call site, up to `TypeProfileWidth` (2) receiver classes with a count each, and count every other class only as "polymorphic" [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp) [Src: HotSpot jdk-25-ga, ciMethod.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/ci/ciMethod.cpp). C2 reads that record [Src: HotSpot jdk-25-ga, doCall.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp):
+
+- **Monomorphic** (one class seen): C2 emits a class check, inlines that class's method behind it, and puts an uncommon trap (reason `class_check`) on the other side of the check.
+- **Bimorphic** (two classes): two class checks, both methods inlined when both are small enough, and a trap with reason `bimorphic` for any third class.
+- **Megamorphic** (more classes than the profile can hold): an ordinary virtual call, unless one class accounts for at least `TypeProfileMajorReceiverPercent` (90%) of the calls, in which case that class's method is inlined behind a check and the rest go through a virtual call [Src: HotSpot jdk-25-ga, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/c2_globals.hpp).
+
+In the lab, the interface call `shape.area()` in a loop was compiled by C2 as `inline (hot)` of `Circle.area` when only circles had been seen, as `inline (hot)` of both `Circle.area` and `Square.area` with two classes, and as `failed to inline: virtual call` with three classes in equal shares; all three classes were loaded in every run, so only the profile differed [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java). So "three implementations" is not what makes a call slow: three implementations that all run at the same call site are. A second interface with ten implementations costs nothing at a site where only one of them ever arrives.
+
+**Class hierarchy analysis (CHA).** C2 does not always need a profile. If, among the classes loaded so far, a virtual method has exactly one implementation, or an interface exactly one implementor, C2 can bind the call directly and record a **dependency**: an assertion such as "this method is not overridden" or "this type has only one concrete subtype" stored with the compiled code. In HotSpot's own words, "compiled code which relies on such assertions must be discarded if they are overturned by changes in the runtime system", which the JVM expects to happen "very infrequently" [Src: HotSpot jdk-25-ga, dependencies.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/dependencies.hpp) [Src: HotSpot jdk-25-ga, doCall.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp). When a class load breaks a dependency, the JVM marks every dependent compiled method and makes it not entrant with the message "marked for deoptimization" [Src: HotSpot jdk-25-ga, codeCache.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/codeCache.cpp). In the lab, a non-`final` `Discount.apply` with no loaded subclass was inlined into its hot caller; loading a subclass, without ever calling it, invalidated the caller's C2 code at once, and no uncommon trap was involved [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java). This is also why `final` is not a speed switch: a method with a single loaded implementation is already inlined, `final` or not; `final` only removes the possibility of the invalidation.
+
+**Intrinsics.** Some JDK methods are never compiled from their bytecode. HotSpot keeps a list of *intrinsics*, methods it replaces with hand-written machine code or compiler IR, among them `System.arraycopy`, `Object.hashCode`, `System.nanoTime`, `Math.sqrt` and the Latin-1 `String` comparisons [Src: HotSpot jdk-25-ga, vmIntrinsics.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/vmIntrinsics.hpp). In the JDK sources such methods carry `@IntrinsicCandidate`, whose Javadoc says the method "may be (but is not guaranteed to be) intrinsified" and that the annotation "is internal to the Java libraries and is therefore not supposed to have any relevance for application code" [Src: JDK 25, IntrinsicCandidate.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/vm/annotation/IntrinsicCandidate.java); `System.arraycopy` is one of them [Src: JDK 25, System.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java). An intrinsic can be switched off with the diagnostic `-XX:DisableIntrinsic=<internal name>` [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp), a tool for isolating a suspected JIT bug, not for tuning. The practical consequence: a hand-written loop that copies an array is not faster than `System.arraycopy` or `Arrays.copyOf`, and is usually the slower choice.
+
+**The rest of C2's toolbox, in one line each.** Escape analysis and scalar replacement remove allocations of objects that do not leave the compiled code ([08 §3](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement)). On a *counted loop*, an `int`-indexed loop with a constant stride ([09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint) defines it and owns its safepoint side), C2 can unroll the body and eliminate array range checks by splitting the loop into pre-, main and post-loops so that the main loop runs without them [Src: HotSpot jdk-25-ga, loopTransform.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/loopTransform.cpp). That is one reason an `int` index over an array is the shape the JIT handles best.
+
+**Uncommon traps and deoptimization.** Where the profile says a path never runs (a branch never taken, a `null` never seen, an index never out of range, a class never seen at a call), C2 compiles no code for it, only an uncommon trap. Each trap carries a *reason* and an *action* [Src: HotSpot jdk-25-ga, deoptimization.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/deoptimization.hpp):
+
+| Reason | Meaning in the HotSpot source |
+|---|---|
+| `unstable_if` | "a branch predicted always false was taken" |
+| `class_check` | "saw unexpected object class" |
+| `bimorphic` | "saw unexpected object class in bimorphic inlining" |
+| `null_check` | "saw unexpected null or zero divisor" |
+| `range_check` | "saw unexpected array index" |
+
+| Action | Meaning in the HotSpot source |
+|---|---|
+| `none` | "just interpret, do not invalidate nmethod" |
+| `maybe_recompile` | "recompile the nmethod; need not invalidate" |
+| `reinterpret` | "invalidate the nmethod, reset IC, maybe recompile" |
+| `make_not_entrant` | "invalidate the nmethod, recompile (probably)" |
+| `make_not_compilable` | "invalidate the nmethod and do not compile" |
+
+All rows: [Src: HotSpot jdk-25-ga, deoptimization.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/deoptimization.hpp). `IC` is an *inline cache*, the mechanism HotSpot uses for virtual calls that stay calls (`-XX:+UseInlineCaches`, "Use Inline Caches for virtual calls", on by default) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp).
+
+When a trap fires, "the top most compiler frame is converted into interpreter frames" [Src: HotSpot jdk-25-ga, deoptimization.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/deoptimization.hpp): one interpreter frame per inlined method, rebuilt from the debug information C2 recorded at that point, so the program continues at the same bytecode with the same local values. Then the action is applied. `maybe_recompile` "is the loosest, and allows the compiled code to stay around until enough traps are seen"; "the other actions cause immediate removal of the present code", which means making the compiled method not entrant with the message "uncommon trap" [Src: HotSpot jdk-25-ga, deoptimization.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/deoptimization.cpp). In the lab, `classify(int)` ran 200,000 times with non-negative input and was compiled at tier 4 with no code for the negative branch; the first negative input produced one `unstable_if` trap with action `reinterpret`, the tier-4 code was made not entrant, and the method went back through tier 3 to a new tier-4 compilation [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java). A new receiver class at the monomorphic `shape.area()` site trapped with reason `class_check` and action `maybe_recompile`: the compiled code survived the first traps, was made not entrant after a few more (`PerBytecodeTrapLimit`, below), and was compiled again at tier 4 [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java).
+
+**Why deoptimization cannot loop forever.** The profile remembers traps. C2 checks, before emitting a trap, whether that reason has already trapped too often at that bytecode or in that method, and if so compiles the general code instead, for example a real virtual call in place of the class-check trap [Src: HotSpot jdk-25-ga, doCall.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp). The limits are `PerBytecodeTrapLimit` (4 traps of one kind at one bytecode), `PerMethodTrapLimit` (100 of one kind per method) and `PerMethodRecompilationCutoff` (400): "after recompiling N times, stay in the interpreter" [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). The design trades a few expensive surprises for fast code the rest of the time, and caps the surprises.
+
+**Reading the evidence.** `-Xlog:deoptimization=debug` writes one line per trap, with the compile id, `osr` for OSR code, the tier, the method with its signature, `trap_bci`, the reason and the action [Src: HotSpot jdk-25-ga, deoptimization.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/deoptimization.cpp). JDK Flight Recorder records the same trap as a `jdk.Deoptimization` event with the method, line number, bytecode index, instruction, reason and action, and the event is enabled in the default recording settings [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc); in the lab, a recording around the `classify` trap contained an event for `classify` with reason `unstable_if`, action `reinterpret`, instruction `ifge` and compiler `c2` [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java). JFR itself is [§6](#6-profiling-with-jdk-flight-recorder-and-mission-control).
+
 ### Code
+
+The approach: make each bet visible in a child JVM, one mechanism per probe. `-XX:CompileOnly` restricts compilation to the method under study, so every inlining decision and every trap in the output belongs to it; a parser turns the lines into records, and the tests assert the decision or the trap, never a timestamp, a compile id or a speed.
+
+1. Write a probe whose profile you control: one call site fed with one, two or three receiver classes; one branch that is never taken until a marker line is printed; one class whose only subclass is loaded late.
+2. Start a fresh JVM per case, because the profile and the compiled code live for the whole life of a JVM, and one case's history would leak into the next.
+3. Run it with `-XX:+PrintCompilation`, and add `-XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining` or `-Xlog:deoptimization=debug` depending on the bet.
+4. Assert on the lines after the marker: the decision message, the trap reason and action, the "made not entrant" line and the next tier-4 compilation.
+
+The probe's call site is a plain interface call in a loop:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s02/CallSiteProbe.java
+    interface Shape {
+        double area();
+    }
+
+    static double total(Shape[] shapes) {
+        double sum = 0;
+        for (Shape shape : shapes) {
+            sum += shape.area();
+        }
+        return sum;
+    }
+```
+
+HotSpot 25 prints all attempts at one call site on one line, the later ones after `callee changed to` and followed by type-profile notes [Src: HotSpot jdk-25-ga, printinlining.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/printinlining.cpp), so the parser splits a line into one decision per attempt and drops the notes:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/s02/InliningDecision.java
+    public static List<InliningDecision> parse(String line) {
+        Matcher site = SITE.matcher(line);
+        if (!site.matches()) {
+            return List.of();
+        }
+        int bci = Integer.parseInt(site.group(1));
+        List<InliningDecision> decisions = new ArrayList<>();
+        for (String attempt : site.group(2).split(NEXT_ATTEMPT)) {
+            Matcher matcher = ATTEMPT.matcher(attempt);
+            String message = matcher.matches() ? decisionOnly(matcher.group(3)) : "";
+            if (!message.isEmpty()) {
+                decisions.add(new InliningDecision(bci, matcher.group(1), Integer.parseInt(matcher.group(2)), message));
+            }
+        }
+        return decisions;
+    }
+```
+
+The megamorphic case, and the trap when a new class reaches a monomorphic site:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java
+    @Test
+    @DisplayName("M10 §2 · a megamorphic call site: three receiver classes in equal shares leave a virtual call")
+    void megamorphic_keepsAVirtualCall() throws Exception {
+        List<String> output = run("3");
+
+        assertThat(messagesFor(output, "Shape")).contains("failed to inline: virtual call");
+        for (String shape : List.of("Circle", "Square", "Triangle")) {
+            assertThat(messagesFor(output, shape)).doesNotContain(HOT_INLINE);
+        }
+    }
+
+    @Test
+    @DisplayName("M10 §2 · a new receiver class at a monomorphic site hits the class check: uncommon trap, then"
+            + " recompilation")
+    void newReceiverClass_trapsAndRecompiles() throws Exception {
+        List<String> output = run("switch", "-Xlog:deoptimization=debug");
+        List<String> afterSwitch = output.subList(output.indexOf("three classes from now on"), output.size());
+
+        assertThat(UncommonTrap.inMethod(afterSwitch, PROBE + ".total"))
+                .isNotEmpty()
+                .allSatisfy(trap -> assertThat(trap.reason()).isEqualTo("class_check"));
+        assertThat(CompilationLine.forMethod(afterSwitch, TOTAL))
+                .anySatisfy(line -> assertThat(line.message()).isEqualTo("made not entrant: uncommon trap"))
+                .anySatisfy(line -> {
+                    assertThat(line.installedCode()).isTrue();
+                    assertThat(line.tier()).isEqualTo(4);
+                });
+    }
+```
+
+What C2 printed for the call site in three fresh JVMs, one, two and three receiver classes (one run each, 2026-12-11; package names shortened, type-profile notes cut):
+
+```text
+                              @ 27   CallSiteProbe$Circle::area (14 bytes)   inline (hot)
+                              @ 27   CallSiteProbe$Circle::area (14 bytes)   inline (hot)   callee changed to  CallSiteProbe$Square::area (10 bytes)   inline (hot)
+                              @ 27   CallSiteProbe$Shape::area (0 bytes)   failed to inline: virtual call
+```
+
+The branch that deoptimizes is an ordinary `if`:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationProbe.java
+    static int classify(int amount) {
+        if (amount < 0) {
+            return refund(amount);
+        }
+        return amount + 1;
+    }
+```
+
+And its whole story in one run (2026-12-11; package names and addresses shortened): tier 3, tier 4, the trap, the retirement, and a new pass through tier 3 to tier 4:
+
+```text
+29    3       3       DeoptimizationProbe::classify (13 bytes)
+29    4       4       DeoptimizationProbe::classify (13 bytes)
+30    3       3       DeoptimizationProbe::classify (13 bytes)   made not entrant: not used
+taking the rare branch
+[0.038s][debug][deoptimization] cid=   4     level=4 DeoptimizationProbe.classify(I)I trap_bci=1 unstable_if reinterpret pc=0x… relative_pc=0x…40
+37    4       4       DeoptimizationProbe::classify (13 bytes)   made not entrant: uncommon trap
+37    5       3       DeoptimizationProbe::classify (13 bytes)
+38    6       4       DeoptimizationProbe::classify (13 bytes)
+38    5       3       DeoptimizationProbe::classify (13 bytes)   made not entrant: not used
+```
+
+On a running service the same evidence comes from start-up flags (the `java` man page) and from JFR ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)):
+
+```bash
+# Inlining decisions of one method only (diagnostic flags; staging or an incident run)
+java -XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining -XX:CompileCommand=quiet \
+     -XX:CompileOnly=com.example.pricing.PriceEngine::quote -jar app.jar
+# Every uncommon trap, with reason and action, to a rotated file
+java -Xlog:deoptimization=debug:file=deopt.log:uptime:filecount=5,filesize=20m -jar app.jar
+# Deoptimization events from a recording taken with the default settings
+jfr print --events jdk.Deoptimization recording.jfr
+```
+
 ### Failure modes and operations
+
+- **A call site turns megamorphic.** A hot call that used to see one or two classes starts seeing three or more in comparable shares: a plugin, a new market, a decorator or proxy added around one implementation, or a shared utility method that every module calls with its own types. C2 then compiles a virtual call and nothing behind it can be inlined, so the cost is not only the dispatch but every optimization the inlined body allowed, allocations removed by escape analysis included [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java) [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java). It hurts under load because it is per call: the extra cost multiplies with the request rate and shows up as CPU, not as errors. Evidence: the call site's own frame and its callees in a CPU profile ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)), and `failed to inline: virtual call` for it under `PrintInlining`. A site dominated by one class (90% of the calls or more) keeps that class inlined [Src: HotSpot jdk-25-ga, doCall.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp), so the problem appears only when the mix is genuinely even.
+- **Repeated deoptimization.** A method that keeps hitting traps runs in the interpreter between each trap and the next recompilation, and the compilations themselves use compiler-thread CPU. The per-bytecode and per-method limits stop the cycle eventually, and past `PerMethodRecompilationCutoff` (400) recompilations the method stays interpreted [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). Evidence: many `jdk.Deoptimization` events for the same method in a recording (enabled by default [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc)), or repeated "made not entrant: uncommon trap" lines for it in the compilation log; the reason field says which assumption keeps failing.
+- **A warm-up that teaches the wrong profile.** Warm-up traffic that exercises only the happy path, one tenant or one payment type produces code that is perfect for the warm-up and traps on the first real request of another kind. In the lab, both kinds of surprise, a never-taken branch and a new receiver class, cost a trap, a stretch in the interpreter and a new compilation [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java) [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java). Each one is cheap, but a burst of them right after a deploy lands on top of the start-up cost of [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation). Warm-up should replay a realistic mix ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)).
+- **Late class loading invalidates code.** A subclass or implementor loaded after warm-up (a lazily loaded feature, a plugin, a class generated at run time) breaks the CHA dependencies of every method compiled under the old hierarchy, and those methods are made not entrant at the moment of the load, before the new class is even used [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java) [Src: HotSpot jdk-25-ga, codeCache.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/codeCache.cpp). Evidence: "made not entrant: marked for deoptimization" lines in the compilation log next to the class load.
+- **Configuration, observability and deployment.** The inlining limits are start-up flags (`-XX:MaxInlineSize`, `-XX:FreqInlineSize`, `-XX:InlineSmallCode`, `-XX:MaxInlineLevel`) [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java); raising them makes compiled methods larger and fills the code cache faster ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)), and the defaults are what the JDK is tuned and tested with. `-XX:CompileCommand=dontinline,<method>` and `inline,<method>` are for experiments that test a hypothesis, not for production. Every deployment starts with an empty profile, so a fleet that runs different traffic mixes per region or tenant can compile the same code differently on different pods.
+
+> [!NOTE]
+> **Version notes.** Java 17: compiled code that had been made not entrant was later reclaimed through a "zombie" state, and `PrintCompilation` printed a "made zombie" line for it [Src: HotSpot jdk-17-ga, nmethod.cpp](https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/code/nmethod.cpp); the string is gone from HotSpot 21's `nmethod.cpp` [Src: HotSpot jdk-21-ga, nmethod.cpp](https://github.com/openjdk/jdk/blob/jdk-21-ga/src/hotspot/share/code/nmethod.cpp), so scripts that count zombie lines find none on current releases. Java 25: C2's inlining decisions are collected by a new printer, `printinlining.cpp` (absent from the jdk-24-ga tag), which prints every attempt at one call site on one line, joined by `callee changed to` [Src: HotSpot jdk-25-ga, printinlining.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/printinlining.cpp); parsers written for older `PrintInlining` output need checking. `PrintInlining` is a diagnostic flag in every release covered here, and its format is not a supported interface [Doc: java 25 man page, advanced options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-options-for-java).
+
 ### Best practices and anti-patterns
+
+- Do write small, single-purpose methods for clarity, and expect the JIT to inline them, because C2 inlines callees up to 325 bytecode bytes at a frequent call site and the lab's 8-byte callee was inlined by both compilers [Lab: InliningTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/InliningTest.java). Do not merge methods by hand "to save calls".
+- Do keep very large methods off hot paths, or split out their hot part, because a callee over the size limit is never inlined, and nothing in the caller can be optimized across that call [Lab: InliningTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/InliningTest.java) [Src: HotSpot jdk-25-ga, bytecodeInfo.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/bytecodeInfo.cpp).
+- Do not add `final` to methods or classes to make calls faster, because C2 already inlines a method with a single loaded implementation through class hierarchy analysis [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java); use `final` (or a sealed hierarchy) when it expresses the design.
+- Do look at the receiver mix at a hot interface call before blaming the interface, because what slows the site is several classes in comparable shares at that one call, not the number of implementations in the codebase [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java). Where a hot loop really handles a mixed population, grouping the work by type keeps each site monomorphic; measure it with JMH first ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)).
+- Do use the JDK's methods (`System.arraycopy`, `Arrays.copyOf`, `Arrays.equals`, `String` methods) instead of hand-written loops for the same work, because many of them are intrinsics, or are built on one (`Arrays.copyOf` calls `System.arraycopy` [Src: JDK 25, Arrays.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Arrays.java)), that C2 replaces with hand-written machine code [Src: HotSpot jdk-25-ga, vmIntrinsics.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/vmIntrinsics.hpp) [Lab: InliningTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/InliningTest.java).
+- Do not use exceptions or rare branches as a normal control path in hot code, because a path the profile has never seen is compiled as an uncommon trap, and the first time it runs it costs a deoptimization and a recompilation [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java).
+- Do keep the JFR `jdk.Deoptimization` event in your continuous recording (it is on in the default settings) rather than enabling diagnostic flags in production, because it carries the method, reason and action at low cost and needs no unsupported options [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Doc: java 25 man page, advanced options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-options-for-java).
+- Do not raise `-XX:MaxInlineSize`, `-XX:FreqInlineSize` or `-XX:MaxInlineLevel` from a blog post, because larger inlining means larger compiled methods and a fuller code cache ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)), and only a benchmark of your own hot path can show a gain.
+
+Inlining and deoptimization have no security dimension of their own: the JIT cannot change a program's results, and the diagnostic flags are start-up options; access to the tools that read a running JVM is covered in [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M10-02 -->
+
+- *"Virtual calls are slow."* A virtual or interface call that sees one or two receiver classes is compiled as a class check plus inlined code, which is as good as a static call [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java); only a call site that really sees many classes stays a table dispatch. The myth comes from C++ textbooks, where a virtual call is always an indirect call through a table, and from early JVMs without profile-guided inlining.
+- *"Mark methods `final` to make them faster."* Class hierarchy analysis already treats a method with one loaded implementation as if it were final, and inlines it [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java) [Src: HotSpot jdk-25-ga, dependencies.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/dependencies.hpp); `final` only spares the JVM a dependency that, in a stable application, is never broken. The myth survives because `final` really does matter in languages compiled ahead of time, and because a `final` field can be a real constant for the compiler, which is a different thing.
+- *"Once a method is compiled, it stays compiled."* Compiled code is thrown away when a speculation fails (an uncommon trap) or a class load breaks a dependency, and the method then runs in the interpreter until it is compiled again [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java). It comes from thinking of the JIT as a one-time compiler; the `made not entrant` lines in every compilation log say otherwise.
+- *"The JIT can optimize away anything a benchmark does."* C2 removes work whose result is unused or constant and paths the profile says never run; it cannot remove work whose result is observed. Benchmarks lie when they let the result go unused or feed constant input, which is what JMH's `Blackhole` and state objects prevent ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)). The opposite mistake is as common: a benchmark of a call site with one receiver class measures inlined code, while production, with three classes at that site, runs a virtual call [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java).
+- *"Small methods cost a call each."* C2 inlines callees up to `MaxInlineSize` (35 bytes) at call sites that have run, and up to `FreqInlineSize` at frequent ones [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java) [Src: HotSpot jdk-25-ga, bytecodeInfo.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/bytecodeInfo.cpp), so getters and small helpers disappear in hot code [Lab: InliningTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/InliningTest.java). The myth is the reason some code is written as one long method, which is exactly what defeats inlining.
+
+Questions that drill this section: [Q10.02](#q10-02), [Q10.03](#q10-03), [Q10.04](#q10-04).
 
 ## 3. Warm-up and start-up: class data sharing and the ahead-of-time cache
 <!-- TASK: SEC-M10-03 -->
