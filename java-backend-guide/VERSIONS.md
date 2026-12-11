@@ -216,6 +216,21 @@ Each JEP's Status and Release fields were read from its page on 2026-12-04 (SEC-
 
 Sources: https://openjdk.org/jeps/370 , https://openjdk.org/jeps/383 , https://openjdk.org/jeps/389 , https://openjdk.org/jeps/393 , https://openjdk.org/jeps/412 , https://openjdk.org/jeps/419 , https://openjdk.org/jeps/424 , https://openjdk.org/jeps/434 , https://openjdk.org/jeps/442 , https://openjdk.org/jeps/454 , https://openjdk.org/jeps/471 , https://openjdk.org/jeps/472 , https://openjdk.org/jeps/498 , https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#standard-options-for-java .
 
+### JIT, start-up and diagnostics JEPs (from openjdk.org JEP pages, checked 2026-12-11)
+
+Each JEP's Status and Release fields were read from its page on 2026-12-11 (SEC-M10-01). Later M10 tasks append rows here only.
+
+| JEP | Title | Status (page) | Release | JDK 25 (latest LTS) |
+|---|---|---|---|---|
+| 165 | Compiler Control | Closed / Delivered | 9 | compiler directives (`-XX:CompilerDirectivesFile`, `jcmd Compiler.directives_add`) available |
+| 197 | Segmented Code Cache | Closed / Delivered | 9 | code cache split into non-method, profiled and non-profiled heaps when tiered compilation is on and `ReservedCodeCacheSize` ≥ 240 MB (`java` man page 25; lab `m10/s01/CodeCacheTest`) |
+| 295 | Ahead-of-Time Compilation (`jaotc`) | Closed / Delivered | 9 | removed by 410; the JEP calls AOT compilation "experimental and not supported in JDK 9" |
+| 317 | Experimental Java-Based JIT Compiler (Graal) | Closed / Delivered | 10 | removed by 410 (Linux/x64 only while it existed) |
+| 410 | Remove the Experimental AOT and JIT Compiler | Closed / Delivered | 17 | `jaotc` and the Graal JIT gone; the experimental JVMCI interface is kept |
+| 544 | Ahead-of-Time Code Compilation | Completed | 28 (not LTS) | not in 25; Version notes only |
+
+Sources: https://openjdk.org/jeps/165 , https://openjdk.org/jeps/197 , https://openjdk.org/jeps/295 , https://openjdk.org/jeps/317 , https://openjdk.org/jeps/410 , https://openjdk.org/jeps/544 , https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java .
+
 ### Value-based classes and value objects (from openjdk.org JEP and release pages, checked 2026-11-08)
 
 | Feature | JEP / issue | JDK 21 | JDK 25 (latest LTS) | JDK 27 (latest release) | JDK 28 (in development) |

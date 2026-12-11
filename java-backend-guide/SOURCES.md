@@ -1454,6 +1454,35 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/jdk.httpserver/com/sun/net/httpserver/HttpExchange.html#sendResponseHeaders(int,long)
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/SequenceInputStream.html
 
+## 10 jvm-performance-and-troubleshooting
+
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#code-heap-state-analytics
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html
+- https://docs.oracle.com/javase/8/docs/technotes/tools/unix/java.html
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.13
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/codeCache.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/codeCache.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/nmethod.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compileBroker.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compileTask.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compiler_globals.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/interpreter/templateTable.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc
+- https://openjdk.org/groups/hotspot/docs/HotSpotGlossary.html
+- https://openjdk.org/jeps/165
+- https://openjdk.org/jeps/197
+- https://openjdk.org/jeps/295
+- https://openjdk.org/jeps/317
+- https://openjdk.org/jeps/410
+- https://openjdk.org/jeps/544
+
 ## 17 spring-transactions
 
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/module/spring-boot-jdbc/src/main/java/org/springframework/boot/jdbc/autoconfigure/DataSourceTransactionManagerAutoConfiguration.java
