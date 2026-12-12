@@ -984,15 +984,262 @@ The section has no **Security:** item: a benchmark runs on a developer's or a be
 Questions that drill this section: [Q10.09](#q10-09), [Q10.10](#q10-10), [Q10.11](#q10-11). Exercise: [Exercise 10.1](#ex10-1).
 
 ## 5. The diagnostic command-line tools: `jcmd`, `jstack`, `jmap`, `jstat` and `jinfo`
-<!-- TASK: SEC-M10-05 -->
 ### The problem it solves
+
+It is 03:00 and one pod of the order service answers in 8 seconds instead of 80 ms. There is no debugger attached, no IDE, and restarting the pod would destroy the only evidence: the state of this JVM right now. What you have is a shell inside the container. The questions are concrete. Which flags did this JVM really start with, after the platform team's `JAVA_TOOL_OPTIONS` and the image's defaults were merged? What are its threads doing? Which classes fill the heap? Is it collecting garbage all the time? And which of these questions can you ask without making the incident worse, because some of them stop every application thread while they run?
+
+The JDK ships the answers as command-line tools in its `bin` directory: `jcmd`, which "sends diagnostic command requests to a running Java Virtual Machine", plus the older single-purpose `jstack`, `jmap`, `jinfo`, `jstat` and `jps` [Doc: jcmd man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). Knowing which tool reaches the JVM by which channel, and what each command costs the process it inspects, is what turns them from a list of commands into an incident procedure.
+
 ### Mental model
+
+Think of the running JVM as the warehouse of [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation), seen from outside during a shift. On the wall by the entrance hangs a notice board the warehouse keeps up to date by itself: how full each storage area is, how many clean-ups have run. Anyone with access to the building can read it without disturbing anyone (that is `jps` and `jstat`, reading the JVM's performance-data file). Behind the back door there is an intercom, switched off until someone asks for it. A staff member with the right badge (the same operating-system user) leaves a note at the door and knocks; a clerk comes, switches the intercom on, and from then on answers questions (that is the attach mechanism and the `Attach Listener` thread). Some answers come from the clerk's clipboard: the house rules, the opening time (flags, version, uptime). Others need a stocktake: every worker stops where they stand while every box is counted (a class histogram), or photographed shelf by shelf (a heap dump), or while every worker's current task is written down (a thread dump). Those answers are exact, and the whole warehouse stands still while they are produced.
+
+How a tool reaches the JVM for the first time on Linux, as the JDK 25 attach code does it:
+
+```mermaid
+sequenceDiagram
+    participant T as jcmd (tool process)
+    participant FS as file system
+    participant S as Signal Dispatcher (target)
+    participant A as Attach Listener (target)
+    T->>FS: is there /tmp/.java_pid<pid>?
+    FS-->>T: no
+    T->>FS: create .attach_pid<pid> in the target's working directory
+    T->>S: SIGQUIT
+    S->>FS: trigger file present and owned by my user?
+    S->>A: start the Attach Listener thread
+    A->>FS: bind socket /tmp/.java_pid<pid> (owner read/write only)
+    T->>A: connect; credentials must match the target's user or be root
+    T->>A: "jcmd" operation with "GC.class_histogram"
+    A-->>T: streamed reply, then close
+```
+
+What to notice: nothing listens until the first tool asks, the request is a signal plus a file only the same user can create, and the channel is a local Unix-domain socket, so attaching works only from the same machine (or container) and the same user. The same `SIGQUIT` without the trigger file makes the JVM print a thread dump to its own standard output instead (`kill -3`) [Src: JDK 25, VirtualMachineImpl.java (Linux)](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/linux/classes/sun/tools/attach/VirtualMachineImpl.java) [Src: HotSpot jdk-25-ga, attachListener_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/attachListener_posix.cpp) [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp).
+
+What each task costs, with the `jcmd` command, the older tool that does the same, the "Impact" the `jcmd` man page gives the command, and whether the target's application threads are stopped (only cells checked in the lab or the HotSpot source are filled):
+
+| Task | `jcmd <pid> …` | Older tool | Impact (man page) | Stops the application? |
+|---|---|---|---|---|
+| Flags in effect | `VM.flags` | `jinfo -flags` | Low | no: the flags are printed directly, without a VM operation |
+| Change a manageable flag | `VM.set_flag <flag> <value>` | `jinfo -flag [+\|-]<flag>` | Low | no: the flag is written directly |
+| Thread dump | `Thread.print` | `jstack` | Medium | yes: safepoint operations `PrintThreads` and `FindDeadlocks` |
+| Heap summary | `GC.heap_info` | none in 25 (`jhsdb jmap --heap` reads a process through the Serviceability Agent) | Medium | no safepoint; takes the heap lock |
+| Class histogram | `GC.class_histogram` | `jmap -histo[:live]` | High | yes: safepoint operation `GC_HeapInspection`, after a full GC unless `-all` |
+| Heap dump | `GC.heap_dump <file>` | `jmap -dump:…` | High | yes: safepoint operation `HeapDumper`, after a full GC unless `-all` |
+| GC utilization over time | none | `jstat -gcutil <pid> <interval>` | (not a `jcmd` command) | no attach at all: reads the performance-data file |
+| Native memory | `VM.native_memory` | none | Medium | taught in [§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking) |
+| Flight recording | `JFR.start`, `JFR.dump`, `JFR.stop` | none | Low | taught in [§6](#6-profiling-with-jdk-flight-recorder-and-mission-control) |
+| Code cache | `Compiler.codecache` | none | Low | [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) uses it |
+
+Rows: [Doc: jcmd man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html) [Src: HotSpot jdk-25-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/diagnosticCommand.cpp) [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java) [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java); each row is explained below.
+
 ### How it actually works
+
+**Two channels: performance data and attach.** HotSpot publishes a set of counters (heap areas, collection counts and times, class-loading and compilation statistics) in a performance-data file, kept in an `hsperfdata_<user>` directory; `-XX:+UsePerfData` is on by default, and turning it off "suppresses the creation of the hsperfdata_userid directories" [Doc: java man page, JDK 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). `jps` "lists the instrumented Java HotSpot VMs" and `jstat` "displays performance statistics for an instrumented Java HotSpot VM": both read those files [Doc: jps man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jps.html) [Doc: jstat man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html). `jcmd`, `jstack`, `jmap` and `jinfo` use the other channel, the attach mechanism, and send it a named operation: `jcmd` sends `jcmd` with the command line, `jstack` sends `threaddump`, `jmap` sends `inspectheap` or `dumpheap`, `jinfo` sends `setflag` or `printflag`, all dispatched from one table in the target [Src: HotSpot jdk-25-ga, attachListener.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/attachListener.cpp). The two channels fail independently: in the lab, a JVM started with `-XX:-UsePerfData` was missing from `jps -q`, `jstat -gcutil` failed with `Could not attach to <pid>`, and `jcmd <pid> VM.version` still answered [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java).
+
+**The attach handshake.** The Attach API dates from JDK 6 and "allows a tool launched with appropriate operating-system privileges to connect to a running JVM" [Doc: JEP 451](https://openjdk.org/jeps/451). On Linux in JDK 25, the tool looks for the socket `.java_pid<pid>` in the target's temporary directory; if it is absent, the tool creates `.attach_pid<pid>` in the target's working directory (falling back to the temporary directory), sends `SIGQUIT`, and polls for the socket for up to the attach timeout, 10,000 ms by default (`sun.tools.attach.attachTimeout`), sending the signal once more half-way; if the socket never appears it fails with `Unable to open socket file …: target process … doesn't respond within …ms or HotSpot VM not loaded` [Src: JDK 25, VirtualMachineImpl.java (Linux)](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/linux/classes/sun/tools/attach/VirtualMachineImpl.java) [Src: JDK 25, HotSpotVirtualMachine.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/share/classes/sun/tools/attach/HotSpotVirtualMachine.java). In the target, the `Signal Dispatcher` thread receives the signal; if the trigger file exists and belongs to the JVM's effective user (or root), it starts the `Attach Listener` thread instead of printing a thread dump. The listener binds a Unix-domain socket, sets its permissions to read and write for the owner only, and for every connection checks that the client's effective user and group match the JVM's, or that the client is root; then it acts as "a simple (single-threaded) server" that reads one request, executes it and streams the reply [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp) [Src: HotSpot jdk-25-ga, attachListener_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/attachListener_posix.cpp). In the lab, a fresh JVM had no `/tmp/.java_pid<pid>` and no `Attach Listener` thread; after one `jcmd`, the socket existed with permissions `rw-------` and the thread dump listed `"Attach Listener"` [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java).
+
+That handshake explains the rules the man pages state. `jcmd` "must be used on the same machine on which the JVM is running, and have the same effective user and group identifiers that were used to launch the JVM" [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). `-XX:+DisableAttachMechanism` turns it off [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html); in the lab, `jcmd` against such a JVM exited with 1 and `AttachNotSupportedException: The VM does not support the attach mechanism` [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java). A JVM cannot attach to itself by default since JDK 9 (`-Djdk.attach.allowAttachSelf=true` re-enables it) [Doc: JEP 451](https://openjdk.org/jeps/451), which is why the tools are separate processes; the in-process route is the MXBeans below. In containers, `jps` and `jcmd -l` list only JVMs "not running in a separate docker process" [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html); the Linux attach code resolves the target's process ID inside its PID namespace and reaches its `/tmp` through `/proc/<pid>/root` when it can, but the reliable route is to run the tool inside the same container, as the same user, from the same JDK version, because the tools "aren't supported when using the tools from one JDK version to troubleshoot a different JDK version" [Src: JDK 25, VirtualMachineImpl.java (Linux)](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/linux/classes/sun/tools/attach/VirtualMachineImpl.java) [Doc: java man page, `-XX:+DisableAttachMechanism`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+
+**`jcmd` and its commands.** `jcmd <pid> help` lists the commands the target supports (58, `help` included, from `AOT.end_recording` to `VM.version`, on JDK 25.0.5.1 in a manual run on 2026-12-12), and `jcmd <pid> help <command>` prints one command's options and its impact. Options use `key` or `key=value` syntax; `0` as the process ID sends the command to every JVM, and a main-class name sends it to every JVM whose main class matches [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). The commands this module uses:
+- `VM.version`, `VM.uptime`, `VM.command_line`, `VM.system_properties`: identity and configuration, impact Low.
+- `VM.flags`: "the VM flag options and their current values", Low; `-all` prints every flag the VM supports. Without `-all` it prints the flags that were set by any means, defaults the JVM chose ergonomically included: in the lab, a JVM started with `-Xmx48m` showed `-XX:MaxHeapSize=50331648` next to `-XX:+UseG1GC` and the code-heap sizes it had chosen itself [Lab: JcmdCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java).
+- `VM.set_flag <flag> <value>`: Low; only manageable flags are writable (below).
+- `Thread.print [-l] [-e]`: "all threads with stacktraces", Medium; `-l` adds `java.util.concurrent` locks. It is [§7](#7-thread-dumps-states-deadlocks-and-contention)'s raw material, and `Thread.dump_to_file [-format=json] <file>` writes the same in plain text or JSON ([14](14-concurrency-virtual-threads.md) uses it for virtual threads).
+- `GC.heap_info` (Medium), `GC.class_histogram [-all] [-parallel=<n>]` (High), `GC.heap_dump [-all] [-gz=<level>] [-overwrite] <file>` (High; `-gz=1` is "the fastest" and recommended level).
+- `VM.native_memory`, `JFR.start`/`JFR.dump`/`JFR.stop`, `Compiler.codecache`: [§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking), [§6](#6-profiling-with-jdk-flight-recorder-and-mission-control), [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation).
+
+Every name, option and impact above is from the JDK 25 man page [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html); the Troubleshooting Guide calls `jcmd` "the recommended tool" over `jmap -dump` and `jmap -histo`, and repeats for `jstack`, `jinfo` and `jmap` that `jcmd` gives "enhanced diagnostics and reduced performance overhead" [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html).
+
+**Which commands stop the application, and why.** A command that must see a consistent heap or every thread's stack runs as a *VM operation* (a task the JVM's VM thread executes on behalf of others), and a VM operation runs at a safepoint unless it says otherwise: `evaluate_at_safepoint()` returns `true` in the base class [Src: HotSpot jdk-25-ga, vmOperation.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperation.hpp). A safepoint is a point where every Java thread is paused so the VM can work on a frozen heap; how long reaching it takes depends on the application's code ([09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint)). `Thread.print` executes `VM_PrintThreads` and then `VM_FindDeadlocks`; `GC.class_histogram` executes `VM_GC_HeapInspection`, asking for a full collection first unless `-all` is given; `GC.heap_dump` builds a `HeapDumper` that requests a collection first unless `-all` ("this helps reduces the amount of unreachable objects in the dump"), and its VM operation is a GC operation too [Src: HotSpot jdk-25-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/diagnosticCommand.cpp) [Src: HotSpot jdk-25-ga, gcVMOperations.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcVMOperations.hpp) [Src: HotSpot jdk-25-ga, heapDumper.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/heapDumper.cpp). `VM.flags` and `VM.set_flag` work directly on the flag table, and `GC.heap_info` takes only the heap lock [Src: HotSpot jdk-25-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/diagnosticCommand.cpp).
+
+The lab reads the target's own logs to confirm it. With `-Xlog:safepoint`, a histogram, a thread dump and a heap dump left safepoint lines named `GC_HeapInspection`, `PrintThreads`, `FindDeadlocks` and `HeapDumper`. With `-Xlog:gc`, a default histogram logged `Pause Full (Heap Inspection Initiated GC)` and a `-all` histogram logged no collection; a default heap dump logged `Pause Full (Heap Dump Initiated GC)` and a `-all` dump none; the dump file starts with the HPROF header `JAVA PROFILE 1.0.2` [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java). The older `jmap` has the opposite default for histograms: `jmap -histo` sends `-all` (no collection, dead objects counted) and only `jmap -histo:live` asks for the live set, which the man page describes as "counts only live objects" [Src: JDK 25, JMap.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jcmd/share/classes/sun/tools/jmap/JMap.java) [Doc: jmap man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jmap.html). A live histogram is therefore a forced full collection plus a heap walk, at a safepoint; on the lab's 64 MB heap the full collection took about 13 ms and the whole stop about 26 ms (one manual run, 2026-12-12), and both grow with the live heap, which is why a histogram on a large heap is not "free".
+
+**Reading a class histogram.** Each row is a rank, the number of instances, their total *shallow* bytes (each object's own header and fields, never what it references) and the class name, with the module and its version for JDK classes; `[B` is `byte[]`, `[Ljava.lang.Object;` is `Object[]`. Classes "taking the most memory are listed at the top" [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html). In the lab, a child holding 100,000 instances of a small record showed it with 100,000 instances and 2,400,000 bytes, 24 bytes each, behind the `byte[]` and `String` rows of the strings those records point to [Lab: JcmdCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java) [Lab: ClassHistogramRowTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/ClassHistogramRowTest.java). Because the numbers are shallow, the class that *keeps* memory alive (a cache map, a list) may rank low while the `byte[]` it retains ranks first; finding the owner is [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)'s retained-size analysis, and two histograms taken minutes apart, compared row by row, are the cheap first step of [Q10.22](#q10-22)'s leak hunt.
+
+**Manageable flags.** A few HotSpot flags are declared `MANAGEABLE`, meaning writable at run time; `HeapDumpOnOutOfMemoryError`, `HeapDumpPath` and `PrintConcurrentLocks` are among them [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). `jcmd VM.set_flag` and `jinfo -flag` change them; any other flag is refused. In the lab, `VM.set_flag HeapDumpOnOutOfMemoryError true` answered `Command executed successfully` and `VM.flags` then showed `-XX:+HeapDumpOnOutOfMemoryError`; `jinfo -flag -HeapDumpOnOutOfMemoryError` turned it off again; and `VM.set_flag MaxHeapSize …` answered `only 'writeable' flags can be set` and left the heap size unchanged [Lab: JcmdCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java). This is how an operator arms a heap dump on a running service that was started without it ([Q10.19](#q10-19) is the policy that makes it unnecessary).
+
+**`jstat`.** `jstat -<option> <pid> [<interval> [<count>]]` prints one line per sample; the interval is in milliseconds unless suffixed with `s` [Doc: jstat man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html). `-gcutil` gives utilization percentages of the survivor spaces (`S0`, `S1`), eden (`E`), old (`O`), Metaspace (`M`) and compressed class space (`CCS`), then young, full and total collection counts and times (`YGC`, `YGCT`, `FGC`, `FGCT`, `GCT`) [Doc: jstat man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html). On the lab's JDK 25 the header also had `CGC` and `CGCT` (concurrent cycles and their time, which the man page's `-gcutil` list does not show) and printed `-` for both survivor spaces of an idle G1 heap with no young regions; the test asserts the column names as observed [Lab: JcmdCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java) [Lab: JstatSampleTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JstatSampleTest.java). The man page asks you not to write scripts that parse its output, "because the format might change"; for anything automated, read the same numbers through MXBeans or a metrics library (below and [44](44-observability-logging-metrics-slos.md)). `jstat` is the tool to watch a trend live: `O` climbing after every `FGC` is the post-collection occupancy signal of [Q10.21](#q10-21), and `GCT` growing faster than wall time is a collector under pressure ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+
+**`jhsdb`: when the JVM cannot answer.** Every attach command needs the target's `Attach Listener` thread to run it, and the VM operations need the target to reach a safepoint. A JVM that is truly hung may do neither. `jhsdb` uses the Serviceability Agent, which reads the process (or a core file) from outside: `jhsdb jstack|jmap|jinfo --pid <pid>`, or `--exe <java> --core <core file>` after a crash; the Troubleshooting Guide's advice when `jmap` does not respond "because of a hung process" is `jhsdb jmap`. The man page warns that attaching it to a live process "will cause the process to hang and the process will probably crash when the debugger detaches", so it is for a process you have already decided to replace [Doc: jhsdb man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jhsdb.html) [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html).
+
+**`jconsole` and remote JMX.** `jconsole` is a graphical JMX client; a JVM accepts remote JMX connections only when it is started with the `com.sun.management.jmxremote.*` properties, and then "password authentication over the Secure Sockets Layer (SSL) and Transport Layer Security (TLS) is enabled by default", each of which can be switched off separately [Doc: jconsole man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jconsole.html) [Doc: Monitoring and Management Guide 25, JMX](https://docs.oracle.com/en/java/javase/25/management/monitoring-and-management-using-jmx-technology.html). For a Spring Boot service, the HTTP-side equivalents (health, metrics, thread and heap dump endpoints) and their exposure rules are [21](21-spring-boot-actuator-and-operations.md)'s subject.
+
+**The same data in-process: MXBeans.** Inside the JVM, `java.lang.management` and `com.sun.management` expose the same information as platform MXBeans. `ThreadMXBean` returns thread information, CPU times and deadlocked threads ([§7](#7-thread-dumps-states-deadlocks-and-contention)) [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). `HotSpotDiagnosticMXBean` reads and writes VM options and dumps the heap (`dumpHeap(file, live)`); `setVMOption` throws `IllegalArgumentException` "if the VM option is not writable" [Doc: Java 25 API, HotSpotDiagnosticMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/HotSpotDiagnosticMXBean.html). In the lab, setting `HeapDumpOnOutOfMemoryError` through it changed the value and its origin to `MANAGEMENT`, and setting `MaxHeapSize` threw `IllegalArgumentException` [Lab: DiagnosticMXBeanTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/DiagnosticMXBeanTest.java). And every `jcmd` command is also an operation of the `DiagnosticCommandMBean` (`com.sun.management:type=DiagnosticCommand`), named by lower-casing up to the first dot and camel-casing the rest (`VM.version` → `vmVersion`) [Doc: Java 25 API, DiagnosticCommandMBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/DiagnosticCommandMBean.html); the lab invoked `vmVersion` in the test JVM and got the same `JDK 25` text `jcmd` prints [Lab: DiagnosticMXBeanTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/DiagnosticMXBeanTest.java). Dashboards read MXBeans through a metrics library, never by scraping tool output; that pipeline is [44](44-observability-logging-metrics-slos.md)'s subject.
+
 ### Code
+
+The approach: the lab does what an operator does on a live service. A child JVM builds some state and waits; the test points the real JDK tools at it and asserts what they print, and reads the child's own GC and safepoint logs to see what each command cost it.
+
+1. Start a child main (`DiagnosticTarget`) that keeps 100,000 `Parcel` records reachable, starts one thread named `parcel-sorter-7`, prints `ready` and waits. `m10.support.RunningJvm` returns only after that line, so no tool attaches to a half-built process, and kills the child in `close()`.
+2. Run a tool from the test JVM's own `bin` directory with `m10.support.JdkTool`, which removes the container's `*_OPTIONS` variables and writes the tool's output to a file (a histogram can be larger than a pipe holds).
+3. Parse histogram rows and `jstat` samples by structure (`ClassHistogramRow`, `JstatSample`), never by position.
+4. Assert what does not depend on the machine: counts, names, the presence or absence of a log line.
+
+The child the tools are pointed at:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s05/DiagnosticTarget.java
+    public static void main(String[] args) throws InterruptedException {
+        for (int i = 0; i < PARCELS; i++) {
+            KEPT.add(new Parcel(i, "zone-" + (i % 8)));
+        }
+        var never = new CountDownLatch(1);
+        Thread worker = new Thread(() -> awaitQuietly(never), WORKER_NAME);
+        worker.setDaemon(true);
+        worker.start();
+        System.out.println(RunningJvm.READY);
+        never.await(5, TimeUnit.MINUTES);
+        System.out.println("kept " + KEPT.size());
+    }
+```
+
+A class histogram taken from outside, asserted by class name:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java
+    void classHistogramCountsTheKeptInstances(@TempDir Path workDir) throws Exception {
+        try (var target = RunningJvm.start(DiagnosticTarget.class, List.of("-Xmx64m"), workDir)) {
+            var histogram = JdkTool.jcmd(target.pid(), "GC.class_histogram");
+
+            var parcels = ClassHistogramRow.find(histogram.lines(), Parcel.class.getName())
+                    .orElseThrow();
+            assertThat(parcels.instances()).isGreaterThanOrEqualTo(DiagnosticTarget.PARCELS);
+            assertThat(parcels.rank()).isLessThanOrEqualTo(10);
+        }
+    }
+```
+
+What `jcmd <pid> GC.class_histogram` printed in a manual run against the same child (2026-12-12; rows below 4 cut):
+
+```text
+4937:
+ num     #instances         #bytes  class name (module)
+-------------------------------------------------------
+   1:        108791        2791728  [B (java.base@25.0.5.1)
+   2:        108714        2609136  java.lang.String (java.base@25.0.5.1)
+   3:        100000        2400000  dev.interview.jvm.m10.s05.Parcel
+   4:          1468         580144  [Ljava.lang.Object; (java.base@25.0.5.1)
+```
+
+The cost of that histogram, read from the target's GC log: one forced full collection with the default, none with `-all`:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java
+    void histogramCollectsFirstUnlessAll(@TempDir Path workDir) throws Exception {
+        Path gcLog = workDir.resolve("gc.log");
+        try (var target = RunningJvm.start(DiagnosticTarget.class, gcLogOptions(gcLog), workDir)) {
+            JdkTool.jcmd(target.pid(), "GC.class_histogram");
+            long afterLiveHistogram = count(gcLog, HISTOGRAM_GC);
+
+            JdkTool.jcmd(target.pid(), "GC.class_histogram", "-all");
+
+            assertThat(afterLiveHistogram).isEqualTo(1);
+            assertThat(count(gcLog, HISTOGRAM_GC)).isEqualTo(1); // -all walked the heap without collecting
+        }
+    }
+```
+
+The target's log during that manual run, with `-Xlog:safepoint,gc` (columns after the first two timings cut): the histogram, a thread dump, then a heap dump:
+
+```text
+[2.010s][info][gc] GC(0) Pause Full (Heap Inspection Initiated GC) 12M->8M(34M) 13.476ms
+[2.022s][info][safepoint] Safepoint "GC_HeapInspection", Time since last: 1983807089 ns, Reaching safepoint: 3850 ns, At safepoint: 25824088 ns, …
+[2.312s][info][safepoint] Safepoint "PrintThreads", Time since last: 285522245 ns, Reaching safepoint: 4890 ns, At safepoint: 4332652 ns, …
+[2.312s][info][safepoint] Safepoint "FindDeadlocks", Time since last: 50214 ns, Reaching safepoint: 1812 ns, At safepoint: 7926 ns, …
+[4.547s][info][gc       ] GC(1) Pause Full (Heap Dump Initiated GC) 8M->8M(34M) 15.087ms
+[4.568s][info][safepoint] Safepoint "HeapDumper", Time since last: 2219882506 ns, Reaching safepoint: 6738 ns, At safepoint: 36508100 ns, …
+```
+
+The two channels, separated by one flag:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java
+    void perfDataIsSeparateFromAttach(@TempDir Path workDir) throws Exception {
+        List<String> options = List.of("-Xmx64m", "-XX:-UsePerfData");
+        try (var target = RunningJvm.start(DiagnosticTarget.class, options, workDir)) {
+            String pid = String.valueOf(target.pid());
+
+            var jps = JdkTool.run("jps", "-q");
+            var jstat = JdkTool.run("jstat", "-gcutil", pid);
+            var jcmd = JdkTool.jcmd(target.pid(), "VM.version");
+
+            assertThat(jps.lines()).doesNotContain(pid);
+            assertThat(jstat.exitCode()).isNotZero();
+            assertThat(jstat.text()).contains("Could not attach to " + pid);
+            assertThat(jcmd.exitCode()).isZero();
+            assertThat(jcmd.text()).contains("JDK 25");
+        }
+    }
+```
+
+`jstat -gcutil <pid> 1s 3` against the default child (G1, `-Xmx64m`, after the histogram's full collection; manual run, 2026-12-12):
+
+```text
+  S0     S1     E      O      M     CCS    YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT
+     -      -   0.00  38.96  54.66   7.48      0     0.000     1     0.013     0     0.000     0.013
+     -      -   0.00  38.96  54.66   7.48      0     0.000     1     0.013     0     0.000     0.013
+     -      -   0.00  38.96  54.66   7.48      0     0.000     1     0.013     0     0.000     0.013
+```
+
+The incident commands, in the order that costs the target least. The first five do not stop the application; the last two do (the table in Mental model):
+
+```bash
+# Inside the container, as the user that runs the JVM, with the JDK that runs it
+jcmd -l                                         # or: ps; jcmd lists only JVMs it can see
+jcmd <pid> VM.version                           # same JDK major version as your jcmd?
+jcmd <pid> VM.flags                             # what the JVM really runs with
+jcmd <pid> VM.uptime
+jstat -gcutil <pid> 1s 30                       # GC trend for 30 s, without attaching
+jcmd <pid> Thread.print -l > threads-$(date +%s).txt    # short safepoint; take 3, a few seconds apart
+jcmd <pid> GC.class_histogram > histo-$(date +%s).txt   # full GC + heap walk at a safepoint
+# Only on a drained instance, to a volume with room for the live heap:
+jcmd <pid> GC.heap_dump -gz=1 /dumps/heap-$(date +%s).hprof.gz
+```
+
+Commands: [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Doc: jstat man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html); costs: [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java).
+
 ### Failure modes and operations
+
+- **Attach fails across users or containers.** The socket check compares effective user and group (or root), and the trigger file must belong to the JVM's user, so a `jcmd` run as another user, or from another container without the target's `/tmp`, times out after the attach timeout with `Unable to open socket file … doesn't respond within …ms or HotSpot VM not loaded` [Src: JDK 25, VirtualMachineImpl.java (Linux)](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/linux/classes/sun/tools/attach/VirtualMachineImpl.java) [Src: HotSpot jdk-25-ga, attachListener_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/attachListener_posix.cpp). Run the tool inside the target's container as its user (`kubectl exec`, `docker exec --user`); the pod-side mechanics are [49](49-containers-kubernetes-and-aws.md)'s. A slim runtime image without `jcmd` is a deployment decision that removes this option at 03:00: keep the JDK tools in the image, or have a debug image with the same JDK version ready.
+- **Attach disabled, or a cleaned `/tmp`.** With `-XX:+DisableAttachMechanism`, `jcmd`, `jstack`, `jmap` and `jinfo` all fail at once [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java); `kill -3 <pid>` still prints a thread dump to the JVM's standard output, which in a container goes to the container log [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp). A job that deletes old files from `/tmp` can remove the socket of a JVM that was attached earlier; HotSpot checks for that case on the next `SIGQUIT` and restarts the listener [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp).
+- **`jps` shows nothing, `jstat` cannot find the JVM.** The JVM runs with `-XX:-UsePerfData`, or the tool cannot see the target's performance-data directory because the JVM runs in another container [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java) [Doc: jps man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jps.html). Find the PID with `ps` and use `jcmd`; the absence from `jps` does not mean the JVM is not running.
+- **Tools from another JDK version.** Not supported across versions [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html); a mismatch can fail outright or attach and offer commands the target does not have. Use the target's own `bin` (`jcmd <pid> VM.version` tells you which it is, or `ls -l /proc/<pid>/exe` on Linux).
+- **Commands that need a safepoint stall when threads cannot reach one.** A histogram, a heap dump and a thread dump all wait for every thread to stop; under a long time-to-safepoint (a counted loop without safepoint polls, [09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint)) the command hangs and so does the application, and a JVM that cannot reach a safepoint at all cannot answer them. That is `jhsdb`'s case, with its warning about crashing the process [Doc: jhsdb man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jhsdb.html).
+- **Under load, heap walks hurt.** A live histogram is a full collection plus a heap walk while every request waits, and a heap dump is the same plus writing every object to disk; both grow with the live heap [Src: HotSpot jdk-25-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/diagnosticCommand.cpp) [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java). On a service behind a load balancer, the stop shows up as a latency spike, then health-check failures and retries piling onto the other instances. Take them from an instance removed from rotation, or accept the pause knowingly; the Production scenario below is what happens otherwise.
+- **Configuration, observability and deployment.** Configuration: `HeapDumpOnOutOfMemoryError` and `HeapDumpPath` are manageable and can be armed on a running JVM with `VM.set_flag` [Lab: JcmdCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp); a value set that way is lost on restart, so the policy belongs in the launch command ([Q10.19](#q10-19)). Observability: the target's `-Xlog:safepoint` and `-Xlog:gc` show what each command cost; JFR records safepoints too ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control); the safepoint side is [09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint)). Deployment: a heap dump is written by the target, so the path is resolved in the target's file system, and a dump left on an ephemeral container disk disappears with the pod.
+
+> [!IMPORTANT]
+> **Production scenario: the heap dump that took the service down.** *As the interviewer frames it:* "Memory on one instance of the payment service was creeping up during the evening peak. An engineer ran `jmap -dump:live,format=b,file=/tmp/heap.hprof` on the 24 GB heap. The instance stopped answering for tens of seconds, the load balancer marked it unhealthy, the other instances took its traffic and slowed down, and then the pod was evicted because its disk filled. Nobody got the dump. What happened, and what is the procedure?"
+> **Reasoning.** `jmap -dump:live` (like `jcmd GC.heap_dump` without `-all`) first runs a full collection and then writes every live object, all inside one safepoint operation, so every request thread waits for the whole time; the time grows with the live heap [Src: HotSpot jdk-25-ga, attachListener.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/attachListener.cpp) [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java). The evidence is in the target's own logs: a `Pause Full (Heap Dump Initiated GC)` line and a `HeapDumper` safepoint line whose "At safepoint" time matches the outage, if `-Xlog:safepoint` was on; and a partial `.hprof` in `/tmp`, on the container's writable layer, the size of the live data written before the eviction. The procedure: take the instance out of rotation first (the dump is only evidence if the process survives it); start with the cheap evidence (`VM.flags`, `jstat -gcutil` for the post-collection trend, two `GC.class_histogram`s minutes apart, which show what grows at a fraction of a dump's cost); dump only on the drained instance, to a mounted volume sized for the live heap (`GC.heap_info` shows the used heap), compressed with `-gz=1` [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html); then copy it off the host. Prevention: `-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=<volume>` in the launch command so the dump happens when the process is dying anyway ([Q10.19](#q10-19)), and a runbook that names the drain step. This differs from [Q10.22](#q10-22), which is the leak hunt itself, and from [Q10.19](#q10-19), which is the standing policy.
+
+> [!NOTE]
+> **Version notes.** Java 6: the Attach API, which every tool here except `jps` and `jstat` uses, was introduced [Doc: JEP 451](https://openjdk.org/jeps/451). Java 7: `jcmd` appears in the JDK 7 tools reference [Doc: JDK 7 jcmd page](https://docs.oracle.com/javase/7/docs/technotes/tools/solaris/jcmd.html). Java 8 → 9: the JDK 9 tools reference documents `jhsdb` [Doc: JDK 9 jhsdb page](https://docs.oracle.com/javase/9/tools/jhsdb.htm), and JDK 9 prevents a JVM from attaching to itself by default (`jdk.attach.allowAttachSelf`) [Doc: JEP 451](https://openjdk.org/jeps/451). Java 21: loading a Java or JVM TI agent into a running JVM through the Attach API (for example `jcmd <pid> JVMTI.agent_load`) prints a warning unless the JVM was started with `-XX:+EnableDynamicAgentLoading` [Final since Java 21, JEP 451]; `jcmd` and `jconsole` themselves "will continue to work without command line options and without warnings" [Doc: JEP 451](https://openjdk.org/jeps/451). Java 25 (default): `jstack`, `jmap`, `jinfo`, `jstat`, `jps` and `jhsdb` are each marked "experimental and unsupported" in their man pages (the `jhsdb` `debugd` subcommand and `--connect` options deprecated) [Doc: jstack man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstack.html) [Doc: jhsdb man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jhsdb.html); `jcmd` carries no such note [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html).
+
 ### Best practices and anti-patterns
+
+- Do use `jcmd` for everything it covers, because the JDK's own Troubleshooting Guide recommends it over `jstack`, `jmap` and `jinfo`, and those tools' man pages call them "experimental and unsupported" [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html) [Doc: jmap man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jmap.html).
+- Do run the tools inside the target's container, as the target's user, from the target's JDK, because attach checks the user and uses the target's `/tmp`, and tools are not supported across JDK versions [Src: HotSpot jdk-25-ga, attachListener_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/attachListener_posix.cpp) [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+- Do collect the cheap evidence first (`VM.flags`, `VM.uptime`, `jstat -gcutil`, three thread dumps a few seconds apart), and the heap walks last, because the first group does not stop the application and the second group does [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java) [Src: HotSpot jdk-25-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/diagnosticCommand.cpp).
+- Do say `-all` or not deliberately on `GC.class_histogram` and `GC.heap_dump`, because the default forces a full collection (the live set, more expensive) and `-all` does not (cheaper, but dead objects are counted); `jmap -histo` has the opposite default [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java) [Src: JDK 25, JMap.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jcmd/share/classes/sun/tools/jmap/JMap.java).
+- Do write tool output to timestamped files and keep them with the incident, because thread dumps and histograms are only useful compared with one another (over seconds for threads, minutes for histograms) ([§7](#7-thread-dumps-states-deadlocks-and-contention), [Q10.22](#q10-22)).
+- Do take heap dumps on a drained instance, to a mounted volume, with `-gz=1`, because the dump stops the application and its file scales with the live heap [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java).
+- Do read numbers for dashboards and alerts from MXBeans through a metrics library, never by parsing `jstat` output, because the man page says its format may change and MXBeans are a supported API [Doc: jstat man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html) [Doc: Java 25 API, HotSpotDiagnosticMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/HotSpotDiagnosticMXBean.html).
+- **Security:** treat shell access to a production JVM's container as access to everything in its heap, because whoever can attach as that user can dump the heap (passwords, tokens and personal data in strings and byte arrays), change manageable flags, and load an agent that rewrites code; restrict `exec` into production pods, log its use, and store heap dumps like the production data they contain ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)) [Src: HotSpot jdk-25-ga, attachListener.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/attachListener.cpp) [Doc: JEP 451](https://openjdk.org/jeps/451).
+- **Security:** never start remote JMX with `com.sun.management.jmxremote.authenticate=false` and `ssl=false` outside a laptop, because an unauthenticated JMX port gives the same powers over the network; the defaults (password authentication over TLS) are there for that reason, and the guide recommends client certificates for production [Doc: Monitoring and Management Guide 25, JMX](https://docs.oracle.com/en/java/javase/25/management/monitoring-and-management-using-jmx-technology.html).
+- **Security:** leave `-XX:+EnableDynamicAgentLoading` off unless a tool you run needs it, because since Java 21 the warning is how you notice a library loading an agent into your service, and a future release disallows it by default [Doc: JEP 451](https://openjdk.org/jeps/451).
+- Do not disable the attach mechanism or performance data on production JVMs to "harden" them without an alternative, because it removes `jcmd` and `jstat` exactly when they are needed; restrict who can reach the container instead [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M10-05 -->
+
+- *"`jstack` and `jmap` are the modern tools."* They are the older single-purpose clients of the same attach mechanism; `jcmd` sends the same requests and more, the Troubleshooting Guide recommends it, and the old tools' man pages mark them "experimental and unsupported" and possibly unavailable "in future releases" [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html) [Doc: jstack man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstack.html). The myth persists because years of blog posts and runbooks predate `jcmd` (JDK 7) and nobody rewrote them.
+- *"A class histogram is free; only heap dumps are expensive."* `GC.class_histogram` runs a full collection and walks the whole heap at a safepoint; the man page rates its impact "High", the same as a heap dump [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java) [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). It is cheaper than a dump because it writes a few kilobytes instead of the heap, not because it avoids the pause. The myth comes from small development heaps, where the pause is a few milliseconds.
+- *"You need JMX enabled to use `jcmd`."* `jcmd`, `jstack`, `jmap` and `jinfo` use the attach mechanism, a local Unix-domain socket that is on by default and needs no JMX port; `jps` and `jstat` use neither, only the performance-data file [Src: HotSpot jdk-25-ga, attachListener_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/attachListener_posix.cpp) [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java). The confusion comes from `jconsole`, which does use JMX: for a local JVM it attaches and starts the JVM's local management agent first [Src: JDK 25, LocalVirtualMachine.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jconsole/share/classes/sun/tools/jconsole/LocalVirtualMachine.java), so "the tools" and "JMX" look like one thing.
+- *"If `jps` does not list it, it is not a Java process (or it is hung)."* `jps` lists only JVMs whose performance-data file it can read; `-XX:-UsePerfData`, a private `/tmp` or another container hides a healthy JVM from it, while `jcmd <pid>` still works [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java) [Doc: jps man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jps.html). The belief comes from `jps` looking like a Java-only `ps`; it is a reader of one specific file.
+- *"`jinfo` / `VM.set_flag` can fix a running JVM's heap size or collector."* Only flags declared manageable are writable at run time; `MaxHeapSize` is refused with `only 'writeable' flags can be set`, and `HotSpotDiagnosticMXBean.setVMOption` throws `IllegalArgumentException` [Lab: JcmdCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java) [Lab: DiagnosticMXBeanTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/DiagnosticMXBeanTest.java). Heap layout and collector are fixed when the JVM starts ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). The myth comes from `jinfo`'s name and from the handful of logging-style flags that really are manageable.
+- *"`kill -3` kills the JVM."* `SIGQUIT` makes HotSpot print a thread dump (with deadlock detection and a heap summary) to its standard output and keep running; it is also the signal the attach handshake uses [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp). The fear comes from `kill`'s name and from processes that do not handle `SIGQUIT`, for which the default action terminates them; for that reason the Linux attach code checks that the target catches `SIGQUIT` before sending it [Src: JDK 25, VirtualMachineImpl.java (Linux)](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/linux/classes/sun/tools/attach/VirtualMachineImpl.java).
+
+Questions that drill this section: [Q10.12](#q10-12), [Q10.19](#q10-19), [Q10.22](#q10-22).
 
 ## 6. Profiling with JDK Flight Recorder and Mission Control
 <!-- TASK: SEC-M10-06 -->

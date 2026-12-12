@@ -1542,6 +1542,31 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/514
 - https://openjdk.org/jeps/515
 - https://openjdk.org/jeps/544
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/linux/classes/sun/tools/attach/VirtualMachineImpl.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/attachListener_posix.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp
+- https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/diagnosticCommand.cpp
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jps.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/attachListener.cpp
+- https://openjdk.org/jeps/451
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/share/classes/sun/tools/attach/HotSpotVirtualMachine.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperation.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcVMOperations.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/heapDumper.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jcmd/share/classes/sun/tools/jmap/JMap.java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jmap.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jhsdb.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jconsole.html
+- https://docs.oracle.com/en/java/javase/25/management/monitoring-and-management-using-jmx-technology.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/HotSpotDiagnosticMXBean.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/DiagnosticCommandMBean.html
+- https://docs.oracle.com/javase/7/docs/technotes/tools/solaris/jcmd.html
+- https://docs.oracle.com/javase/9/tools/jhsdb.htm
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstack.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jconsole/share/classes/sun/tools/jconsole/LocalVirtualMachine.java
 
 ## 17 spring-transactions
 

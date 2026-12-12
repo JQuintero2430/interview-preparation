@@ -2327,11 +2327,11 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261211-1801-claudecode-cloud (main session; benchmarks and tests first, then the prose; JMH-dependent tests green 3 of 3)
 
 ### SEC-M10-05 · L · §5 The diagnostic command-line tools: `jcmd`, `jstack`, `jmap`, `jstat` and `jinfo`
-- Status: `todo` · Deps: SEC-M10-04 · needs: none
+- Status: `done` · Deps: SEC-M10-04 · needs: none
 - Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (region `SEC-M10-05`), lab `m10/s05/**`, `m10/support/JdkTool.java` and `m10/support/RunningJvm.java` (test; created here, read-only afterwards), `SOURCES.md`
 - Inputs: [M10](modules/M10.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §5; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; the JMH 1.37 `-sources.jar` from Maven Central for JMH claims; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the tool man pages, the Troubleshooting Guide and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M10 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M10 §2 linked, not re-taught; every named test exists and passes (JIT-, timing- and benchmark-dependent tests green in 3 of 3 runs before they are kept, per M10 §1 "Nondeterminism"); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261212-0001-claudecode-cloud (main session; parser tests and R6/R1 tests first, then the prose; the 24 §5 tests green 3 of 3)
 
 ### SEC-M10-06 · M · §6 Profiling with JDK Flight Recorder and Mission Control
 - Status: `todo` · Deps: SEC-M10-05 · needs: none
