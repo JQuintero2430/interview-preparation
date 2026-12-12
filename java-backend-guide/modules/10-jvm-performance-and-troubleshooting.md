@@ -1242,15 +1242,305 @@ Commands: [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/sp
 Questions that drill this section: [Q10.12](#q10-12), [Q10.19](#q10-19), [Q10.22](#q10-22).
 
 ## 6. Profiling with JDK Flight Recorder and Mission Control
-<!-- TASK: SEC-M10-06 -->
 ### The problem it solves
+
+A release goes out on Tuesday, and by Wednesday the checkout service runs at 80% CPU where it used to run at 35%, with p99 latency doubled. The dashboards say "busy" and the logs say nothing unusual; neither says *which code* is burning the CPU, which allocations are new, or which lock threads now wait on. The tools of [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo) give snapshots: a thread dump shows where threads are at one instant, a histogram what fills the heap at one instant. Three thread dumps cannot tell a method that takes 40% of the CPU from one that happened to be on the stack. What the team needs is a record of the last few minutes, with enough samples to be statistically right, taken on the production instance under real load, at a cost low enough to leave running before anyone knows there will be an incident.
+
+That is what JDK Flight Recorder (JFR) is for: "a low-overhead data collection framework for troubleshooting Java applications and the HotSpot JVM", built into the JDK since 11 [Doc: JEP 328](https://openjdk.org/jeps/328). It answers "where is the time going?" (CPU sampling), "who allocates?" (allocation sampling), "who waits on what?" (lock and park events), and "what was the JVM doing meanwhile?" (GC, safepoint, compilation and deoptimization events) from one file.
+
 ### Mental model
+
+Think of an aircraft's flight data recorder, which is where the name comes from. Every system on board writes short, typed entries (engine temperature every second, every control input as it happens) into a buffer that keeps the last stretch of flight and overwrites the oldest data. Nobody reads it during a normal flight; after an incident, investigators pull the recorder and reconstruct the minutes before it. JFR works the same way: the JVM, the JDK libraries and your own code write typed *events* (a garbage collection, a lock wait longer than 20 ms, a stack sample every 20 ms, a checkout that took 300 ms), most of them into a rolling buffer, and when something goes wrong you *dump* the last N minutes into a file and analyse it offline.
+
+Two kinds of entries matter for profiling. Some are **recorded when something happens** (a collection, a contended lock acquired after a wait, a class loaded): they carry a start time, often a duration, and the stack where they happened. Others are **samples**: every 20 ms, JFR looks at a few running threads and records the stack each one is executing. One sample says almost nothing; a thousand samples, counted by method, say where the CPU time goes. That is *statistical profiling*: the method that appears in 60% of the samples is using about 60% of the sampled time.
+
+How an event travels from the thread that produces it to the tool that reads it:
+
+```mermaid
+flowchart LR
+    T1[application thread] --> L1[thread-local buffer]
+    T2[JVM thread: GC, JIT] --> L2[thread-local buffer]
+    L1 -- full or flushed --> G[global in-memory buffers]
+    L2 -- full or flushed --> G
+    G -- written every second --> R[(disk repository: chunk files)]
+    R -- maxage / maxsize drop oldest chunks --> R
+    R -- JFR.dump, stop or exit --> F[recording file .jfr]
+    R -- RecordingStream / EventStream --> S[in-process or out-of-process consumer]
+    F --> V[jfr print / view / summary]
+    F --> J[JDK Mission Control]
+    F --> C[jdk.jfr.consumer RecordingFile]
+```
+
+What to notice: a thread writes to its own buffer without a lock, so recording an event costs the producer very little; the disk repository is what makes a long rolling history affordable, and its size and age limits are what make "the last 30 minutes" a setting rather than a growing file; and the same data is read three ways (a file after the fact, a live stream, or a dump of the rolling history at incident time) [Doc: JEP 328](https://openjdk.org/jeps/328) [Doc: JEP 349](https://openjdk.org/jeps/349) [Doc: java man page, `-XX:StartFlightRecording`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+
+A profile is read as a *flame graph* more often than as a table. A sketch (not real output) of what one shows for the service above:
+
+```text
+ [ PricingWork.quote ··························· ][ labels ········· ]
+ [ Checkout.place ················································ ][ Json.write ··· ]
+ [ OrderController.post ······························································ ]
+ [ Thread.run ········································································ ]
+```
+
+What to notice: the width of a frame is the share of samples in which it was on the stack, never time order (the horizontal axis "does not preserve information on when a particular stack trace was taken" [Doc: async-profiler, FlameGraph interpretation](https://github.com/async-profiler/async-profiler/blob/master/docs/FlamegraphInterpretation.md)); height is call depth; the frames that matter are wide frames with little above them, because that is where the samples ended, that is, where the CPU actually was.
+
 ### How it actually works
+
+**What JFR records.** JDK 11 moved Flight Recorder, "previously a commercial feature of the Oracle JDK", into OpenJDK with an API to produce and consume events (`jdk.jfr`, which needs only `java.base`), a binary file format, and events for the operating system, the JVM and the JDK libraries [Doc: JEP 328](https://openjdk.org/jeps/328). The HotSpot JVM alone "emits more than 500 data points" through it [Doc: JEP 349](https://openjdk.org/jeps/349). `jfr metadata` prints every event type with its fields; `jfr summary <file>` counts the events of a recording by type and size [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html). Each event type has *settings*: `enabled`, `threshold` (record only if the duration is at least this), `stackTrace` (record the stack where the event was committed), `period` (for periodic events), and for some events `throttle` (at most N events per second) [Doc: JEP 328](https://openjdk.org/jeps/328) [Doc: Java 25 API, jdk.jfr](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/package-summary.html).
+
+**Two settings files.** The JDK ships two sets of settings in `$JAVA_HOME/lib/jfr`. `default.jfc` is labelled "Low overhead configuration safe for continuous use in production environments, typically less than 1 % overhead"; `profile.jfc` "Low overhead configuration for profiling, typically around 2 % overhead" [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Src: JDK 25, profile.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/profile.jfc). The man pages say the same in words: `default.jfc` "can be used with recordings that run continuously", `profile.jfc` is for "short periods of time when more information is needed" [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). These percentages are the JDK's own statements about typical cases, not a guarantee for your workload. The events that answer the common questions, with their settings in the two files of JDK 25:
+
+| Question | Event | `default.jfc` | `profile.jfc` |
+|---|---|---|---|
+| Where does CPU time go (Java code)? | `jdk.ExecutionSample` | every 20 ms | every 10 ms |
+| Where do threads sit in native code? | `jdk.NativeMethodSample` | every 20 ms | every 20 ms |
+| Who allocates? | `jdk.ObjectAllocationSample` | at most 150/s | at most 300/s |
+| Who waits for a `synchronized` monitor? | `jdk.JavaMonitorEnter` | waits ≥ 20 ms | waits ≥ 10 ms |
+| Who parks (`java.util.concurrent` locks, queues)? | `jdk.ThreadPark` | parks ≥ 20 ms | parks ≥ 10 ms |
+| What did the collector do? | `jdk.GarbageCollection` | every collection | every collection |
+| How long were safepoints? | `jdk.SafepointBegin` | ≥ 10 ms | every one |
+| What did the JIT undo? | `jdk.Deoptimization` | yes, no stack | yes, with stack |
+| What might be leaking? | `jdk.OldObjectSample` | yes, no allocation stack | yes, with allocation stack |
+| What are all threads doing? | `jdk.ThreadDump` | once per chunk | every 60 s |
+| CPU time per thread, exactly sampled (Linux) | `jdk.CPUTimeSample` | off | off (10 ms when enabled) |
+| How often and how long is this method called? | `jdk.MethodTiming`, `jdk.MethodTrace` | on, with an empty filter | on, with an empty filter |
+
+Rows: [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Src: JDK 25, profile.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/profile.jfc) (read from the installed JDK 25.0.5.1 on 2026-12-12). The two last rows are the Java 25 additions explained below; an empty filter instruments nothing, so those two events cost nothing until a filter names a method.
+
+**Starting a recording.** Three routes reach the same recorder. At launch, `-XX:StartFlightRecording:<options>` is "equivalent to the `JFR.start` diagnostic command" [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). On a running JVM, `jcmd <pid> JFR.start`, `JFR.dump`, `JFR.stop`, `JFR.check` and `JFR.view` use the attach mechanism of [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo); the man page rates `JFR.start`, `JFR.dump` and `JFR.stop` "Impact: Low" and `JFR.view` "Medium" [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). In code, `jdk.jfr.Recording` starts one in-process, and the `FlightRecorderMXBean` does the same over JMX, which is how JDK Mission Control controls a remote JVM [Doc: Java 25 API, jdk.jfr](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/package-summary.html). The options that matter (JDK 25 names):
+- `settings=default|profile|<file.jfc>` (default `default.jfc`), and single settings as `<event>#<setting>=<value>`, for example `jdk.JavaMonitorEnter#threshold=5ms`;
+- `duration=` (0, unlimited, by default) for a *time-fixed* recording, or `maxage=`/`maxsize=` (both unlimited by default) for a *continuous* one: the disk repository keeps chunk files and drops the oldest when either limit is reached;
+- `filename=` (written when the recording stops, `%p` and `%t` expand to the PID and a timestamp), `dumponexit=` (off by default), `name=` (to address the recording from `jcmd`);
+- `disk=` (on by default): without the repository, the history is only what fits in the in-memory buffers (`memorysize`, 10 MB by default, in `-XX:FlightRecorderOptions`);
+- `path-to-gc-roots=` (off by default) collects the reference chain of old-object samples at the end, "time-consuming", for leak hunting ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)).
+
+All from [Doc: java man page, `-XX:StartFlightRecording` and `-XX:FlightRecorderOptions`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) [Doc: jcmd man page, JFR.start](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). `JFR.dump` writes the data so far and "the recording continues to run after the data is written"; with `maxage=` or `begin=`/`end=` it dumps only a time window, for example `maxage=15m` for the quarter-hour around the incident [Doc: jcmd man page, JFR.dump](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). In the lab, a JVM started with `-XX:StartFlightRecording=name=continuous,maxage=30m,maxsize=100m` printed `Started recording 1.`, `JFR.check` reported `name=continuous maxsize=100.0MB maxage=30m (running)`, and after `JFR.dump` the recording was still running and the file held the JVM's events; on a JVM started without JFR, `JFR.start name=incident` and `JFR.dump name=incident filename=…` produced a file that `jfr summary` read [Lab: JfrCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java).
+
+**The buffers and the repository.** "Threads write events, lock-free, to thread-local buffers. Once a thread-local buffer fills up, it is promoted to a global in-memory circular buffer system which maintains the most recent event data. Depending on configuration, the oldest data is either discarded or written to disk" [Doc: JEP 328](https://openjdk.org/jeps/328). The thread-local buffer is 8 KB by default, the disk *repository* is a directory in the system's temporary directory unless `repository=` says otherwise, and chunk files are at most 12 MB [Doc: java man page, `-XX:FlightRecorderOptions`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). Since JDK 14 the JVM flushes the thread-local buffers to the repository "once every second", and a `RecordingStream` (in-process) or `EventStream.openRepository(path)` (another process, reading the repository's files) delivers events to handlers after each flush, without dumping a file; this is *event streaming* [Doc: JEP 349](https://openjdk.org/jeps/349). A custom event that is not enabled in any running recording costs one check: `isEnabled()` is false, `shouldCommit()` is false, and nothing is written [Doc: Java 25 API, Event](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/Event.html); the lab asserts it [Lab: CustomEventTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/CustomEventTest.java).
+
+**Reading a recording.** `jfr print [--events <names>] [--stack-depth <n>] <file>` prints events as text (stacks cut to 5 frames by default), or as `--json`/`--xml`; `jfr view <view> <file>` aggregates events into tables such as `hot-methods`, `allocation-by-site`, `contention-by-site`, `gc-pauses`, `safepoints` or `exception-by-site`; `jfr scrub` removes events from a file; `jfr summary` counts them [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html). The same views run against a live JVM with `jcmd <pid> JFR.view <view>`, over the last 10 minutes by default [Doc: jcmd man page, JFR.view](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). In code, `RecordingFile.readAllEvents(path)` returns `RecordedEvent`s whose fields are read by name [Doc: Java 25 API, jdk.jfr.consumer](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/consumer/package-summary.html); every lab test of this section reads its file that way. JDK Mission Control (JMC) is the graphical client (flame graphs, automated analysis, a JMX console); it "is not part of the regular JDK installation" and is developed and downloaded separately [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html) [Doc: OpenJDK JMC project](https://openjdk.org/projects/jmc/); the JDK 25.0.5.1 used for the lab has `bin/jfr` and no `jmc` (checked 2026-12-12).
+
+**CPU profiling: execution samples, and the safepoint-bias problem.** `jdk.ExecutionSample` is a "Snapshot of a thread executing Java code. Threads that are not executing Java code, including those waiting or executing native code, are not included"; `jdk.NativeMethodSample` covers threads in native code [Src: JDK 25, `jfr metadata`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html). The sampler is statistical: at each interval it picks a subset of running threads, and a failed attempt is not reported [Doc: JEP 509](https://openjdk.org/jeps/509). In the lab, a recording with only execution samples at 10 ms, around 800 ms of a thread running `PricingWork.quote`, held at least 10 samples of that thread with `quote` as the top frame in most of them, and `jfr view hot-methods` listed `PricingWork.quote(long)` [Lab: SamplingProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SamplingProfileTest.java).
+
+*How* a sampler gets a stack matters. HotSpot can walk a thread's stack reliably only "at well-defined code locations known as safepoints" (the points where threads can be paused for the VM, [09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint)); a profiler that samples only there suffers *safepoint bias*: "a frequently-executed span of code might not be anywhere near a safepoint", so its samples land on the nearest poll instead of on the code that used the time [Doc: JEP 518](https://openjdk.org/jeps/518). A sampler written in Java on top of `Thread.getAllStackTraces()` has exactly that problem: the call reaches `ThreadService::dump_stack_traces`, which runs the VM operation `VM_ThreadDump` [Src: HotSpot jdk-25-ga, jvm.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/prims/jvm.cpp) [Src: HotSpot jdk-25-ga, threadService.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/threadService.cpp), and in the lab each call left one `Safepoint "ThreadDump"` line in the child's `-Xlog:safepoint` output [Lab: SafepointBiasTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SafepointBiasTest.java). Before Java 25, JFR avoided the bias by suspending a thread anywhere and parsing its stack with heuristics, which were "inefficient" and, when wrong, "can crash the JVM". **JEP 518 (Java 25) samples cooperatively**: the sampler thread suspends the target only long enough to record its program counter and stack pointer in a request, the target runs on to its next safepoint poll, and there it walks its own stack, "adjusting for safepoint bias", and emits the sample. The JEP lists what remains biased (samples inside a method with an intrinsic implementation are attributed to the last Java frame) and keeps the old approach for threads in native code [Doc: JEP 518](https://openjdk.org/jeps/518).
+
+**CPU-time sampling** [Experimental in Java 25: jdk.CPUTimeSample event, Linux only, no unlock flag, JEP 509]. Execution samples are taken at intervals of *wall-clock* time among running threads. JEP 509 adds `jdk.CPUTimeSample`, driven by the Linux kernel's CPU-time timer, which samples "every thread running Java code at fixed intervals of CPU time" and counts native code against the Java method that called it; it is off in both settings files (`throttle` 500/s when enabled by default, 10 ms in `profile.jfc`), and `jdk.CPUTimeSamplesLost` reports dropped samples. It is enabled per recording, for example `jcmd <pid> JFR.start settings=<file with jdk.CPUTimeSample#enabled=true> duration=4m` [Doc: JEP 509](https://openjdk.org/jeps/509). As an experimental feature it gets this paragraph only (SYLLABUS decision 22).
+
+**Allocation profiling.** `jdk.ObjectAllocationSample` records a sample of allocations, throttled to a rate, with the allocated class, the allocating thread and stack, and a `weight`: "Aggregating the weights for a large number of samples, for a particular class, thread or stack trace, gives a statistically accurate representation of the allocation pressure" [Src: JDK 25, `jfr metadata`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html). It answers "who allocates the bytes behind this GC rate?" ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)), the question a heap dump cannot answer because a dump shows what is *alive*, not what was allocated and died. In the lab, samples taken on the thread running `PricingWork.labels` named `labels` as the top frame, `byte[]` (`[B`) as the class and a positive weight [Lab: SamplingProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SamplingProfileTest.java). Exception cost (the stack trace `fillInStackTrace` captures, [06 §4](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors)) has its own events: `jdk.JavaExceptionThrow` is on in both files, throttled to 100/s in `default.jfc` [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc); `jfr view exception-by-site` ranks the throwing sites [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html).
+
+**Contention.** `jdk.JavaMonitorEnter` is written when a thread finally enters a `synchronized` monitor it had to wait for, if the wait is at least the threshold; it names the monitor's class, the previous owner and the waiting thread's stack. `jdk.ThreadPark` does the same for `LockSupport.park`, which is what `ReentrantLock`, `CountDownLatch` and blocking queues use ([12](12-concurrency-locks-atomics-collections.md)). In the lab, with the threshold at 0 ms, one forced wait on a `StockLedger` monitor produced exactly one event naming `StockLedger`, the waiting thread `ledger-reader` and the previous owner `ledger-writer` [Lab: ContentionEventTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/ContentionEventTest.java). Where a thread dump ([§7](#7-thread-dumps-states-deadlocks-and-contention)) shows who is blocked *now*, these events show the total time lost per lock over the recording (`jfr view contention-by-site`).
+
+**Custom events.** Application code defines events by extending `jdk.jfr.Event`: fields of primitive types, `String`, `Thread` or `Class` are recorded, other types are "silently ignored"; `begin()`/`end()` time the work, `commit()` writes it, and `shouldCommit()` tells whether a commit would be kept (an enabled event whose duration is within the threshold), so expensive fields are filled only then. Annotations give the name, label, category and defaults such as `@Threshold` [Doc: Java 25 API, Event](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/Event.html) [Doc: Java 25 API, jdk.jfr](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/package-summary.html). A business event in the same file as the JVM's events lets you line up "this checkout took 900 ms" with the collection, lock wait or deoptimization of the same seconds. In the lab, the event's fields came back from the file, and an `@Threshold("20 ms")` on the class kept fast checkouts out of a recording that did not configure the event [Lab: CustomEventTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/CustomEventTest.java). Metrics for dashboards are a separate pipeline (Micrometer, OpenTelemetry), [44](44-observability-logging-metrics-slos.md)'s subject.
+
+**Method timing and tracing (Java 25).** Sampling cannot say how many times a method ran or how long each call took. JEP 520 adds two events, `jdk.MethodTiming` (invocation count and minimum, average and maximum time) and `jdk.MethodTrace` (one event with a stack per call, above a threshold), selected by a filter such as `com.example.Foo::bar`, a class, an annotation (`@jakarta.ws.rs.GET`) or `::<clinit>`; the JVM instruments the matching methods "by injecting bytecode" while a recording asks for them and removes it afterwards, so no source change is needed. Both settings files expose them as the `method-timing` and `method-trace` options (`-XX:StartFlightRecording:method-timing=::<clinit>`, `jcmd <pid> JFR.start method-trace=…`), and `jfr view method-timing` prints the table [Doc: JEP 520](https://openjdk.org/jeps/520). The JEP states the trade: it "is not a goal to time or trace a large number of methods simultaneously", and timing gives up JFR's usual "less than one percent" CPU target [Doc: JEP 520](https://openjdk.org/jeps/520). In the lab, a recording filtering `PricingWork::quote` counted exactly 1,234 invocations for 1,234 calls and wrote 1,234 trace events [Lab: MethodTimingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/MethodTimingTest.java).
+
+**Sampling vs instrumenting profilers, and async-profiler.** A *sampling* profiler looks at stacks at intervals: its overhead depends on the sampling rate, not on how often your methods run, and its numbers are statistical. An *instrumenting* profiler adds code to methods: its counts are exact and its overhead grows with the number of calls instrumented, which is why JEP 520 limits itself to a few methods [Doc: JEP 520](https://openjdk.org/jeps/520) [Doc: JEP 518](https://openjdk.org/jeps/518). async-profiler is a widely used third-party sampling profiler for HotSpot that, by its own description, "does not suffer from the Safepoint bias problem", uses a "HotSpot-specific API to collect stack traces", and also monitors non-Java threads such as GC and JIT compiler threads and shows native and kernel frames [Doc: async-profiler README](https://github.com/async-profiler/async-profiler/blob/master/README.md); the JDK's own JEPs note that such tools reach the runtime "through unsupported internal interfaces" (`AsyncGetCallTrace`, Linux's CPU timer) [Doc: JEP 509](https://openjdk.org/jeps/509) [Doc: JEP 518](https://openjdk.org/jeps/518). It is a pointer here: every lab result in this module comes from JDK tools.
+
 ### Code
+
+The approach: record in the test JVM with `jdk.jfr.Recording`, enabling only the events the test asks about, run a workload whose profile is known on a named thread, dump the file, and read it back with `RecordingFile`; for the operational route, point `jcmd JFR.*` at a running child and read its file with the `jfr` tool.
+
+1. Define a business event and wrap one unit of work in it (`CheckoutEvent`, `Checkout.place`).
+2. Start a `Recording` with explicit settings (`<event>#<setting>` names), run the work on a named platform thread, stop and dump to a `@TempDir`.
+3. Read the events by name and assert what is structural (the field values, the thread, the top frame, the monitor class), never a sample count or a percentage, because samples are statistical.
+4. For a running JVM, use `m10.support.RunningJvm` and `JdkTool` from [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo): `JFR.start`, `JFR.check`, `JFR.dump`, then `jfr summary` or `RecordingFile` on the file.
+
+A business event and the code that commits it:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/s06/CheckoutEvent.java
+@Name("dev.interview.Checkout")
+@Label("Checkout")
+@Category("Orders")
+@Description("One order placed through the checkout")
+@Threshold("20 ms")
+public class CheckoutEvent extends Event {
+
+    @Label("Order id")
+    String orderId;
+
+    @Label("Items")
+    int items;
+}
+```
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/s06/Checkout.java
+    public static long place(String orderId, int items) {
+        var event = new CheckoutEvent();
+        event.begin();
+        long total = PricingWork.quote(items * 1_000L);
+        event.end();
+        if (event.shouldCommit()) {
+            event.orderId = orderId;
+            event.items = items;
+            event.commit();
+        }
+        return total;
+    }
+```
+
+Recording it in-process and reading it back:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s06/CustomEventTest.java
+    void recordsACustomEventWithItsFields(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("checkout.jfr");
+        try (var recording = new Recording()) {
+            recording.enable(CheckoutEvent.class).withThreshold(Duration.ZERO);
+            recording.start();
+
+            Checkout.place("A-17", 3);
+
+            recording.stop();
+            recording.dump(file);
+        }
+
+        var checkouts = RecordedEvents.named(file, "dev.interview.Checkout");
+        assertThat(checkouts).hasSize(1);
+        RecordedEvent checkout = checkouts.getFirst();
+        assertThat(checkout.getString("orderId")).isEqualTo("A-17");
+        assertThat(checkout.getInt("items")).isEqualTo(3);
+        assertThat(checkout.getDuration()).isPositive();
+        assertThat(RecordedEvents.topMethod(checkout)).isEqualTo("Checkout.place");
+    }
+```
+
+A CPU profile asserted as an invariant: the busy thread's samples mostly end in the busy method:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SamplingProfileTest.java
+    private static final Map<String, String> EXECUTION_SAMPLES =
+            Map.of("jdk.ExecutionSample#enabled", "true", "jdk.ExecutionSample#period", "10 ms");
+
+    void executionSamplesNameTheBusyMethod(@TempDir Path dir) throws Exception {
+        Path file = recordWhileRunning(dir, EXECUTION_SAMPLES, "pricing-worker", SamplingProfileTest::computeQuotes);
+
+        var samples = RecordedEvents.named(file, "jdk.ExecutionSample").stream()
+                .filter(sample ->
+                        RecordedEvents.threadName(sample, "sampledThread").equals("pricing-worker"))
+                .toList();
+        long onQuote = samples.stream()
+                .filter(sample -> RecordedEvents.topMethod(sample).equals("PricingWork.quote"))
+                .count();
+        assertThat(samples).hasSizeGreaterThanOrEqualTo(10);
+        assertThat(onQuote).isGreaterThan(samples.size() / 2);
+    }
+```
+
+What the tools print for a 2-second run of a thread named `pricing-worker` that loops over `PricingWork.quote`, `PricingWork.labels` and `Checkout.place`, recorded with `-XX:StartFlightRecording:filename=shift.jfr,settings=profile` (manual run, 2026-12-12; percentages vary run to run):
+
+```text
+$ jfr view hot-methods shift.jfr
+                       Java Methods that Execute the Most
+
+Method                                                          Samples Percent
+--------------------------------------------------------------- ------- -------
+dev.interview.jvm.m10.s06.PricingWork.quote(long)                   104  60.12%
+dev.interview.jvm.m10.s06.PricingWork.labels(int)                    68  39.31%
+dev.interview.jvm.m10.s06.Checkout.place(String, int)                 1   0.58%
+
+$ jfr view allocation-by-site shift.jfr
+                               Allocation by Site
+
+Method                                                      Allocation Pressure
+----------------------------------------------------------- -------------------
+dev.interview.jvm.m10.s06.PricingWork.labels(int)                        99.58%
+java.util.concurrent.ConcurrentHashMap.initTable()                        0.41%
+(rows cut)
+```
+
+```text
+$ jfr print --events ExecutionSample --stack-depth 3 shift.jfr
+jdk.ExecutionSample {
+  startTime = 11:09:22.005 (2026-12-12)
+  sampledThread = "pricing-worker" (javaThreadId = 27)
+  state = "STATE_RUNNABLE"
+  stackTrace = [
+    dev.interview.jvm.m10.s06.Checkout.place(String, int) line: 14
+    Shift.lambda$main$0() line: 4
+    java.lang.Thread.run() line: 1474
+  ]
+}
+```
+
+What to notice: `hot-methods` counts the *top* frame of each sample, its self time (`jfr view --verbose hot-methods` prints the query, `stackTrace.topFrame`, and `allocation-by-site` sums `weight` by top frame), so `Checkout.place`, which calls `quote` for all of its work, appears with a single sample of its own; the one sample shown above is that one, caught on line 14 of `Checkout` itself. A flame graph of the same file would show `place` as a wide frame with `quote` on top of it.
+
+The operational route: a continuous recording from launch, checked and dumped from outside:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java
+    void continuousRecordingIsDumpedOnDemand(@TempDir Path dir) throws Exception {
+        Path file = dir.resolve("on-demand.jfr");
+        List<String> options = List.of("-Xmx64m", "-XX:StartFlightRecording=name=continuous,maxage=30m,maxsize=100m");
+        try (var target = RunningJvm.start(DiagnosticTarget.class, options, dir)) {
+            var check = JdkTool.jcmd(target.pid(), "JFR.check");
+            var dump = JdkTool.jcmd(target.pid(), "JFR.dump", "name=continuous", "filename=" + file);
+            var checkAfterDump = JdkTool.jcmd(target.pid(), "JFR.check");
+
+            assertThat(target.output()).anyMatch(line -> line.contains("Started recording 1."));
+            assertThat(check.text()).contains("name=continuous maxsize=100.0MB maxage=30m (running)");
+            assertThat(dump.exitCode()).isZero();
+            assertThat(checkAfterDump.text()).contains("(running)");
+        }
+        assertThat(Files.size(file)).isPositive();
+        assertThat(RecordedEvents.named(file, "jdk.JVMInformation")).isNotEmpty();
+    }
+```
+
+The same as incident commands. The launch flag belongs in every production start command; the rest is what an operator types (options: [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html)):
+
+```bash
+# At launch: a rolling history of 30 minutes, at most 250 MB, low-overhead settings
+java -XX:StartFlightRecording=name=continuous,settings=default,maxage=30m,maxsize=250m,dumponexit=true,filename=/recordings/%p-%t.jfr -jar orders.jar
+
+# During the incident, as the JVM's user, with the JVM's own JDK (§5)
+jcmd <pid> JFR.check                                   # which recordings run, with which limits
+jcmd <pid> JFR.view hot-methods                        # quick look without a file (last 10 minutes)
+jcmd <pid> JFR.dump name=continuous maxage=15m filename=/recordings/incident-$(date +%s).jfr
+jcmd <pid> JFR.start name=deep settings=profile duration=2m filename=/recordings/deep-$(date +%s).jfr
+
+# Offline, on a copy of the file
+jfr summary incident.jfr
+jfr view hot-methods incident.jfr
+jfr view allocation-by-site incident.jfr
+jfr view contention-by-site incident.jfr
+jfr print --events jdk.GarbageCollection,jdk.SafepointBegin incident.jfr
+```
+
 ### Failure modes and operations
+
+- **Recording only after the incident.** A recording started when someone notices the problem records the recovery, not the cause. The `default.jfc` overhead statement ("safe for continuous use in production") is what makes a continuous recording with `maxage`/`maxsize` the standing policy, dumped with `JFR.dump` when an alert fires [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Doc: jcmd man page, JFR.dump](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). The policy that puts it in the launch command, with heap-dump and GC-log flags, is [Q10.19](#q10-19).
+- **Overhead under load.** Sampling cost scales with the sampling rate and stack depth (64 frames by default, up to 2,048, and the man page warns that values above 64 "could create significant overhead"), event cost with how many events pass their thresholds [Doc: java man page, `-XX:FlightRecorderOptions`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). A `profile` recording left on indefinitely, thresholds lowered to 0 ms on lock events, method tracing on a hot method, or `path-to-gc-roots=true` (which the man page calls "time-consuming" and, for `JFR.dump`, says "can cause the application to pause for a short period") each move the cost from "background" to "measurable" [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Doc: JEP 520](https://openjdk.org/jeps/520). A custom event on a hot path without a threshold floods the recording: in a manual run (2026-12-12), 2 seconds of a loop calling `Checkout.place` with the event's threshold at 0 ms wrote 19,958 checkout events, more than any JVM event type in the same file. Give hot-path events a threshold (`@Threshold`), and check `jfr summary` after enabling a new event.
+- **Disk and memory.** Without `maxage`/`maxsize` a continuous recording's repository grows without limit (both default to 0, "no maximum"); with `disk=false` the history is only what fits in `memorysize` (10 MB by default) [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). The repository lives in the temporary directory by default, which in a container is often a small, ephemeral layer: set `repository=` or `filename=` to a mounted volume, and copy dumps off the instance before it is replaced.
+- **A non-representative window.** A profile of a quiet minute, of the first minute after start-up (interpreter and JIT compilation dominate, [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)) or of an instance that was not the slow one answers a different question. Dump the window around the incident (`JFR.dump maxage=` or `begin=`/`end=`) from the affected instance, and compare with a dump from a healthy one.
+- **What execution samples miss.** Threads waiting (on I/O, locks, a pool) are not in `jdk.ExecutionSample` at all, and threads in native code are only in `jdk.NativeMethodSample` [Src: JDK 25, `jfr metadata`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html). A latency problem caused by waiting therefore shows up in `JavaMonitorEnter`, `ThreadPark`, socket and file events, not in `hot-methods`: a CPU profile of a slow-but-idle service looks healthy.
+- **Configuration, observability and deployment.** Configuration: everything is a launch flag or a `jcmd` option, and `JFR.configure` changes repository and dump paths at run time [Doc: jcmd man page, JFR.configure](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). Observability: `-Xlog:jfr+startup=warning` shows only JFR's start-up warnings and errors [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html); `jcmd JFR.check` shows what is running. Deployment: a JVM started with `-XX:StartFlightRecording` logs `Started recording 1.` and the `jcmd` command that dumps it [Lab: JfrCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java), and `dumponexit=true` writes the recording "when the JVM shuts down" [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html); a kill with `SIGKILL` (an OOM kill, [§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)) gives the JVM no shutdown, so no dump is written then: dump when the alert fires, not on the way down.
+
+> [!NOTE]
+> **Version notes.** Java 8: Flight Recorder was "a commercial feature of the Oracle JDK" [Doc: JEP 328](https://openjdk.org/jeps/328); the `-XX:+FlightRecorder` switch "has not been required" since JDK 8u40 and is listed under deprecated options in 25 [Doc: java man page, Deprecated Java Options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). Java 11: JFR in OpenJDK, with `-XX:StartFlightRecording`, `jcmd JFR.*` and the `jdk.jfr` API [Final since Java 11, JEP 328]. Java 14: event streaming (`RecordingStream`, `EventStream`) [Final since Java 14, JEP 349]. Java 16: `jdk.ObjectAllocationSample`, enabled by default at most 150 events/s (`default`) and 300/s (`profile`), while the TLAB allocation events, which have higher overhead, became disabled in both files [Doc: JDK 16 release notes, JDK-8257602](https://www.oracle.com/java/technologies/javase/16-relnote-issues.html). Java 21: `jfr view` and `jcmd JFR.view` [Doc: JDK 21 release notes, JDK-8306703](https://www.oracle.com/java/technologies/javase/21-relnote-issues.html). Java 25 (default): cooperative sampling, an implementation change with no new options [Doc: JEP 518](https://openjdk.org/jeps/518); method timing and tracing [Final since Java 25, JEP 520]; CPU-time sampling on Linux [Experimental in Java 25: jdk.CPUTimeSample event, no unlock flag, JEP 509].
+
 ### Best practices and anti-patterns
+
+- Do run every production JVM with a continuous recording (`-XX:StartFlightRecording=settings=default,maxage=…,maxsize=…`), because the JDK states the default settings are "safe for continuous use in production" and the evidence of an incident is in the minutes *before* anyone reacts [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+- Do use `settings=profile` or a lowered threshold for a bounded time (`duration=2m`), because the `profile` file is "for short periods of time" and its stated overhead is about twice the default's [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) [Src: JDK 25, profile.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/profile.jfc).
+- Do read a CPU profile by path, not only by top method: open the flame graph or `jfr print --stack-depth`, and ask whether the work under the wide frame is needed at all, because `hot-methods` counts self time only and the fix is often one level down (a call that should be cached) [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html) [Lab: SamplingProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SamplingProfileTest.java).
+- Do pair the CPU profile with the waiting events (`contention-by-site`, `ThreadPark`, socket reads) before concluding "it is not the JVM", because execution samples include only threads running Java code [Src: JDK 25, `jfr metadata`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html) [Lab: ContentionEventTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/ContentionEventTest.java).
+- Do give custom events on hot paths a `@Threshold` and fill expensive fields only when `shouldCommit()` is true, because a commit per call floods the recording and `shouldCommit()` is false for events that would be discarded [Doc: Java 25 API, Event](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/Event.html) [Lab: CustomEventTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/CustomEventTest.java).
+- Do use method timing (`method-timing=<filter>`) to confirm a fix or count calls of a handful of methods, and sampling to find them, because instrumentation gives exact counts but its cost grows with the methods and calls it covers [Doc: JEP 520](https://openjdk.org/jeps/520) [Lab: MethodTimingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/MethodTimingTest.java).
+- Do put the repository and the dump files on a mounted volume with a size limit, because the defaults are the temporary directory and no size or age limit [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+- **Security:** treat a recording file as sensitive production data, because a default recording contains every system property, every environment variable at start-up and the JVM arguments, verbatim (a `-D…password=…` flag and an API token in the environment came back from the file in the lab), plus `jdk.SystemProcess` events, enabled in both settings files, which in a manual run (2026-12-12) listed the command lines of other processes on the host, including a `jcmd` invocation with its arguments [Lab: JfrCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java) [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc). Restrict who can read the repository and the dumps, keep secrets out of flags and system properties (a secret the application reads from a mounted file is not part of these events), and run `jfr scrub --exclude-events InitialSystemProperty,InitialEnvironmentVariable,SystemProcess` before sharing a file; scrubbing removes only the named event types, so in the lab the secret was still in `jdk.JVMInformation`'s `jvmArguments` after it [Doc: jfr man page, scrub](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html) [Lab: JfrCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java).
+- Do not build a production "profiler" on periodic `Thread.getAllStackTraces()` or `jstack` loops, because every snapshot is a safepoint operation that pauses all threads and its samples carry safepoint bias; JFR's sampler was designed to avoid both [Lab: SafepointBiasTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SafepointBiasTest.java) [Doc: JEP 518](https://openjdk.org/jeps/518).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M10-06 -->
+
+- *"Profilers are too expensive for production."* True for instrumenting profilers that time every call, and for stack-dump loops that stop the JVM at a safepoint each time. JFR's default settings are documented as "typically less than 1 % overhead" and "safe for continuous use in production", and its sampling cost depends on the sampling rate, not on the application's call rate [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Doc: JEP 328](https://openjdk.org/jeps/328). The myth comes from older agent-based profilers and from debuggers, which do slow a process down.
+- *"JFR needs a commercial license."* Once true: until Java 11, Flight Recorder was "a commercial feature of the Oracle JDK". Now: it is part of OpenJDK [Final since Java 11, JEP 328] and ships in every JDK 11+ build, including the lab's Temurin 25 [Doc: JEP 328](https://openjdk.org/jeps/328). The myth survives in runbooks written for Java 8, and in old flags: JDK 25 lists `-XX:+FlightRecorder` among its deprecated options, noting that it "has not been required" since JDK 8u40 [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+- *"The method at the top of a CPU profile is the one to optimize."* The top of a hot-methods table is self time; the decision is about the path. A method can be first because it is called far too often (by a caller that should cache the result) or because the work it does is not needed at all; JEP 518's own example is that making a method that takes 0.1% of the time ten times faster saves 0.09% [Doc: JEP 518](https://openjdk.org/jeps/518). The trap comes from reading the table instead of the stacks; the lab's `Checkout.place` appears with one sample of its own while its call to `quote` takes the CPU (Code above).
+- *"A CPU profile shows why the service is slow."* It shows where *running* threads spend CPU. A service that is slow because its threads wait for a pool, a lock or a socket has an unremarkable CPU profile; the waiting shows in `JavaMonitorEnter`, `ThreadPark` and I/O events and in thread dumps ([§7](#7-thread-dumps-states-deadlocks-and-contention)) [Src: JDK 25, `jfr metadata`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html). The confusion comes from "profile" meaning both "CPU profile" and "latency profile".
+- *"JFR samples are taken at safepoints, so they are biased like every sampler."* Before Java 25 JFR walked stacks asynchronously, away from safepoints, precisely to avoid that bias; since Java 25 it walks them at the next safepoint poll but from a program counter recorded at the sample time, adjusting for the bias, with the documented exception of intrinsics [Doc: JEP 518](https://openjdk.org/jeps/518). The myth mixes JFR up with samplers built on thread dumps, which are biased: every `Thread.getAllStackTraces()` is a `ThreadDump` safepoint [Lab: SafepointBiasTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SafepointBiasTest.java).
+
+Questions that drill this section: [Q10.13](#q10-13), [Q10.14](#q10-14), [Q10.15](#q10-15); the CPU-spike incident that uses it is [Q10.29](#q10-29).
 
 ## 7. Thread dumps: states, deadlocks and contention
 <!-- TASK: SEC-M10-07 -->

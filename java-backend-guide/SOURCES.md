@@ -1567,6 +1567,24 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/9/tools/jhsdb.htm
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstack.html
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jconsole/share/classes/sun/tools/jconsole/LocalVirtualMachine.java
+- https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/Event.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/consumer/package-summary.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/package-summary.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html
+- https://github.com/async-profiler/async-profiler/blob/master/README.md
+- https://github.com/async-profiler/async-profiler/blob/master/docs/FlamegraphInterpretation.md
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/prims/jvm.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/threadService.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/profile.jfc
+- https://openjdk.org/jeps/328
+- https://openjdk.org/jeps/349
+- https://openjdk.org/jeps/509
+- https://openjdk.org/jeps/518
+- https://openjdk.org/jeps/520
+- https://openjdk.org/projects/jmc/
+- https://www.oracle.com/java/technologies/javase/16-relnote-issues.html
+- https://www.oracle.com/java/technologies/javase/21-relnote-issues.html
 
 ## 17 spring-transactions
 
