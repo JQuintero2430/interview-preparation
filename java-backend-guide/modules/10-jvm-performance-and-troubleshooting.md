@@ -1543,15 +1543,263 @@ jfr print --events jdk.GarbageCollection,jdk.SafepointBegin incident.jfr
 Questions that drill this section: [Q10.13](#q10-13), [Q10.14](#q10-14), [Q10.15](#q10-15); the CPU-spike incident that uses it is [Q10.29](#q10-29).
 
 ## 7. Thread dumps: states, deadlocks and contention
-<!-- TASK: SEC-M10-07 -->
+<!-- ledger: data-storage-md-01-07, honeywell-optum-md-01-26 -->
 ### The problem it solves
+
+The health check passes, CPU sits at 5%, memory is flat, and no request completes. Metrics show only that requests go in and nothing comes out; logs show nothing because nothing is happening. A CPU profile ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)) looks healthy, because a CPU profile shows threads that run, and here none do. The question is not "where is the time spent?" but "what is every thread waiting for, and who holds it?".
+
+A thread dump answers that question. It is a snapshot of every platform thread in the JVM: its name, its state, its stack, the locks it holds and the lock it is waiting for. HotSpot also runs a deadlock detector over the same snapshot and prints any cycle it finds at the end. Reading dumps is the skill that turns "the service is stuck" into "48 request threads are waiting for a connection pool whose only free connection is held by a thread reading from a database that stopped answering". This section teaches how to capture dumps, how to read one entry, what each state and lock line means, and what a dump cannot see. Deadlock theory (why cycles form and how lock ordering prevents them) is module [12](12-concurrency-locks-atomics-collections.md)'s; here we only read what a deadlock looks like.
+
 ### Mental model
+
+Think of a thread dump as a photograph of a factory floor taken at one instant. Every worker is in the photo, with a label saying what they are doing: working at a machine, queueing at a door someone else has locked, or sitting by a phone waiting for a call. One photo cannot tell you whether a worker is stuck or just paused for a second; three photos a few seconds apart can. A worker in the same pose in all three is stuck, and the door they queue at has a name tag saying who is inside.
+
+The *state* says *why* a thread is not running; the *lock line* names *what* it waits for. The states come from `java.lang.Thread.State`, and each state that means "not running" has its own lock line in a HotSpot dump [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html) [Src: HotSpot jdk-25-ga, vframe.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp):
+
+```mermaid
+stateDiagram-v2
+    [*] --> NEW
+    NEW --> RUNNABLE: start
+    RUNNABLE --> BLOCKED: enter a monitor another thread holds
+    BLOCKED --> RUNNABLE: monitor acquired
+    RUNNABLE --> WAITING: wait, join, park
+    WAITING --> BLOCKED: notified, must re-enter the monitor
+    WAITING --> RUNNABLE: unparked
+    RUNNABLE --> TIMED_WAITING: sleep, wait or park with a timeout
+    TIMED_WAITING --> RUNNABLE: timeout or wake-up
+    RUNNABLE --> TERMINATED: run returns
+    TERMINATED --> [*]
+    note right of BLOCKED
+        dump line - waiting to lock
+        or - waiting to re-lock in wait
+    end note
+    note right of WAITING
+        dump line - waiting on
+        or - parking to wait for
+    end note
+    note left of RUNNABLE
+        no lock line
+        may be blocked in native I/O
+    end note
+```
+
+What to notice: `BLOCKED` is reserved for one thing, waiting to enter (or re-enter) a `synchronized` monitor; every `java.util.concurrent` lock, semaphore, queue and future parks the thread instead, so it shows as `WAITING` or `TIMED_WAITING` with a "parking to wait for" line. And `RUNNABLE` has no lock line at all, because the JVM does not know whether a thread in native code is computing or waiting for the network.
+
 ### How it actually works
+
+**Capturing a dump.** There are four ways to get one, all from the same JVM machinery ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo) explains the attach channel) [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Doc: jstack man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstack.html):
+
+| Way | Command | Output goes to | Locks of `java.util.concurrent` held |
+|---|---|---|---|
+| `jcmd` (recommended) | `jcmd <pid> Thread.print [-l] [-e]` | the caller | with `-l` |
+| `jstack` | `jstack [-l] <pid>` | the caller | with `-l` ("additional information about locks") |
+| `SIGQUIT` | `kill -3 <pid>`, or Ctrl+\ in the console | the **target's** standard output | with `-XX:+PrintConcurrentLocks` |
+| New-format dump | `jcmd <pid> Thread.dump_to_file [-format=json] <file>` | a file the target writes | yes, in Java 25 |
+
+`jstack`'s man page marks it "experimental and unsupported" [Doc: jstack man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstack.html). `kill -3` is the fallback when attach is disabled or broken: the JVM prints the dump, then the deadlock report and a heap summary, to its own standard output, and keeps running; in the lab the dump arrived in the child's output with "Found 1 deadlock." and the `Heap` section, and the child was still alive afterwards [Lab: QuitSignalTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/QuitSignalTest.java) [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Process Hangs and Loops](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshoot-process-hangs-loops.html). The guide adds that with `-XX:+PrintConcurrentLocks` this handler also lists concurrent locks [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html). In-process, `ThreadMXBean.dumpAllThreads(lockedMonitors, lockedSynchronizers)` returns the same information as `ThreadInfo` objects "for all live platform threads" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html).
+
+**What it costs.** `Thread.print` has "Medium" impact, which `jcmd help` qualifies as "Depends on the number of threads" [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). It runs as two VM operations at a safepoint, `PrintThreads` and `FindDeadlocks` ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)), so every Java thread is stopped while the dump is written, and a thread running compiled code appears at the safepoint poll where it stopped, not at an arbitrary instruction ([09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint), [§6](#6-profiling-with-jdk-flight-recorder-and-mission-control) on safepoint bias) [Src: HotSpot jdk-25-ga, vmOperations.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperations.cpp). A few dumps during an incident cost a few short pauses; a dump every second from a script is a self-inflicted latency problem.
+
+**Anatomy of one entry.** This is a real entry from the lab, a thread waiting for a cache monitor that another thread holds [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java):
+
+```text
+"cache-reader-1" #30 [3421] daemon prio=5 os_prio=0 cpu=0.35ms elapsed=3.23s tid=0x00007f26e00fa5b0 nid=3421 waiting for monitor entry  [0x00007f26b9bfe000]
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at dev.interview.jvm.m10.s07.BusyService.readCache(BusyService.java:105)
+	- waiting to lock <0x00000000ffd1f558> (a dev.interview.jvm.m10.s07.BusyService$PriceCache)
+	at dev.interview.jvm.m10.s07.BusyService$$Lambda/0x0000000017043000.run(Unknown Source)
+	at java.lang.Thread.runWith(java.base@25.0.5.1/Thread.java:1487)
+	at java.lang.Thread.run(java.base@25.0.5.1/Thread.java:1474)
+```
+
+Reading the header left to right, each field is printed by HotSpot's thread printing code [Src: HotSpot jdk-25-ga, javaThread.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/javaThread.cpp) [Src: HotSpot jdk-25-ga, thread.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/thread.cpp) [Src: HotSpot jdk-25-ga, osThreadBase.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/osThreadBase.cpp):
+
+- `"cache-reader-1"`: the thread's name, the single most useful field, which is why pools must name their threads.
+- `#30`: the Java thread id (`Thread.threadId()`). `[3421]`: the operating system's thread id, the same number as `nid`.
+- `daemon`, `prio=5`: the `Thread` flags; `os_prio`: the native priority.
+- `cpu=0.35ms elapsed=3.23s`: CPU time the thread has used and time since it started. Two dumps a few seconds apart show whether `cpu` grew: a thread whose `cpu` keeps growing is working, one whose `cpu` is flat is waiting, whatever its state says.
+- `tid=0x…`: the address of HotSpot's internal thread structure, useful only to JVM developers.
+- `nid=3421`: the native thread id. On Linux it is the kernel thread id, the number `top -H` and `/proc/<pid>/task/` list: in the lab, `/proc/<pid>/task/<nid>/comm` held the thread's name (Linux keeps the first 15 characters) [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). JDK 25 prints it in decimal, so it matches `top -H` directly; JDK 17 printed it in hex (Version notes below).
+- `waiting for monitor entry`: HotSpot's own view of the native thread (`runnable`, `waiting on condition`, `in Object.wait()`, `waiting for monitor entry`, `sleeping`). It is not the Java state and the two can disagree: the lab's `Reference Handler` header says `waiting on condition` while its state line says `RUNNABLE` [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). Read the state line.
+- `[0x…]`: "an estimate of the valid stack region for the thread" [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html).
+
+`Thread.print -e` adds `allocated=` and `defined_classes=` to each Java thread's header [Src: HotSpot jdk-25-ga, thread.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/thread.cpp).
+
+**The states.** `Thread.State` has six values, and the Javadoc says exactly which calls put a thread in each [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html):
+
+| State | Javadoc meaning | Typical cause in a service | Lock line in the dump |
+|---|---|---|---|
+| `NEW` | not yet started | — | none |
+| `RUNNABLE` | "executing in the Java virtual machine but it may be waiting for other resources from the operating system such as processor" | computing, **or blocked in a socket or file read** | none |
+| `BLOCKED` | "waiting for a monitor lock" to enter a `synchronized` block, or to reenter one after `Object.wait` | contention on a `synchronized` method or block | `- waiting to lock <a>`, or `- waiting to re-lock in wait() <a>` |
+| `WAITING` | `Object.wait()` or `Thread.join()` without timeout, `LockSupport.park()` | idle pool workers, `Future.get()`, `ReentrantLock`, `Semaphore`, `BlockingQueue.take()` | `- waiting on <a>` (wait) or `- parking to wait for <a>` (park) |
+| `TIMED_WAITING` | `Thread.sleep`, `wait`/`join`/`parkNanos`/`parkUntil` with a timeout | sleeps, polls, `get(timeout)`, idle pool workers with keep-alive | as `WAITING`, or none for `sleep` |
+| `TERMINATED` | "has completed execution" | — | none |
+
+The dump adds a reason in parentheses after the state: `(on object monitor)` for `wait` and monitor entry, `(parking)` for `park`, `(sleeping)` for `sleep`. In the lab: five threads waiting for a one-permit `Semaphore` were `WAITING (parking)` on the same `Semaphore$NonfairSync` address; three threads trying to enter a monitor were `BLOCKED (on object monitor)` with `waiting to lock` on the address the owner's frame shows as `locked`; and a thread reading from a socket that never answers was `RUNNABLE`, in `java.net.Socket$SocketInputStream.read` [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java).
+
+**The lock lines.** For each frame, HotSpot prints the monitors that frame holds or wants, and for the top frame what the thread is blocked on [Src: HotSpot jdk-25-ga, vframe.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp):
+
+- `- locked <0x…> (a Class)`: this frame entered that monitor and has not left it.
+- `- waiting to lock <0x…>`: the thread is blocked entering the monitor (state `BLOCKED`).
+- `- waiting on <0x…>`: the thread is inside `Object.wait()` on that object and released it while waiting.
+- `- waiting to re-lock in wait() <0x…>`: the thread was notified (or timed out) but must re-enter the monitor before `wait()` returns, and another thread holds it; the state is `BLOCKED`. In the lab the notifier kept the monitor after `notifyAll()`, and the waiter showed exactly this line with the address the notifier's frame shows as `locked` [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java).
+- `- parking to wait for <0x…> (a java.util.concurrent.…)`: the thread called `LockSupport.park` and the line names the "park blocker", the synchronizer it parked for (the `ReentrantLock`'s or `Semaphore`'s internal `Sync` object).
+- `- eliminated <…>`: a lock C2 removed because the object never escaped the thread ([08 §3](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement) on escape analysis).
+- `- waiting on the Class initialization monitor for <class>`: the thread waits for another thread to finish a static initializer ([Q08.13](08-jvm-memory-and-class-loading.md#q08-13)).
+
+A frame that called `Object.wait()` still shows `- locked <a>` for the same object a few frames down, because the frame did enter it; the `waiting on` line at the top is what is true now (the lab's `notified-waiter` entry shows both).
+
+**Ownable synchronizers and `-l`.** A `synchronized` monitor records its owner, so a dump can always say who holds it. A `java.util.concurrent` lock is an ordinary Java object; the JVM can name its owner only for an *ownable synchronizer*, "a synchronizer that may be exclusively owned by a thread and uses `AbstractOwnableSynchronizer`", such as `ReentrantLock` and the write lock (but not the read lock) of `ReentrantReadWriteLock` [Doc: Java 25 API, LockInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/LockInfo.html). `Thread.print -l` adds a `Locked ownable synchronizers:` list to each entry, which is how you find the thread that holds a `ReentrantLock` others are parked on; without `-l` that list is absent, but the deadlock report still covers ownable synchronizers [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java). A `Semaphore` permit, a pooled connection or a `CountDownLatch` has no owner at all: in the lab, the thread holding the pool's only permit showed nothing that tied it to the five threads waiting for it [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java).
+
+**The deadlock report.** After the threads, `Thread.print` (and `kill -3`) runs a cycle search over the "waits for a lock owned by" relation and prints each cycle it finds [Src: HotSpot jdk-25-ga, threadService.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/threadService.cpp) [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html). From the lab's two transfers that lock two accounts in opposite order [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java):
+
+```text
+Found one Java-level deadlock:
+=============================
+"transfer-a-to-b":
+  waiting to lock monitor 0x00007fcef00012a0 (object 0x00000000ffd21670, a dev.interview.jvm.m10.s07.Account),
+  which is held by "transfer-b-to-a"
+
+"transfer-b-to-a":
+  waiting to lock monitor 0x00007fcef4000f30 (object 0x00000000ffd21628, a dev.interview.jvm.m10.s07.Account),
+  which is held by "transfer-a-to-b"
+
+Java stack information for the threads listed above:
+===================================================
+"transfer-a-to-b":
+	at dev.interview.jvm.m10.s07.Account.transferTo(Account.java:29)
+	- waiting to lock <0x00000000ffd21670> (a dev.interview.jvm.m10.s07.Account)
+	- locked <0x00000000ffd21628> (a dev.interview.jvm.m10.s07.Account)
+	…
+Found 1 deadlock.
+```
+
+For `ReentrantLock` cycles the wording is `waiting for ownable synchronizer 0x…, (a java.util.concurrent.locks.ReentrantLock$NonfairSync), which is held by "…"`. When there is no cycle, nothing is printed: there is no "no deadlocks found" line. The same search is available in-process: `ThreadMXBean.findDeadlockedThreads()` finds cycles of platform threads over monitors and ownable synchronizers, `findMonitorDeadlockedThreads()` over monitors only; both return `null`, not an empty array, when there is none, and both say "Cycles that include virtual threads are not found" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html) [Lab: DeadlockDetectorTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/DeadlockDetectorTest.java).
+
+**What the detector cannot see.** It finds only cycles of threads waiting for locks *the JVM knows the owner of*. It does not report: a class-initialization deadlock (the threads are `RUNNABLE` and `findDeadlockedThreads()` returns none, [Q08.13](08-jvm-memory-and-class-loading.md#q08-13)) [Lab: ClassInitDeadlockTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/ClassInitDeadlockTest.java); a wait on a `Semaphore`, a latch, a queue or a pool, which has no owner (pool starvation, [Q10.18](#q10-18)) [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java); a cycle through a read lock, which is not an ownable synchronizer [Doc: Java 25 API, LockInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/LockInfo.html); a cycle through a virtual thread [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html); and a deadlock that crosses a process boundary, such as two transactions waiting for each other's row locks in the database, where each Java thread is `RUNNABLE` in a socket read. When the dump finds no deadlock, the Troubleshooting Guide's advice is to look at the threads in `Object.wait()` and their callers: a monitor "that is never notified" is a logic bug, not a deadlock [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Process Hangs and Loops](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshoot-process-hangs-loops.html).
+
+**Threads you can skip.** Every dump lists the JVM's own threads: `VM Thread` (runs the safepoint operations, including the dump itself), the GC threads (`GC Thread#0`, `G1 Conc#0` and others, depending on the collector, [09](09-jvm-garbage-collection.md)), `C1 CompilerThread0`/`C2 CompilerThread0` ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)), `Reference Handler`, `Finalizer` and `Common-Cleaner` (reference processing, finalization and `Cleaner` actions, [09 §7](09-jvm-garbage-collection.md#7-reference-types-cleaner-and-the-end-of-finalization)), `Signal Dispatcher` and `Attach Listener` (the attach channel, [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)) [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). They matter only when they are the problem: a `Finalizer` thread always busy in one `finalize()` method means finalizable objects pile up, and a `VM Thread` stuck in `SafepointSynchronize::begin` (visible only in a mixed native stack from `jhsdb jstack --mixed`) means the JVM cannot reach a safepoint [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Process Hangs and Loops](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshoot-process-hangs-loops.html).
+
+**Virtual threads.** `Thread.print`, `jstack` and `kill -3` list only platform threads; JEP 444 decided not to extend the traditional dump and added `jcmd <pid> Thread.dump_to_file -format=json <file>`, which lists virtual threads grouped by their container and "does not pause the application" [Doc: JEP 444](https://openjdk.org/jeps/444). In the lab, a sleeping virtual thread was absent from `Thread.print` and present in the JSON dump with `"virtual": true` [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). In Java 25 that dump also includes lock information (`blockedOn`, `waitingOn`, `parkBlocker`, `monitorsOwned`) but "does not print information about deadlocks" [Doc: JDK 25 release notes, JDK-8356870](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html) [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java). Reading dumps of millions of virtual threads is [14](14-concurrency-virtual-threads.md)'s topic.
+
 ### Code
+
+**Capturing dumps during an incident.** The approach: take several dumps a few seconds apart from the affected instance, keep them with timestamps, and compare. The steps:
+
+1. Find the process id (`jcmd` with no arguments lists local JVMs, [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)).
+2. Take three dumps with `-l`, five seconds apart, each to its own timestamped file.
+3. If virtual threads are in use, add one JSON dump.
+4. If attach fails, send `SIGQUIT` and read the dump from the container log.
+
+```bash
+pid=$(jcmd | awk '/orders-service/ {print $1}')
+for i in 1 2 3; do
+  jcmd "$pid" Thread.print -l > "threads-$(date +%s).txt"
+  sleep 5
+done
+jcmd "$pid" Thread.dump_to_file -format=json "/dumps/threads-$(date +%s).json"   # includes virtual threads
+kill -3 "$pid"    # fallback: the dump goes to the JVM's stdout (the container log), the JVM keeps running
+```
+
+Then, for each file: count threads per state (`grep -c 'State: BLOCKED'`), find the lock address most threads wait for (`grep 'waiting to lock\|parking to wait for' | sort | uniq -c | sort -rn`), search for that address with `- locked` (or under `Locked ownable synchronizers:`) to find the owner, and read the owner's stack: the owner is the thread to fix. [Exercise 10.2](#ex10-2) builds this analysis as a parser.
+
+**A deadlock check inside the service.** The approach: the same cycle search the dump runs, called through `ThreadMXBean`, so a watchdog or a health indicator can report a deadlock with the names of the threads and locks, without anyone attaching a tool. The steps:
+
+1. Call `findDeadlockedThreads()` (not `findMonitorDeadlockedThreads()`, which misses `ReentrantLock` cycles) and treat `null` as "no deadlock".
+2. Ask for the `ThreadInfo` of those ids without stack traces or lock lists (cheaper), and skip `null` entries, because a thread that ended between the two calls has no `ThreadInfo` [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html).
+3. Keep the name, the state, the lock it waits for and the name of the thread that holds it.
+
+```java
+package dev.interview.jvm.m10.s07;
+
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+// In-process deadlock check, the API behind a health indicator or a watchdog log line: which platform threads are
+// in a cycle, what each one waits for, and who holds it. It uses findDeadlockedThreads, which covers monitors and
+// ownable synchronizers (ReentrantLock, the write lock of ReentrantReadWriteLock); findMonitorDeadlockedThreads
+// covers monitors only.
+public final class DeadlockDetector {
+
+    private final ThreadMXBean threads;
+
+    public DeadlockDetector(ThreadMXBean threads) {
+        this.threads = threads;
+    }
+
+    public record DeadlockedThread(String name, Thread.State state, String waitingFor, String heldBy) {}
+
+    public List<DeadlockedThread> find() {
+        long[] ids = threads.findDeadlockedThreads(); // null, not an empty array, when there is no deadlock
+        if (ids == null) {
+            return List.of();
+        }
+        return Arrays.stream(threads.getThreadInfo(ids, false, false))
+                .filter(Objects::nonNull) // a thread that ended between the two calls has no ThreadInfo
+                .map(DeadlockDetector::describe)
+                .toList();
+    }
+
+    private static DeadlockedThread describe(ThreadInfo info) {
+        return new DeadlockedThread(
+                info.getThreadName(), info.getThreadState(), info.getLockName(), info.getLockOwnerName());
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/s07/DeadlockDetector.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/s07/DeadlockDetector.java)</sub>
+
+`getLockName()` is the lock's class name, `@`, and its identity hash in hex [Doc: Java 25 API, LockInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/LockInfo.html). A child JVM that deadlocks two of its own threads and runs this check printed (hashes removed) [Lab: DeadlockDetectorTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/DeadlockDetectorTest.java):
+
+```text
+before=null
+transfer-a-to-b BLOCKED waits-for=dev.interview.jvm.m10.s07.Account held-by=transfer-b-to-a
+transfer-b-to-a BLOCKED waits-for=dev.interview.jvm.m10.s07.Account held-by=transfer-a-to-b
+monitors-only=2
+```
+
+With two `ReentrantLock`s instead, the threads were `WAITING`, the lock was `java.util.concurrent.locks.ReentrantLock$NonfairSync`, and `findMonitorDeadlockedThreads()` found nothing (`monitors-only=0`) [Lab: DeadlockDetectorTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/DeadlockDetectorTest.java). The test runs the deadlock in a child JVM because a monitor deadlock can never be undone: left in the test JVM, it would change what every later deadlock check sees.
+
 ### Failure modes and operations
+
+- **One dump read as the truth.** A single dump cannot tell "stuck" from "busy". A thread in `RUNNABLE` in a hot method may be looping or may have arrived there a microsecond ago; a thread `BLOCKED` once may be normal contention. The Troubleshooting Guide's advice for loops is "a sequence of thread dumps" and to start with the `RUNNABLE` threads [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Process Hangs and Loops](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshoot-process-hangs-loops.html). Take three or more, seconds apart, and compare the same thread across them: same frame and flat `cpu=` means stuck waiting, same frame and growing `cpu=` means a loop. For CPU questions, a JFR recording ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)) samples far more often at far less cost than repeated dumps.
+- **Cost under load.** Each dump is a stop-the-world safepoint operation whose cost "depends on the number of threads" [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html); a JVM with thousands of platform threads produces a large dump and a longer pause, and a script dumping every second adds those pauses to the latency it is trying to explain. Time-to-safepoint problems ([09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint)) delay the dump too.
+- **Anonymous threads.** A dump of 200 threads named `pool-3-thread-7` says nothing about which pool is starved. Name every pool's threads with a `ThreadFactory` (module [13](13-concurrency-executors-and-completablefuture.md)); the name is the first field of every entry and the only one that links a thread to the code that created it.
+- **Waiting that has no owner.** Pool starvation, a `CountDownLatch` that is never counted down and a `Future` that never completes show as many threads `WAITING (parking)` on one address, no deadlock report and no owner: the culprit is the thread that *should* release the resource, which has no lock line pointing at it. In the lab, the thread holding the only permit was `RUNNABLE` in a socket read, and nothing in the dump linked it to the five waiters [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java); the link comes from knowing the code (the pool's acquire and release sites). [Q10.18](#q10-18) is this incident.
+- **Virtual threads missing.** A service on virtual threads may show a handful of carrier threads in `Thread.print` while thousands of requests wait; use `Thread.dump_to_file` [Doc: JEP 444](https://openjdk.org/jeps/444) [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java).
+- **A JVM that does not answer.** If `jcmd` times out and `kill -3` prints nothing, the JVM cannot reach a safepoint or its attach thread is stuck; the Troubleshooting Guide calls this a likely VM or library bug and points to `jhsdb jstack --mixed` and a core dump ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)) [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Process Hangs and Loops](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshoot-process-hangs-loops.html).
+- **Configuration, observability and deployment.** Configuration: nothing to enable; `Thread.print` needs only the attach mechanism (on by default, [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)), and `-XX:+PrintConcurrentLocks` adds concurrent locks to the `SIGQUIT` dump [Doc: JDK 25 Troubleshooting Guide, Diagnostic Tools](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html). Observability: the dump is the observation; between incidents, `ThreadMXBean` exposes thread counts per state and the deadlock check above for dashboards and alerts (metrics are module [44](44-observability-logging-metrics-slos.md)'s). Deployment: take dumps *before* restarting a stuck instance, because a restart destroys the evidence, and in Kubernetes take them before the liveness probe kills the pod ([§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)).
+
+> [!NOTE]
+> **Framework vs language.** The thread states are Java's: `Thread.State` is part of the Java SE API, with the calls that lead to each state specified in its Javadoc, and `ThreadMXBean`/`ThreadInfo`/`LockInfo` are the `java.management` API that any JVM provides [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html) [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). The dump text is HotSpot's: the header fields, the lock-line wording, the deadlock report and the `nid` format are whatever the JDK's C++ code prints, and they have changed between releases (see the Version notes) [Src: HotSpot jdk-25-ga, vframe.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp). Frameworks add only access paths and names: serving dumps over HTTP through Actuator is module [21](21-spring-boot-actuator-and-operations.md)'s topic, and a thread pool's names come from whoever built the pool (module [13](13-concurrency-executors-and-completablefuture.md)). A script that parses dumps therefore depends on the JDK version, and the JSON format of `Thread.dump_to_file`, which has a published schema, is the stable input for tools [Doc: Java 25 API, HotSpotDiagnosticMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/HotSpotDiagnosticMXBean.html).
+
+> [!NOTE]
+> **Version notes.** Java 8 → 17: `nid` was printed in hex (`nid=0x1a2b`), so matching a `top -H` thread id meant converting it [Src: HotSpot jdk8u, osThread.cpp](https://github.com/openjdk/jdk8u/blob/master/hotspot/src/share/vm/runtime/osThread.cpp) [Src: HotSpot jdk-17-ga, osThread.cpp](https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/osThread.cpp). Java 18: `nid` became decimal [Src: HotSpot jdk-18-ga, osThread.cpp](https://github.com/openjdk/jdk/blob/jdk-18-ga/src/hotspot/share/runtime/osThread.cpp). Java 19: the header gained the OS thread id in brackets after the Java id (`#30 [3421]`) [Src: HotSpot jdk-19-ga, thread.cpp](https://github.com/openjdk/jdk/blob/jdk-19-ga/src/hotspot/share/runtime/thread.cpp). Java 21: virtual threads [Final since Java 21, JEP 444], and with them `jcmd Thread.dump_to_file` with JSON, the only dump that lists them [Doc: JEP 444](https://openjdk.org/jeps/444). Java 25 (default): that dump also carries lock information, still without a deadlock report [Doc: JDK 25 release notes, JDK-8356870](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html); `ThreadMXBean`'s deadlock methods are documented to cover platform threads only [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html).
+
 ### Best practices and anti-patterns
+
+- Do take at least three dumps a few seconds apart and compare each thread across them, because one snapshot cannot separate a stuck thread from a busy one, and the `cpu=` field only means something as a difference [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Process Hangs and Loops](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshoot-process-hangs-loops.html).
+- Do use `jcmd <pid> Thread.print -l`, because `-l` is what names the owner of a `ReentrantLock` others are parked on, and `jcmd` is the supported tool while `jstack` is "experimental and unsupported" [Doc: jstack man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstack.html) [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java).
+- Do read a pile-up from the lock address to its owner: count the threads per `waiting to lock`/`parking to wait for` address, then find the thread that shows that address as `locked` (or under `Locked ownable synchronizers`), because the owner's stack is where the fix is, and the waiters only show the symptom [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java).
+- Do name every thread pool's threads after its purpose, because the thread name is the only field that ties an entry to the code that started it (module [13](13-concurrency-executors-and-completablefuture.md)).
+- Do capture the dumps before restarting a stuck instance, because the restart clears the only evidence of what the threads were waiting for.
+- Do use `Thread.dump_to_file -format=json` for services that run virtual threads, because `Thread.print` lists only platform threads [Doc: JEP 444](https://openjdk.org/jeps/444) [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java).
+- Do call `findDeadlockedThreads()`, not `findMonitorDeadlockedThreads()`, in a watchdog, because only the first finds `ReentrantLock` cycles, and handle its `null` result [Lab: DeadlockDetectorTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/DeadlockDetectorTest.java).
+- Do not poll thread dumps continuously as a monitoring or profiling tool, because every dump is a safepoint pause whose cost grows with the thread count; use JFR for continuous data ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)) [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html).
+- **Security:** treat a thread dump as internal data and never serve it on a public endpoint, because it lists every class and method on every stack together with the exact JDK build (the lab's dumps start with `Full thread dump OpenJDK 64-Bit Server VM (25.0.5.1+2-LTS …)` and frames carry `java.base@25.0.5.1`), which maps the application's internals and its library versions for an attacker; thread names set from request data carry that data into the dump [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java). Taking a dump needs the attach mechanism, which only the same OS user can use ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)); an HTTP endpoint that returns dumps bypasses that boundary and must be secured like any operations endpoint (module [21](21-spring-boot-actuator-and-operations.md)).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M10-07 -->
+
+- *"RUNNABLE means the thread is using CPU."* `RUNNABLE` means the thread is not waiting for a Java-level lock or condition; the Javadoc itself says it "may be waiting for other resources from the operating system" [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html). A thread blocked in a socket read is `RUNNABLE` [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java), so a dump full of `RUNNABLE` request threads in `SocketInputStream.read` is a slow downstream, not a CPU problem; compare `cpu=` across dumps or look at the frame. The myth comes from the word "runnable", which in operating-system scheduling does mean "ready to use a CPU".
+- *"The JVM detects every deadlock."* It detects cycles among platform threads over monitors and ownable synchronizers. Class-initialization deadlocks, starvation on semaphores and pools, cycles through read locks or virtual threads, and deadlocks through the database are not reported [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html) [Lab: ClassInitDeadlockTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s04/ClassInitDeadlockTest.java) [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). The myth comes from the textbook two-`synchronized` example, which the detector does catch; "no deadlock found" means only "no cycle of the kinds it knows".
+- *"BLOCKED and WAITING are the same."* `BLOCKED` is only for entering (or re-entering) a `synchronized` monitor someone else holds; `WAITING` is for `wait`, `join` and `park`, which covers every `java.util.concurrent` lock [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html). The difference tells you the kind of lock: contention on a `ReentrantLock` never shows a single `BLOCKED` thread, and a `ReentrantLock` deadlock shows its threads as `WAITING (parking)` [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java). The confusion comes from everyday English, where "blocked" and "waiting" mean the same thing.
+- *"A thread in `Object.wait()` holds the lock, the dump says `locked`."* `wait()` releases the monitor; the `- locked` line further down the stack records only that the frame entered it, and the `- waiting on` line at the top is the current truth [Src: HotSpot jdk-25-ga, vframe.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp) [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). The trap comes from reading lock lines without their position in the stack.
+- *"`nid` must be converted from hex to match `top -H`."* Once true: until Java 17, `nid` was hex [Src: HotSpot jdk-17-ga, osThread.cpp](https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/osThread.cpp). Now: since Java 18 it is decimal, and since Java 19 the same number also appears in brackets after the Java thread id, so it matches `top -H` and `/proc/<pid>/task/<tid>` directly [Src: HotSpot jdk-18-ga, osThread.cpp](https://github.com/openjdk/jdk/blob/jdk-18-ga/src/hotspot/share/runtime/osThread.cpp) [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). The `printf '%x'` step survives in runbooks written for Java 8 and 11.
+
+Questions that drill this section: [Q10.16](#q10-16), [Q10.17](#q10-17), [Q10.18](#q10-18); the exercise is [Exercise 10.2](#ex10-2); the CPU-spike incident that starts from `top -H` and a dump is [Q10.29](#q10-29).
 
 ## 8. Heap dumps and memory leaks: capture, dominator trees and retained size
 <!-- TASK: SEC-M10-08 -->

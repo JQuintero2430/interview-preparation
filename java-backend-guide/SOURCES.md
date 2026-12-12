@@ -1585,6 +1585,15 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/projects/jmc/
 - https://www.oracle.com/java/technologies/javase/16-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/21-relnote-issues.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/LockInfo.html
+- https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshoot-process-hangs-loops.html
+- https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/osThread.cpp
+- https://github.com/openjdk/jdk/blob/jdk-18-ga/src/hotspot/share/runtime/osThread.cpp
+- https://github.com/openjdk/jdk/blob/jdk-19-ga/src/hotspot/share/runtime/thread.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/osThreadBase.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperations.cpp
+- https://github.com/openjdk/jdk8u/blob/master/hotspot/src/share/vm/runtime/osThread.cpp
 
 ## 17 spring-transactions
 
