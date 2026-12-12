@@ -1594,6 +1594,25 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/osThreadBase.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vmOperations.cpp
 - https://github.com/openjdk/jdk8u/blob/master/hotspot/src/share/vm/runtime/osThread.cpp
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/MemoryPoolMXBean.html
+- https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshooting-memory-leaks.html
+- https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/dominatortree.html
+- https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/shallowretainedheap.html
+- https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/reference/findingmemoryleak.html
+- https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/reference/inspections/path_to_gc_roots.html
+- https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/comparingdata.html
+- https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/configure_mat.html
+- https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/runningleaksuspectreport.html
+- https://github.com/openjdk/jdk/blob/jdk-11-ga/src/hotspot/share/services/diagnosticCommand.cpp
+- https://github.com/openjdk/jdk/blob/jdk-15-ga/src/hotspot/share/services/diagnosticCommand.cpp
+- https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/globals.hpp
+- https://github.com/openjdk/jdk/blob/jdk-18-ga/src/hotspot/share/services/diagnosticCommand.cpp
+- https://github.com/openjdk/jdk/blob/jdk-22-ga/src/hotspot/share/services/diagnosticCommand.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/utilities/debug.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.management/share/classes/com/sun/management/internal/HotSpotDiagnostic.java
+- https://github.com/openjdk/jdk8u/blob/master/hotspot/src/share/vm/services/diagnosticCommand.cpp
+- https://github.com/oracle/visualvm/blob/master/README.md
+- https://www.oracle.com/java/technologies/javase/jdk7-relnotes.html
 
 ## 17 spring-transactions
 

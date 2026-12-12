@@ -1802,15 +1802,284 @@ With two `ReentrantLock`s instead, the threads were `WAITING`, the lock was `jav
 Questions that drill this section: [Q10.16](#q10-16), [Q10.17](#q10-17), [Q10.18](#q10-18); the exercise is [Exercise 10.2](#ex10-2); the CPU-spike incident that starts from `top -H` and a dump is [Q10.29](#q10-29).
 
 ## 8. Heap dumps and memory leaks: capture, dominator trees and retained size
-<!-- TASK: SEC-M10-08 -->
+<!-- ledger: architect-md-04-09, data-storage-md-01-19, architect-md-04-10, architect-md-04-11, honeywell-optum-md-01-36, architect-md-04-12, architect-md-04-13, architect-md-04-14 -->
 ### The problem it solves
+
+The heap graph of an order service has looked like a saw-tooth for a week: memory climbs, a collection drops it, it climbs again. Nobody worried, until someone noticed that the bottom of every tooth is a little higher than the day before. On the fourth day the service dies with `OutOfMemoryError: Java heap space`. Two proposals arrive in the incident channel within minutes: "restart it every night" and "double the heap". Both would make the graph look fine for a while, and neither says what is filling the heap.
+
+The questions to answer are: is this a leak at all, or a working set that is simply bigger than the heap? If it is a leak, *which objects* keep the memory alive, and *which reference* keeps them alive? A class histogram ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)) answers part of it: it says `byte[]` takes most of the heap, which is true of nearly every Java heap. A heap dump answers the rest. It is a file holding every object in the heap with its fields and the references between them, and a heap analyser turns it into two answers: how much memory each object is responsible for (its *retained size*), and the chain of references from a GC root to it. This section covers when the evidence says "leak", how to capture a dump without losing it, and how the analysis works, independently of the tool that runs it. [Q10.22](#q10-22) is the whole multi-day hunt as an interview drill.
+
 ### Mental model
+
+Think of the heap as a warehouse after closing time, and a heap dump as its full inventory: every box, its own weight, which boxes sit inside which, and the doors the trucks come through (the GC roots, [09 §1](09-jvm-garbage-collection.md#1-reachability-gc-roots-and-what-a-collector-guarantees)). A box's *shallow size* is the weight of the box itself. Its *retained size* is everything that would leave the warehouse if you threw that box out: the box, plus every box that can only be reached through it. A box that holds a single shelf key can be tiny and still be responsible for a whole room.
+
+A *dominator* is that kind of gatekeeper: object X dominates object Y when every path from the roots to Y passes through X [Doc: Eclipse MAT, Dominator Tree](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/dominatortree.html). Arrange the objects so that each one hangs under its nearest dominator and you get the *dominator tree*; the retained size of X is the total shallow size of X's subtree [Doc: Eclipse MAT, Shallow vs. Retained Heap](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/shallowretainedheap.html). Here is a small session cache as an object graph, and its dominator tree, built by the lab's model [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java):
+
+```mermaid
+flowchart TD
+    subgraph objects["Object graph (references)"]
+        R(("GC root: static field")) --> REG["SessionRegistry"]
+        T(("GC root: thread http-1")) --> S2
+        REG --> MAP["HashMap"] --> TAB["HashMap$Node[]"]
+        TAB --> N1["Node #1"] --> S1["Session #1"] --> P1["byte[] #1"]
+        TAB --> N2["Node #2"] --> S2["Session #2"] --> P2["byte[] #2"]
+    end
+    subgraph domtree["Dominator tree (who keeps whom alive)"]
+        V(("super root")) --> dREG["SessionRegistry"]
+        V --> dS2["Session #2"]
+        V --> dT["Thread http-1"]
+        dREG --> dMAP["HashMap"] --> dTAB["HashMap$Node[]"]
+        dTAB --> dN1["Node #1"] --> dS1["Session #1"] --> dP1["byte[] #1"]
+        dTAB --> dN2["Node #2"]
+        dS2 --> dP2["byte[] #2"]
+    end
+```
+
+| Object | Shallow size (model bytes) | Immediate dominator | Retained size |
+|---|---|---|---|
+| `SessionRegistry` | 16 | none (top level) | 10,232 |
+| `HashMap` | 48 | `SessionRegistry` | 10,216 |
+| `HashMap$Node[]` | 80 | `HashMap` | 10,168 |
+| `Node #1` | 32 | `HashMap$Node[]` | 10,056 |
+| `Session #1` | 24 | `Node #1` | 10,024 |
+| `Node #2` | 32 | `HashMap$Node[]` | 32 |
+| `Session #2` | 24 | none (top level) | 10,024 |
+| `Thread http-1` | 120 | none (top level) | 120 |
+
+Sizes are model numbers chosen to read easily; the dominators and retained sizes are what the lab computes from them [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java). What to notice: the two `byte[]`s are the biggest objects (a histogram ranks them first), but each is kept alive by a 24-byte `Session`, and the registry at the top retains the memory of one session, not two, because the request thread also reaches `Session #2`: removing the registry would not free it. The leak suspect is the object that dominates the most memory, and it is rarely the class with the most instances or the most shallow bytes.
+
 ### How it actually works
+
+**Leak or working set?** In Java, a memory leak is an application that "is unintentionally holding references to objects, which prevents the objects from being garbage collected"; the Troubleshooting Guide calls it "the Java language equivalent of a memory leak", and it warns that the message `Java heap space` "does not necessarily imply a memory leak", because a heap too small for the real working set produces it too [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Memory Leaks](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshooting-memory-leaks.html). The signal that separates the two is not how high memory goes but what is left *after* collections, over hours. A working set climbs during a traffic burst and falls back after a collection; a leak raises the floor. `MemoryPoolMXBean.getCollectionUsage()` returns exactly that floor: "the memory usage after the Java virtual machine most recently expended effort in recycling unused objects in this memory pool", without requesting a collection itself, while `getUsage()` returns the current fill level, garbage included [Doc: Java 25 API, MemoryPoolMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/MemoryPoolMXBean.html). The old generation is the pool to watch, because long-lived leaked objects end up there ([09 §2](09-jvm-garbage-collection.md#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)). In the lab, a child that kept 1 MB of sessions per round of traffic showed the old generation's post-collection usage rising by more than half a megabyte every round for ten rounds (2.4 MB to 12.2 MB in a manual run, 2026-12-12), while the same traffic with a bounded window moved between about 2.4 and 4.6 MB with no upward trend; that is the test's invariant, and the bounded run's ups and downs are why one reading proves nothing [Lab: PostGcOccupancyTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/PostGcOccupancyTest.java). The same floor is in the GC log (the heap size after each full or mixed collection, [09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) and in `jstat -gcutil`'s `O` column after each `FGC` ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)).
+
+**Capturing a dump on `OutOfMemoryError`.** `-XX:+HeapDumpOnOutOfMemoryError` writes a dump "by using the heap profiler (HPROF)" when the JVM throws `OutOfMemoryError`; it is off by default, and it "applies only to `OutOfMemoryError` exceptions caused by Java Heap exhaustion", not to one thrown from Java code or to other kinds of exhaustion such as native thread creation ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means) covers the kinds) [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). `-XX:HeapDumpPath` names the file or a directory; the default is `java_pid<pid>.hprof` in the working directory, and `%p` in the path is replaced by the process id [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). Both flags are manageable, so they can be armed on a running JVM ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)). HotSpot's source adds details the man page leaves out: the dump happens only once per JVM, for the first thread that reports an `OutOfMemoryError`, and before any `-XX:OnOutOfMemoryError` command runs; it is written without a collection first; a directory gets the default name inside it; with `-XX:HeapDumpGzipLevel=1` to `9` the file is gzip-compressed and named `.hprof.gz`; and the file is opened with "create, fail if it exists" and owner-only permissions [Src: HotSpot jdk-25-ga, debug.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/utilities/debug.cpp) [Src: HotSpot jdk-25-ga, heapDumper.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/heapDumper.cpp) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp) [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp). In the lab, a child that filled a 32 MB heap printed the lines shown under Code, left a file starting with the HPROF header, and still died of the error (exit code 1): the dump is evidence, not a recovery; a directory path produced `java_pid<pid>.hprof`, a gzip level produced `java_pid<pid>.hprof.gz` with the gzip magic bytes, the file's permissions were `rw-------`, and a fixed path where a file already existed printed `Unable to create <path>: File exists` and left the old file untouched [Lab: HeapDumpOnOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpOnOomTest.java). The same flag table has `HeapDumpBeforeFullGC` and `HeapDumpAfterFullGC` (with `FullGCHeapDumpLimit` to cap how many), for a leak that never reaches an `OutOfMemoryError` because full collections keep rescuing it [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp).
+
+**Capturing a dump on demand.** `jcmd <pid> GC.heap_dump [options] <file>` "generates a HPROF format dump of the Java heap" and requests a full collection first unless `-all` is given, which dumps "all objects, including unreachable objects"; `-gz=<1..9>` compresses (1 is "the fastest" and recommended), `-overwrite` replaces an existing file, `-parallel=<n>` asks for that many writer threads ("might use fewer"), and `%p` in the file name becomes the PID [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). What it costs the running service (a safepoint for the whole walk, plus the full collection) is [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)'s subject, with its Production scenario. From inside the JVM, `HotSpotDiagnosticMXBean.dumpHeap(outputFile, live)` writes the same format; `live=true` dumps "only live objects i.e. objects that are reachable from others", and the method throws `IOException` if the file already exists and `IllegalArgumentException` if the name does not end in `.hprof` [Doc: Java 25 API, HotSpotDiagnosticMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/HotSpotDiagnosticMXBean.html) (the JDK's implementation lifts the suffix check only when the system property `jdk.management.heapdump.allowAnyFileSuffix` is `true` [Src: JDK 25, HotSpotDiagnostic.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.management/share/classes/com/sun/management/internal/HotSpotDiagnostic.java)). In the lab, a child that kept 4 MB and had just dropped 16 MB of garbage wrote a 27.6 MB file with `live=false` and an 8.7 MB file with `live=true` (one manual run, 2026-12-12; the test asserts only that the difference exceeds 12 MB) [Lab: HeapDumpsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpsTest.java). A leak is reachable by definition, so the live dump contains it; `-all` and `live=false` only add garbage that makes the file bigger and the analysis noisier.
+
+**What the file holds.** An HPROF file starts with the header `JAVA PROFILE 1.0.2` and then holds records: the classes, every object with its field values, every array with its contents, the stack traces of the threads, and one record per GC root with its kind: JNI global, JNI local, Java frame, native stack, system class, thread block, busy monitor, thread object [Src: HotSpot jdk-25-ga, heapDumper.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/heapDumper.cpp). Two consequences follow. The file is about as big as the heap content it describes: the lab's 32 MB heap, full at the moment of the error, produced a 33.8 MB dump (one manual run, 2026-12-12) [Lab: HeapDumpOnOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpOnOomTest.java). And because field values and array contents are in it, every string and byte array of the process is readable from it (the **Security:** item below).
+
+**Shallow size, retained size and dominators.** A heap analyser parses the dump into an object graph and computes, for each object, its *shallow size* (the memory consumed by that one object) and its *retained set*: "the set of objects which would be removed by GC when X is garbage collected"; the *retained size* is the sum of the shallow sizes of that set, "memory kept alive by X" [Doc: Eclipse MAT, Shallow vs. Retained Heap](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/shallowretainedheap.html). Computing a retained set object by object would mean one reachability search per object; the dominator tree gives all of them at once, because "the objects belonging to the sub-tree of x (i.e. the objects dominated by x) represent the retained set of x" [Doc: Eclipse MAT, Dominator Tree](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/dominatortree.html). The tree is computed from a single start node, so an analyser adds a virtual root above all the GC roots; an object reachable from two GC roots is then dominated only by that virtual root and sits at the top level, which is why `Session #2` above has no dominator. The lab's model computes the tree iteratively (walk the objects in reverse postorder, the order in which a depth-first search would finish them, read backwards; give each object the nearest common dominator of its predecessors; repeat until nothing changes), and checks it against the definition itself on every pair of objects: X dominates Y exactly when removing X leaves Y unreachable from the roots [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java). Only strong references count. An object reached only through a weak reference is not kept alive by it ([09 §7](09-jvm-garbage-collection.md#7-reference-types-cleaner-and-the-end-of-finalization)): in the model it is unreachable and retains nothing, and in a real analyser the *path to GC roots* query takes an `-excludes` argument so that "paths through Weak or Soft Reference referents" are ignored [Doc: Eclipse MAT, Path to GC Roots](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/reference/inspections/path_to_gc_roots.html) [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java).
+
+**From the tree to the culprit.** Eclipse Memory Analyzer (MAT, a separate Eclipse project, the usual tool for HPROF files) describes the method in four steps: get an overview, find the big memory chunks, inspect their content, and if a chunk is too big, find who keeps it alive [Doc: Eclipse MAT, Finding Memory Leak](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/reference/findingmemoryleak.html). Its Leak Suspects report automates it: it starts from the top of the dominator tree, flags any item that retains "a significant amount of memory (default is 10%)", groups many small objects of one class as a second kind of suspect, and inside a suspect looks for an *accumulation point*, "an object with a big difference between the retained size of itself and the largest retained size of a child object", which is where many small objects pile up under one owner (a map's table, a list's array) [Doc: Eclipse MAT, Running Leak Suspect Report](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/runningleaksuspectreport.html). The path to GC roots of that accumulation point then names the field that holds it: in the model, `SessionRegistry` → `HashMap` → `HashMap$Node[]` → `Node #1` → `Session #1` → `byte[] #1` [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java). The same concepts exist in any analyser (VisualVM, a separate open-source tool, reads HPROF files too [Doc: VisualVM README](https://github.com/oracle/visualvm/blob/master/README.md)); this guide teaches the concepts and leaves each tool's buttons to its documentation.
+
+**Comparing over time.** A single dump shows what is big, not what grows. Object ids in a dump "are just the addresses at which the objects are located", and a collector moves objects, so two dumps cannot be compared object by object; MAT compares aggregates instead, such as class histograms and retained sets [Doc: Eclipse MAT, Comparing Objects](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/comparingdata.html). The cheapest aggregate is a class histogram, and two of them taken some time apart, under traffic, show which classes grow ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo) shows how to read one). In the lab, a service that leaked 20,000 cache entries between two `GC.class_histogram` runs showed its entry class grown by exactly 20,000 instances and `HashMap$Node` by at least as many, while `[B` stayed the first row by bytes [Lab: HistogramGrowthTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HistogramGrowthTest.java). The class to chase is the one that grows in step with traffic and belongs to the application (`CachedQuote` here); its dominator in a heap dump is the owner to fix. JDK Flight Recorder offers a lighter third route: its `jdk.OldObjectSample` event samples objects that survive, with "the time of allocation, the allocation stack trace, and the path back to the GC root" [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Memory Leaks](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshooting-memory-leaks.html) ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control) shows how to record it).
+
+**The usual culprits.** A leak is always a live reference from something long-lived, so the culprits are the long-lived holders: a static map or an unbounded cache that only ever adds; listeners and callbacks registered and never removed ([Q01.26](01-java-oop-fundamentals.md#q01-26)); a `WeakHashMap` whose values refer back to their keys, so the weak keys never become unreachable ([Q04.18](04-java-collections-internals.md#q04-18)); `ThreadLocal` values left on pooled threads that never die ([11](11-concurrency-threads-and-jmm.md)); class loaders kept alive by one stray reference after a redeploy, which also fills Metaspace ([Q08.18](08-jvm-memory-and-class-loading.md#q08-18)); HTTP sessions or per-request state stored in a long-lived structure with no expiry; and objects registered somewhere when a resource is opened and removed only by a `close()` that is never called. Interned strings are not a culprit on their own: in the lab, a string interned for the first time and then referenced only weakly was cleared by a collection, so the string pool did not keep it alive [Lab: InternedStringTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/InternedStringTest.java). Garbage collection cannot help with any of them, because each one is reachable ([Q09.02](09-jvm-garbage-collection.md#q09-02)): a nightly restart resets the heap and the leak starts again from zero, and a bigger heap moves the `OutOfMemoryError` from day four to day eight, with a longer full collection before it.
+
 ### Code
+
+**Arming the dump before the incident.** The approach: decide the dump policy in the launch command, so that the dump is written at the one moment the process is dying anyway, to storage that outlives the container. Steps: (1) turn on `HeapDumpOnOutOfMemoryError`; (2) point `HeapDumpPath` at a directory on a mounted volume, so each process gets its own `java_pid<pid>` name; (3) compress, because the file is about the size of the heap.
+
+```bash
+# Launch flags (the volume is mounted at /dumps; one file per process: java_pid<pid>.hprof.gz)
+java -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/dumps -XX:HeapDumpGzipLevel=1 -jar order-service.jar
+```
+
+Flags: [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). What the lab's child printed when its 32 MB heap ran out, with `-XX:HeapDumpPath` set to a directory (2026-12-12; the scratch path shortened):
+
+```text
+java.lang.OutOfMemoryError: Java heap space
+Dumping heap to /tmp/…/d/java_pid2710.hprof ...
+Heap dump file created [33786744 bytes in 0.033 secs]
+Exception in thread "main" java.lang.OutOfMemoryError: Java heap space
+	at dev.interview.jvm.m10.s08.HeapFiller.main(HeapFiller.java:16)
+```
+
+The first three lines come from the JVM, before the error reaches any Java code; the last two are the ordinary uncaught-exception report of the thread that died [Src: HotSpot jdk-25-ga, debug.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/utilities/debug.cpp) [Lab: HeapDumpOnOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpOnOomTest.java). They go to the JVM's standard output, so in a container they are in the container log: search for `Dumping heap to` to find out whether, and where, a dump was written.
+
+**A dump from inside the process.** The approach: wrap `HotSpotDiagnosticMXBean.dumpHeap` so that the two ways it refuses to work cannot happen. Steps: (1) get the platform MXBean once; (2) build a name that is unique (prefix, pid, timestamp), because an existing file is an `IOException`; (3) end it in `.hprof`, because any other suffix is an `IllegalArgumentException`; (4) choose `live` deliberately (`true` for leak analysis).
+
+```java
+package dev.interview.jvm.m10.s08;
+
+import com.sun.management.HotSpotDiagnosticMXBean;
+import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.nio.file.Path;
+
+// Takes a heap dump of the running JVM from inside it, the way an admin endpoint or a watchdog would. The file name
+// is unique (pid and timestamp) because dumpHeap refuses an existing file, and it ends in ".hprof" because dumpHeap
+// refuses any other suffix. live=true runs a full collection first and writes only reachable objects; live=false
+// writes everything still in the heap, garbage included. The dump is written by the JVM itself, into its own file
+// system, and every application thread waits while it runs.
+public final class HeapDumps {
+
+    private static final HotSpotDiagnosticMXBean DIAGNOSTIC =
+            ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+
+    private HeapDumps() {}
+
+    public static Path dump(Path directory, String prefix, boolean live) throws IOException {
+        long pid = ProcessHandle.current().pid();
+        Path file = directory.resolve("%s-%d-%d.hprof".formatted(prefix, pid, System.currentTimeMillis()));
+        DIAGNOSTIC.dumpHeap(file.toString(), live);
+        return file;
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/s08/HeapDumps.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/s08/HeapDumps.java)</sub>
+
+Tests: [Lab: HeapDumpsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpsTest.java) (the live and full dumps, the suffix rule). An HTTP endpoint built on this is an operations endpoint with the powers described in the **Security:** item below; for a Spring Boot service the existing one and its exposure rules are [21](21-spring-boot-actuator-and-operations.md)'s subject.
+
+**The leak signal as a number.** The approach: read the old generation's usage after its last collection, the floor of the saw-tooth, and leave trend detection to the metrics system. Steps: (1) list the heap memory pools; (2) pick the old generation by name, since each collector names it differently; (3) read `getCollectionUsage()`, which is `null` for a pool that does not support it.
+
+```java
+package dev.interview.jvm.m10.s08;
+
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryPoolMXBean;
+import java.lang.management.MemoryType;
+import java.lang.management.MemoryUsage;
+import java.util.Objects;
+import java.util.OptionalLong;
+
+// The leak signal: how much of the old generation was still in use right after the last collection of that pool.
+// MemoryPoolMXBean.getCollectionUsage() is that number (getUsage() is the current fill level, garbage included, which
+// rises and falls with every allocation burst). Old-generation pool names depend on the collector: "Tenured Gen"
+// (Serial), "PS Old Gen" (Parallel), "G1 Old Gen" (G1), "ZGC Old Generation" (ZGC).
+public final class PostGcOccupancy {
+
+    private PostGcOccupancy() {}
+
+    public static OptionalLong oldGenUsedAfterLastCollection() {
+        return ManagementFactory.getMemoryPoolMXBeans().stream()
+                .filter(pool -> pool.getType() == MemoryType.HEAP)
+                .filter(PostGcOccupancy::isOldGeneration)
+                .map(MemoryPoolMXBean::getCollectionUsage)
+                .filter(Objects::nonNull)
+                .mapToLong(MemoryUsage::getUsed)
+                .findFirst();
+    }
+
+    private static boolean isOldGeneration(MemoryPoolMXBean pool) {
+        String name = pool.getName();
+        return name.contains("Old") || name.contains("Tenured");
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/s08/PostGcOccupancy.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/s08/PostGcOccupancy.java)</sub>
+
+Tests: [Lab: PostGcOccupancyTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/PostGcOccupancyTest.java) (rising with a leak, no trend with a bounded working set; the old-generation pool is found and reports a collection usage under Serial, Parallel, G1 and ZGC). In a real service a metrics library publishes these numbers and the alert is on their trend over hours ([44](44-observability-logging-metrics-slos.md)).
+
+**How an analyser computes retained sizes.** The approach: build the dominator tree from the roots, then add shallow sizes up the tree. Steps: (1) order the reachable objects in reverse postorder from a virtual root that points at every GC root; (2) for each object, take the nearest common dominator of its predecessors that already have one ("intersect" walks two fingers up the current tree until they meet), and repeat the pass until nothing changes; (3) walk the order backwards, adding each object's retained size to its immediate dominator's, since a child always comes after its dominator. The excerpt is the core of the lab's model:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/s08/DominatorTree.java
+    private int[] immediateDominators(List<List<Integer>> predecessors) {
+        int[] result = new int[superRoot + 1];
+        Arrays.fill(result, UNDEFINED);
+        result[superRoot] = superRoot;
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            for (int i = 1; i < order.length; i++) {
+                int node = order[i];
+                int candidate = meetOfProcessed(predecessors.get(node), result);
+                if (result[node] != candidate) {
+                    result[node] = candidate;
+                    changed = true;
+                }
+            }
+        }
+        return result;
+    }
+
+    // The nearest common dominator of every predecessor that already has one.
+    private int meetOfProcessed(List<Integer> predecessors, int[] dominators) {
+        int meet = UNDEFINED;
+        for (int predecessor : predecessors) {
+            if (dominators[predecessor] != UNDEFINED) {
+                meet = meet == UNDEFINED ? predecessor : intersect(predecessor, meet, dominators);
+            }
+        }
+        return meet;
+    }
+
+    // Walks both fingers up the current tree until they meet; a later position in reverse postorder is deeper.
+    private int intersect(int first, int second, int[] dominators) {
+        int a = first;
+        int b = second;
+        while (a != b) {
+            while (position[a] > position[b]) {
+                a = dominators[a];
+            }
+            while (position[b] > position[a]) {
+                b = dominators[b];
+            }
+        }
+        return a;
+    }
+
+    // Children come after their immediate dominator in reverse postorder, so one backward pass adds each subtree up.
+    private long[] retainedSizes() {
+        long[] result = new long[superRoot + 1];
+        for (int i = order.length - 1; i > 0; i--) {
+            int node = order[i];
+            result[node] += graph.shallowSize(node);
+            result[idom[node]] += result[node];
+        }
+        return result;
+    }
+```
+
+Tests: [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java) (the table in Mental model, the weak-reference case, and the check against the definition on every pair). Real analysers use faster algorithms and index files on disk for millions of objects; the tree they produce is the same by definition.
+
+**Two histograms around the traffic.** The cheap first step of a leak hunt, before any dump: one histogram, some traffic, another histogram, then compare the rows by class name.
+
+```bash
+jcmd <pid> GC.class_histogram > histo-1.txt     # full GC + heap walk at a safepoint (§5)
+# ... minutes to hours of normal traffic ...
+jcmd <pid> GC.class_histogram > histo-2.txt
+```
+
+The top rows of the second histogram in a manual run of the lab's leaking service, after 20,000 requests (2026-12-12; the first histogram's top row was `[B` with 8,753 instances):
+
+```text
+ num     #instances         #bytes  class name (module)
+-------------------------------------------------------
+   1:         28792        5832088  [B (java.base@25.0.5.1)
+   2:         21015         672480  java.util.HashMap$Node (java.base@25.0.5.1)
+   3:         20128         483072  java.lang.Long (java.base@25.0.5.1)
+   4:         20000         480000  dev.interview.jvm.m10.s08.GrowingRegistry$CachedQuote
+```
+
+`[B` is first by bytes and says nothing; the map's nodes and the boxed `Long` keys grew with it; the application class that grew by exactly the number of requests, `CachedQuote`, is the lead, and a heap dump's dominator tree then shows who holds the map [Lab: HistogramGrowthTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HistogramGrowthTest.java). Exercise [10.3](#ex10-3) builds the comparison as code.
+
 ### Failure modes and operations
+
+- **The dump is written to a disk that disappears.** `HeapDumpPath` defaults to the working directory [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html); in a container that is usually the container's own writable layer, which is gone when the orchestrator replaces the container after the crash. The dump was written, and nobody can read it. Point the path at a mounted volume, and copy dumps off it before the next incident fills it (the volume mechanics are [49](49-containers-kubernetes-and-aws.md)'s).
+- **The dump does not fit.** The file is about the size of the heap content: the lab's full 32 MB heap gave a 33.8 MB file [Lab: HeapDumpOnOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpOnOomTest.java). A 30 GB heap dumping into a container file system with a 2 GB limit fails part-way, or fills the node's disk and gets the pod evicted, as in [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)'s Production scenario. Size the volume for the maximum heap, and use `HeapDumpGzipLevel` or `-gz`.
+- **The dump is lost silently.** A `HeapDumpPath` whose directory does not exist, or a fixed file name that already exists from an earlier crash (HotSpot never overwrites on `OutOfMemoryError`), produces one line, `Unable to create <path>: <reason>`, in the JVM's output, and the process dies as it would have anyway [Lab: HeapDumpOnOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpOnOomTest.java) [Src: HotSpot jdk-25-ga, heapDumper.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/heapDumper.cpp). Use a directory (one `java_pid<pid>.hprof` per process) or a `%p` in the name, and test the policy once by forcing an `OutOfMemoryError` in a staging environment.
+- **Only the first `OutOfMemoryError` dumps.** The JVM dumps once per process lifetime [Src: HotSpot jdk-25-ga, debug.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/utilities/debug.cpp). A service that catches the error and keeps running (an anti-pattern, [06 §4](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors)) produces no dump for its second, real failure; [§9](#9-outofmemoryerror-kinds-and-what-each-one-means) covers `-XX:+ExitOnOutOfMemoryError`, which ends that half-alive state.
+- **The dump stops the service.** An on-demand dump is a stop-the-world heap walk whose length grows with the live heap; under traffic it shows as a latency spike and failed health checks ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo), with its Production scenario). Drain the instance first, or take histograms instead, which stop the service for a walk but write kilobytes instead of the heap.
+- **The analysis machine is too small.** MAT's documentation estimates the memory to parse a dump and build the dominator tree at about 28.25 bytes per object plus about 1,000 bytes per class plus the parser's own space, and advises parsing big dumps from the command line on a bigger machine, then opening the parsed indexes elsewhere [Doc: Eclipse MAT, Memory Analyzer Configuration](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/configure_mat.html). The cost follows the object count, not the file size: by that estimate, 300 million objects need about 8.5 GB of heap for the analyser alone, whatever the laptop has.
+- **One reading taken for a trend.** Post-collection occupancy moves up and down even without a leak, as surviving objects are compacted into the old generation at different moments: in the lab's bounded run it moved between about 2.4 and 4.6 MB from round to round [Lab: PostGcOccupancyTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/PostGcOccupancyTest.java). Alert on a trend over hours, after the same kind of collection, never on one value.
+- **Configuration, observability and deployment.** Configuration: `HeapDumpOnOutOfMemoryError`, `HeapDumpPath` and `HeapDumpGzipLevel` are manageable [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp), so a forgotten policy can be armed on a running JVM with `jcmd VM.set_flag` ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)), but the launch command is where it belongs ([Q10.19](#q10-19)). Observability: the post-collection old-generation usage per instance, as a metric with a trend alert; the `Dumping heap to` line in the logs. Deployment: a dump is only useful from the same build as the running code, so keep the build id with the dump; and a restart, a rollout or an autoscaler that replaces a leaking instance before anyone captures evidence resets the clock without removing the leak.
+
+> [!NOTE]
+> **Version notes.** Java 8 and 11: `jcmd GC.heap_dump` takes only `-all` and a file name, with no compression option [Src: HotSpot jdk8u, diagnosticCommand.cpp](https://github.com/openjdk/jdk8u/blob/master/hotspot/src/share/vm/services/diagnosticCommand.cpp) [Src: HotSpot jdk-11-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-11-ga/src/hotspot/share/services/diagnosticCommand.cpp). Java 17: `GC.heap_dump -gz=<level>` (added in JDK 15) [Src: HotSpot jdk-15-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-15-ga/src/hotspot/share/services/diagnosticCommand.cpp), and `-XX:HeapDumpGzipLevel` for dumps written on `OutOfMemoryError` [Src: HotSpot jdk-17-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/globals.hpp). Java 21: `-overwrite` (added in JDK 18) [Src: HotSpot jdk-18-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-18-ga/src/hotspot/share/services/diagnosticCommand.cpp). Java 25 (default): `-parallel=<n>` (added in JDK 22) [Src: HotSpot jdk-22-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-22-ga/src/hotspot/share/services/diagnosticCommand.cpp), and the man page documents `%p` in the file name [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html); `jhsdb jmap` (Java 9) is the dump route for a JVM that cannot answer `jcmd` ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)).
+
 ### Best practices and anti-patterns
+
+- Do set `-XX:+HeapDumpOnOutOfMemoryError` with a `HeapDumpPath` directory on a mounted volume in every production launch command, because the moment of the error is the one moment a dump costs nothing extra (the process is dying) and the evidence it holds is gone after the restart [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) [Lab: HeapDumpOnOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpOnOomTest.java).
+- Do decide "leak or not" from the post-collection old-generation trend over hours, because a high current usage is normal between collections and a single post-collection value moves with compaction [Doc: Java 25 API, MemoryPoolMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/MemoryPoolMXBean.html) [Lab: PostGcOccupancyTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/PostGcOccupancyTest.java).
+- Do start with two class histograms under traffic, and take a dump only when they point at an application class, because histograms cost a heap walk and a few kilobytes, a dump costs the same walk plus a file the size of the heap [Lab: HistogramGrowthTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HistogramGrowthTest.java) [Lab: HeapDumpOnOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpOnOomTest.java).
+- Do dump live objects for leak analysis (the `GC.heap_dump` default, `dumpHeap(file, true)`), because a leak is reachable by definition and garbage only adds size and noise [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Lab: HeapDumpsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpsTest.java).
+- Do read the dominator tree and the accumulation point before the histogram view, because shallow sizes rank the `byte[]`s first while retained sizes rank their owner first [Doc: Eclipse MAT, Running Leak Suspect Report](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/runningleaksuspectreport.html) [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java).
+- Do exclude weak and soft references when you ask for a path to GC roots, because they do not keep the object alive and a path through them is a false lead [Doc: Eclipse MAT, Path to GC Roots](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/reference/inspections/path_to_gc_roots.html).
+- Do bound every long-lived collection (a maximum size, an expiry, removal on close), because the culprits above are all "add without remove", and a bound turns a leak into a working set you can size.
+- **Security:** treat a heap dump as a copy of the production data the process held, because it contains every live object's fields and array contents: passwords and tokens in strings and `char[]`s, session data, personal data from requests, decrypted values, keys held in memory [Src: HotSpot jdk-25-ga, heapDumper.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/heapDumper.cpp). The JVM creates the file readable only by its own user [Lab: HeapDumpOnOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpOnOomTest.java); keep it that way: store dumps in access-controlled storage, encrypt them in transit and at rest, delete them after the analysis, and never attach one to a ticket, a chat or a public bug report.
+- Do not schedule restarts or raise `-Xmx` as the fix, because both keep the leaking reference and only change when the failure arrives; use them as a stopgap with a date while the hunt runs, never as the closing action of the incident.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M10-08 -->
+
+- *"The class with the most instances (or the most bytes) is the leak."* A histogram counts shallow bytes, so containers and arrays rank high in almost every histogram: in a manual run of the lab's leak, `byte[]`, `HashMap$Node` and the boxed `Long` keys took the first three places and the leaking class came fourth, and the test asserts that `[B` stays first [Lab: HistogramGrowthTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HistogramGrowthTest.java). The leak is the owner that *retains* them, found through the dominator tree [Doc: Eclipse MAT, Shallow vs. Retained Heap](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/shallowretainedheap.html). The myth comes from reading histograms as "who allocates", the question an allocation profile answers ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)).
+- *"A heap that grows is a leaking heap."* Usage between collections always grows, and a JVM may grow its committed heap up to `-Xmx` simply because it may ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). A leak is the *post-collection* floor rising over hours; a large working set is a high floor that stays level [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Memory Leaks](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshooting-memory-leaks.html) [Lab: PostGcOccupancyTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/PostGcOccupancyTest.java). The confusion comes from dashboards that plot used heap, a saw-tooth whose tops mean nothing.
+- *"A live dump might miss the leak, so dump everything."* A live dump leaves out only unreachable objects, and a leaked object is reachable by definition (that is what makes it a leak); `-all` adds the garbage, which in one manual lab run made the file three times larger [Doc: Java 25 API, HotSpotDiagnosticMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/HotSpotDiagnosticMXBean.html) [Lab: HeapDumpsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpsTest.java). The worry comes from C and C++, where a leak is memory nobody can reach any more, the opposite of Java's.
+- *"Restarting nightly fixes the leak."* It resets the heap; the reference that leaks is still in the code, so the floor starts rising again from zero, and a traffic peak or a missed restart brings the `OutOfMemoryError` back, now at an unplanned hour. The belief survives because the graph looks healthy after every restart, which is also exactly how it looked during the first three days.
+- *"Interned strings leak, because the string pool is permanent."* In HotSpot 25 a string interned for the first time and then referenced only weakly was collected in the lab [Lab: InternedStringTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/InternedStringTest.java); interning pins nothing by itself, and what keeps interned strings alive is the same as for any object, a live reference. The myth dates from JVMs up to Java 6, which kept interned strings in the fixed-size permanent generation; Java 7 moved them to the main heap [Doc: JDK 7 release notes](https://www.oracle.com/java/technologies/javase/jdk7-relnotes.html) ([06 §6](06-java-exceptions-strings-io.md#6-strings-the-pool-compact-strings-concatenation-and-the-string-api)).
+
+Questions that drill this section: [Q10.19](#q10-19), [Q10.20](#q10-20), [Q10.21](#q10-21), [Q10.22](#q10-22); the exercise is [Exercise 10.3](#ex10-3); the multi-day leak drill of the playbook is [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom).
 
 ## 9. `OutOfMemoryError` kinds and what each one means
 <!-- TASK: SEC-M10-09 -->
