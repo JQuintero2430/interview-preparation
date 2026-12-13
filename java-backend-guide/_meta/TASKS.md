@@ -2384,11 +2384,11 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261213-1201-claudecode-cloud (main session)
 
 ### HOUSE-23 · S · `DevirtualizationTest.newReceiverClass_trapsAndRecompiles` (10 §2) failed once in a full `jvm` build (found by HOUSE-22)
-- Status: `todo` · Deps: none · needs: none
+- Status: `done` · Deps: none · needs: none
 - Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java` (that test only) and, if needed, the child main `CallSiteProbe` (`m10/s02`); 10 §2 only if what the test shows changes (FIX-style edit, logged); `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Finding: in S20261213-1201 the first of three full row-3 builds failed only this test (1 of 687): after the switch to three receiver classes, the uncommon trap (`class_check`) and `made not entrant: uncommon trap` lines were present, but no line showed `total` installed again at tier 4 before the child exited (the second `anySatisfy`). Likely cause: under build load, C2's recompilation of `total` had not finished when the probe ended. The `TtspProbe` child of 09 §9 uses the same "fixed warm-up count, then measure" pattern as the old `Q09_28` and may need the same C2-installed wait (check while here; record, do not change unless it fails).
 - Acceptance: the probe keeps calling `total` after the switch until a tier-4 recompilation is seen (for example by polling `Compiler.codelist` through the DiagnosticCommand MBean, as `Q09_28` does since HOUSE-22) or a bounded timeout, and the test's failure message prints the compilation lines; 10 §2 still matches; targeted runs green 5 of 5 (two with CPU burners) and two consecutive full row-3 builds green; spotless (row 4).
-- Done by: 
+- Done by: S20261213-1801-claudecode-cloud (main session). `CallSiteProbe` waits for C2 code via `Compiler.codelist` before and after the switch (60 s bounds); the test's failure message lists the `total` lines after the switch; 10 §2 excerpt synced. Targeted runs 5 of 5 green (runs 4, 5 with 8 CPU burners on 4 CPUs); two consecutive full row-3 builds green (687 tests). `TtspProbe` left unchanged (green).
 
 ### SEC-M10-10 · M · §10 Containers and native memory: OOMKilled vs Java OOM, and Native Memory Tracking
 - Status: `todo` · Deps: SEC-M10-09 · needs: none

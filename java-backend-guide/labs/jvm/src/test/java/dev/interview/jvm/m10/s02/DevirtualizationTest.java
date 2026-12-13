@@ -53,10 +53,16 @@ class DevirtualizationTest {
         List<String> output = run("switch", "-Xlog:deoptimization=debug");
         List<String> afterSwitch = output.subList(output.indexOf("three classes from now on"), output.size());
 
+        List<String> evidence = afterSwitch.stream()
+                .filter(line -> line.contains("::total") || line.contains(".total("))
+                .toList();
+
         assertThat(UncommonTrap.inMethod(afterSwitch, PROBE + ".total"))
+                .as("traps and compilations of total() after the switch: %s", evidence)
                 .isNotEmpty()
                 .allSatisfy(trap -> assertThat(trap.reason()).isEqualTo("class_check"));
         assertThat(CompilationLine.forMethod(afterSwitch, TOTAL))
+                .as("traps and compilations of total() after the switch: %s", evidence)
                 .anySatisfy(line -> assertThat(line.message()).isEqualTo("made not entrant: uncommon trap"))
                 .anySatisfy(line -> {
                     assertThat(line.installedCode()).isTrue();

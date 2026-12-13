@@ -394,7 +394,7 @@ HotSpot 25 prints all attempts at one call site on one line, the later ones afte
     }
 ```
 
-The megamorphic case, and the trap when a new class reaches a monomorphic site:
+The megamorphic case, and the trap when a new class reaches a monomorphic site. In `switch` mode the probe adds the other classes only once C2 code for `total` is in use, then keeps calling it until a new C2 compilation of `total` is in use; both waits poll `Compiler.codelist` through the `DiagnosticCommand` MBean and give up after 60 s, so a compile queue that lags on a busy machine cannot end the run before the recompilation [Lab: CallSiteProbe](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/CallSiteProbe.java). The failure message lists every line about `total` after the switch:
 
 ```java
 // Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java
@@ -416,10 +416,16 @@ The megamorphic case, and the trap when a new class reaches a monomorphic site:
         List<String> output = run("switch", "-Xlog:deoptimization=debug");
         List<String> afterSwitch = output.subList(output.indexOf("three classes from now on"), output.size());
 
+        List<String> evidence = afterSwitch.stream()
+                .filter(line -> line.contains("::total") || line.contains(".total("))
+                .toList();
+
         assertThat(UncommonTrap.inMethod(afterSwitch, PROBE + ".total"))
+                .as("traps and compilations of total() after the switch: %s", evidence)
                 .isNotEmpty()
                 .allSatisfy(trap -> assertThat(trap.reason()).isEqualTo("class_check"));
         assertThat(CompilationLine.forMethod(afterSwitch, TOTAL))
+                .as("traps and compilations of total() after the switch: %s", evidence)
                 .anySatisfy(line -> assertThat(line.message()).isEqualTo("made not entrant: uncommon trap"))
                 .anySatisfy(line -> {
                     assertThat(line.installedCode()).isTrue();
