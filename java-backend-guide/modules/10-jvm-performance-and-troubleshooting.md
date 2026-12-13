@@ -169,24 +169,28 @@ public record CompilationLine(
 }
 ```
 
-The test asserts the path through the tiers and that exactly one version, the tier-3 one, was retired:
+The test asserts the permitted paths through the tiers and that every C1 version was retired once the C2 code was installed. It accepts a tier-2 start because a full lab build, with other test JVMs loading every core, once printed tier 2 then tier 4 for the same method (and loaded manual runs did so in 2 of 5, 2026-12-13). That is a fourth deviation, not in the comment above: when a C1 compiler thread finally picks a queued tier-3 task and finds that the profile the interpreter collected meanwhile already meets the tier-4 thresholds, `CompilationPolicy::select_task` compiles it at level 2 instead, since full profiling would add nothing [Src: HotSpot jdk-25-ga, compilationPolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.cpp). The lesson for reading `PrintCompilation` output in production is the same: the tiers a method passes through depend on how busy the compilers are, so compare paths only between runs under similar load.
 
 ```java
 // Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java
+    // Usually 3 then 4. On a loaded machine C1 may pick the queued tier-3 task up only after the interpreter has
+    // profiled the method, and then compiles it at tier 2 (CompilationPolicy::select_task), so 2 then 4 (or 2, 3, 4)
+    // is also permitted. What never changes: C2 code comes last and every C1 version is retired.
     @Test
-    @DisplayName("M10 §1 · a hot method is compiled at tier 3 and then at tier 4, which retires the tier-3 code")
-    void hotMethod_goesFromTier3ToTier4() throws Exception {
+    @DisplayName("M10 §1 · a hot method is compiled by C1 (tier 3, or tier 2 when C1 is late) and then at tier 4,"
+            + " which retires the C1 code")
+    void hotMethod_goesFromC1ToTier4() throws Exception {
         List<CompilationLine> lines = compilations("calls", SQUARE, List.of());
 
         List<Integer> compiledTiers = lines.stream()
                 .filter(CompilationLine::installedCode)
                 .map(CompilationLine::tier)
                 .toList();
-        assertThat(compiledTiers).containsExactly(3, 4);
+        assertThat(compiledTiers).isIn(List.of(3, 4), List.of(2, 4), List.of(2, 3, 4));
         assertThat(lines)
                 .filteredOn(CompilationLine::madeNotEntrant)
-                .singleElement()
-                .satisfies(retired -> assertThat(retired.tier()).isEqualTo(3));
+                .extracting(CompilationLine::tier)
+                .containsExactlyElementsOf(compiledTiers.subList(0, compiledTiers.size() - 1));
     }
 ```
 

@@ -10,22 +10,21 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.management.ManagementFactory;
-import java.lang.management.MemoryPoolMXBean;
-import java.lang.management.MemoryUsage;
 import java.util.ArrayList;
 import java.util.List;
+import javax.management.ObjectName;
 
 // Child-JVM main for §1: generates classes, each with one arithmetic method, and keeps every method hot,
 // so the JIT compiles them and code-cache cleaning finds nothing cold to throw away. Run it with a tiny
-// -XX:ReservedCodeCacheSize; it stops once the code cache is mostly used and has not grown for several classes in a
-// row (the compiler has stopped), or after the given number of classes.
+// -XX:ReservedCodeCacheSize; it stops once the JVM reports that compilation is disabled (asked through the
+// Compiler.codecache diagnostic command, the in-process twin of `jcmd <pid> Compiler.codecache`), or after the given
+// number of classes. Asking the JVM, rather than guessing from the pool's usage, keeps the result independent of how
+// fast the background compiler threads run when other JVMs load the machine (HOUSE-20).
 public final class CodeCacheFiller {
 
     private static final int CALLS_TO_GET_HOT = 20_000;
     private static final int CALLS_TO_STAY_HOT = 50;
     private static final int ARITHMETIC_STEPS = 400;
-    private static final int CLASSES_WITHOUT_GROWTH = 10;
-    private static final double MOSTLY_USED = 0.8;
     private static final MethodType INT_TO_INT = MethodType.methodType(int.class, int.class);
 
     private static long sink;
@@ -35,17 +34,11 @@ public final class CodeCacheFiller {
     public static void main(String[] args) throws Throwable {
         int maxClasses = Integer.parseInt(args[0]);
         List<MethodHandle> methods = new ArrayList<>();
-        long largestUse = 0;
-        int classesWithoutGrowth = 0;
-        while (methods.size() < maxClasses && classesWithoutGrowth < CLASSES_WITHOUT_GROWTH) {
+        while (methods.size() < maxClasses && !compilationDisabled()) {
             MethodHandle method = defineClass(methods.size());
             methods.add(method);
             callAll(List.of(method), CALLS_TO_GET_HOT);
             callAll(methods, CALLS_TO_STAY_HOT);
-            MemoryUsage usage = codeCacheUsage();
-            boolean grew = usage.getUsed() > largestUse || usage.getUsed() < usage.getMax() * MOSTLY_USED;
-            classesWithoutGrowth = grew ? 0 : classesWithoutGrowth + 1;
-            largestUse = Math.max(largestUse, usage.getUsed());
         }
         System.out.println("classes " + methods.size());
     }
@@ -80,12 +73,14 @@ public final class CodeCacheFiller {
         }
     }
 
-    // With a code cache under 240 MiB the cache is not segmented and has one pool named "CodeCache".
-    private static MemoryUsage codeCacheUsage() {
-        return ManagementFactory.getMemoryPoolMXBeans().stream()
-                .filter(pool -> pool.getName().equals("CodeCache"))
-                .map(MemoryPoolMXBean::getUsage)
-                .findFirst()
-                .orElseThrow();
+    // The last line of Compiler.codecache reads "Compilation: enabled, ..." or "Compilation: disabled (...), ...".
+    private static boolean compilationDisabled() throws Exception {
+        Object report = ManagementFactory.getPlatformMBeanServer()
+                .invoke(
+                        new ObjectName("com.sun.management:type=DiagnosticCommand"),
+                        "compilerCodecache",
+                        new Object[] {null},
+                        new String[] {String[].class.getName()});
+        return report.toString().contains("Compilation: disabled");
     }
 }

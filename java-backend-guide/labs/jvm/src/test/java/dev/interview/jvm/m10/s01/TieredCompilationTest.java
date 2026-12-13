@@ -16,20 +16,24 @@ class TieredCompilationTest {
     private static final String SQUARE = TieredProbe.class.getName() + "::square";
     private static final String MIX_LOOP = TieredProbe.class.getName() + "::mixLoop";
 
+    // Usually 3 then 4. On a loaded machine C1 may pick the queued tier-3 task up only after the interpreter has
+    // profiled the method, and then compiles it at tier 2 (CompilationPolicy::select_task), so 2 then 4 (or 2, 3, 4)
+    // is also permitted. What never changes: C2 code comes last and every C1 version is retired.
     @Test
-    @DisplayName("M10 §1 · a hot method is compiled at tier 3 and then at tier 4, which retires the tier-3 code")
-    void hotMethod_goesFromTier3ToTier4() throws Exception {
+    @DisplayName("M10 §1 · a hot method is compiled by C1 (tier 3, or tier 2 when C1 is late) and then at tier 4,"
+            + " which retires the C1 code")
+    void hotMethod_goesFromC1ToTier4() throws Exception {
         List<CompilationLine> lines = compilations("calls", SQUARE, List.of());
 
         List<Integer> compiledTiers = lines.stream()
                 .filter(CompilationLine::installedCode)
                 .map(CompilationLine::tier)
                 .toList();
-        assertThat(compiledTiers).containsExactly(3, 4);
+        assertThat(compiledTiers).isIn(List.of(3, 4), List.of(2, 4), List.of(2, 3, 4));
         assertThat(lines)
                 .filteredOn(CompilationLine::madeNotEntrant)
-                .singleElement()
-                .satisfies(retired -> assertThat(retired.tier()).isEqualTo(3));
+                .extracting(CompilationLine::tier)
+                .containsExactlyElementsOf(compiledTiers.subList(0, compiledTiers.size() - 1));
     }
 
     @Test

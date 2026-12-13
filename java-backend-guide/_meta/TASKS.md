@@ -2362,11 +2362,25 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261213-0001-claudecode-cloud (main session)
 
 ### HOUSE-20 · S · `CodeCacheTest.fullCodeCache_disablesTheCompiler` fails in one full `jvm` build per session (found by SEC-M10-09)
-- Status: `todo` · Deps: none · needs: none
+- Status: `done` · Deps: none · needs: none
 - Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CodeCacheTest.java` (the `fullCodeCache_disablesTheCompiler` test only) and, if needed, the test-side child main `labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CodeCacheFiller.java`; `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the test and `CodeCacheFiller`; `support.ChildJvm` (read-only, 60 s limit); 10 §1 text that cites the test (must stay true: the "CodeCache is full. Compiler has been disabled." lines and `Compilation: disabled`).
 - Finding: in four consecutive sessions (SEC-M10-06 to SEC-M10-09) one full row-3 build failed only this test (in S20261213-0001 the second of three), at `CodeCacheTest.java:79`: the child (`-XX:ReservedCodeCacheSize=3m`, 400 generated classes) printed `classes 155` and exited 0 without the "CodeCache is full" warning, so the cache did not fill while the other test JVMs loaded the 4 CPUs. Alone it passed 3 of 3 runs (S20261213-0001), and the next full build passed. The claim is not in doubt; the workload's margin is too small under load.
 - Acceptance: the child fills the 3 MB cache with a clear margin under load (for example more generated classes or more calls per class, or a smaller `ReservedCodeCacheSize` if the JVM accepts it), same assertions; the test passes in 10 of 10 consecutive `-Dtest='CodeCacheTest'` runs and in two consecutive full row-3 builds; spotless (row 4); 10 §1 still matches what the test shows.
+- Done by: S20261213-0601-claudecode-cloud (main session). The child now stops when the `Compiler.codecache` diagnostic command (DiagnosticCommand MBean, in process) reports `Compilation: disabled`, instead of after 10 classes without pool growth, which ended early when loaded compiler threads lagged; fills the 3 MB cache in about 3 s alone (137–146 classes in ~5.8 s with 6 CPU burners). 10 of 10 targeted runs green; green in all 5 full row-3 builds of the session.
+
+### HOUSE-21 · S · `TieredCompilationTest.hotMethod_goesFromTier3ToTier4` fails under load (found by HOUSE-20)
+- Status: `done` · Deps: none · needs: none
+- Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java` (that test only), `modules/10-jvm-performance-and-troubleshooting.md` (10 §1: the sentence before the test excerpt and the excerpt), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Finding: the first full row-3 build of S20261213-0601 failed this test: installed tiers `[2, 4]` instead of `[3, 4]`. Reproduced with 8 CPU burners in 2 of 5 manual runs (tier 2 → tier 4, tier-2 code made not entrant). HotSpot jdk-25-ga `CompilationPolicy::select_task` turns a queued tier-3 task into tier 2 when the method's profile already meets the tier-4 thresholds once C1 picks it up.
+- Acceptance: the test asserts the permitted set (`[3, 4]`, `[2, 4]`, `[2, 3, 4]`) and that exactly the C1 versions are retired; 10 §1 explains the tier-2 start with its source and the excerpt matches the file; targeted runs green 4 of 4 (one with 8 CPU burners); full row-3 builds green for this test; spotless (row 4); rows 5, 6.
+- Done by: S20261213-0601-claudecode-cloud (main session). Test renamed `hotMethod_goesFromC1ToTier4`.
+
+### HOUSE-22 · S · `Q09OutputsTest.q09_28_riskLoopDelaysTheSafepoint` failed once in a full `jvm` build (found by HOUSE-20)
+- Status: `todo` · Deps: none · needs: none
+- Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java` (the `q09_28_*` tests only) and, if needed, `labs/jvm/src/main/java/dev/interview/jvm/m09/outputs/Q09_28.java`; 09 Q09.28 only if what the test shows changes (FIX-style edit, logged); `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Finding: in S20261213-0601 the fourth of five full row-3 builds failed only this test (1 of 686); the build log was overwritten before the failing assertion was read, and 4 targeted runs with 6 CPU burners passed. Candidate assertions: `reachingShare() > 0.9`, `pause.millis() * 10 < totalNanos`, `prompt.reachingNanos() * 10 < late.reachingNanos()` (each depends on how loaded the machine is).
+- Acceptance: each assertion carries an `.as(...)` description that prints the safepoint and pause lines, so a failure shows its values; the failing assertion identified (run full row-3 builds until it fails, at most 5, or reason from the margins), and its threshold or workload changed so the claim of Q09.28 still holds with a clear margin under load (or the test asserts the permitted set); 09 Q09.28 still matches; targeted runs green 5 of 5 (two with CPU burners) and two consecutive full row-3 builds green; spotless (row 4).
 - Done by: 
 
 ### SEC-M10-10 · M · §10 Containers and native memory: OOMKilled vs Java OOM, and Native Memory Tracking
