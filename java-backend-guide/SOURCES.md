@@ -1613,6 +1613,35 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk8u/blob/master/hotspot/src/share/vm/services/diagnosticCommand.cpp
 - https://github.com/oracle/visualvm/blob/master/README.md
 - https://www.oracle.com/java/technologies/javase/jdk7-relnotes.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/BufferPoolMXBean.html
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.2
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.3
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.4
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.5
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5.6
+- https://github.com/openjdk/jdk/blob/jdk-11-ga/src/hotspot/share/runtime/os.hpp
+- https://github.com/openjdk/jdk/blob/jdk-11-ga/src/java.base/share/classes/java/nio/Bits.java
+- https://github.com/openjdk/jdk/blob/jdk-17-ga/src/java.base/share/classes/java/nio/Bits.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/parallel/psParallelCompact.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcArguments.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gcOverheadChecker.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/gc_globals.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/memAllocator.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/metaspace.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/universe.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/arrayOop.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/klass.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/javaThread.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/Bits.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/misc/VM.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/util/ArraysSupport.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/sun/nio/ch/FileChannelImpl.java
+- https://github.com/openjdk/jdk7u/blob/master/hotspot/src/share/vm/memory/universe.cpp
+- https://github.com/openjdk/jdk8u/blob/master/hotspot/src/share/vm/prims/jvm.cpp
+- https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/nio/Bits.java
+- https://github.com/torvalds/linux/blob/master/Documentation/admin-guide/cgroup-v2.rst
+- https://www.oracle.com/java/technologies/javase/8u92-relnotes.html
 
 ## 17 spring-transactions
 

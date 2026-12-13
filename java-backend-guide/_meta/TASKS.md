@@ -2355,10 +2355,18 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261212-1801-claudecode-cloud (main session)
 
 ### SEC-M10-09 · M · §9 `OutOfMemoryError` kinds and what each one means
-- Status: `todo` · Deps: SEC-M10-08 · needs: none
+- Status: `done` · Deps: SEC-M10-08 · needs: none
 - Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (region `SEC-M10-09`), lab `m10/s09/**`, `SOURCES.md`
 - Inputs: [M10](modules/M10.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §9; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources; the JMH 1.37 `-sources.jar` from Maven Central for JMH claims; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; openjdk.org and docs.oracle.com (with `curl`) for JEPs, the JVMS, the tool man pages, the Troubleshooting Guide and Javadoc.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only where M10 §4 skips it, with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M10 §2 linked, not re-taught; every named test exists and passes (JIT-, timing- and benchmark-dependent tests green in 3 of 3 runs before they are kept, per M10 §1 "Nondeterminism"); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `jvm`.
+- Done by: S20261213-0001-claudecode-cloud (main session)
+
+### HOUSE-20 · S · `CodeCacheTest.fullCodeCache_disablesTheCompiler` fails in one full `jvm` build per session (found by SEC-M10-09)
+- Status: `todo` · Deps: none · needs: none
+- Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CodeCacheTest.java` (the `fullCodeCache_disablesTheCompiler` test only) and, if needed, the test-side child main `labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CodeCacheFiller.java`; `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: the test and `CodeCacheFiller`; `support.ChildJvm` (read-only, 60 s limit); 10 §1 text that cites the test (must stay true: the "CodeCache is full. Compiler has been disabled." lines and `Compilation: disabled`).
+- Finding: in four consecutive sessions (SEC-M10-06 to SEC-M10-09) one full row-3 build failed only this test (in S20261213-0001 the second of three), at `CodeCacheTest.java:79`: the child (`-XX:ReservedCodeCacheSize=3m`, 400 generated classes) printed `classes 155` and exited 0 without the "CodeCache is full" warning, so the cache did not fill while the other test JVMs loaded the 4 CPUs. Alone it passed 3 of 3 runs (S20261213-0001), and the next full build passed. The claim is not in doubt; the workload's margin is too small under load.
+- Acceptance: the child fills the 3 MB cache with a clear margin under load (for example more generated classes or more calls per class, or a smaller `ReservedCodeCacheSize` if the JVM accepts it), same assertions; the test passes in 10 of 10 consecutive `-Dtest='CodeCacheTest'` runs and in two consecutive full row-3 builds; spotless (row 4); 10 §1 still matches what the test shows.
 - Done by: 
 
 ### SEC-M10-10 · M · §10 Containers and native memory: OOMKilled vs Java OOM, and Native Memory Tracking
