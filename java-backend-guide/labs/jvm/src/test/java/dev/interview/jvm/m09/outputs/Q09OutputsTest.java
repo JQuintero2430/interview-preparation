@@ -277,12 +277,28 @@ class Q09OutputsTest {
         SafepointLogLine late = gcSafepoint(withFlag);
         SafepointLogLine prompt = gcSafepoint(withoutFlag);
         Pause pause = GcLogLines.pauses(withFlag.lines()).getFirst();
+        String seen = "with the flag: " + late + ", " + pause + "; without: " + prompt;
 
-        assertThat(late.reachingNanos()).isGreaterThan(300 * MS);
-        assertThat(late.reachingShare()).isGreaterThan(0.9);
-        assertThat(late.runnableThreads()).isEqualTo(1);
-        assertThat(pause.millis() * MS * 10).isLessThan(late.totalNanos());
-        assertThat(prompt.reachingNanos() * 10).isLessThan(late.reachingNanos());
+        assertThat(late.reachingNanos()).as(seen).isGreaterThan(300 * MS);
+        assertThat(late.reachingShare()).as(seen).isGreaterThan(0.9);
+        assertThat(late.runnableThreads()).as(seen).isEqualTo(1);
+        assertThat(pause.millis() * MS * 10).as(seen).isLessThan(late.totalNanos());
+        assertThat(prompt.reachingNanos() * 10).as(seen).isLessThan(late.reachingNanos());
+    }
+
+    @Test
+    @DisplayName("Q09.28 · the risk job waits for C2: tier-4 code in use and no C1 code still in use")
+    void q09_28_waitsUntilOnlyC2CodeIsInUse() {
+        String method = "dev.interview.jvm.m09.outputs.Q09_28.lossProbability(IJ)D";
+        String c1 = "11 3 0 " + method + " [0x1, 0x2 - 0x3]";
+        String c1Retired = "11 3 1 " + method + " [0x1, 0x2 - 0x3]";
+        String c2 = "14 4 0 " + method + " [0x4, 0x5 - 0x6]";
+        String other = "15 4 0 java.lang.String.hashCode()I [0x7, 0x8 - 0x9]";
+
+        assertThat(Q09_28.onlyC2CodeInUse(other)).isFalse();
+        assertThat(Q09_28.onlyC2CodeInUse(c1)).isFalse();
+        assertThat(Q09_28.onlyC2CodeInUse(c1 + "\n" + c2)).isFalse();
+        assertThat(Q09_28.onlyC2CodeInUse(c1Retired + "\n" + c2 + "\n" + other)).isTrue();
     }
 
     @Test
@@ -292,6 +308,7 @@ class Q09OutputsTest {
                 riskService("-XX:-UseCountedLoopSafepoints", "-XX:+SafepointTimeout", "-XX:SafepointTimeoutDelay=200");
 
         assertThat(result.lines())
+                .as(String.join("\n", result.lines()))
                 .anySatisfy(line -> assertThat(line).contains("[warning][safepoint] # \"risk-job\""))
                 .noneSatisfy(line -> assertThat(line).contains("\"cache-refresher\""))
                 .noneSatisfy(line -> assertThat(line).contains("\"audit-writer\""));
@@ -311,7 +328,8 @@ class Q09OutputsTest {
                 .flatMap(Optional::stream)
                 .filter(line -> line.operation().equals("G1CollectFull"))
                 .findFirst()
-                .orElseThrow();
+                .orElseThrow(() ->
+                        new AssertionError("no G1CollectFull safepoint in:\n" + String.join("\n", result.lines())));
     }
 
     private static Traffic traffic(List<String> options, int inFlight, int requests) throws Exception {

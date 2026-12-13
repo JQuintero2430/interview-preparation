@@ -2377,10 +2377,17 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261213-0601-claudecode-cloud (main session). Test renamed `hotMethod_goesFromC1ToTier4`.
 
 ### HOUSE-22 · S · `Q09OutputsTest.q09_28_riskLoopDelaysTheSafepoint` failed once in a full `jvm` build (found by HOUSE-20)
-- Status: `todo` · Deps: none · needs: none
+- Status: `done` · Deps: none · needs: none
 - Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m09/outputs/Q09OutputsTest.java` (the `q09_28_*` tests only) and, if needed, `labs/jvm/src/main/java/dev/interview/jvm/m09/outputs/Q09_28.java`; 09 Q09.28 only if what the test shows changes (FIX-style edit, logged); `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Finding: in S20261213-0601 the fourth of five full row-3 builds failed only this test (1 of 686); the build log was overwritten before the failing assertion was read, and 4 targeted runs with 6 CPU burners passed. Candidate assertions: `reachingShare() > 0.9`, `pause.millis() * 10 < totalNanos`, `prompt.reachingNanos() * 10 < late.reachingNanos()` (each depends on how loaded the machine is).
 - Acceptance: each assertion carries an `.as(...)` description that prints the safepoint and pause lines, so a failure shows its values; the failing assertion identified (run full row-3 builds until it fails, at most 5, or reason from the margins), and its threshold or workload changed so the claim of Q09.28 still holds with a clear margin under load (or the test asserts the permitted set); 09 Q09.28 still matches; targeted runs green 5 of 5 (two with CPU burners) and two consecutive full row-3 builds green; spotless (row 4).
+- Done by: S20261213-1201-claudecode-cloud (main session)
+
+### HOUSE-23 · S · `DevirtualizationTest.newReceiverClass_trapsAndRecompiles` (10 §2) failed once in a full `jvm` build (found by HOUSE-22)
+- Status: `todo` · Deps: none · needs: none
+- Files touched: `labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java` (that test only) and, if needed, the child main `CallSiteProbe` (`m10/s02`); 10 §2 only if what the test shows changes (FIX-style edit, logged); `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Finding: in S20261213-1201 the first of three full row-3 builds failed only this test (1 of 687): after the switch to three receiver classes, the uncommon trap (`class_check`) and `made not entrant: uncommon trap` lines were present, but no line showed `total` installed again at tier 4 before the child exited (the second `anySatisfy`). Likely cause: under build load, C2's recompilation of `total` had not finished when the probe ended. The `TtspProbe` child of 09 §9 uses the same "fixed warm-up count, then measure" pattern as the old `Q09_28` and may need the same C2-installed wait (check while here; record, do not change unless it fails).
+- Acceptance: the probe keeps calling `total` after the switch until a tier-4 recompilation is seen (for example by polling `Compiler.codelist` through the DiagnosticCommand MBean, as `Q09_28` does since HOUSE-22) or a bounded timeout, and the test's failure message prints the compilation lines; 10 §2 still matches; targeted runs green 5 of 5 (two with CPU burners) and two consecutive full row-3 builds green; spotless (row 4).
 - Done by: 
 
 ### SEC-M10-10 · M · §10 Containers and native memory: OOMKilled vs Java OOM, and Native Memory Tracking
