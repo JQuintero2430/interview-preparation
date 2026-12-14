@@ -3120,23 +3120,360 @@ Do not reach for `-XX:TieredStopAtLevel=1` to save compile time: it removes C2 f
 <a id="q10-09"></a>
 ### Q10.09 · Bug hunt · This `System.nanoTime()` loop "proves" a 40× speed-up: find what it really measured
 
+A developer replaces a stream that sums 10,000 order-line amounts with an index loop and attaches this measurement to the pull request. On their laptop it printed `speed-up 40x`. The reviewer is not convinced. What did the program really measure, and how should the claim be tested instead?
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/outputs/Q10_09.java
+    // The old version.
+    static long sumWithStream(List<Integer> amounts) {
+        return amounts.stream().mapToLong(Integer::longValue).sum();
+    }
+
+    // The "40x faster" rewrite.
+    static long sumWithLoop(List<Integer> amounts) {
+        long total = 0;
+        for (int i = 0; i < amounts.size(); i++) {
+            total += amounts.get(i);
+        }
+        return total;
+    }
+
+    // The code under review.
+    static void review(List<Integer> amounts) {
+        long start = System.nanoTime();
+        long oldTotal = sumWithStream(amounts);
+        long oldNanos = System.nanoTime() - start;
+
+        start = System.nanoTime();
+        sumWithLoop(amounts);
+        long newNanos = System.nanoTime() - start;
+
+        System.out.println("old total " + oldTotal + " in " + oldNanos + " ns");
+        System.out.println("new in " + newNanos + " ns");
+        System.out.println("speed-up " + oldNanos / newNanos + "x");
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It measured the order of the two calls, not the two algorithms. The stream version ran first, once, so its timing includes loading and linking the stream classes and the lambda behind `Integer::longValue`, running in the interpreter, and the JIT compiling its per-element methods while the clock ran. The loop ran second, also once, with none of that one-time cost and still mostly interpreted. Timing the *same* stream code twice in a row shows the same kind of "speed-up". A third defect is waiting: the new version's result is never used, so as soon as someone adds a warm-up loop, the JIT may delete the work being timed. The fix is a JMH benchmark, and then the question of whether the sum matters at all in a production profile.
+
+**Full explanation.** Each timing is one call, at a moment chosen by the order of the statements. In the lab the program printed a speed-up between 14× and 16× in five runs (2026-12-14, 4 CPUs; the laptop's 40× is the same effect on another machine) [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java). To see what the numbers were made of, the lab's `evidence` mode times each version twice, in the same order, and reads the JVM's class-loading counter around each timed call (code below):
+
+| Timed call | Time (5 runs) | Classes loaded during the call |
+|---|---|---|
+| stream, first | 2.6–3.1 ms | 17 |
+| stream, second | 0.19–0.22 ms | 0 |
+| loop, first | 1.14–1.26 ms | 0 |
+| loop, second | 1.11–1.15 ms | 0 |
+
+Rows: manual runs of `Q10_09 evidence`, 2026-12-14, 4 CPUs; the test asserts only the last column (classes loaded by the first call, none by any later one) [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java).
+
+Three things happened that the source does not show.
+
+1. **One-time class loading and linking.** The first stream call loaded 17 classes. A run with `-Xlog:class+load` listed them: `LongPipeline`, `ReduceOps$8ReducingSink` and the other pipeline classes, most of them read and parsed from the JDK's module image (`source: jrt:/java.base`) because the default CDS archive does not hold them, and the hidden class behind `Integer::longValue`, which the `invokedynamic` call site creates on its first execution ([05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final), [08 §4](08-jvm-memory-and-class-loading.md#4-class-loading-linking-and-initialization), [§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)). The second call loaded nothing and took about a fifteenth of the time. Same code, same data: the "speed-up" of the review is mostly this.
+2. **Compilation during the measurement.** With `-XX:+PrintCompilation`, one run showed the methods each element passes through in the stream version (the lambda's `applyAsLong`, `Integer::longValue`, `ReduceOps$8ReducingSink::accept`) compiled at tier 3, and `accept` at tier 4, during the first stream call; `ArrayList::get`, `Objects::checkIndex` and `Integer::intValue` were compiled during the first loop call ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) reads such output). Each first call timed the interpreter plus the compiler catching up. In this run the second stream call was faster than either loop call: the order, not the algorithm, decided the winner.
+3. **A discarded result.** `sumWithLoop(amounts);` throws its total away. In one interpreted call that changes nothing, but once the timing is wrapped in a loop to "warm up", C2 is free to remove a computation whose result is never used, and the new version then looks infinitely fast [Doc: JMHSample_08_DeadCode](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_08_DeadCode.java).
+
+Underneath all three, one call of a fast method is close to what the clock can resolve: `nanoTime` promises nanosecond precision, not nanosecond resolution [Src: JDK 25, System.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java). Why each trap exists and how JMH defends against it is [§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)'s table; the round-by-round version of the same experiment is [§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)'s `NaiveTimingTest` [Lab: NaiveTimingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/NaiveTimingTest.java).
+
+The fix: measure both versions with JMH, as [Exercise 10.1](#ex10-1) does for this exact pair. Each version is a `@Benchmark` method that returns its sum; the list is built in a `@Setup` method of a `@State` object, with sizes from `@Param`; several forks, warm-up and measurement iterations; and `-prof gc` next to the time, because the likely real difference between a boxed stream and a loop is allocation, which [§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)'s `AllocationBenchmark` measures as bytes per operation [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java). Then ask whether summing order lines shows up in a CPU profile of the service at all ([Q10.15](#q10-15)); if it does not, neither number matters.
+
+**Code.** The evidence mode times each call the same way, but records the classes loaded around it:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/outputs/Q10_09.java
+    // The same calls, each version twice, with the classes loaded during each timed call.
+    static void evidence(List<Integer> amounts) {
+        ClassLoadingMXBean classes = ManagementFactory.getClassLoadingMXBean();
+        classes.getTotalLoadedClassCount(); // load the bean's own classes before any timing
+        measure("stream#1", classes, () -> sumWithStream(amounts));
+        measure("stream#2", classes, () -> sumWithStream(amounts));
+        measure("loop#1", classes, () -> sumWithLoop(amounts));
+        measure("loop#2", classes, () -> sumWithLoop(amounts));
+    }
+
+    private static void measure(String label, ClassLoadingMXBean classes, LongSupplier call) {
+        long loadedBefore = classes.getTotalLoadedClassCount();
+        long start = System.nanoTime();
+        long total = call.getAsLong();
+        long nanos = System.nanoTime() - start;
+        long loaded = classes.getTotalLoadedClassCount() - loadedBefore;
+        System.out.println(label + " total=" + total + " nanos=" + nanos + " classes=" + loaded);
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *What if I swap the order, or run each version 10,000 times first?* Swapping only moves the one-time costs to the other version, which proves the point but not the claim. A warm-up loop removes class loading and most compilation from the timing, but brings in the traps a hand-written loop cannot avoid: on-stack replacement of the timing loop, dead-code elimination of the unused result, and profiles from one version shaping the other in the same JVM ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)). Reinventing those defences is what JMH already is.
+- *Is a stream really slower than a loop?* For a list of boxed `Integer`s, both versions unbox every element, and the stream adds pipeline objects per call; JMH with `-prof gc` answers how much each allocates, and time differences need forks and error bars before anyone acts on them [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java). The design question, readability against a measured cost on a hot path, is [05 §6](05-java-lambdas-streams-optional.md#6-primitive-streams-flatmap-mapmulti-and-reduce-vs-collect)'s.
+- *Could the first call be slow for reasons other than class loading?* Yes: a garbage collection or a descheduled thread can land in any single timing. That is why one timing proves nothing and why JMH reports a score with an error from many iterations and forks [Src: JMH 1.37, AbstractStatistics.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/util/AbstractStatistics.java).
+
+**Trap to avoid.** Fixing the harness by adding a warm-up loop and keeping `nanoTime`. It removes the most visible error and keeps the subtle ones; the honest options are JMH or no number at all.
+
+</details>
+
 <a id="q10-10"></a>
 ### Q10.10 · Concept · How JMH makes a benchmark fair: forks, warm-up and measurement iterations, modes, state scopes and `Blackhole`
+
+The team agrees to use JMH for the stream-versus-loop question of [Q10.09](#q10-09). A colleague asks what JMH actually does that a careful `nanoTime` loop does not. Explain forks, warm-up and measurement iterations, the benchmark modes, `@State` scopes and fixture levels, and the `Blackhole`, and say what the score and its error mean.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** JMH generates the timing loop for you and controls everything around it. Each benchmark runs in fresh JVMs (**forks**), so one benchmark's profile cannot shape another's compiled code; in each fork, **warm-up iterations** run until the code is compiled and are thrown away, then **measurement iterations** are kept. The **mode** says what is reported: operations per time, time per operation, a distribution of sampled call times, or one cold call. Inputs live in **`@State`** objects, whose scope says which threads share them and whose `@Setup` methods run outside the timed region; results are returned or passed to a **`Blackhole`**, so the JIT cannot delete or precompute the work. The output is a mean with a **99.9% confidence interval**; overlapping intervals mean no difference was shown.
+
+**Full explanation.** Each part answers one way a hand-written timer lies ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies) explains the mechanism behind each):
+
+- **Generated harness.** The annotation processor writes a stub per `@Benchmark` method that reads the clock once, calls the method in a loop until the iteration time is over, consumes each result and counts calls, then reads the clock again; per-call timer cost and resolution disappear into the iteration [Src: JMH 1.37, `DeadCodeBenchmark_returned_jmhTest` generated by the lab build](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/DeadCodeBenchmark.java). Because the stub calls the benchmark as an ordinary method, it is compiled as one, not through on-stack replacement of a loop in `main`.
+- **Forks.** The defaults are 5 forks, 5 warm-up and 5 measurement iterations of 10 s each, 1 thread, `Throughput` mode [Src: JMH 1.37, Defaults.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/Defaults.java); `@Fork`, `@Warmup` and `@Measurement` change them per class or per method, and command-line options override the annotations [Src: JMH 1.37, Fork.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Fork.java). Forks also expose run-to-run variance: two JVMs can settle on different compiled shapes of the same code [Doc: JMHSample_13_RunToRun](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_13_RunToRun.java). In the lab, two forks recorded two process IDs, neither the test JVM's [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java).
+- **Modes.** `Throughput` (operations per unit of time), `AverageTime` (time per operation), `SampleTime` (samples individual call times and reports percentiles), `SingleShotTime` (one call per iteration, for cold performance) [Src: JMH 1.37, Mode.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Mode.java) [Src: JMH 1.37, SampleTimeResult.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/results/SampleTimeResult.java). `SingleShotTime` is the honest way to ask Q10.09's real question, "how slow is the first call?", because it measures exactly that, repeated across forks.
+- **State and fixtures.** `Scope.Thread` gives each benchmark thread its own instance, `Scope.Benchmark` one instance shared by all threads (to measure contention on it), `Scope.Group` one per thread group [Src: JMH 1.37, Scope.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Scope.java). `@Setup`/`@TearDown` run at `Level.Trial` (default), `Iteration` or `Invocation`; the last wraps every call and is only for calls longer than about a millisecond [Src: JMH 1.37, Level.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Level.java). Inputs in non-final state fields cannot be constant-folded [Doc: JMHSample_10_ConstantFold](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_10_ConstantFold.java); `@Param` repeats the run per listed value.
+- **`Blackhole`.** A returned value is consumed by the generated stub; several values go to `Blackhole.consume` [Doc: JMHSample_09_Blackholes](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_09_Blackholes.java). On JDK 25, JMH 1.37 uses compiler blackholes, a C2 node that keeps the value alive without a call, and falls back to a non-inlined Java method where the JVM lacks them [Src: JMH 1.37, CompilerHints.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/CompilerHints.java). In the lab, the variant that discarded `Math.log(x)` scored more than three times less time per operation than the one that returned it [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java).
+- **Score and error.** The score is the mean over all measurement iterations of all forks; the error is the half-width of a 99.9% Student's t confidence interval, and with two samples or fewer it is `NaN` [Src: JMH 1.37, Result.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/results/Result.java) [Src: JMH 1.37, AbstractStatistics.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/util/AbstractStatistics.java). The lab saw `NaN` with two iterations and a finite error with three [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java).
+
+What JMH does *not* do is make the result relevant: it measures one operation in an isolated, warmed-up JVM, and the README itself only promises "to make avoiding [pitfalls] easier, not avoiding them completely" [Doc: JMH 1.37 README](https://github.com/openjdk/jmh/blob/1.37/README.md). Which questions it can and cannot answer is [Q10.11](#q10-11).
+
+**Follow-ups an interviewer will ask.**
+- *Why not one long fork with many iterations?* One fork is one JVM's compiled shape; the error of its iterations says nothing about the next JVM, which may compile differently. Several forks put run-to-run variance into the error [Doc: JMHSample_13_RunToRun](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_13_RunToRun.java).
+- *How do I benchmark something that must "cost" a fixed amount of CPU, such as a simulated callee?* `Blackhole.consumeCPU(tokens)` burns CPU "almost linear to the number of tokens", with a cost per token that "may vary from system to system" [Src: JMH 1.37, Blackhole.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/infra/Blackhole.java). Use it as a relative knob within one run, never as a unit of time.
+- *Can JMH measure contention?* Yes, within its model: `-t` or `@Threads` runs several threads against a `Scope.Benchmark` state, and `@Group` runs asymmetric reader/writer groups [Src: JMH 1.37, Scope.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Scope.java) [Src: JMH 1.37, CommandLineOptions.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/runner/options/CommandLineOptions.java). That shows contention on one object, not a service's behavior under load ([Q10.11](#q10-11)).
+
+**Trap to avoid.** Treating a JMH score as a property of the code. It is a property of the code on that JVM, that machine, those inputs and that Blackhole mode, with an error bar; quote all of it or none of it.
+
+</details>
 
 <a id="q10-11"></a>
 ### Q10.11 · Trade-off · Microbenchmark vs load test vs production profile: which question each one answers
 
+After [Q10.09](#q10-09) and [Q10.10](#q10-10), the team lead asks for a rule: "When do we write a JMH benchmark, when do we run a load test, and when do we just look at production profiles? We cannot afford all three for every change." Argue each side and say when each one wins.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** They answer different questions, so the choice follows the question. A **production profile** answers "where does this service spend its CPU and allocation now?", is the cheapest once continuous recording is on, and should come first, because it tells you what is worth optimizing. A **microbenchmark** answers "how much does this one operation cost, and which of two implementations is cheaper?", precisely and in isolation, so it is the tool for choosing between implementations of something a profile has already shown to be hot. A **load test** answers "what latency and throughput does the whole service give at this load, and where does it saturate?", and it is the only one that sees queueing, pools, contention and GC under the real allocation rate before production does. The usual order: profile, then benchmark the hot spot, then load-test the change if it touches concurrency or capacity, then confirm in the profile after release.
+
+**Full explanation.** [§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)'s table compares them on warm-up control, protection against the JIT, realism and cost. Here is when each one wins, and how each one misleads when used for the wrong question.
+
+*Production profile wins* when the question is "what is slow?". A continuous JFR recording with the `default` settings is described by the JDK as safe for production at "typically less than 1 %" overhead [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc), and it samples the real traffic, data and type mix at call sites. Its limits: it shows only code that has already shipped, it is statistical, and it says where time goes, not why or what would be faster. Reading one correctly (self time vs the path, allocation sites) is [Q10.15](#q10-15); in the lab, about three quarters of the CPU samples in a small service's hot helper came through one of its two callers (five manual runs; the test asserts that this caller leads by at least half again), the kind of fact no benchmark reveals [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java).
+
+*Microbenchmark wins* when the profile has named a hot operation and there are candidate implementations: a key builder, a parser, a serializer, a data structure. It is precise, repeatable and cheap to rerun, and `-prof gc` gives a machine-independent bytes-per-operation figure [Lab: JmhRunTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s04/JmhRunTest.java). It misleads when its conditions differ from production's: a monomorphic call site where production has three implementations ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)), a cache-sized input where production's misses the cache, an idle machine where production contends. And it cannot say whether a 2× win on 0.5% of the CPU is worth a line of code; the profile can. The JMH README warns that benchmarks inside a project or an IDE are "less reliable" [Doc: JMH 1.37 README](https://github.com/openjdk/jmh/blob/1.37/README.md), so the benchmark is a small, reviewed piece of code, not a by-product.
+
+*Load test wins* when the change touches what only appears under concurrency: pool sizes, locks, connection limits, timeouts and retries, cache hit ratios, GC behavior at a new allocation rate, or a capacity question before a launch. It is expensive (an environment, realistic data, scripted scenarios, someone who reads the results), and its realism is only that of its scenario: a test that replays one endpoint misses the mix, and one against an empty database misses the query plans production uses. Percentile latency and saturation are [44](44-observability-logging-metrics-slos.md)'s, and cross-tier bottleneck drills are [54](54-architect-production-scenarios.md)'s.
+
+Arguments for skipping each one, and when they hold:
+- *"Skip the benchmark; the load test will show it."* True for changes whose effect is large or concurrency-related; false for a 5% CPU saving in one method, which disappears in a load test's noise but adds up across a fleet.
+- *"Skip the load test; the benchmark proved it is faster."* Holds for a pure computation that does not change allocation, locking or I/O. Fails as soon as the change adds allocation (GC under load), a lock or a pool.
+- *"Skip both; ship and watch the profile."* Holds for low-risk changes behind a feature flag with a quick rollback; fails for capacity questions, where finding out in production means an incident.
+
+**Follow-ups an interviewer will ask.**
+- *Can JFR measure the cost of one method in production, like a benchmark?* For a few methods, yes: Java 25's `jdk.MethodTiming` counts calls and their time by instrumenting only the filtered methods; in the lab it counted exactly 1,234 calls of a method called 1,234 times [Lab: MethodTimingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/MethodTimingTest.java). JEP 520 states it is not meant for many methods at once [Doc: JEP 520](https://openjdk.org/jeps/520); it measures real calls, not alternatives, so it complements a benchmark rather than replacing it.
+- *Should benchmarks fail the CI build on regression?* On a shared runner, no: scores move with the machine. Keep JMH's JSON results per run on a dedicated machine and review the trend ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies) Failure modes).
+- *What is the first thing to check after a release that was "proven" faster?* The same production profile and the same latency percentiles as before the release, at a comparable load. If the hot frame did not shrink, the benchmark measured something production does not run.
+
+**Trap to avoid.** Answering "always benchmark" or "load test everything". The senior answer starts from the question, and from a profile that says the code matters.
+
+</details>
+
 <a id="q10-12"></a>
 ### Q10.12 · Concept · `jcmd`, `jstack`, `jmap`, `jstat` and `jinfo`: what each does, the attach mechanism, and which commands stop the application
+<!-- ledger: architect-md-04-05 -->
+
+An interviewer asks: "You have a shell in the container of a misbehaving JVM. Walk me through `jcmd`, `jstack`, `jmap`, `jstat` and `jinfo`: what each one is for, how they talk to the JVM, and which of them can make the incident worse because they stop the application." Answer for Java 25.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `jcmd` is the general tool: it sends a named diagnostic command to a running JVM (flags, threads, heap summary, class histogram, heap dump, flight recordings, native memory). `jstack` (thread dump), `jmap` (histogram, heap dump) and `jinfo` (flags) are older single-purpose tools for the same commands; `jstat` prints GC and memory counters at an interval. All except `jstat` (and `jps`) use the **attach mechanism**: a local Unix-domain socket that the JVM opens on the first request, for the same OS user only. Cheap commands read state directly (flags, heap summary). Thread dumps, class histograms and heap dumps run as **safepoint operations**, so every application thread stops while they run; histograms and dumps first force a full GC by default, and they take longer as the live heap grows. All of them wait for every thread to reach the safepoint first, so a long time-to-safepoint stalls the command and the application together.
+
+**Full explanation.** Two channels, which fail independently ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo) explains both):
+
+- **Performance data.** HotSpot publishes counters in an `hsperfdata_<user>` file; `jps` and `jstat` only read that file [Doc: jstat man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstat.html). In the lab, a JVM started with `-XX:-UsePerfData` was missing from `jps` and `jstat` failed, while `jcmd` still attached [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java).
+- **Attach.** On Linux the tool creates a trigger file and sends `SIGQUIT`; the JVM's `Signal Dispatcher` sees the file and starts the `Attach Listener` thread, which binds `/tmp/.java_pid<pid>` with owner-only permissions and checks each client's user and group [Src: HotSpot jdk-25-ga, attachListener_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/attachListener_posix.cpp) [Src: JDK 25, VirtualMachineImpl.java (Linux)](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.attach/linux/classes/sun/tools/attach/VirtualMachineImpl.java). In the lab neither the socket nor the thread existed before the first `jcmd`; after it, both did [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java). Each tool sends one operation over the socket: `jcmd` sends a command line, `jstack` `threaddump`, `jmap` `inspectheap` or `dumpheap`, `jinfo` `setflag` or `printflag` [Src: HotSpot jdk-25-ga, attachListener.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/attachListener.cpp). So the older tools are thin clients of the same machinery, and in Java 25 their man pages mark `jstack`, `jmap`, `jinfo`, `jstat` and `jps` "experimental and unsupported", while `jcmd` has no such note [Doc: jstack man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jstack.html) [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html).
+
+What each one costs the application:
+
+| Question | Command | Older tool | What the target does |
+|---|---|---|---|
+| Which flags is it running with? | `jcmd <pid> VM.flags` | `jinfo -flags <pid>` | reads the flag table; no pause |
+| Arm a heap dump now | `jcmd <pid> VM.set_flag HeapDumpOnOutOfMemoryError true` | `jinfo -flag +HeapDumpOnOutOfMemoryError <pid>` | writes a manageable flag; no pause |
+| Heap occupancy | `jcmd <pid> GC.heap_info` | none in 25 | takes the heap lock; no safepoint |
+| What are threads doing? | `jcmd <pid> Thread.print -l` | `jstack -l <pid>` | safepoint operations `PrintThreads`, `FindDeadlocks` |
+| Which classes fill the heap? | `jcmd <pid> GC.class_histogram` | `jmap -histo:live <pid>` | full GC, then a heap walk, at a safepoint |
+| Full heap contents | `jcmd <pid> GC.heap_dump <file>` | `jmap -dump:live,format=b,file=<file> <pid>` | full GC, then every object written, at a safepoint |
+| GC trend over time | none | `jstat -gcutil <pid> 1s` | nothing: reads the performance-data file |
+
+Rows: [Src: HotSpot jdk-25-ga, diagnosticCommand.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/diagnosticCommand.cpp) [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Doc: jmap man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jmap.html) [Lab: JcmdCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java) [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java).
+
+The lab confirmed the pauses from the target's own logs: with `-Xlog:safepoint`, the histogram, the thread dump and the heap dump left safepoint lines named `GC_HeapInspection`, `PrintThreads`, `FindDeadlocks` and `HeapDumper`; with `-Xlog:gc`, a default histogram logged `Pause Full (Heap Inspection Initiated GC)` and a `-all` histogram no collection [Lab: HeapWalkCostTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/HeapWalkCostTest.java). Note the inverted defaults: `jcmd GC.class_histogram` collects first unless `-all`, while plain `jmap -histo` sends `-all` and only `-histo:live` collects [Src: JDK 25, JMap.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jcmd/share/classes/sun/tools/jmap/JMap.java).
+
+Every safepoint operation first waits for all Java threads to stop. That waiting time is **time-to-safepoint**, and a thread in a long loop without a safepoint poll makes the dump, and every request thread already stopped, wait with it; `-Xlog:safepoint` prints, per operation, its name and the "Reaching safepoint" and "At safepoint" times ([09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint), [Q09.27](09-jvm-garbage-collection.md#q09-27)). The Java 8 advice to diagnose this with `-XX:+PrintSafepointStatistics` is out of date: the flag was deprecated in 11, expired in 13, and a Java 25 JVM refuses to start with it [Src: HotSpot jdk-11+28, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-11+28/src/hotspot/share/runtime/arguments.cpp) [Lab: SafepointLogTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s09/SafepointLogTest.java). JFR records the same safepoints as `jdk.SafepointBegin` events ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)).
+
+**Follow-ups an interviewer will ask.**
+- *`jcmd` says "Unable to open socket file". Why?* The tool's user differs from the JVM's, it runs in another container that cannot see the target's `/tmp`, or the JVM was started with `-XX:+DisableAttachMechanism` (which fails with `AttachNotSupportedException` instead) [Lab: AttachMechanismTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/AttachMechanismTest.java). Run the tool inside the target's container, as its user, from the same JDK; `kill -3 <pid>` still prints a thread dump to the JVM's standard output without attach [Src: HotSpot jdk-25-ga, os.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/os.cpp).
+- *And if the JVM is so hung that `jcmd` gets no answer?* `jhsdb jstack --pid <pid>` reads the process from outside through the Serviceability Agent, without the target's cooperation; the man page warns the process may hang or crash when it detaches, so use it on a process you are about to replace [Doc: jhsdb man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jhsdb.html).
+- *Do I need JMX enabled to use these tools?* No: attach is local and independent of remote JMX. Inside the process, the same data is available through MXBeans (`ThreadMXBean`, `HotSpotDiagnosticMXBean`), and every `jcmd` command is an operation of the `DiagnosticCommand` MBean [Lab: DiagnosticMXBeanTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/DiagnosticMXBeanTest.java).
+- *What would you run first, in what order?* The cheap, pause-free ones: `VM.flags`, `GC.heap_info`, `jstat -gcutil` for a minute; then two or three `Thread.print`s a few seconds apart; a histogram or heap dump only when the question is memory, and preferably on an instance taken out of rotation ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo) Production scenario; the playbook is [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)).
+
+**Trap to avoid.** Calling a class histogram "read-only, so harmless". It is a forced full GC plus a walk of the whole heap with every application thread stopped; on a large heap at peak, that is an outage you caused.
+
+</details>
 
 <a id="q10-13"></a>
 ### Q10.13 · Concept · JDK Flight Recorder: events, settings, continuous recording, dumping on demand, and its overhead
 
+An interviewer asks: "What is JDK Flight Recorder, how would you run it in production so the data is there when an incident happens, how do you get the data out, and what does it cost?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** JFR is an event recorder built into HotSpot. The JVM, the JDK libraries and application code write typed events (garbage collections, lock waits, CPU and allocation samples, deoptimizations, custom business events) into thread-local buffers, which go to global buffers and a disk repository of chunk files. Which events are recorded, and with which thresholds and periods, comes from a settings file: `default` ("typically less than 1 %" overhead according to the JDK, meant for continuous use) or `profile` ("around 2 %", for short sessions). In production you start a **continuous recording** at launch, bounded by `maxage` and `maxsize`, and at incident time you **dump** the recent window with `jcmd JFR.dump` while the recording keeps running. Recordings contain sensitive configuration, so treat the files like production data.
+
+**Full explanation.** JFR has been in OpenJDK since Java 11 (JEP 328); before that it was a commercial feature of the Oracle JDK [Doc: JEP 328](https://openjdk.org/jeps/328). Its parts, each detailed in [§6](#6-profiling-with-jdk-flight-recorder-and-mission-control):
+
+- **Events and settings.** Each event type has settings such as `enabled`, `threshold` (record only if it lasted at least this long), `period` (for sampled and periodic events), `stackTrace` and, for some, `throttle` [Doc: Java 25 API, jdk.jfr](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/package-summary.html). `default.jfc` samples Java stacks every 20 ms and records monitor waits of at least 20 ms; `profile.jfc` uses 10 ms for both [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Src: JDK 25, profile.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/profile.jfc). Single settings can be overridden on the command line (`jdk.JavaMonitorEnter#threshold=5ms`) [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+- **Recording modes.** A *time-fixed* recording has a `duration`; a *continuous* one runs until stopped, and the disk repository drops its oldest chunks once `maxage` or `maxsize` is reached, so "the last 30 minutes" is a setting, not a growing file [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html).
+- **Getting data out.** `jcmd <pid> JFR.dump` writes what the recording holds, optionally only the last `maxage` or a `begin`/`end` window, and "the recording continues to run after the data is written" [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html); `dumponexit=true` writes a file when the JVM exits. In the lab, a continuous recording started at launch kept running after `JFR.dump`, and a recording started later with `jcmd JFR.start` on a JVM launched without JFR produced a file that `jfr summary` read [Lab: JfrCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java). Files are read with `jfr print`, `jfr view`, JDK Mission Control (a separate download) or `RecordingFile` in code; live data with event streaming (`RecordingStream`, since Java 14) [Doc: JEP 349](https://openjdk.org/jeps/349).
+- **Overhead.** The producer writes to its own buffer without a lock [Doc: JEP 328](https://openjdk.org/jeps/328); a custom event that no recording enables costs a check and writes nothing, which the lab asserts [Lab: CustomEventTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/CustomEventTest.java). The percentages are the JDK's own descriptions of typical cases, not a guarantee: the cost grows with what you enable (shorter sampling periods, zero thresholds, deep stacks: the man page warns that a stack depth above the default 64 "could create significant overhead" [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html)), and Java 25's method timing gives up the usual "less than one percent" target for the methods it instruments [Doc: JEP 520](https://openjdk.org/jeps/520).
+- **Sensitive content.** In the lab, a default recording held a `-D…password=…` value, an environment variable and the JVM arguments verbatim [Lab: JfrCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java); `jfr scrub` removes event types from a copy before it leaves the secure zone [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html).
+
+**Code.** The production pattern as commands (option names from the JDK 25 man pages; the launch line, and a `JFR.dump name=continuous` without the `maxage` window, were run in the lab):
+
+```bash
+# At launch: a rolling 30-minute history with the default (production) settings
+java -XX:StartFlightRecording=name=continuous,maxage=30m,maxsize=100m -jar orders.jar
+# At incident time: the last 15 minutes, written while the recording keeps running
+jcmd <pid> JFR.dump name=continuous maxage=15m filename=/diagnostics/incident.jfr
+# On a JVM started without JFR: two minutes of the profile settings
+jcmd <pid> JFR.start name=profile settings=profile duration=2m filename=/diagnostics/profile.jfr
+# First look at a file
+jfr summary /diagnostics/incident.jfr
+jfr view hot-methods /diagnostics/incident.jfr
+```
+
+Sources: [Doc: java man page, `-XX:StartFlightRecording`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) [Doc: jcmd man page, JFR.dump and JFR.start](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html) [Lab: JfrCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Why not start a recording only when the incident happens?* Because the interesting minutes are the ones before you noticed: the lock wait that began the latency spike, the allocation burst before the OOM. A continuous recording has that history; one started afterwards does not ([Q10.19](#q10-19) makes it policy).
+- *Where does the repository live, and what happens to it in a container?* In the system's temporary directory unless `repository=` says otherwise [Doc: java man page, `-XX:FlightRecorderOptions`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html); on an ephemeral container disk it disappears with the pod, so dump to a mounted volume, or stream events out with `RecordingStream`.
+- *Does JFR need a licence?* Not on OpenJDK builds since Java 11, where it is part of the JDK [Doc: JEP 328](https://openjdk.org/jeps/328). The licence question was once true for the Oracle JDK 8 commercial feature; check the vendor's terms for an old Java 8 build rather than assuming either way.
+- *How do I correlate JFR with a slow business operation?* Define a custom `jdk.jfr.Event` around it (order id, items), with a `@Threshold` so only slow ones are written; it lands in the same file as the GC, lock and deoptimization events of the same seconds [Lab: CustomEventTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/CustomEventTest.java).
+
+**Trap to avoid.** Quoting "JFR costs less than 1%" as a fact about your service. It is the JDK's description of the `default` settings in typical cases; enabling more events, shorter periods or deeper stacks costs more, and the way to know is to measure with the recording on and off.
+
+</details>
+
 <a id="q10-14"></a>
 ### Q10.14 · Difference · Sampling vs instrumenting profilers, safepoint bias, and where JFR and async-profiler fit
 
+An interviewer asks: "What is the difference between a sampling and an instrumenting profiler? What is safepoint bias, and does JFR have it in Java 25? Where does async-profiler fit, and when would you use which?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A **sampling** profiler looks at what threads are executing at regular intervals and counts stacks: its cost depends on the sampling rate, not on how often your code runs, and its results are statistical. An **instrumenting** profiler adds code to methods and records every call: counts are exact, but the cost grows with every instrumented call, and the added code distorts the timing of the fastest methods most. **Safepoint bias** is a sampling error: a sampler that can only read stacks at safepoints attributes time to the nearest safepoint poll instead of the code that used it. JFR avoided that by reading stacks asynchronously, and since Java 25 (JEP 518) by cooperative sampling that corrects for the bias. async-profiler is a third-party sampling profiler that is also not safepoint-biased and adds native and kernel frames; use JFR first, because it is in every JDK and safe to leave on, and async-profiler when you need what it adds.
+
+**Full explanation.**
+
+| | Sampling | Instrumenting |
+|---|---|---|
+| Records | a stack every N ms per sampled thread | every entry and exit of the instrumented methods |
+| Cost grows with | the sampling rate | the number of instrumented calls |
+| Answers | "where does the time go?" (shares) | "how many calls, how long each?" (exact) |
+| Blind spot | short or rare methods; bias of the stack-walking method | uninstrumented code; the added code costs time per call and makes methods larger |
+| In the JDK | `jdk.ExecutionSample`, `jdk.NativeMethodSample`, `jdk.ObjectAllocationSample` | `jdk.MethodTiming`, `jdk.MethodTrace` (Java 25), for filtered methods only |
+
+Rows: [Doc: JEP 518](https://openjdk.org/jeps/518) [Doc: JEP 520](https://openjdk.org/jeps/520) [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc).
+
+In the lab, both kinds worked as described: execution samples taken every 10 ms named the busy method as the top frame in most samples on its thread [Lab: SamplingProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SamplingProfileTest.java), and method timing filtered to one method counted exactly 1,234 calls for 1,234 calls made [Lab: MethodTimingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/MethodTimingTest.java). JEP 520 frames the trade-off itself: timing "a large number of methods simultaneously" is a non-goal ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)).
+
+**Safepoint bias.** HotSpot can walk a thread's stack reliably only at safepoints; "a frequently-executed span of code might not be anywhere near a safepoint", so a profiler that samples only there reports the poll it reached next, often a loop back-edge or method return after the expensive code [Doc: JEP 518](https://openjdk.org/jeps/518) ([09 §9](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint) explains polls). Any sampler built on `Thread.getAllStackTraces()` or `ThreadMXBean` dumps has it, and also stops every thread for each sample: in the lab, each call of `Thread.getAllStackTraces()` left one `Safepoint "ThreadDump"` line in the target's `-Xlog:safepoint` output [Lab: SafepointBiasTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SafepointBiasTest.java). JFR does not sample that way: before Java 25 it suspended a thread anywhere and parsed its stack with heuristics, which the JEP calls inefficient and capable of crashing the JVM when wrong; in Java 25 the sampler records only the program counter and stack pointer, and the thread walks its own stack at its next poll, "adjusting for safepoint bias" [Doc: JEP 518](https://openjdk.org/jeps/518). The JEP keeps one known skew: samples inside an intrinsic are attributed to the last Java frame.
+
+**async-profiler.** By its own description, it "does not suffer from the Safepoint bias problem", uses a "HotSpot-specific API to collect stack traces", and also shows non-Java threads (GC, JIT) and native and kernel frames [Doc: async-profiler README](https://github.com/async-profiler/async-profiler/blob/master/README.md); the JDK's JEPs describe such tools as using "unsupported internal interfaces" [Doc: JEP 518](https://openjdk.org/jeps/518). Java 25's experimental `jdk.CPUTimeSample` (Linux) closes part of the gap: it samples by CPU time rather than wall-clock time and attributes native code to the calling Java method [Experimental in Java 25: jdk.CPUTimeSample event, Linux only, no unlock flag, JEP 509] [Doc: JEP 509](https://openjdk.org/jeps/509).
+
+When each wins: JFR with `default` settings for the always-on recording and the first look at any incident (no agent to install, already in the image); JFR's `profile` settings or method timing for a focused session; async-profiler when the time is in native code, the kernel (system calls, page faults), GC or JIT threads, or when a team already reads its flame graphs; an instrumenting profiler only for a handful of methods whose exact counts matter.
+
+**Follow-ups an interviewer will ask.**
+- *My profile shows 30% of CPU in a trivial getter. What is going on?* Either the getter is a safepoint poll site of a biased profiler (the time is in the loop around it), or the call really is frequent and the profile is right. Check with a non-biased sampler (JFR on 25, async-profiler) and look at the frames below it ([Q10.15](#q10-15)).
+- *Why do execution samples miss threads that are blocked?* `jdk.ExecutionSample` only samples threads executing Java code; waiting threads appear in `jdk.JavaMonitorEnter`, `jdk.ThreadPark` and thread dumps instead [Src: JDK 25, `jfr metadata`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html) ([§7](#7-thread-dumps-states-deadlocks-and-contention)). A CPU profile of a service that is slow because it waits shows little; a wall-clock view is a different question.
+- *Is an instrumenting profiler more accurate?* For counts, yes. For time, not necessarily: the inserted code costs time on every call, which matters most for the shortest methods, and it makes the method's bytecode larger, which can push it past C2's inlining size limits and change the compiled code around it ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)). JEP 520 instruments only the methods a filter names and makes timing many methods at once a non-goal [Doc: JEP 520](https://openjdk.org/jeps/520).
+
+**Trap to avoid.** "Sampling profilers are inaccurate, instrumenting ones are exact." Sampling is statistically accurate for where time goes once there are enough samples and the sampler is not safepoint-biased; instrumentation is exact for counts and can be the less accurate one for time.
+
+</details>
+
 <a id="q10-15"></a>
 ### Q10.15 · Concept · Reading a CPU profile and an allocation profile: flame graphs, hot methods vs hot paths, and allocation sites
+
+A catalog service has two request types that share one scoring helper. A JFR recording of it is open in front of you, and the "hot methods" view puts `score` at the top with nearly all of the CPU samples. A colleague proposes to optimize `score`. Explain how to read a CPU profile and an allocation profile before deciding: self time and the path, what a flame graph shows, and where an allocation "happens".
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/outputs/Q10_15.java
+    static long score(String sku, int rounds) {
+        long hash = 7;
+        for (int i = 0; i < rounds; i++) {
+            hash = hash * 31 + sku.charAt(i % sku.length());
+        }
+        return hash;
+    }
+
+    static long search(String query) {
+        lastPage = query.repeat(PAGE_REPEATS); // the result page: about 2.4 KB per search
+        return score(query, SEARCH_ROUNDS);
+    }
+
+    static long importCatalog(String sku) {
+        return score(sku, IMPORT_ROUNDS);
+    }
+
+    // One request of each kind per round, so both paths run equally often.
+    public static long serve(int rounds) {
+        long sink = 0;
+        for (int round = 0; round < rounds; round++) {
+            sink += search("shoe-" + (round % 10));
+            sink += importCatalog("SKU-" + round);
+        }
+        return sink;
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A CPU profile is a pile of sampled stacks. Counting only the top frame gives each method's **self** share ("hot methods"), and that top frame is often JDK code your method calls; counting every frame on the stack gives its **total** share, which is what tells you *which caller* makes the hot method hot. In a flame graph, width is the share of samples a frame appears in, height is call depth, and the time is spent where a wide frame has nothing on top of it. Here `score` is the hot method, but about three quarters of its samples come through `importCatalog`, so the better question may be "why does an import score each item with that much work?", not "how do I make `score` faster?". An allocation profile is read the same way, by **weight** (bytes), and its top frame is usually JDK code (`String.repeat`, `Arrays.copyOf`): the site to change is the first application frame below it, and it is often not the CPU leader at all, here `search`.
+
+**Full explanation.** The lab recorded the service for 1.2 s on one named thread with execution samples every 10 ms and allocation samples with stacks, and counted the samples three ways [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java). In five manual runs (2026-12-14, 4 CPUs):
+
+| Count | Result (5 runs) | What it answers |
+|---|---|---|
+| CPU samples on the thread | 116–118 | how much evidence there is |
+| … with `score` as the top frame (fresh JVM) | 110–116 | self time: where the CPU executed |
+| … with `String.charAt` as the top frame instead, when `charAt` had already run on a non-Latin-1 string in the same JVM | 113 of 117 (one run) | the self-time leader can be JDK code your method calls |
+| … with `importCatalog` on the stack | 80–90 | total time of the import path |
+| … with `search` on the stack | 27–37 | total time of the search path |
+| Allocation samples on the thread | 28–29 | (throttled; read by weight, not count) |
+| … weight under `search` | 71%–100% of the bytes | which path allocates |
+| … top frame | `String.repeat` (`byte[]`) in all runs; `Unsafe.allocateUninitializedArray` in 2 | where the allocation instruction ran |
+
+The test asserts the invariants behind the table: `score` is the first application frame in more than half of the CPU samples, the import path holds at least half again as many samples as the search path, no allocation sample has a `Q10_15` method as its top frame, and more than half the sampled weight is under `search` [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java).
+
+*Hot method vs hot path.* `jfr view hot-methods` ("Java Methods that Execute the Most") ranks top frames [Lab: SamplingProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/SamplingProfileTest.java). It is the right first view when one method is simply expensive, and the wrong last view when a cheap method is called too often or with too much work. Its leader is not even stable: in the full lab build, where other tests had already used `String.charAt` on strings that are not Latin-1, not one sample had `score` on top, and a probe reproduced it, with `String.charAt` as the top frame of 113 of 117 samples; the same JIT, given a different history, compiled the same code into a different shape ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)). That is why the test, like a careful reader, looks for the first *application* frame rather than the top one. The 3:1 split between the two callers is the 3:1 work they ask of `score` (60,000 rounds against 20,000), and only the frames below the top show it. Optimizing `score` speeds up both paths a little; asking why an import needs 60,000 rounds per item, or whether it can run off the request path, may remove most of the time. A flame graph puts both views in one picture: `score` is a wide plateau at the top, and the two towers under it, `importCatalog` and `search`, have widths in the same 3:1 ratio. The horizontal axis is not time order: the graph "does not preserve information on when a particular stack trace was taken" [Doc: async-profiler, FlameGraph interpretation](https://github.com/async-profiler/async-profiler/blob/master/docs/FlamegraphInterpretation.md) ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control) Mental model).
+
+*Allocation sites.* `jdk.ObjectAllocationSample` events are throttled samples, each with a `weight`; "aggregating the weights … gives a statistically accurate representation of the allocation pressure", so rank by summed weight, never by the number of events [Src: JDK 25, `jfr metadata`](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html). The top frame is where the `new` executed, which for strings, collections and builders is inside the JDK; the decision belongs to the first frame of your code below it. In this service the CPU leader (`importCatalog`) and the allocation leader (`search`, through `String.repeat`) are different paths, which is the usual case: CPU and allocation are separate profiles, and a GC problem ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) is solved from the second, not the first. `jfr view allocation-by-site` and `allocation-by-class` aggregate them [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html).
+
+Three cautions when reading any profile:
+- **Stack depth.** JFR records 64 frames by default (the man page: "The maximum is 2048. Values greater than 64 could create significant overhead") [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html); a framework stack deeper than that loses its bottom frames, which are often the request entry point. `jfr print` additionally shows only 5 frames per stack unless `--stack-depth` says otherwise [Doc: jfr man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jfr.html).
+- **Inlining does not hide frames.** JFR reports an inlined method as a frame of its own, with the type `Inlined` instead of `JIT compiled` or `Interpreted` [Src: JDK 25, RecordedFrame.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/classes/jdk/jfr/consumer/RecordedFrame.java). In three manual runs of the lab's recording, `score` was a `JIT compiled` frame in every sample where it was on top, and in about three quarters of them the caller below it (`search` or `importCatalog`) was an `Inlined` frame inside the compiled `serve`; the path was intact either way. Profiles are of compiled code, but they are read in source terms.
+- **What is not sampled.** Execution samples cover threads running Java code; time spent waiting on locks, I/O or a pool is in other events ([Q10.14](#q10-14), [§7](#7-thread-dumps-states-deadlocks-and-contention)).
+
+**Follow-ups an interviewer will ask.**
+- *The profile's hottest frame is `HashMap.get`. What do you do?* Look below it: which of your methods calls it, how often, and with which keys. A hot JDK method is almost always a symptom of how it is used (a lookup in a loop, a key with an expensive `hashCode`, [04](04-java-collections-internals.md)), and the fix is in the caller.
+- *The allocation profile is dominated by `byte[]` under `String` building. Is the fix a bigger heap?* No: a bigger heap changes how often the collector runs, not how much is allocated. First check whether the strings are needed (logging that formats messages nobody reads is a classic), then size buffers or reuse them; measure the change with JMH `-prof gc` ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)) and confirm it in the next profile.
+- *How many samples are enough?* Enough that the share you act on is not noise: with 20 ms sampling, one minute of one busy thread gives about 3,000 samples, and a frame at 1% is about 30 of them. Profiles of a few seconds, like the lab's, are enough only for effects as large as these.
+
+**Trap to avoid.** Optimizing the method at the top of the "hot methods" list without reading the frames under it. The top frame says where the CPU was; the path says why it was there, and the fix is usually on the path.
+
+</details>
 
 <!-- /TASK: QB-M10-02 -->
 
