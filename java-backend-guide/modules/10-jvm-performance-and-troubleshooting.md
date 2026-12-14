@@ -2327,15 +2327,241 @@ Tests: [Lab: DirectMemoryGaugeTest](../labs/jvm/src/test/java/dev/interview/jvm/
 Questions that drill this section: [Q10.23](#q10-23), [Q10.24](#q10-24), [Q10.25](#q10-25); the off-heap drill is [Q10.27](#q10-27), and the peak-hour OOM of the playbook is [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom).
 
 ## 10. Containers and native memory: OOMKilled vs Java OOM, and Native Memory Tracking
-<!-- TASK: SEC-M10-10 -->
+<!-- ledger: architect-md-04-15, architect-md-04-21, architect-md-08-18, architect-md-04-23, architect-md-04-24, architect-md-08-05, core-java-pdf-02-11 -->
 ### The problem it solves
+
+A payments API runs in Kubernetes pods with a 1 GiB memory limit and `-XX:MaxRAMPercentage=60`. Every few hours a pod restarts. `kubectl describe pod` says `Last State: Terminated, Reason: OOMKilled, Exit Code: 137`. The on-call engineer searches the logs for `OutOfMemoryError` and finds nothing; there is no heap dump, although `-XX:+HeapDumpOnOutOfMemoryError` is set; the heap graph never went above 60% of its maximum; and the last log lines before each restart are ordinary requests, cut off mid-sentence. The team's first idea is to raise the heap, which is the one change that makes the next kill come sooner.
+
+Nothing in the JVM failed. The process as a whole used more memory than its container was allowed, and the kernel stopped it from outside, without asking the JVM and without giving it time to write anything ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) showed the same death for a heap sized to the limit). To diagnose it, you need three things the heap graph does not give: which death it was (the exit code), what the process's memory really is (resident memory, not the heap), and where inside the process it goes (Native Memory Tracking). This section teaches all three, the CPU side of the same container (what `availableProcessors()` returns, and which pools shrink with it), and the method for sizing a heap from measurements instead of rules of thumb. [Q10.25](#q10-25), [Q10.26](#q10-26), [Q10.27](#q10-27) and [Q10.28](#q10-28) drill it.
+
 ### Mental model
+
+Go back to [§9](#9-outofmemoryerror-kinds-and-what-each-one-means)'s kitchen with separate stores. A Java `OutOfMemoryError` is the kitchen's own rule: a store is full, so the cook is told "no" and the kitchen keeps running. A container limit is the landlord's rule about the whole building's floor area. The landlord does not care which store grew; when the building is over its area, the landlord evicts everyone at once, without notice, and nobody gets to write a note on the way out. The heap is one store among several, so a building can be evicted while the pantry is half empty.
+
+Two more ideas complete the picture. First, *reserved*, *committed* and *resident* are different numbers: the JVM reserves address space for the most an area could ever use, commits the part it intends to use, and only the pages actually written become resident memory, which is what the landlord measures. Second, the JVM's own ledger (Native Memory Tracking) lists every store the JVM runs, but not the cupboards a native library builds for itself; if the building is bigger than the JVM's ledger, the difference is in those cupboards.
+
+```mermaid
+flowchart TD
+    A["Pod restarted"] --> B{"Exit code 137 /<br/>reason OOMKilled?"}
+    B -- "yes" --> K["The kernel killed it: resident memory<br/>of the whole process crossed the limit"]
+    K --> K1{"NMT committed total<br/>close to RSS?"}
+    K1 -- "yes" --> K2["A JVM area grew: NMT baseline and<br/>summary.diff name the category"]
+    K1 -- "no, RSS well above" --> K3["Memory outside the JVM's ledger:<br/>native libraries, the C allocator"]
+    B -- "no" --> C{"OutOfMemoryError<br/>in the log?"}
+    C -- "yes" --> C1["The JVM said no: read the message (§9)"]
+    C -- "no; exit 3" --> C2["ExitOnOutOfMemoryError fired (§9)"]
+    C -- "no; exit 143" --> C3["Stopped on purpose (SIGTERM):<br/>a deploy, a failed probe, a scale-down"]
+```
+
+What to notice: a Java `OutOfMemoryError` is the JVM saying no, and it leaves a message; `OOMKilled` is the kernel saying stop, and only resident-memory evidence explains it. The exit code tells the two apart before anyone opens a dashboard.
+
+The budget of one small JVM makes the stores concrete. These are the committed sizes from `jcmd <pid> VM.native_memory summary` for the lab's child (`NativeMemoryGrower`, `-Xmx64m`, G1, JDK 25 on Linux/x64), one run on 2026-12-14, an observation rather than a rule; the rows are the categories that test asserts [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java):
+
+| Area | NMT category | Committed in the lab's child | What bounds it |
+|---|---|---|---|
+| Java heap | `Java Heap` | 65,536 KB | `-Xmx` or `MaxRAMPercentage` ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) |
+| Collector structures | `GC` | 42,415 KB | the collector and the heap size; no flag of its own |
+| Class metadata | `Class`, `Metaspace`, `Shared class space` | 196 + 268 + 13,928 KB | `MaxMetaspaceSize` (unlimited by default), the CDS archive ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)) |
+| JIT-compiled code | `Code` | 7,616 KB | `ReservedCodeCacheSize` ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)) |
+| Thread stacks and thread data | `Thread` | 903 KB for 18 threads | `-Xss` × the number of threads |
+| Direct buffers and other `Unsafe` memory | `Other` | 2 KB, then 65,546 KB after 64 direct buffers of 1 MiB | `MaxDirectMemorySize` (the heap size by default, [§9](#9-outofmemoryerror-kinds-and-what-each-one-means)) |
+| JIT compiler, symbols, internal, tracking itself | `Compiler`, `Symbol`, `Internal`, `Native Memory Tracking`, … | about 3,200 KB together | nothing you set directly |
+| Native libraries' own `malloc` | none | not tracked | nothing in the JVM |
+| **Total** | `Total` | **134,058 KB**; the process's resident size was 41,424 KB | the container limit, on resident memory |
+
+What to notice: the heap is half of this budget, not all of it, and a direct-buffer burst doubled the total without touching the heap. The total committed is also *above* the resident size here, because a commit is a promise the kernel fills only when pages are written; the next subsection explains both.
+
 ### How it actually works
+
+**Two deaths.** A Java `OutOfMemoryError` happens inside the JVM: an allocation in one of its areas fails, an error object is thrown in one thread, and the process carries on ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)). A container kill happens outside it. On Linux, a container's memory limit is the cgroup's `memory.max`: "If a cgroup's memory usage reaches this limit and can't be reduced, the OOM killer is invoked in the cgroup" [Doc: Linux kernel, Control Group v2](https://github.com/torvalds/linux/blob/master/Documentation/admin-guide/cgroup-v2.rst). The OOM killer ends the process with `SIGKILL`, which cannot be caught, so no Java code runs; Kubernetes then reports the container as `terminated` with `reason: OOMKilled` and `exitCode: 137` [Doc: Kubernetes docs, Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/). The number is the Unix convention for death by a signal, 128 plus the signal number, which the JDK itself follows when it reports a child's exit value: "the best value to return is 0x80 + signal number, because that is what all Unix shells do" [Src: JDK 25, ProcessHandleImpl_unix.c](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/unix/native/libjava/ProcessHandleImpl_unix.c). `SIGKILL` is 9, so 137; `SIGTERM` is 15, so 143. In the lab, a child JVM with a shutdown hook was sent each signal: after `SIGKILL` it exited with 137 and printed nothing after its ready line, and after `SIGTERM` it ran the hook and exited with 143, because the JDK handles `TERM` by running the shutdown sequence and exiting with the signal number plus 128 [Lab: KillSignalTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/KillSignalTest.java) [Src: JDK 25, java.lang.Terminator](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Terminator.java). That is why an OOM kill leaves no evidence from inside: no `OutOfMemoryError`, none of the `-XX:…OnOutOfMemoryError` flags, no heap dump, no shutdown hook, no final flush of a log buffer.
+
+**What the kernel counts.** The memory controller charges a cgroup for "userland memory - page cache and anonymous memory" and for kernel structures such as dentries and inodes [Doc: Linux kernel, Control Group v2](https://github.com/torvalds/linux/blob/master/Documentation/admin-guide/cgroup-v2.rst). For a JVM, the anonymous memory is everything the process has written to: the touched part of the heap, Metaspace, the code cache, every thread's used stack, direct buffers, the collector's tables, the JIT compiler's working memory and whatever native libraries allocate; the areas themselves are [08 §1](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)'s and [Q08.04](08-jvm-memory-and-class-loading.md#q08-04)'s. The resident set size (RSS, the `VmRSS` line of `/proc/<pid>/status`) is the per-process view of the anonymous part, and it is the number to compare with the limit (page cache from memory-mapped files is charged to the cgroup as well).
+
+**Reserved, committed, resident.** The JVM reserves address space for each area's maximum and commits what it means to use; the Troubleshooting Guide's own example is a heap started with `-Xms100m -Xmx1000m`, which reserves 1000 MB and commits 100 MB, "only committed memory is actually used" [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77). Committed is still not resident: Linux gives a committed page physical memory only when it is first written. In the lab, a fresh 64 MB-heap child reported 134,058 KB committed in NMT while its RSS was 41,424 KB, and the test asserts that RSS is below the committed total [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java); [09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) showed the same for the heap with and without `-XX:+AlwaysPreTouch`. Thread stacks show the gap best. Each platform thread reserves a full stack (`-Xss`, 1024 KB on Linux/x64 by default) [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html), but only the pages the thread has used are committed: in the lab, 200 new parked threads added 200 to NMT's thread count and at least 200 × 1024 KB to the stacks' reserved size, but less than a quarter of that to their committed size (20,800 KB, about 104 KB per thread, in one run on 2026-12-14) [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). So "threads × `-Xss`" is a worst case, reached by deep recursion or large frames, not the cost of an idle thread.
+
+**What the JVM reads from the container.** With `-XX:+UseContainerSupport`, on by default on Linux, the JVM determines "the amount of memory and number of processors that are available to a Java process running in docker containers" and sizes itself from them; `-Xlog:os+container=trace` shows what it read [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). Memory becomes the default heap size, a share of the limit set by `MaxRAMPercentage` (25% by default), which [09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) and [Q09.23](09-jvm-garbage-collection.md#q09-23) teach. `Runtime.maxMemory()` reports that heap maximum and nothing else, although its Javadoc calls it "the maximum amount of memory that the Java virtual machine will attempt to use" [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java): in the lab, a child with `-Xmx64m` reported at most 64 MiB, while the same kind of JVM commits more than twice that in total [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java) [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java).
+
+**CPUs: the quota, rounded up.** For processors, HotSpot 25 starts from the CPUs the process may run on (its affinity mask), and if the cgroup has a CPU quota it divides the quota by the period and rounds up: "all results of division are rounded up to the next whole number", and the result "will never exceed the number of active processors" [Src: HotSpot jdk-25-ga, cgroupSubsystem_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/cgroupSubsystem_linux.cpp) [Src: HotSpot jdk-25-ga, cgroupUtil_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/cgroupUtil_linux.cpp). A limit of half a CPU is therefore seen as 1, and 1.5 CPUs as 2. CPU shares are no longer used for this count, and JDK 25 refuses the old switch for them, `-XX:+UseContainerCpuShares`, with `Unrecognized VM option` [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java) (the Version notes have the history). `-XX:ActiveProcessorCount=n` overrides the count and "is honored even if UseContainerSupport is not enabled" [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html); the lab uses it to stand in for a container's CPU limit, and `Runtime.availableProcessors()` returned exactly `n` for 1, 2 and 4 [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java). The Javadoc adds that the value "may change during a particular invocation of the virtual machine" [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java), but the pools below read it once.
+
+**Who sizes from the CPU count.** The man page names two: garbage collection, whose worker counts [09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) covers, and the `ForkJoinPool` common pool [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). Unless the system property `java.util.concurrent.ForkJoinPool.common.parallelism` sets it, the common pool's parallelism is `availableProcessors() - 1`, at least 1 [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). In the lab: 1 CPU gave parallelism 1, 2 CPUs also 1, 4 CPUs 3 [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java). The common pool runs parallel streams and every `CompletableFuture` `…Async` call made without an executor (the pool itself is [13](13-concurrency-executors-and-completablefuture.md)'s subject); application code that sizes its own pools from `availableProcessors()` shrinks the same way. In Java 25, `CompletableFuture` uses the common pool even when its parallelism is 1 (in the lab, the task ran on `ForkJoinPool.commonPool-worker-1`), while Java 8 to 24 started a new thread for every async task when the parallelism was below 2 [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java) [Src: JDK 24, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java).
+
+**Native Memory Tracking (NMT).** NMT is HotSpot's ledger of its own native memory. It is chosen at start-up with `-XX:NativeMemoryTracking=off|summary|detail`: `off` is the default, `summary` "tracks memory usage only by JVM subsystems, such as Java heap, class, code, and thread", and `detail` also tracks "individual CallSite, individual virtual memory region and its committed regions" [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html). It cannot be switched on in a running JVM: in the lab, `jcmd <pid> VM.native_memory summary` against a JVM started without the flag answered `Native memory tracking is not enabled` and still exited with 0, so a script must read the text, not the exit code [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). With it on, `jcmd`'s `VM.native_memory` command takes `summary`, `detail`, `baseline` ("baseline current memory usage, so it can be compared against in later time"), `summary.diff`, `detail.diff`, `statistics` and `scale` [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). In the lab, a JDK 25 summary listed, among others, `Java Heap`, `Class`, `Metaspace`, `Thread`, `Code`, `GC`, `Compiler`, `Internal`, `Other`, `Symbol`, `Native Memory Tracking` and `Arena Chunk`, each with reserved and committed sizes, and the heap's reserved size equal to `-Xmx` [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java); the Troubleshooting Guide describes each category, `Other` being "memory not covered by another category" [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77).
+
+**Baseline and diff: where growth goes.** A snapshot says how big each area is; a leak hunt needs what *changed*. The workflow is a baseline once the service is warm, then `summary.diff` (or `detail.diff`, which names call sites) later, and each line then carries the change after its value [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77). Direct buffers land in `Other`, because the memory behind `ByteBuffer.allocateDirect` comes from `Unsafe.allocateMemory`, which HotSpot implements as `os::malloc(sz, mtOther)` [Src: HotSpot jdk-25-ga, unsafe.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/prims/unsafe.cpp). In the lab, a child took a baseline, allocated 64 direct buffers of 1 MiB and wrote every page: the diff showed `Other` up by 64 MiB (65,536 KB exactly in the runs observed), `Java Heap` unchanged, and the RSS up by about the same amount [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). The `direct` buffer pool of [§9](#9-outofmemoryerror-kinds-and-what-each-one-means) reports the same growth from Java's side, without NMT.
+
+**What NMT cannot see.** "NMT doesn't track memory allocations by non-JVM code" [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77). A JNI library, a compression or crypto library with its own allocator, or code that calls the C library through the Foreign Function & Memory API allocates where the JVM's ledger never looks. The lab shows it directly: a child called `malloc` through the FFM API 64 times for 1 MiB and wrote every page; its RSS grew by at least 90% of 64 MiB, while NMT's committed total grew by less than half of that (about 8 MB in one run, the FFM machinery itself) [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). So the rule from [Q08.04](08-jvm-memory-and-class-loading.md#q08-04) holds: when RSS stays well above NMT's committed total and the gap grows, the growth is in native code or in the C allocator, and the next tools are the operating system's (`pmap`, the allocator's own statistics), not the JVM's. Memory the C allocator keeps after the JVM frees it is the other source of that gap, which `-XX:TrimNativeHeapInterval` addresses on glibc ([Q08.04](08-jvm-memory-and-class-loading.md#q08-04)).
+
+**What NMT costs.** The Troubleshooting Guide states that enabling NMT "will result in a 5-10 percent JVM performance drop" and adds "2 machine words to all malloc memory as a malloc header" [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77); it reports its own overhead as the `Native Memory Tracking` category (107 KB in the lab's small child). `detail` costs more than `summary`, because it records a call stack per allocation site. Treat the published figure as Oracle's estimate, and measure on your own workload before leaving it on.
+
+**The budget method.** Sizing then follows from measurement: run the service at peak load with `summary` tracking, read the committed total minus the `Java Heap` line (the non-heap part), add a headroom for what NMT cannot see and for growth, and give the heap the rest of the limit, as a `MaxRAMPercentage` ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) so that the heap follows the limit when the pod is resized ([49](49-containers-kubernetes-and-aws.md) owns the pod's requests and limits). A headroom of 25–30% of the limit is a common starting point in team guidelines, not a measured constant; replace it with the gap you measure between RSS and NMT's total. `HeapBudget` in the Code below is this arithmetic.
+
 ### Code
+
+**Reading NMT as numbers.** The approach: turn `jcmd`'s text into one record per category, so that a test, a script or a canary check can compare runs instead of a person reading two screens. Steps: (1) treat the "not enabled" answer as a report of its own, because `jcmd` exits with 0 for it; (2) read the `Total:` line; (3) read every line that starts with `-` as a category, with the optional `+N`/`-N` change that `summary.diff` prints after each value; (4) derive the non-heap committed size, the input of the budget.
+
+```java
+package dev.interview.jvm.m10.s10;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+// What `jcmd <pid> VM.native_memory summary` (or `summary.diff`) printed, as numbers: the total and one Amount per
+// category, in KB (the default scale). A diff line carries the change since the baseline after each value
+// ("committed=200149KB +65694KB"); a summary has none, so its deltas are 0. A JVM started without
+// -XX:NativeMemoryTracking answers "Native memory tracking is not enabled", which parses as a disabled report.
+public record NmtReport(boolean enabled, Amount total, Map<String, Amount> categories) {
+
+    public static final String JAVA_HEAP = "Java Heap";
+
+    private static final String DISABLED = "Native memory tracking is not enabled";
+    private static final String AMOUNT = "reserved=(\\d+)KB(?: ([+-]\\d+)KB)?, committed=(\\d+)KB(?: ([+-]\\d+)KB)?";
+    private static final Pattern TOTAL = Pattern.compile("^Total: " + AMOUNT);
+    private static final Pattern CATEGORY = Pattern.compile("^-\\s+(.+?) \\(" + AMOUNT);
+
+    public record Amount(long reservedKb, long reservedDeltaKb, long committedKb, long committedDeltaKb) {}
+
+    public static NmtReport parse(List<String> lines) {
+        if (lines.stream().anyMatch(line -> line.contains(DISABLED))) {
+            return new NmtReport(false, new Amount(0, 0, 0, 0), Map.of());
+        }
+        Amount total = lines.stream()
+                .map(TOTAL::matcher)
+                .filter(Matcher::find)
+                .findFirst()
+                .map(matcher -> amount(matcher, 1))
+                .orElseThrow(() -> new IllegalArgumentException("no 'Total:' line in " + lines));
+        Map<String, Amount> categories = new LinkedHashMap<>();
+        for (String line : lines) {
+            Matcher matcher = CATEGORY.matcher(line);
+            if (matcher.find()) {
+                categories.put(matcher.group(1), amount(matcher, 2));
+            }
+        }
+        return new NmtReport(true, total, Map.copyOf(categories));
+    }
+
+    public Optional<Amount> category(String name) {
+        return Optional.ofNullable(categories.get(name));
+    }
+
+    // Everything the JVM committed outside the Java heap: the part of the container budget that -Xmx does not set.
+    public long nonHeapCommittedKb() {
+        long heap = category(JAVA_HEAP).map(Amount::committedKb).orElse(0L);
+        return total.committedKb() - heap;
+    }
+
+    private static Amount amount(Matcher matcher, int first) {
+        return new Amount(
+                number(matcher.group(first)),
+                number(matcher.group(first + 1)),
+                number(matcher.group(first + 2)),
+                number(matcher.group(first + 3)));
+    }
+
+    private static long number(String digits) {
+        return digits == null ? 0 : Long.parseLong(digits);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/s10/NmtReport.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/s10/NmtReport.java)</sub>
+
+Tests: [Lab: NmtReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NmtReportTest.java) (lines copied from a real summary and a real diff), and [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java), which parses live `jcmd` output from child JVMs.
+
+**The commands behind it.** The approach: switch tracking on at start-up in a canary or a reproduction, take a baseline once the service is warm, and diff after the growth you are hunting. Steps: (1) start with `summary`; (2) baseline after warm-up; (3) `summary.diff` at peak or hours later, compared with the RSS of the same moment.
+
+```bash
+java -XX:NativeMemoryTracking=summary -XX:MaxRAMPercentage=60 -jar payments.jar
+jcmd <pid> VM.native_memory baseline
+# hours later, or at peak
+jcmd <pid> VM.native_memory summary.diff scale=MB
+grep VmRSS /proc/<pid>/status
+```
+
+Options: [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). The lines that matter from the lab's direct-buffer child (2026-12-14, KB; other categories omitted):
+
+```text
+Total: reserved=1573741KB +65690KB, committed=200149KB +65694KB
+-                 Java Heap (reserved=65536KB, committed=65536KB)
+-                     Other (reserved=65546KB +65536KB, committed=65546KB +65536KB)
+```
+
+Read it from the top: the total grew by 64 MiB, the heap did not move, and `Other`, where direct buffers are counted, carries the whole change [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). Had the RSS grown by 64 MiB with a flat total, the growth would have been outside NMT.
+
+**The budget as arithmetic.** The approach: make the sizing rule explicit and testable instead of a number copied between services. Steps: (1) take the container limit and the measured non-heap committed size at peak; (2) reserve the headroom fraction of the limit; (3) give the heap what remains, as a percentage rounded down, and refuse a limit that leaves nothing.
+
+```java
+package dev.interview.jvm.m10.s10;
+
+// The budget method for a container: the limit pays for the whole process, so the heap gets what is left after the
+// memory measured outside the heap (NMT's committed total minus the Java heap, taken under peak load) and a headroom
+// for what NMT cannot see (native libraries, the C allocator). The result is a -XX:MaxRAMPercentage value, rounded
+// down, because that flag sizes the heap as a share of the limit the JVM reads from the container.
+public final class HeapBudget {
+
+    private HeapBudget() {}
+
+    public static int maxRamPercentage(long containerLimitBytes, long nonHeapBytes, double headroomFraction) {
+        if (containerLimitBytes <= 0 || nonHeapBytes < 0) {
+            throw new IllegalArgumentException("limit must be positive and non-heap memory non-negative");
+        }
+        if (headroomFraction < 0 || headroomFraction >= 1) {
+            throw new IllegalArgumentException("headroom must be a fraction in [0, 1): " + headroomFraction);
+        }
+        long headroomBytes = (long) (containerLimitBytes * headroomFraction);
+        long heapBytes = containerLimitBytes - nonHeapBytes - headroomBytes;
+        if (heapBytes <= 0) {
+            throw new IllegalArgumentException("no room for a heap: non-heap " + nonHeapBytes + " + headroom "
+                    + headroomBytes + " >= limit " + containerLimitBytes);
+        }
+        return (int) (heapBytes * 100 / containerLimitBytes);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/s10/HeapBudget.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/s10/HeapBudget.java)</sub>
+
+Tests: [Lab: HeapBudgetTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/HeapBudgetTest.java): a 2048 MiB limit with 400 MiB measured outside the heap and a 25% headroom gives `MaxRAMPercentage=55`; with no headroom it would be 80, which leaves nothing for memory NMT cannot see.
+
 ### Failure modes and operations
+
+- **The heap fits, the process does not.** With `-Xmx` at or near the limit, the total crosses the limit as soon as the heap grows into its maximum, so the kill comes at the first peak, not at start-up, and it leaves no `OutOfMemoryError` and no dump ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs) owns the sizing rule) [Lab: KillSignalTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/KillSignalTest.java). Raising the limit without changing the heap's share only moves the date, because `MaxRAMPercentage` grows the heap with it.
+- **Direct memory follows the heap.** With no `MaxDirectMemorySize`, the direct-buffer limit equals the maximum heap ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)), so heap and direct buffers together may reach about twice the heap. Under load, a slow downstream makes response buffers pile up; with a container limit below that worst case, the kernel kill comes before the Java error [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java) [Src: JDK 25, jdk.internal.misc.VM](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/misc/VM.java). An explicit limit that fits the budget turns the kill into a Java error with a message.
+- **Thread count under load.** Each platform thread commits the stack pages it touches, about 104 KB for an idle thread in the lab, more for deep call chains, up to `-Xss` [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). An unbounded pool or a thread per request ([13](13-concurrency-executors-and-completablefuture.md)) grows resident memory with traffic, and the `Thread` line of an NMT diff shows it with the count.
+- **Native libraries.** Memory allocated by native code never appears in NMT [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java), so a budget built only from NMT is short by exactly the part that is hardest to see. The signal is a widening gap between RSS and NMT's committed total over time.
+- **Pools that shrink with a CPU limit.** A quota of 0.5 or 1 CPU makes `availableProcessors()` 1, the common pool's parallelism 1, and every pool sized from the CPU count minimal [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java). Under load, parallel work queues behind one worker; the Production scenario below is this incident.
+- **NMT left at `detail` in production.** It costs CPU and memory on every native allocation, and Oracle's figure is a 5–10% slowdown [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77). Use `summary` in a canary, and `detail` in a reproduction.
+- **Configuration, observability and deployment.** Configuration: the heap as `MaxRAMPercentage` from the budget, explicit `MaxDirectMemorySize` and `MaxMetaspaceSize` ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)), pool sizes set explicitly where the CPU count is small, and `-XX:NativeMemoryTracking=summary` on the canary; all are start-up flags, so each change is a restart, rolled out like code. Observability: the container's restart count with the last exit code and reason (137 and `OOMKilled` for a kernel kill, 3 for `ExitOnOutOfMemoryError`, 143 for a stop), resident memory per pod as a trend next to the heap after collection, and `availableProcessors()` logged once at start-up; dashboards are [44](44-observability-logging-metrics-slos.md)'s. Deployment: a kill takes requests in flight with it and skips every shutdown hook [Lab: KillSignalTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/KillSignalTest.java), so clients need retries on another instance and the work must be idempotent ([42](42-resilience-patterns.md)); a pod's memory request and limit, and what the scheduler does with them, are [49](49-containers-kubernetes-and-aws.md)'s.
+
+> [!IMPORTANT]
+> **Production scenario: the batch that became sequential after "right-sizing".** *As the interviewer frames it:* "To cut costs, we moved our pricing service from 4-CPU VMs to pods with `cpu: 500m` as the limit. Memory is fine and nothing errors, but the nightly repricing job, which uses `parallelStream()` and `CompletableFuture.supplyAsync` without an executor, went from 20 minutes to almost 3 hours, and request latency during the job doubled. CPU usage on the pod shows it pinned at its limit only some of the time. What happened?"
+> **Reasoning.** Start from what the JVM thinks it has. HotSpot rounds a CPU quota up, so 500m is seen as one processor [Src: HotSpot jdk-25-ga, cgroupUtil_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/cgroupUtil_linux.cpp), and with one processor the common pool's parallelism is 1 [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java) [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java). The job's parallel streams and async stages, which ran on three workers before, now share one, and so does every request that uses an async stage; work that waits on I/O inside those stages holds the only worker while it waits, which is why the CPU is not even saturated. Evidence that confirms it in minutes: `availableProcessors()` and `ForkJoinPool.getCommonPoolParallelism()` logged at start-up, and a thread dump ([§7](#7-thread-dumps-states-deadlocks-and-contention)) showing a single `ForkJoinPool.commonPool-worker-1` while dozens of tasks wait. On Java 17 or 21 the same move looks different: with parallelism below 2, `CompletableFuture` started a new thread for each async task [Src: JDK 21, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java), so the dump would show hundreds of short-lived threads instead. The fix is to stop letting the CPU count decide: give blocking work its own bounded executor ([13](13-concurrency-executors-and-completablefuture.md)), size CPU-bound pools explicitly, and either give the pod at least as many CPUs as the job needs in parallel or accept a longer batch window; `-XX:ActiveProcessorCount` can restore the old count, but it lies to every pool, GC threads included ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)), so the quota then throttles them. This differs from [Q10.28](#q10-28), which asks what the JVM reads from the container, and from [09 §4](09-jvm-garbage-collection.md#4-hotspot-collectors-and-how-the-jvm-picks-one), where the CPU count changes the collector.
+
+> [!NOTE]
+> **Version notes.** Java 8 before update 191: no container support, so a JVM sized its heap and its pools from the host's memory and CPUs. Java 10 (and 8u191): container support, `-XX:-UseContainerSupport` to switch it off, and `-XX:ActiveProcessorCount` (JDK-8146115), with the CPU count calculated "from any specified cpu sets, cpu shares or cpu quotas" [Doc: JDK 10 release notes](https://www.oracle.com/java/technologies/javase/10-relnote-issues.html) [Doc: JDK 8u191 release notes](https://www.oracle.com/java/technologies/javase/8u191-relnotes.html). Java 15: support for cgroup v2 arrives in HotSpot [Src: HotSpot jdk-15-ga, cgroupV2Subsystem_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-15-ga/src/hotspot/os/linux/cgroupV2Subsystem_linux.cpp), and the 11 update line has it too [Src: jdk11u, cgroupV2Subsystem_linux.cpp](https://github.com/openjdk/jdk11u/blob/master/src/hotspot/os/linux/cgroupV2Subsystem_linux.cpp); an older JVM on a cgroup v2 host does not see the limits. Java 19: CPU shares are ignored when counting processors (JDK-8281181), with `-XX:+UseContainerCpuShares` to restore the old behavior [Doc: JDK 19 release notes](https://www.oracle.com/java/technologies/javase/19-relnote-issues.html); Java 25 no longer accepts that flag [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java). Java 8 to 24: `CompletableFuture`'s default executor was a new thread per task when the common pool's parallelism was below 2 [Src: JDK 8u, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/CompletableFuture.java) [Src: JDK 24, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). Java 25 (default): it always uses the common pool [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java) [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java).
+
 ### Best practices and anti-patterns
+
+- Do read the exit code and the termination reason before any memory change, because 137 with `OOMKilled` (the kernel, resident memory), 3 (`ExitOnOutOfMemoryError`) and 143 (a stop) need three different investigations [Doc: Kubernetes docs, Assign Memory Resources](https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/) [Lab: KillSignalTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/KillSignalTest.java).
+- Do size the heap from measurements: NMT's non-heap committed total at peak plus a headroom, with the heap as the rest of the limit, because the heap is only one of the process's areas and the others have no single flag [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java) [Lab: HeapBudgetTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/HeapBudgetTest.java).
+- Do run a canary or a reproduction with `-XX:NativeMemoryTracking=summary` and take a baseline after warm-up, because NMT cannot be switched on later and only a diff shows which area grows [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java).
+- Do plot resident memory next to NMT's committed total, because a growing gap is the only sign of native memory NMT cannot see [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77).
+- Do set `MaxDirectMemorySize` explicitly in containers, because the default follows the heap and the pair can outgrow the limit before either produces a Java error ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)).
+- Do log `availableProcessors()` and the pool sizes at start-up and size important pools explicitly, because a fractional CPU limit is rounded up to a small count and the defaults shrink with it [Src: HotSpot jdk-25-ga, cgroupUtil_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/cgroupUtil_linux.cpp) [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java).
+- Do not raise `-Xmx` after an `OOMKilled`, because the heap was not what failed and a bigger heap leaves less of the limit for the area that grew.
+- Do not use `-XX:ActiveProcessorCount` to give the JVM more CPUs than the quota, because every pool, the GC's included, then runs more threads than the quota lets run at once.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M10-10 -->
+
+- *"Exit code 137 means Java ran out of memory."* It means the process died from `SIGKILL` (128 + 9) [Src: JDK 25, ProcessHandleImpl_unix.c](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/unix/native/libjava/ProcessHandleImpl_unix.c) [Lab: KillSignalTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/KillSignalTest.java); with `OOMKilled`, the sender was the kernel enforcing the container's limit on the whole process. The JVM threw nothing. The myth exists because both are called "OOM" on dashboards, and before container support (Java 8 before update 191) a JVM sized from the host's memory really did grow its heap into the limit.
+- *"If the heap is fine, memory is fine."* The heap was half of the lab child's committed memory, and 64 direct buffers doubled the total without moving the heap [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). The myth comes from the tooling: heap graphs and `Runtime` methods are what every metrics library publishes first, and `Runtime.maxMemory()` reports only the heap, although its Javadoc speaks of "the maximum amount of memory that the Java virtual machine will attempt to use" [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java) [Lab: ContainerErgonomicsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/ContainerErgonomicsTest.java).
+- *"NMT shows all the memory the process uses."* It shows what the JVM allocates; memory a native library takes with `malloc` was resident but absent from NMT in the lab [Doc: Java 25 Troubleshooting Guide, Native Memory Tracking](https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77) [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). NMT's committed total is not the RSS either: it was above the RSS in a fresh child, because committed pages become resident only when written. The name "Native Memory Tracking" suggests all native memory; it tracks the JVM's own.
+- *"Each thread costs `-Xss` of memory."* A thread reserves its stack size, but commits only what it touches: about 104 KB per idle thread in the lab, against 1024 KB reserved [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java). The rule of thumb comes from the reserved number, which tools such as NMT print first; it is still the right worst case for code with deep recursion.
+- *"A 0.5-CPU limit gives the JVM half a processor's worth of threads."* The count is a whole number, rounded up, so the JVM sees 1 and sizes for 1 [Src: HotSpot jdk-25-ga, cgroupUtil_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/cgroupUtil_linux.cpp); the quota then decides how much of each period that one thread may run. The confusion comes from Kubernetes CPU units, which are fractional, while thread counts are not.
+
+Questions that drill this section: [Q10.25](#q10-25), [Q10.26](#q10-26), [Q10.27](#q10-27), [Q10.28](#q10-28); the peak-hour OOM drill of the playbook is [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom).
 
 ## 11. A troubleshooting playbook: CPU spikes, slow leaks and peak-hour OOM
 <!-- TASK: SEC-M10-11 -->

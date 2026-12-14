@@ -1642,6 +1642,24 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/nio/Bits.java
 - https://github.com/torvalds/linux/blob/master/Documentation/admin-guide/cgroup-v2.rst
 - https://www.oracle.com/java/technologies/javase/8u92-relnotes.html
+- https://docs.oracle.com/en/java/javase/25/troubleshoot/diagnostic-tools.html#GUID-1F53A50E-86FF-491D-A023-8EC4F1D1AC77
+- https://github.com/openjdk/jdk/blob/jdk-15-ga/src/hotspot/os/linux/cgroupV2Subsystem_linux.cpp
+- https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java
+- https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/cgroupSubsystem_linux.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/cgroupUtil_linux.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/prims/unsafe.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Terminator.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/unix/native/libjava/ProcessHandleImpl_unix.c
+- https://github.com/openjdk/jdk11u/blob/master/src/hotspot/os/linux/cgroupV2Subsystem_linux.cpp
+- https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/CompletableFuture.java
+- https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/
+- https://www.oracle.com/java/technologies/javase/10-relnote-issues.html
+- https://www.oracle.com/java/technologies/javase/19-relnote-issues.html
+- https://www.oracle.com/java/technologies/javase/8u191-relnotes.html
 
 ## 17 spring-transactions
 
