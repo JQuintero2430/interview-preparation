@@ -2739,27 +2739,380 @@ Questions that drill this section: [Q10.22](#q10-22), [Q10.27](#q10-27), [Q10.29
 <!-- TASK: QB-M10-01 -->
 <a id="q10-01"></a>
 ### Q10.01 · Concept · How does the JVM run your bytecode: the interpreter, C1, C2 and tiered compilation
+<!-- ledger: core-java-240-01-11 -->
+
+An interviewer asks: "`javac` turns Java into bytecode, so what actually runs on the CPU, and what does the JIT compiler compile, and when?" Explain the interpreter, the C1 and C2 compilers and tiered compilation in HotSpot.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Every method starts in the **interpreter**, which executes bytecode one instruction at a time and records a **profile**: how often the method is called, how often its loops turn, which branches are taken and which classes arrive at each call. A method that runs often is compiled to native machine code for the host CPU, in background compiler threads, while the program keeps running: first by **C1**, a fast compiler that optimizes lightly and, at tier 3, adds code that keeps profiling; then, once the profile is rich enough, by **C2**, which optimizes aggressively by betting on that profile (tier 4). That progression is **tiered compilation**. The JIT compiles one method at a time, never the whole program, most methods are never compiled at all, and C2 code is thrown away when one of its bets fails.
+
+**Full explanation.** The specification leaves all of this open: the JVMS defines what each bytecode instruction means and lists "just-in-time, or JIT, code generation" as one way an implementation may run it [Doc: JVMS 25 §2.13](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.13). Everything below is HotSpot's design ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)).
+
+HotSpot 25 has five execution levels: 0 the interpreter, 1 C1 without profiling, 2 C1 with invocation and loop counters only, 3 C1 with full profiling, and 4 C2, "full profile guided optimization" [Src: HotSpot jdk-25-ga, compilationPolicy.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.hpp). The usual path is 0 → 3 → 4. A method moves from 0 to 3 after about 200 calls, or 100 calls once calls plus loop iterations pass 2,000, and from 3 to 4 at 5,000, or 600 and 15,000; the policy multiplies these thresholds by a factor that grows with the compile queue, so a burst of new code is compiled less eagerly [Src: HotSpot jdk-25-ga, compiler_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compiler_globals.hpp) [Src: HotSpot jdk-25-ga, compilationPolicy.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.hpp). The same source gives the deviations: a method goes to level 2 when C2's queue is long, and a trivial method is compiled at level 1 and stays there, because C2 would produce the same code. In the lab, a 6-byte static method called two million times was compiled at tier 3, then at tier 4, and the tier-3 code was then retired [Lab: TieredCompilationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java); [Q10.02](#q10-02) reads that output line by line.
+
+Three details complete the picture. Compilation is asynchronous: a hot method waits in a queue while the caller keeps running at its current level, and the compiler threads are sized from the processor count, 2 of them even on one CPU [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java) [Lab: CompilerThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CompilerThreadsTest.java). A method that is called once but loops for a long time is compiled by **on-stack replacement (OSR)**, which lets the running call jump from the interpreter into compiled code in the middle of the loop [Lab: TieredCompilationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java). And compiled code lives in the **code cache**, a native memory area outside the heap ([Q10.05](#q10-05)).
+
+Why two compilers: C1 produces decent code quickly, which shortens the time spent in the interpreter, and its tier-3 code gathers the profile; C2 takes longer per method but uses that profile to inline across calls, drop branches that never ran and turn virtual calls into direct ones ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization), [Q10.03](#q10-03)). The gap is large: in the lab, the same loop took about ten times longer with `-Xint`, which turns the compilers off, than in the default mode (wall time of the child JVM, two runs each, 2026-12-11) [Lab: TieredCompilationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java).
+
+A common one-line answer, "the JIT compiles bytecode into executable code", leaves out what matters in an interview: the output is native machine code for one method at a time; it is chosen by counters and a profile collected first in the interpreter and in tier-3 code; and C2's code is speculative, so a failed bet sends execution back to the interpreter (**deoptimization**, [§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)). Compiling before the program runs is a different technique: HotSpot 25 can cache loaded classes and profiles ahead of time, but not compiled code ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache), [Q10.07](#q10-07)).
+
+**Follow-ups an interviewer will ask.**
+- *Why not compile every method with C2 at once?* Compilation costs CPU and code-cache space, and C2 needs a profile that does not exist yet. `-Xcomp` compiles every method on its first call, and the man page calls it a "Testing mode to exercise JIT compilers" that "should not be used in production environments" [Doc: java 25 man page, extra options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#extra-options-for-java).
+- *Once a method is compiled by C2, does it stay compiled?* No. When a speculation fails (a branch that never ran is taken, a new receiver class arrives) or a class load breaks an assumption, the code is made not entrant and the method runs in the interpreter until it is compiled again [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java) ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization), [Q10.04](#q10-04)).
+- *How do you see what the JIT is doing?* `-XX:+PrintCompilation`, or `-Xlog:jit+compilation=info:file=…` to a file; `jcmd <pid> Compiler.queue` and `jcmd <pid> Compiler.codecache` on a running JVM [Lab: TieredCompilationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java) [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html).
+- *Is tiered compilation new?* It is already the default in Java 8's server VM [Doc: java 8 man page](https://docs.oracle.com/javase/8/docs/technotes/tools/unix/java.html); what changed since are the segmented code cache (9) and the ahead-of-time cache (24 and 25) ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) Version notes).
+
+**Trap to avoid.** Saying "Java is interpreted" or "the JIT compiles the application at start-up". Both miss the point interviewers probe: compilation is per method, driven by counters, guided by a profile, and reversible.
+
+</details>
 
 <a id="q10-02"></a>
 ### Q10.02 · Output · What does `-XX:+PrintCompilation` print for this hot method and this long loop: tiers, `%` and "made not entrant"
 
+`main` calls `discount` a million times, then calls `settle` once with a loop of 200 million iterations. The program runs in a fresh JVM with `-XX:+PrintCompilation`, and `-XX:CompileOnly` limits compilation to the two methods (`-XX:CompileCommand=quiet` hides the echo of that option). Which lines does the JVM print for `discount` and `settle`, in which order, and what do `%`, `@ 4`, the tier column and the two kinds of "made not entrant" mean?
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/outputs/Q10_02.java
+    static int discount(int cents) {
+        return cents - cents / 10;
+    }
+
+    static long settle(int days) {
+        long balance = 0;
+        for (int day = 0; day < days; day++) {
+            balance += (day % 7 == 0) ? 3 : 1;
+        }
+        return balance;
+    }
+
+    public static void main(String[] args) {
+        long total = 0;
+        for (int i = 0; i < 1_000_000; i++) {
+            total += discount(i);
+        }
+        System.out.println(total);
+        System.out.println(settle(200_000_000));
+    }
+```
+
+```bash
+java -XX:+PrintCompilation -XX:CompileCommand=quiet \
+     -XX:CompileOnly=dev.interview.jvm.m10.outputs.Q10_02::discount,dev.interview.jvm.m10.outputs.Q10_02::settle \
+     dev.interview.jvm.m10.outputs.Q10_02
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** One run printed this (2026-12-14, package shortened); five manual runs printed the same lines with other timestamps:
+
+```text
+22    1     n 0       jdk.internal.vm.Continuation::enterSpecial (native)   (static)
+22    2     n 0       jdk.internal.vm.Continuation::doYield (native)   (static)
+24    3       3       Q10_02::discount (7 bytes)
+25    4       4       Q10_02::discount (7 bytes)
+25    3       3       Q10_02::discount (7 bytes)   made not entrant: not used
+450000000000
+56    5 %     3       Q10_02::settle @ 4 (34 bytes)
+56    6       3       Q10_02::settle (34 bytes)
+56    7 %     4       Q10_02::settle @ 4 (34 bytes)
+59    5 %     3       Q10_02::settle @ 4 (34 bytes)   made not entrant: OSR invalidation of lower level
+366    7 %     4       Q10_02::settle @ 4 (34 bytes)   made not entrant: uncommon trap
+257142858
+```
+
+What is fixed in every run: the two numbers; for `discount`, C1 code (tier 3, or tier 2 on a busy machine), then tier-4 code, then the C1 version retired as `not used`, and no `%`; for `settle`, OSR compilations marked `%` at `@ 4`, a tier-4 OSR version, and that version retired by an `uncommon trap` when the loop ends. Timestamps and compile ids vary. `discount` gets hot by being called; `settle` is called once, so only its loop can make it hot, and only on-stack replacement can move that one running call into compiled code.
+
+**Full explanation.** The columns are those of `CompileTask::print_impl`: milliseconds since start, the compile id, five attribute columns (`%` OSR, `s` synchronized, `!` has an exception handler, `b` blocking, `n` native wrapper), the tier, the method with its bytecode size, and an optional message [Src: HotSpot jdk-25-ga, compileTask.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compileTask.cpp) ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) reads each one). A "made not entrant" line is not a compilation: it repeats the id of the code it retires, so `5 %` on the fourth `settle` line points back at the first.
+
+- **The two `Continuation` lines** are native wrappers (`n`, tier 0) that HotSpot prints at start-up whatever `CompileOnly` says; they are not part of the program. The lab's tests ignore them.
+- **`discount`** crosses the invocation threshold of tier 3 (200 calls by default), is compiled by C1 with profiling, then crosses the tier-4 thresholds and is compiled by C2. Once the C2 code is installed, the tier-3 code is made not entrant with the reason `not used` [Src: HotSpot jdk-25-ga, compilationPolicy.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.hpp) [Src: HotSpot jdk-25-ga, compiler_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compiler_globals.hpp). On a loaded machine C1 can pick the queued task up late and compile it at tier 2 instead, which is why the test also permits 2 then 4 ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) Code).
+- **`settle`** is invoked once, so its invocation counter stays at 1; its back-edge counter, incremented on every jump back to the loop header, crosses `Tier3BackEdgeThreshold` (60,000) and later, once the loop runs in tier-3 code, `Tier4BackEdgeThreshold` (40,000) [Src: HotSpot jdk-25-ga, compiler_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compiler_globals.hpp) [Src: HotSpot jdk-25-ga, compilationPolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.cpp). Each crossing produces an OSR compilation, marked `%`, whose entry point is the loop header at bytecode index 4: in `javap -c`, `4: iload_3` is the loop test and `29: goto 4` the back edge.
+- **The plain tier-3 line for `settle`** (id 6) comes from the same loop event: the policy "also check[s] if there's been enough calls" and raises the regular method's level to the OSR level, so that later calls would not need OSR "during each invocation of the method" [Src: HotSpot jdk-25-ga, compilationPolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.cpp). It is never used here, because `settle` is never called again. The test does not assert it.
+- **`OSR invalidation of lower level`**: when the tier-4 OSR version exists, the tier-3 OSR version is retired.
+- **`uncommon trap`**: during 200 million iterations the profile never saw the loop exit, so C2 compiled the exit as an uncommon trap. When the loop finally ends, the trap fires and the code is retired. With `-Xlog:deoptimization=debug` the same run logs `trap_bci=6 osr_bci=4 unstable_if reinterpret`: bytecode 6 is the `if_icmpge` that leaves the loop ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization) explains reasons and actions).
+
+The test runs the program in a child JVM and asserts the invariants above: the two numbers, the permitted tier sequences for `discount` with every C1 version retired as `not used`, the OSR index 4 on every `%` line of `settle`, a tier-4 OSR version and its retirement by `uncommon trap` [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java). It passed in 3 of 3 runs and once with six CPU-bound processes on four CPUs (2026-12-14).
+
+**Follow-ups an interviewer will ask.**
+- *What would `-XX:TieredStopAtLevel=1` print?* Only tier-1 lines: C1 without profiling, no C2, so no `made not entrant: not used` pairs [Lab: TieredCompilationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java). With `-Xint`, no line for either method at all.
+- *Why does the JVM bother with OSR?* Without it, a long loop in a method called once would stay in the interpreter for its whole run, because the compiled version would only be used on the next call. A batch job's `main` is the classic case.
+- *Is a `made not entrant: uncommon trap` line a problem?* One is normal: C2 bet that a path never runs and lost once. Many for the same method mean a bet that keeps failing; [Q10.04](#q10-04) is such a case, and the JFR `jdk.Deoptimization` event records each one in production [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc).
+
+**Trap to avoid.** Reading compile ids or timestamps as part of the answer, or expecting `discount` and `settle` to look alike. One method is hot by calls, the other by one loop, and the output differs because of that.
+
+</details>
+
 <a id="q10-03"></a>
 ### Q10.03 · Concept · Inlining and devirtualization: monomorphic, bimorphic and megamorphic call sites, and why a third implementation can slow a hot path
+
+A hot loop calls `fees.calculate(order)` through a `FeeCalculator` interface. For years there was one implementation; after two new markets add two more, the call site shows up in CPU profiles although its code did not change. Explain inlining, how HotSpot devirtualizes interface and virtual calls, and when a third implementation does and does not slow the path.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** **Inlining** copies a callee's body into its caller, so the optimizer sees both as one piece of code; it is the optimization most others depend on. A virtual or interface call cannot be inlined as such, because its target depends on the receiver's class at run time, so C2 uses the receiver classes recorded at that call site. One class seen (**monomorphic**): a class check plus the inlined method. Two (**bimorphic**): two checks, both inlined. More, in comparable shares (**megamorphic**): an ordinary virtual call, and nothing behind it can be inlined. A third implementation slows the path only when all three really arrive at the same call site; ten implementations of which one reaches that site cost nothing.
+
+**Full explanation.** A call is a wall for the optimizer: C2 cannot see what the callee does with an argument. After inlining, escape analysis, null-check and range-check elimination and loop optimizations work across what was a call. In the lab, an object passed to an inlined method was never allocated, while the same object passed to a method kept out of line was allocated on every iteration [Lab: EscapeAnalysisTest](../labs/jvm/src/test/java/dev/interview/jvm/m08/s03/EscapeAnalysisTest.java) ([08 §3](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement)). C2 inlines a callee up to `MaxInlineSize` (35) bytes of bytecode at an ordinary site and up to `FreqInlineSize` (325) at a frequent one, at most `MaxInlineLevel` (15) levels deep [Src: HotSpot jdk-25-ga, bytecodeInfo.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/bytecodeInfo.cpp) [Src: HotSpot jdk-25-ga, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/c2_globals.hpp).
+
+`invokevirtual` and `invokeinterface` pick the method from the receiver's class through dispatch tables ([01 §8](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch)). To inline anyway, HotSpot uses two sources of knowledge [Src: HotSpot jdk-25-ga, doCall.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp):
+
+| What HotSpot knows | What C2 compiles | When the assumption breaks |
+|---|---|---|
+| Class hierarchy analysis: only one loaded class implements the method | a direct, inlined call, with a recorded dependency | loading a second implementation invalidates the compiled code at once |
+| Type profile: one receiver class at this site | class check, inlined method, uncommon trap (`class_check`) | the trap fires, the code is recompiled |
+| Type profile: two classes | two checks, both inlined, trap (`bimorphic`) for a third | the trap fires, the code is recompiled |
+| More classes than the profile holds (`TypeProfileWidth` 2), none above 90% | a virtual call through the table | nothing to break: this is the slow, general code |
+| More classes, one with at least 90% of the calls | that class inlined behind a check, the rest by a virtual call | — |
+
+Rows: [Src: HotSpot jdk-25-ga, doCall.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp) [Src: HotSpot jdk-25-ga, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/c2_globals.hpp) [Src: HotSpot jdk-25-ga, dependencies.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/dependencies.hpp).
+
+The lab shows the three profile cases at one call site, `shape.area()` in a loop, with all three classes loaded in every run so that only the profile differs: one class seen gave `inline (hot)` of `Circle.area`; two gave `inline (hot)` of both; three in equal shares gave `failed to inline: virtual call` [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java). For class hierarchy analysis, a hot caller of a non-`final` method with no loaded subclass inlined it, and loading a subclass, without calling it, invalidated the caller's C2 code [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java).
+
+So the payment story is about the *site*: while every order went through the one calculator, the call was inlined; with three markets sharing the loop in comparable proportions, it became a table dispatch, and every optimization that the inlined body allowed went with it. The cost is per call, so it appears as CPU under load, not as errors ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization) Failure modes).
+
+**Follow-ups an interviewer will ask.**
+- *How do you confirm a megamorphic site?* `-XX:+UnlockDiagnosticVMOptions -XX:+PrintInlining` on a staging run shows `failed to inline: virtual call` for it; in production, the site and its callees are hot in a CPU profile ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)). Diagnostic options "are not supported", so keep them out of production command lines [Doc: java 25 man page, advanced options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-options-for-java).
+- *Should I mark classes `final` so calls get inlined?* No: class hierarchy analysis already inlines a method with a single loaded implementation, `final` or not [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java). Use `final` or a sealed hierarchy for the design, not for speed.
+- *What can you do about a hot megamorphic site?* Measure first ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)). If it matters, keep each site's population uniform, for example by grouping work by type so each loop sees one class, or by moving the type decision out of the hot loop. Raising `TypeProfileWidth` or inlining flags is not the fix: larger compiled methods fill the code cache faster ([Q10.05](#q10-05)).
+- *Does C1 devirtualize too?* Only from the class hierarchy: C1 inlines a virtual call when class hierarchy analysis finds a single target (recording the same kind of dependency) or the call binds statically, and prints `failed to inline: no static binding` for the rest [Src: HotSpot jdk-25-ga, c1_GraphBuilder.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/c1/c1_GraphBuilder.cpp). Using the receiver-type profile is C2's [Src: HotSpot jdk-25-ga, doCall.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/doCall.cpp).
+
+**Trap to avoid.** "Interfaces and virtual calls are slow." A call site that sees one or two classes compiles to a class check plus inlined code; only a site that genuinely sees many is a dispatch.
+
+</details>
 
 <a id="q10-04"></a>
 ### Q10.04 · Bug hunt · A hot method gets slower every time a rare error path runs: find the deoptimization
 
+A pricing service calls `rateFor` millions of times an hour. A few times a minute a client sends an unknown tier, and the code "handles" it below. The service's start script contains `-XX:-OmitStackTraceInFastThrow`, added last year "so every exception in the logs has its stack trace". Latency graphs show a small spike on the pricing path at each unknown tier, and the spikes do not fade with uptime. Find the bug.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/outputs/Q10_04.java
+    // The code under review: an unknown tier is "handled" by catching the exception the array access throws.
+    static int rateFor(int tier) {
+        try {
+            return RATE_BY_TIER[tier];
+        } catch (ArrayIndexOutOfBoundsException unknownTier) {
+            lastError = unknownTier; // kept for the error log
+            return DEFAULT_RATE;
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The unknown tier is handled by an *implicit* exception, the `ArrayIndexOutOfBoundsException` that the array access throws. In C2 code that throw is an uncommon trap: the frame is deoptimized and the call finishes in the interpreter. With the default flags C2 stops trapping after the first recompilation and throws a preallocated exception instead, which has no stack trace. With `-XX:-OmitStackTraceInFastThrow` that shortcut is forbidden, so HotSpot keeps the compiled code and traps with action `none` on *every* throw. Every unknown tier pays a deoptimization, for the life of the JVM. Fix the code: check the index explicitly, so the rare case is an ordinary branch.
+
+**Full explanation.** Follow the rare call through C2, using [§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)'s vocabulary.
+
+1. While no unknown tier has arrived, C2 compiles the bounds check of `RATE_BY_TIER[tier]` with an uncommon trap on the failing side: the profile says it never fails.
+2. The first unknown tier fires that trap (reason `range_check`); the compiled method is made not entrant and recompiled.
+3. In the new compilation the throw is "hot": the method has a local handler and the reason has trapped in it before [Src: HotSpot jdk-25-ga, graphKit.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/graphKit.cpp). Two paths remain. If the method may omit stack traces, C2 throws a preallocated `ArrayIndexOutOfBoundsException` inside compiled code and clears its message: fast, but the exception carries nothing. If it may not, and `-XX:-OmitStackTraceInFastThrow` is exactly what says so [Src: HotSpot jdk-25-ga, ciMethod.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/ci/ciMethod.cpp), C2 emits a trap with `Action_none`, under the source comment "We cannot afford to take too many traps here. Suffer in the interpreter instead." [Src: HotSpot jdk-25-ga, graphKit.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/graphKit.cpp).
+4. `Action_none` means "just interpret, do not invalidate nmethod" [Src: HotSpot jdk-25-ga, deoptimization.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/deoptimization.hpp). The code is never recompiled, so the trap stays, and every unknown tier pays for a deoptimization: the compiled frame, plus the frames of every method inlined into it, rebuilt as interpreter frames, and the rest of the call run in the interpreter. The usual brakes on repeated deoptimization ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)) limit recompilations, and here nothing recompiles.
+
+The lab runs `rateFor` hot in 12 rounds of 200,000 calls, each followed by one unknown tier. With `-XX:-OmitStackTraceInFastThrow`, one run logged a trap per unknown tier: the first `range_check make_not_entrant`, the next eleven `range_check none`, all from the same compiled code; every logged exception had its two frames and its message. With the default flags, the first unknown tier trapped once, the recompiled code never trapped again, and from the second round on the logged exception had `0 frames, message null` (2026-12-14) [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java). The test asserts at least 10 traps of reason `range_check` with at least 9 of action `none` for the first case, and for the second at most 3 traps and an empty last trace; both passed in 3 of 3 runs and under CPU load.
+
+That is the trade the flag makes, and why it gets turned off: the default saves the trap but logs a bare exception with no message and no frames, which is the "exception without a stack trace" that [06 §4](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors) explains from the exception side. Neither setting fixes the code. An expected condition (an unknown tier) handled by catching a JVM-thrown exception pays either in deoptimizations or in useless logs, plus the exception's own cost ([Q06.11](06-java-exceptions-strings-io.md#q06-11)).
+
+How you would find it without reading the code first: the evidence is the trap count. `-Xlog:deoptimization=debug` in staging, or the `jdk.Deoptimization` events of a continuous flight recording in production (enabled in the default settings [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc)), show the same method and bytecode index again and again, with reason `range_check` (or `null_check`, `class_check`, `div0_check` for the other implicit exceptions) and action `none`, at the rate of the rare event. `made not entrant` lines do not help here, because the code is never retired.
+
+The fix: make the rare case a branch. An explicit check compiles to an ordinary test; C2 may still bet that it is never true and trap once, but then the profile records the branch, and the next compilation contains real code for it.
+
+**Code.** The approach: keep the behavior (the default rate for an unknown tier) and remove the exception, then prove the difference with the trap log rather than a timing.
+
+1. Replace the `try`/`catch` with a bounds check that returns the default rate.
+2. Run both versions hot in a fresh JVM with `-XX:-OmitStackTraceInFastThrow -Xlog:deoptimization=debug`.
+3. Count the uncommon traps per method, and check that both versions return the same sum.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/outputs/Q10_04.java
+    // The fix: the unknown tier is an ordinary, explicit branch.
+    static int rateForChecked(int tier) {
+        if (tier < 0 || tier >= RATE_BY_TIER.length) {
+            return DEFAULT_RATE;
+        }
+        return RATE_BY_TIER[tier];
+    }
+```
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java
+    @Test
+    @DisplayName("Q10.04 · the fix deoptimizes at most once for the rare branch and returns the same results")
+    void q10_04_fixTrapsAtMostOnce() throws Exception {
+        List<String> fixed = runQ04("fixed", "rateForChecked", concat(FULL_TRACES, TRAP_LOG));
+        List<String> review = runQ04("review", "rateFor", FULL_TRACES);
+
+        assertThat(UncommonTrap.inMethod(fixed, Q04 + ".rateForChecked")).hasSizeLessThanOrEqualTo(1);
+        assertThat(sumLine(fixed)).isEqualTo(sumLine(review));
+    }
+```
+
+In the manual run, the fixed version trapped once, at the first unknown tier, with reason `unstable_fused_if` (HotSpot's reason when "two ifs that had each one untaken branch" were fused and one is now taken [Src: HotSpot jdk-25-ga, deoptimization.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/deoptimization.hpp)), was recompiled, and never trapped again.
+
+**Follow-ups an interviewer will ask.**
+- *So should we keep `-XX:-OmitStackTraceInFastThrow` off in production?* The flag is a diagnosis aid. With it, every hot implicit exception in code that catches it becomes a deoptimization; without it, the repeated occurrences lose their traces. The durable answer is not to rely on implicit exceptions for expected cases: check for `null`, bounds and types explicitly, and let implicit exceptions mean bugs. While investigating a bug, turning the flag off for a while is reasonable ([06 §4](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors)).
+- *Does the same happen with an exception I throw myself, `throw new UnknownTierException()`?* Not through this path. The preallocated instances and the `Action_none` choice are for the implicit exceptions C2 raises itself: `NullPointerException`, `ArithmeticException`, `ArrayIndexOutOfBoundsException`, `ClassCastException` and `ArrayStoreException` [Src: HotSpot jdk-25-ga, graphKit.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/graphKit.cpp). An explicit `throw` still costs the stack-trace capture on every throw ([Q06.11](06-java-exceptions-strings-io.md#q06-11)).
+- *Why does the first unknown tier always cost a trap, even in the fixed version?* C2 compiles what the profile says happened, and before the first unknown tier the profile says "never". One trap and a recompilation is the designed price; it becomes a problem only when it repeats ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization) Failure modes).
+- *How would a production profile show it?* As time in the interpreter and in deoptimization for a method that should be compiled, and as many `jdk.Deoptimization` events for one method and bytecode index in the recording ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)).
+
+**Trap to avoid.** Looking for "made not entrant" lines or a recompilation storm. With action `none` the compiled code is never retired, so the compilation log looks healthy; only the trap log or the JFR deoptimization events show the problem.
+
+</details>
+
 <a id="q10-05"></a>
 ### Q10.05 · Concept · The code cache: what it holds, segmented code cache, and what happens when it fills
+
+What is HotSpot's code cache, how is it organized since Java 9, how big is it by default, and what happens to a running service when it fills?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The code cache is a native memory area, outside the heap, that holds the machine code the JVM runs: JIT-compiled methods, the interpreter's generated code, adapters and stubs. Since Java 9 it is split into three code heaps (non-method code, profiled code from tiers 2 and 3, non-profiled code from tiers 1 and 4) so short-lived and long-lived code do not fragment each other. With tiered compilation it reserves 240 MB by default. When it fills, the JVM prints a warning and stops compiling: existing compiled code keeps running, but every method that becomes hot afterwards stays slow, so throughput erodes quietly instead of failing.
+
+**Full explanation.** HotSpot calls a compiled method an *nmethod*; the code cache stores nmethods together with the interpreter, the adapters between interpreted and compiled calling conventions, and runtime stubs [Src: HotSpot jdk-25-ga, codeCache.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/codeCache.hpp). It is one of the JVM's native areas ([08 §1](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)), so `-Xmx` does not bound it, and Native Memory Tracking reports it as `Code` ([§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)).
+
+**Segmentation.** JEP 197 split the cache into three heaps: non-method code (compiler buffers, the interpreter), profiled nmethods (tiers 2 and 3, which live briefly because they are replaced by tier 4) and non-profiled nmethods (tiers 1 and 4, long-lived) [Doc: JEP 197](https://openjdk.org/jeps/197). The man page gives the default maximum as 240 MB with tiered compilation and 48 MB without, and enables segmentation by default when tiered compilation is on and the reserved size is at least 240 MB [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java). In the lab, the default JVM reserved 251,662,336 bytes and `-XX:+PrintCodeCache` listed the three heaps; with `-XX:TieredStopAtLevel=1` it reserved 48 MiB in a single heap [Lab: CodeCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CodeCacheTest.java).
+
+**What stays and what leaves.** Code that is replaced by a higher tier or loses a speculation is made not entrant ([Q10.02](#q10-02)) and its space is reclaimed later [Src: HotSpot jdk-25-ga, nmethod.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/nmethod.cpp). With `-XX:+UseCodeCacheFlushing`, the default, the JVM also unloads cold compiled code when space runs short [Src: HotSpot jdk-25-ga, codeCache.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/codeCache.cpp).
+
+**When it fills.** An allocation in the cache fails, HotSpot disables compilation, logs "Code cache is full - disabling compilation" and prints "CodeCache is full. Compiler has been disabled." with the flag to raise; with segmentation the message names the heap, for example "CodeHeap 'non-profiled nmethods' is full" [Src: HotSpot jdk-25-ga, compileBroker.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compileBroker.cpp) [Src: HotSpot jdk-25-ga, codeCache.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/code/codeCache.cpp). If flushing frees enough, the compiler restarts and a `jdk.JITRestart` event is recorded; if all compiled code is in use, it stays off. In the lab, generated classes kept hot filled a 3 MB cache in about three seconds; the JVM printed both warnings, and its summary ended with `Compilation: disabled (not enough contiguous free space left), stopped_count=1, restarted_count=0` [Lab: CodeCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CodeCacheTest.java). The service does not crash. The methods compiled late are the ones that suffer: rarely used features, error paths and peak-only code stay in the interpreter, which in the lab was about ten times slower on a simple loop [Lab: TieredCompilationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/TieredCompilationTest.java).
+
+**Evidence and sizing.** `jcmd <pid> Compiler.codecache` prints the layout and use per heap and whether compilation is enabled [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html); the JFR event `jdk.CodeCacheFull` is in the default settings [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc). Size it from the measured `max_used` across a full business cycle, with headroom, and only if the default is not enough. [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)'s Production scenario is the incident: an old `-XX:ReservedCodeCacheSize=64m` meeting a framework upgrade.
+
+**Follow-ups an interviewer will ask.**
+- *Does a full code cache throw an `OutOfMemoryError`?* No. Compilation is disabled with a warning, and the program continues at whatever level each method has reached [Src: HotSpot jdk-25-ga, compileBroker.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compileBroker.cpp) [Lab: CodeCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CodeCacheTest.java). The `OutOfMemoryError` kinds are [§9](#9-outofmemoryerror-kinds-and-what-each-one-means)'s.
+- *Can a smaller code cache be a good idea?* For a short-lived tool or a tiny container, perhaps, with a measurement. Below 240 MB the cache is also no longer segmented [Doc: java 25 man page, advanced JIT options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-jit-compiler-options-for-java), and raising inlining limits or generating more classes needs more space, not less.
+- *What fills it faster than expected?* Generated code (proxies, template engines, serializers, scripting), larger inlining limits, and C2 code made from large methods. Each nmethod is a copy, so code inlined into many callers is stored many times ([Q10.03](#q10-03)).
+
+**Trap to avoid.** Treating the code cache as part of the heap, or a full cache as a crash. It is native memory counted against the container limit, and a full cache shows up as slowly falling throughput with a single warning line at the moment it happened.
+
+</details>
 
 <a id="q10-06"></a>
 ### Q10.06 · Concept · Warm-up: why the first requests after a deploy are slow, and the options (warm-up traffic, readiness, AOT cache profiles)
 
+A service is fast an hour after a deploy, but its first requests are several times slower. What is happening inside the JVM during those first requests, and what can a team do about it? Compare warm-up traffic, readiness gating and the profiles in Java 25's ahead-of-time cache.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A new JVM starts with empty counters, no profiles and no compiled code. The first requests run the request path in the interpreter and in C1's profiling code, load and link the request-path classes, and compete for CPU with the compiler threads that are turning hot methods into C2 code. That is **warm-up**, different from **start-up** (the work before the service can answer at all). The options: send realistic synthetic requests before the pod is marked ready, so users never meet the cold JVM; ramp real traffic onto new pods; give start-up enough CPU; and in Java 25, ship an AOT cache trained on a representative workload, which removes class loading and linking and stores method profiles so the JIT starts from them.
+
+**Full explanation.** What warm-up spends its time on is [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) and [§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization): methods cross invocation thresholds, wait in compile queues, run at tier 3 while C1's code collects the profile, and reach C2 only after that [Src: HotSpot jdk-25-ga, compilationPolicy.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.hpp). Compiler threads need CPU at the moment the first requests do: a JVM limited to one processor still runs two of them [Lab: CompilerThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CompilerThreadsTest.java). Request-path classes that no start-up code touched are loaded and linked on the first request, and each lambda call site is bootstrapped on its first execution ([05 §2](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final)). JEP 515 states the general point: "the wall-clock time for warmup can be short when enough hardware resources" are available, because JIT work "is inherently parallel" [Doc: JEP 515](https://openjdk.org/jeps/515).
+
+The options, and what each one moves:
+
+| Option | What it changes | What it does not change |
+|---|---|---|
+| Warm-up traffic before readiness | users meet compiled code; the cost is paid before the pod takes traffic | the CPU cost; a narrow warm-up teaches the wrong profile ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)) |
+| Traffic ramp for new pods | the cold period serves fewer requests | nothing inside the JVM |
+| CPU headroom during start-up | compiler and request threads stop queueing behind each other | the amount of work |
+| AOT cache with profiles (Java 25) | classes come loaded and linked; hot methods skip the profiling tier | compilation itself: each JVM still compiles its hot methods |
+| `-XX:TieredStopAtLevel=1` | less compilation work | gives up C2 for the life of the JVM: not a warm-up fix |
+
+Rows: warm-up and profile [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java); AOT cache [Doc: JEP 483](https://openjdk.org/jeps/483) [Doc: JEP 515](https://openjdk.org/jeps/515) [Lab: AotProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotProfileTest.java); `TieredStopAtLevel` [Src: HotSpot jdk-25-ga, compilationPolicy.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.hpp); readiness, probes and traffic shifting are [49](49-containers-kubernetes-and-aws.md)'s.
+
+**Warm-up traffic** works only if it looks like production. A warm-up that calls one endpoint with one kind of payload compiles code that bets on that mix, and the first real request of another kind costs an uncommon trap, a stretch in the interpreter and a recompilation [Lab: DeoptimizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DeoptimizationTest.java) [Lab: DevirtualizationTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java). It also must not write real data, which usually means read-only endpoints or a test tenant.
+
+**The AOT cache's profiles** (JEP 515, final in 25) let "the JIT compiler generate native code immediately upon application startup, rather than having to wait for profiles to be collected"; profiling continues, since production "can diverge from what was observed in training" [Doc: JEP 515](https://openjdk.org/jeps/515). In the lab, a hot method compiled first at tier 3 in a cold JVM was compiled first at tier 2, never at tier 3, with a cache trained on the same program [Lab: AotProfileTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotProfileTest.java). The cache does not hold compiled code in Java 25 ([Q10.07](#q10-07)), so the first requests still wait for compilation, only less.
+
+**Follow-ups an interviewer will ask.**
+- *How do you prove the slowness is warm-up?* Plot p99 and CPU by pod age: pods older than a few minutes should be normal. On a new pod during the slow period, `jcmd <pid> Compiler.queue` shows a long queue [Doc: jcmd 25 man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html). Lazily filled connection pools and caches also depend on pod age, so check them with the same breakdown ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache) Production scenario).
+- *Why not warm up inside the application, before it opens its port?* That is the same idea, run by the service itself: call the main code paths a few thousand times against stubs or a test tenant, then report ready. The risk is a warm-up that diverges from real traffic as the code evolves.
+- *Does a GraalVM native image remove warm-up?* It starts with compiled code and "no warmup" [Doc: GraalVM Native Image, README.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/README.md), but without run-time profile-guided compilation unless a profile-guided build supplies one ([Q10.07](#q10-07); packaging is [21](21-spring-boot-actuator-and-operations.md)'s).
+
+**Trap to avoid.** Marking the pod ready as soon as the port answers and calling the slow minute "normal". Readiness is the switch that decides who pays for warm-up: the pod, or the users.
+
+</details>
+
 <a id="q10-07"></a>
 ### Q10.07 · Difference · CDS vs AppCDS vs dynamic archives vs the AOT cache vs a GraalVM native image
 
+Five techniques promise faster start-up for Java services. What does each store, how is it created, what does it save, and what does it cost or require?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** All but the last are HotSpot features built on one idea: do some class-loading work once, store it in a file, and map that file at every start. The **default CDS archive** ships with the JDK and holds about 1,300 JDK classes already parsed. **AppCDS** extends archives to application classes. A **dynamic archive** is a layer of application classes written at the end of a run on top of the default archive. The **AOT cache** (Java 24 and 25) stores classes already loaded *and linked*, and since 25 also method profiles, made by a training run. A **GraalVM native image** is a different product: a closed-world, ahead-of-time compiled executable that starts in milliseconds without a JVM and without run-time class loading.
+
+**Full explanation.**
+
+| | Default CDS | AppCDS (static) | Dynamic archive | AOT cache | GraalVM Native Image |
+|---|---|---|---|---|---|
+| Since | Java 12 (JEP 341) | Java 10 (JEP 310) | Java 13 (JEP 350) | Java 24 (JEP 483); 25 adds JEPs 514 and 515 | separate product |
+| Stores | ~1,300 JDK classes, parsed | JDK and application classes from a class list, parsed | application classes not in the base archive, parsed | classes loaded and linked, `invokedynamic` resolved; method profiles in 25 | the whole program compiled to machine code |
+| Created by | the JDK build | `-XX:DumpLoadedClassList`, then `-Xshare:dump` | `-XX:ArchiveClassesAtExit` (or `jcmd VM.cds`) | a training run: `-XX:AOTCacheOutput`, or `AOTMode=record` then `create` | the `native-image` builder |
+| Used with | nothing (on by default) | `-XX:SharedArchiveFile` | `-XX:SharedArchiveFile` | `-XX:AOTCache` | runs as its own executable |
+| Saves | parsing JDK classes | parsing application classes | parsing application classes | parsing, loading, linking; the first profiling | start-up and warm-up |
+| Requires | `-Xshare` not `off` | the dump-time class path equal to, or a prefix of, the run's; no non-empty directories; JARs not modified since | the same class-path rules, and the same base archive (CRC checked) | same JDK, OS and architecture; same class path of JARs; same module options; compressed-pointer mode | closed world: no classes added at run time; configuration for reflection and similar |
+
+Rows: default CDS [Doc: JEP 341](https://openjdk.org/jeps/341) [Doc: java 25 man page, Using CDS archives](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-cds-archives); AppCDS and the creation commands [Doc: JEP 310](https://openjdk.org/jeps/310) [Doc: java 25 man page, Manually Creating CDS Archives](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#manually-creating-cds-archives); class-path rules [Doc: java 25 man page, restrictions on class path and module path](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#restrictions-on-class-path-and-module-path); dynamic archives [Doc: JEP 350](https://openjdk.org/jeps/350); AOT cache [Doc: JEP 483](https://openjdk.org/jeps/483) [Doc: JEP 514](https://openjdk.org/jeps/514) [Doc: JEP 515](https://openjdk.org/jeps/515) [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache); compressed pointers [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java); native image [Doc: GraalVM Native Image, NativeImageBasics.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/NativeImageBasics.md).
+
+The four HotSpot techniques are steps of one mechanism, each removing more of the per-start work that JEP 483 lists: scanning and parsing class files, loading and linking them, and with profiles the first profiling [Doc: JEP 483](https://openjdk.org/jeps/483). The lab measured one small program in three modes: with sharing off, 0 of 895 class loads came from an archive; with the default archive, 843 of 882; with an AOT cache, all 945, the application's own classes and lambdas included. The whole run took a median of 101, 62 and 34 ms (wall time, 7 runs each, 2026-12-11, 4 CPUs; the tests assert only where classes come from) [Lab: CdsArchiveTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/CdsArchiveTest.java) [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). For new work the man page points past dynamic archives: "If the full set of CDS/AOT optimizations are desired, consider using the AOT cache" [Doc: java 25 man page, Using CDS archives](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#using-cds-archives).
+
+None of the HotSpot techniques stores compiled code in Java 25: the production JVM still compiles every hot method itself. Storing code in the cache is JEP 544, targeted at Java 28, not an LTS release [Doc: JEP 544](https://openjdk.org/jeps/544). A native image is the opposite choice: everything is compiled before the program runs, under a "closed-world assumption" where "no new elements can be added at run time, for example, through class loading" [Doc: GraalVM Native Image, NativeImageBasics.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/NativeImageBasics.md), and peak throughput depends on a profile-guided build because there is no run-time profile [Doc: GraalVM Native Image, OptimizationsAndPerformance.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/OptimizationsAndPerformance.md). Building a Spring Boot application that way is [21](21-spring-boot-actuator-and-operations.md)'s subject.
+
+**Follow-ups an interviewer will ask.**
+- *What happens if the cache does not match the run?* With the default `-XX:AOTMode=auto` the JVM prints the reason and continues without it; in the lab such a run loaded no class from any archive, not even the default CDS archive, so a stale cache is worse than no cache [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). `-XX:AOTMode=on` makes the mismatch fatal, which is the check to run in CI [Doc: java 25 man page, Ahead-of-Time Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#ahead-of-time-cache).
+- *Can the cache be shared across JDK updates or application releases?* No: it is valid only for the same JDK release, OS and architecture, and a class path whose JARs have not changed since training [Doc: JEP 483](https://openjdk.org/jeps/483). Build it in the same pipeline step as the image.
+- *Which would you pick for a long-running service on Java 25?* The AOT cache, trained on a representative workload, with CDS left on as its fallback, because it keeps the JVM's profile-guided C2. A native image when start-up and memory dominate (short-lived functions, very fast scaling) and the application fits the closed world.
+
+**Trap to avoid.** "The AOT cache compiles Java ahead of time." In Java 25 it stores loaded and linked classes and profiles; the name and the experimental `jaotc` of Java 9 to 16 invite the confusion ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)).
+
+</details>
+
 <a id="q10-08"></a>
 ### Q10.08 · Production scenario · Start-up takes 40 s on 1-CPU pods and the probe restarts the pod in a loop: what the JVM side can fix
+<!-- ledger: architect-md-08-12 -->
+
+*As the interviewer frames it:* "A Spring Boot service starts in 8 s on developer laptops. In Kubernetes, with `limits.cpu: 1`, it takes about 40 s, and before it finishes, the liveness probe fails and the kubelet restarts the container. The pods are in a restart loop and never serve traffic. Logs show nothing unusual, just the start-up lines and then a restart. What do you look at on the JVM side, and what do you change? How do a startup probe, AppCDS or a native image help?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Two problems are stacked. The restart loop is a probe configuration bug: a liveness probe must not judge a container that has not finished starting, and that is what a startup probe is for ([49](49-containers-kubernetes-and-aws.md)). The 40 s is CPU starvation: on one CPU the JVM runs the main thread's class loading and framework wiring, two JIT compiler threads and a single-threaded collector, all queueing for one processor that the laptop's eight cores hid. On the JVM side, confirm with evidence (CPU throttling, a flight recording of the start, class-load counts), then cut the work: an AOT cache trained in the image build (or a CDS archive), more CPU during start-up, and a collector chosen on purpose. A native image removes most of the start-up but changes the build and the run-time model ([21](21-spring-boot-actuator-and-operations.md)).
+
+**Full explanation.** *What the symptoms say.* The same code starts five times faster on a laptop, and nothing is logged as failing. That points at resources, not at a bug: the work is the same, there is less CPU to do it. "Restarted before it finished" means no amount of waiting helps, because each restart starts cold again.
+
+*Hypotheses, ranked.*
+
+1. **CPU starvation and throttling.** With container support, the JVM sizes itself from the CPU limit: one processor [Src: HotSpot jdk-25-ga, cgroupUtil_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/cgroupUtil_linux.cpp) ([§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)). It still starts two compiler threads [Lab: CompilerThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s01/CompilerThreadsTest.java), and they are busiest exactly during start-up; the CFS quota then throttles the whole process for the rest of each period once the threads together use up the CPU allowance ([§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)). Start-up is mostly single-threaded framework work, so it is the main thread that waits.
+2. **Too much class-loading work per start.** A framework service loads tens of thousands of classes; JEP 483 counts about 21,000 for Spring PetClinic [Doc: JEP 483](https://openjdk.org/jeps/483). Without an application archive, each start reads, parses, verifies and links them all ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)).
+3. **The JVM's ergonomics changed with the pod size.** One processor fails the server-class test, so with no collector flag the JVM runs Serial instead of G1 [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java); with a small heap, start-up allocation can also mean many collections. That incident is [09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)'s; here it is one contributor to check.
+4. **Something blocking, not computing.** A remote configuration server, a database migration, DNS: a start that waits on I/O is slow on any CPU. The laptop comparison makes this less likely, but a thread dump rules it out in seconds.
+
+*Evidence that confirms each.*
+
+- The JVM's own boot is not the problem: `-Xlog:startuptime` times it, and in the lab "Create VM" took about 20 ms (one run, 2026-12-14; the test asserts under one second) [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java). The 40 s is spent after `main` starts.
+- Throttling: the container's `cpu.stat` shows `nr_throttled` and `throttled_usec` growing during the start [Doc: Linux kernel, Control Group v2](https://github.com/torvalds/linux/blob/master/Documentation/admin-guide/cgroup-v2.rst).
+- Where the time goes: start the JVM with a flight recording (`-XX:StartFlightRecording`, [§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)) and read the CPU samples and the class-loading and compilation events of the first 40 s; two or three thread dumps during the start show the main thread either computing (class loading, bean creation) or waiting on a socket ([§7](#7-thread-dumps-states-deadlocks-and-contention)). The pod must stay alive long enough to capture them, so relax the probe first.
+- Class loading: `-Xlog:class+load` to a file gives the count and the source of each class; no `shared objects file` beyond the JDK's means no application archive is in use [Lab: CdsArchiveTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/CdsArchiveTest.java).
+- Ergonomics: the first line of the GC log names the collector, and `-XX:+PrintFlagsFinal` shows `{ergonomic}` choices ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+
+*Fix, in order.*
+
+1. **Stop the loop.** Add a startup probe whose `failureThreshold × periodSeconds` covers the worst measured start, so liveness checks begin only after it succeeds; the probe types are [49](49-containers-kubernetes-and-aws.md)'s. This alone turns a crash loop into a slow but working rollout.
+2. **Ship an AOT cache** built in the image build with the production JDK, class path (JAR files only) and JVM options, and run with `-XX:AOTCache`; Java 25 also stores profiles, which shortens warm-up after the start [Doc: JEP 483](https://openjdk.org/jeps/483) [Doc: JEP 515](https://openjdk.org/jeps/515) [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java). This is the modern form of the "AppCDS" in the question; on Java 21 and older, a dynamic CDS archive is the equivalent. JEP 483 reports Spring PetClinic going from 4.486 s to 2.604 s. Spring Boot documents a training run that exits after the context refreshes ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache) Framework vs language; [21](21-spring-boot-actuator-and-operations.md)). Add a CI step with `-XX:AOTMode=on` so a cache the JVM would refuse fails the build instead of silently slowing every start [Lab: AotCacheTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s03/AotCacheTest.java).
+3. **Give start-up the CPU it needs.** A limit of one CPU sized for steady-state traffic is too small for start-up and warm-up, when class loading, compilation and the first requests all want CPU at once ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache) Failure modes). Raise the limit, or keep requests and limits apart so the pod can burst; the scheduling side is [49](49-containers-kubernetes-and-aws.md)'s.
+4. **Choose the collector explicitly** (`-XX:+UseG1GC`, or Serial on purpose) and size the heap explicitly, so the pod size does not silently change them ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)).
+5. **Framework work** (lazy initialization, fewer auto-configurations, Boot's AOT processing) is [21](21-spring-boot-actuator-and-operations.md)'s and [20](20-spring-boot-autoconfiguration-and-config.md)'s; a **GraalVM native image** removes class loading and warm-up altogether, under a closed-world assumption that needs a separate build and reflection configuration [Doc: GraalVM Native Image, NativeImageBasics.md](https://github.com/oracle/graal/blob/master/docs/reference-manual/native-image/NativeImageBasics.md) ([Q10.07](#q10-07)).
+
+Do not reach for `-XX:TieredStopAtLevel=1` to save compile time: it removes C2 for the life of the JVM, so the service starts a little faster and then runs slower all day ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)).
+
+*Prevention and monitoring.* Record time-to-ready per deploy and per pod size as a release metric; alert on container restarts during rollouts; test start-up in CI with the production CPU limit (a container run with the same quota), not on a laptop; and alert on `[aot]` error lines in start-up logs, which mean the cache was refused ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)). Unlike [§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)'s Production scenario, where pods start and then serve slowly, here they never start, so the first fix is the probe and the second is the amount of work per start.
+
+**Follow-ups an interviewer will ask.**
+- *Why not simply raise the liveness probe's initial delay to 60 s?* It works until the start gets slower again, and it also delays the detection of a pod that hangs later in its life for the same 60 s after every restart. A startup probe separates "still starting" from "stuck" ([49](49-containers-kubernetes-and-aws.md)).
+- *Would `-XX:ActiveProcessorCount=4` help on a one-CPU pod?* It changes what the JVM *thinks* it has: the man page describes it as overriding the CPU count used to size thread pools such as the collector's and `ForkJoinPool`'s, and the collector choice follows the count too [Lab: CollectorSelectionTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s04/CollectorSelectionTest.java) [Doc: java 25 man page, advanced runtime options](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html#advanced-runtime-options-for-java). The quota stays one CPU, so more threads compete for the same time and throttling can get worse. Fix the CPU, then let the JVM size itself.
+- *How much does an AOT cache save for a service like this?* It depends on how many classes it loads and how representative the training run is; the honest answer is to measure time-to-ready with and without it on the production CPU limit. JEP 483's PetClinic numbers are one data point, from one machine and one workload [Doc: JEP 483](https://openjdk.org/jeps/483).
+
+**Trap to avoid.** Treating the restart loop and the slow start as one problem. Raising the probe timeout hides the 40 s; cutting the 40 s without fixing the probe leaves the next slow start to repeat the loop.
+
+</details>
 
 <!-- /TASK: QB-M10-01 -->
 

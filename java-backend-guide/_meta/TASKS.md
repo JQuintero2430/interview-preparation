@@ -2405,11 +2405,11 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261214-0601-claudecode-cloud (main session)
 
 ### QB-M10-01 · M · Q10.01–Q10.08
-- Status: `todo` · Deps: SEC-M10-01, -02, -03 · needs: none
+- Status: `done` · Deps: SEC-M10-01, -02, -03 · needs: none
 - Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (region `QB-M10-01`), lab `m10/outputs/**` (main `Q10_mm` classes and their tests in `Q10OutputsTest`), `SOURCES.md`
 - Inputs: [M10](modules/M10.md) §5 rows Q10.01–Q10.08 and §3 (ledger rows and their Notes); STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
 - Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M10 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID (invariants per M10 §1 "Nondeterminism"); Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261214-1201-claudecode-cloud (main session)
 
 ### QB-M10-02 · M · Q10.09–Q10.15
 - Status: `todo` · Deps: SEC-M10-04, -05, -06 · needs: none
