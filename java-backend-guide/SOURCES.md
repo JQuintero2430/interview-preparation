@@ -1660,6 +1660,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://www.oracle.com/java/technologies/javase/10-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/19-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/8u191-relnotes.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilerThread.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/gc/shared/workerThread.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadMXBean.java
+- https://gitlab.com/procps-ng/procps/-/blob/master/man/top.1
 
 ## 17 spring-transactions
 
