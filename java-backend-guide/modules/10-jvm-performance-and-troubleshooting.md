@@ -3481,23 +3481,407 @@ Three cautions when reading any profile:
 <a id="q10-16"></a>
 ### Q10.16 · Concept · Thread states in a dump: RUNNABLE, BLOCKED, WAITING, TIMED_WAITING, and what each lock line means
 
+An interviewer asks: "In a thread dump, what do `RUNNABLE`, `BLOCKED`, `WAITING` and `TIMED_WAITING` tell you, and what do the lines under the frames (`locked`, `waiting to lock`, `waiting on`, `parking to wait for`) add? If I tell you which call a thread is stuck in, can you predict what its entry looks like?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The state says *why* the thread is not running; the lock line says *what* it waits for. `BLOCKED` means exactly one thing: waiting to enter (or re-enter after `wait`) a `synchronized` monitor that another thread holds, and the line is `- waiting to lock <address>`. `WAITING` and `TIMED_WAITING` mean `Object.wait`, `join`, `sleep` or `LockSupport.park`, with or without a timeout; every `java.util.concurrent` lock, semaphore, queue and future parks, so their threads show `- parking to wait for <address> (a …)`, and the class in that line tells you which kind of synchronizer it is. `RUNNABLE` has no lock line and does not mean "on a CPU": a thread blocked in a socket read is `RUNNABLE`. Only monitors and ownable synchronizers such as `ReentrantLock` have an owner the JVM can name; a semaphore, a queue or a future has none, so the dump cannot point from the waiter to the thread that will release it.
+
+**Full explanation.** The states are the Java API's `Thread.State`, whose Javadoc lists the calls behind each one [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html); the lock lines are HotSpot's text, and [§7](#7-thread-dumps-states-deadlocks-and-contention) reads each one with a real entry. The useful skill in an interview, and at 3 a.m., is the reverse mapping: from a call in your code to what its thread will look like. The lab parked one thread in each common blocking call and read its `ThreadInfo`, which names the same object the dump's lock line names [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java):
+
+| The thread is in | State | Object it waits on (`ThreadInfo.getLockInfo()`) | Owner known? | Dump line |
+|---|---|---|---|---|
+| `synchronized (cache)`, held by another thread | `BLOCKED` | the `cache` object's class | yes: the holder | `- waiting to lock` |
+| `cache.wait()` | `WAITING` | the `cache` object's class | no (the monitor was released) | `- waiting on` |
+| `Thread.sleep(…)` | `TIMED_WAITING` | none | — | none |
+| `ReentrantLock.lock()`, held by another thread | `WAITING` | `ReentrantLock$NonfairSync` | yes: the holder | `- parking to wait for` |
+| `Semaphore.acquire()` | `WAITING` | `Semaphore$NonfairSync` | no | `- parking to wait for` |
+| `ArrayBlockingQueue.take()` on an empty queue | `WAITING` | `AbstractQueuedSynchronizer$ConditionObject` | no | `- parking to wait for` |
+| `poll(5, MINUTES)` on the same queue | `TIMED_WAITING` | `AbstractQueuedSynchronizer$ConditionObject` | no | `- parking to wait for` |
+| `Future.get()` on a `FutureTask` not yet run | `WAITING` | `FutureTask` | no | `- parking to wait for` |
+| `CompletableFuture.join()` on an incomplete future | `WAITING` | `CompletableFuture$Signaller` | no | `- parking to wait for` |
+| a socket read with no data | `RUNNABLE` | none | — | none |
+
+The last row is from §7's lab [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java); the others are one test. Three things in the table are easy to get wrong:
+
+- **The parked-on object is often an internal helper, not the object you called.** `ReentrantLock` parks on its `Sync`, `ArrayBlockingQueue.take` waits on the queue lock's `notEmpty` condition [Src: JDK 25, ArrayBlockingQueue.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java), `FutureTask.get` parks on the task itself [Src: JDK 25, FutureTask.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java), and `CompletableFuture.join` creates a `Signaller` node and parks on it [Src: JDK 25, CompletableFuture.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). The class name tells you the *kind* of wait; the frames below it tell you *which* lock, queue or future, and the code that called it.
+- **"Owner known" decides how far a dump can take you.** For a monitor, the holder's frame shows `- locked <same address>`; for a `ReentrantLock`, the holder lists the address under `Locked ownable synchronizers:`, which only `Thread.print -l` prints [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java). A semaphore permit, a queue element or a future's result belongs to nobody, so a pile of threads parked on one of those has no arrow to the culprit; that is the pool-starvation case of [Q10.18](#q10-18).
+- **`WAITING` after `wait()` is not holding the lock.** `wait()` releases the monitor, and a notified thread that cannot get it back becomes `BLOCKED` with `- waiting to re-lock in wait()` ([§7](#7-thread-dumps-states-deadlocks-and-contention) shows the lab's entry).
+
+**Follow-ups an interviewer will ask.**
+- *Two hundred threads are `WAITING (parking)` on the same address. Lock contention or something else?* Read the class in the lock line. `ReentrantLock$NonfairSync` is contention on a lock: find the owner with `-l` and read its stack. `Semaphore$NonfairSync`, a `ConditionObject` or a `FutureTask` is a wait for a permit, an element or a result that nobody owns: look for the threads that should be releasing it, usually `RUNNABLE` in a slow call ([Q10.18](#q10-18)).
+- *How do you tell a `RUNNABLE` thread that computes from one that waits on the network?* By the top frame (`SocketInputStream.read` and other I/O frames are waits) and by `cpu=` in the header across two or three dumps: a waiting thread's CPU time stays flat ([§7](#7-thread-dumps-states-deadlocks-and-contention)).
+- *Do virtual threads have these states?* Yes, `Thread.State` is the same API, but `Thread.print` lists only platform threads; a virtual thread appears in `jcmd Thread.dump_to_file -format=json` [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). Reading those dumps at scale is [14](14-concurrency-virtual-threads.md)'s.
+
+**Trap to avoid.** Measuring lock contention by counting `BLOCKED` threads. Only `synchronized` produces `BLOCKED`; a service built on `ReentrantLock`, pools and futures can have every thread stuck and not one of them `BLOCKED`.
+
+</details>
+
 <a id="q10-17"></a>
 ### Q10.17 · Output · Read this thread dump: which threads are deadlocked, on which locks, and which thread would you look at first?
+<!-- ledger: data-storage-md-01-07, honeywell-optum-md-01-26 -->
+
+An inventory service stops answering. You take `jcmd <pid> Thread.print -l` and find these six application threads (headers shortened to name, ids and state; JDK frames between `Unsafe.park` and `ReentrantLock.lock` and the lambda and `Thread.run` frames at the bottom are cut, marked `…`). The dump ends with a deadlock section. What does that section print, which threads does it name and on which locks, and which thread would you investigate first?
+
+```text
+"order-worker-1" #23 [5893] daemon … nid=5893 waiting on condition
+   java.lang.Thread.State: WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@25.0.5.1/Native Method)
+	- parking to wait for  <0x000000073781f620> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+	…
+	at dev.interview.jvm.m10.outputs.Q10_17.reserve(Q10_17.java:35)
+	- locked <0x000000073781e6c8> (a dev.interview.jvm.m10.outputs.Q10_17$Stock)
+	…
+   Locked ownable synchronizers:
+	- None
+
+"ledger-flusher" #24 [5894] daemon … nid=5894 waiting for monitor entry
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at dev.interview.jvm.m10.outputs.Q10_17.flush(Q10_17.java:50)
+	- waiting to lock <0x000000073781e6c8> (a dev.interview.jvm.m10.outputs.Q10_17$Stock)
+	…
+   Locked ownable synchronizers:
+	- <0x000000073781f620> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+
+"http-nio-8080-exec-1" #25 [5895] daemon … nid=5895 waiting for monitor entry
+   java.lang.Thread.State: BLOCKED (on object monitor)
+	at dev.interview.jvm.m10.outputs.Q10_17.checkStock(Q10_17.java:60)
+	- waiting to lock <0x000000073781e6c8> (a dev.interview.jvm.m10.outputs.Q10_17$Stock)
+	…
+(http-nio-8080-exec-2 and http-nio-8080-exec-3: the same three lines)
+
+"report-job" #28 [5898] daemon … nid=5898 waiting on condition
+   java.lang.Thread.State: WAITING (parking)
+	at jdk.internal.misc.Unsafe.park(java.base@25.0.5.1/Native Method)
+	- parking to wait for  <0x000000073781f620> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)
+	…
+	at dev.interview.jvm.m10.outputs.Q10_17.monthlyReport(Q10_17.java:66)
+	…
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The section names exactly two threads, `order-worker-1` and `ledger-flusher`, in one cycle that mixes a `ReentrantLock` and a monitor (addresses differ from run to run):
+
+```text
+Found one Java-level deadlock:
+=============================
+"order-worker-1":
+  waiting for ownable synchronizer 0x000000073781f620, (a java.util.concurrent.locks.ReentrantLock$NonfairSync),
+  which is held by "ledger-flusher"
+
+"ledger-flusher":
+  waiting to lock monitor 0x00007fb574000f30 (object 0x000000073781e6c8, a dev.interview.jvm.m10.outputs.Q10_17$Stock),
+  which is held by "order-worker-1"
+```
+
+followed by the two threads' stacks and `Found 1 deadlock.`. The three request threads and `report-job` are not in it: they wait for locks that cycle members hold, but nothing waits for *them*, so they are victims, not part of the cycle. Look first at the two cycle threads, at `reserve` and `flush`: one takes the stock monitor and then the ledger lock, the other the reverse, and that inconsistent order is the bug. The pile of `BLOCKED` request threads is where users feel it, not where it starts.
+
+**Full explanation.** The cycle can be read from the entries alone, which is how to check the JVM's report and how to find a cycle it cannot report. Follow each waiting thread to the owner of what it waits for:
+
+1. `order-worker-1` is parked on `…f620`, a `ReentrantLock$NonfairSync`. Who owns it? Not visible in its own entry; it is in `ledger-flusher`'s `Locked ownable synchronizers:` list, which exists only because the dump was taken with `-l` [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java).
+2. `ledger-flusher` is `BLOCKED` on `…e6c8`, a `Q10_17$Stock` monitor, and `order-worker-1`'s `reserve` frame shows `- locked <0x000000073781e6c8>`.
+3. The arrows close: worker → ledger lock → flusher → stock monitor → worker. That is a deadlock: each holds what the other needs, and neither can make progress.
+4. The other four threads point *into* the cycle (`http-nio-*` at the stock monitor the worker holds, `report-job` at the ledger lock the flusher owns), and no arrow leaves them back into it. They will wait as long as the cycle lasts, which is forever.
+
+HotSpot's detector does the same walk over the "waits for a lock owned by" relation at the safepoint of the dump, following monitor owners and, for parked threads, the exclusive owner of an `AbstractOwnableSynchronizer`, which is why a cycle that mixes a `synchronized` block and a `ReentrantLock` is reported as one [Src: HotSpot jdk-25-ga, threadService.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/threadService.cpp). The test runs this service in a child JVM, takes `jcmd Thread.print -l`, and asserts the invariants: `Found 1 deadlock.`; the report names only `order-worker-1` and `ledger-flusher`, with the two wait lines above; the three request threads are `BLOCKED` on the address `order-worker-1` shows as locked; and `report-job` parks on the address listed under `ledger-flusher`'s ownable synchronizers [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java). It never asserts an address, which changes with every run.
+
+There is no recovery inside the process. A thread blocked entering a monitor does not react to `interrupt()`, whose Javadoc lists only `wait`, `join`, `sleep`, interruptible channels and selectors [Doc: Java 25 API, Thread.interrupt](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html#interrupt()), and `ReentrantLock.lock()` "lies dormant until the lock has been acquired" [Doc: Java 25 API, ReentrantLock.lock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html#lock()). So the incident ends with a restart, after the dump is saved; the fix ends it for good.
+
+**Code.** The two paths that take the same two locks in opposite orders, and the two that queue behind them:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/outputs/Q10_17.java
+    // Order path: stock first, then the ledger.
+    static void reserve() {
+        synchronized (STOCK) {
+            STOCK.available--;
+            arriveAndAwait();
+            LEDGER.lock.lock();
+            try {
+                LEDGER.entries++;
+            } finally {
+                LEDGER.lock.unlock();
+            }
+        }
+    }
+
+    // Flush path: the ledger first, then stock.
+    static void flush() {
+        LEDGER.lock.lock();
+        try {
+            arriveAndAwait();
+            synchronized (STOCK) {
+                LEDGER.entries = STOCK.available;
+            }
+        } finally {
+            LEDGER.lock.unlock();
+        }
+    }
+
+    // Request path: only reads the stock.
+    static int checkStock() {
+        synchronized (STOCK) {
+            return STOCK.available;
+        }
+    }
+```
+
+`arriveAndAwait()` is the lab's latch: it makes each thread hold its first lock before it asks for the second, so the deadlock forms on every run instead of once a week under load. The fix is one global order (both paths take `STOCK` before the ledger lock), or `tryLock` with a timeout on the second lock so a thread can back off; why cycles form and how ordering prevents them is [12](12-concurrency-locks-atomics-collections.md)'s topic.
+
+**Follow-ups an interviewer will ask.**
+- *The dump has no deadlock section, but every request thread is stuck. Is it still a deadlock?* Possibly one the detector cannot see: waits on semaphores, queues and futures have no owner, read locks are not ownable synchronizers, class-initialization waits show `RUNNABLE`, and a cycle through the database shows Java threads `RUNNABLE` in socket reads ([§7](#7-thread-dumps-states-deadlocks-and-contention)). Or it is not a cycle at all but starvation ([Q10.18](#q10-18)).
+- *What changes without `-l`?* The deadlock report still names both threads and both locks [Lab: ThreadDumpTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadDumpTest.java), but `ledger-flusher`'s entry no longer says it owns the `ReentrantLock`, so `report-job` would look like it waits for a lock nobody holds.
+- *How would the service find this itself?* `ThreadMXBean.findDeadlockedThreads()` runs the same search in-process and covers ownable synchronizers, unlike `findMonitorDeadlockedThreads()`; [§7](#7-thread-dumps-states-deadlocks-and-contention) shows a watchdog built on it [Lab: DeadlockDetectorTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/DeadlockDetectorTest.java).
+
+**Trap to avoid.** Starting from the largest group of stuck threads. Three `BLOCKED` request threads on the stock monitor look like "contention on `Stock`", and the natural fix (a faster `checkStock`, a bigger pool) changes nothing; the deadlock report at the end of the dump names the two threads that matter.
+
+</details>
 
 <a id="q10-18"></a>
 ### Q10.18 · Production scenario · Every request thread is busy, CPU is idle and latency explodes: three thread dumps show pool starvation
 
+A quote API runs on 2 vCPUs with a fixed pool of 50 request workers. During a sales event, p99 latency goes from 150 ms to the 30 s client timeout, then almost every request times out. CPU is at 4%, the heap and GC log look normal, no errors are logged, and the health endpoint (served by another thread pool) is green. You take three thread dumps five seconds apart. Walk through the diagnosis.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Busy threads with idle CPU means the threads are *waiting*, so the question is what for. Three dumps answer it: in all three, all 50 `quote-worker-*` threads sit in the same frame, `WAITING (parking)` on a `FutureTask` inside `QuoteService.quote`, there is no deadlock section, and their `cpu=` does not move. Each worker is a request that fanned out its parts into the *same* pool and blocked on them; the parts sit in the pool's queue behind those very requests, so nothing can run them. That is pool starvation, a self-inflicted wait without a cycle the JVM can see. The fix is a separate pool for the parts, or composing the parts without blocking a worker; prevention is pool metrics (active threads, queue length, wait time) and timeouts on every wait.
+
+**Full explanation.**
+
+*What the symptoms say.* Low CPU rules out the hot-loop and collector branches of the playbook ([§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)): both burn CPU. A normal GC log rules out pauses. A green health check served by another pool says the JVM is alive and the problem is inside one pool. Everything points at threads that wait.
+
+*Hypotheses, most likely first for this profile:*
+
+1. **A downstream resource pool is exhausted** (database connections, an HTTP client's connection pool). Request threads park waiting for a connection; the few threads that have one are `RUNNABLE` in a socket read to a slow dependency.
+2. **The pool starves itself**: tasks that submit sub-tasks to their own bounded pool and block on them.
+3. **Lock contention**: many threads `BLOCKED` (or parked on a `ReentrantLock`) behind one owner that does slow work while holding the lock.
+4. **A deadlock**: a cycle among a few threads, with the rest queued behind it ([Q10.17](#q10-17)).
+
+*The evidence that separates them, all from the three dumps* ([§7](#7-thread-dumps-states-deadlocks-and-contention) shows the counting commands):
+
+| Hypothesis | What the dumps show | Owner visible? |
+|---|---|---|
+| 1. Downstream pool exhausted | many workers parked in the pool's acquire (a `Semaphore`, a `ConditionObject`), a few `RUNNABLE` in `SocketInputStream.read` with flat `cpu=` | no: a permit has no owner; you find the holders by their frames |
+| 2. Self-starvation | every worker of one pool parked on a `FutureTask` in the same frame of the same method; the pool's own tasks are the ones awaited | no |
+| 3. Lock contention | many threads waiting on one address; one owner, whose stack moves between dumps | yes: `- locked` or, with `-l`, `Locked ownable synchronizers` |
+| 4. Deadlock | `Found one Java-level deadlock` at the end | yes |
+
+The lab built hypotheses 1 and 2. For 1, five threads waiting for a one-permit `Semaphore` were `WAITING (parking)` on one `Semaphore$NonfairSync`, and the thread holding the permit was `RUNNABLE` in a socket read with nothing in the dump tying it to them [Lab: ThreadStatesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/ThreadStatesTest.java). For 2, a two-worker pool shared by requests and their parts, hit by a burst of two requests, parked both workers on a `FutureTask` with four parts in the queue, two active threads, no deadlock reported by `findDeadlockedThreads()`, and neither request done [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java). In this incident the frames name `QuoteService.quote` in all 50 workers and the parked-on class is `FutureTask`, which is hypothesis 2: a burst of 50 concurrent quotes is enough to fill every worker with a request waiting for parts that only those same workers could run.
+
+**Code.** The service as written: one pool injected twice in production wiring, `new QuoteService(pool, pool)`.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/outputs/Q10_18.java
+        public Future<Long> handle(List<String> skus) {
+            return requests.submit(() -> quote(skus));
+        }
+
+        private long quote(List<String> skus) throws InterruptedException, ExecutionException {
+            List<Future<Long>> priced = new ArrayList<>();
+            for (String sku : skus) {
+                priced.add(parts.submit(() -> price(sku)));
+            }
+            long total = 0;
+            for (Future<Long> part : priced) {
+                total += part.get(); // a request worker waits here for a part
+            }
+            return total;
+        }
+```
+
+Below a burst as large as the pool the code works, because some worker is free to run the parts; at the burst it stops completely and never recovers on its own, because no part can ever start. That cliff is why it passes every functional test.
+
+*Fix.* Give the parts their own pool, so a request worker never waits for work queued behind itself; with `new QuoteService(requestPool, partsPool)` the same burst completed with the right totals [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java). Alternatives: compose the parts asynchronously (`CompletableFuture.allOf` and a callback, so no thread blocks) or run small parts inline. Bound the waits too: `part.get(2, SECONDS)` turns a silent standstill into failed requests and a log line. During the incident itself, the stuck requests never finish, so the instance must be restarted after the dumps are saved. Pool sizing, bulkheads and executor design are [13](13-concurrency-executors-and-completablefuture.md)'s and [42](42-resilience-patterns.md)'s topics.
+
+*Prevention and what to monitor.* Name every pool's threads, so the dump says *which* pool starved ([§7](#7-thread-dumps-states-deadlocks-and-contention)). Export each pool's active count, queue length and task wait time (`ThreadPoolExecutor` exposes `getActiveCount()` and `getQueue()`; the lab read both) and alert when active equals the maximum while the queue grows; dashboards and alert design are [44](44-observability-logging-metrics-slos.md)'s. Put a timeout on every blocking wait and every downstream call. And load-test with bursts at and above the pool size, not only at the average rate.
+
+**Follow-ups an interviewer will ask.**
+- *Why did the health check stay green?* It ran on another pool and checked only that the process answers. A readiness check that exercises the request pool (or reports its queue length) would have taken the instance out of rotation; probe design is [49](49-containers-kubernetes-and-aws.md)'s.
+- *Would virtual threads fix it?* They remove the fixed number of request threads, so a burst no longer fills a pool of workers; but if the parts still go to a bounded pool, or a semaphore bounds the database calls, the same wait moves there. Virtual threads also leave `Thread.print`, so the evidence is in `Thread.dump_to_file -format=json` ([§7](#7-thread-dumps-states-deadlocks-and-contention), [14](14-concurrency-virtual-threads.md)).
+- *What if the dumps showed hypothesis 1 instead?* Then the starved pool is the connection pool, and the cause is downstream: the holders' frames name the slow call. Fix the dependency or its timeout first; a bigger connection pool only moves the queue into the database.
+
+**Trap to avoid.** Raising the pool size. With self-starvation it only raises the size of the burst that freezes the service (the lab's pool of two froze on two concurrent requests; a pool of 200 freezes on 200), and with an exhausted downstream it adds load to the dependency that is already slow.
+
+</details>
+
 <a id="q10-19"></a>
 ### Q10.19 · Design · A diagnostics policy for production: which flags, recordings and logs are on before the incident, and where artifacts go
+<!-- ledger: architect-md-04-13 -->
+
+An interviewer asks: "You are setting the JVM launch options for a fleet of Java 25 services in containers. Design the diagnostics policy: what is switched on before any incident, what each setting costs, where the artifacts go, and why enable `-XX:+HeapDumpOnOutOfMemoryError` at all?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Turn on, at launch, everything that is cheap while nothing is wrong and impossible to get afterwards: a rotating GC and safepoint log; a continuous JFR recording bounded by age and size; a heap dump on the first `OutOfMemoryError`; a fixed path for the fatal-error log; and, where native memory matters, Native Memory Tracking at `summary`. Then decide what an `OutOfMemoryError` does: exit, so the orchestrator replaces a half-alive process. Every artifact goes to a mounted volume with the process id in its name, because the container's own disk disappears with it, and every artifact is treated as production data. The heap dump on OOM is enabled because the moment of the error is the only moment the leak's evidence is guaranteed to be in memory, the process is dying anyway, and after the restart it is gone. One interaction must be designed for: `-XX:+ExitOnOutOfMemoryError` loses the flight recording of the minutes before the error.
+
+**Full explanation.** The policy, with what each line costs and where its file goes:
+
+| Evidence | Setting | Cost while healthy | Where it goes |
+|---|---|---|---|
+| GC pauses, causes, safepoints | `-Xlog:gc*,safepoint:file=…/gc-%p.log:time,uptime,level,tags:filecount=10,filesize=20m` | one log line per event | volume, rotated; `filecount=0` would let a restart overwrite the crash's log [Lab: GcLogFormatTest](../labs/jvm/src/test/java/dev/interview/jvm/m09/s08/GcLogFormatTest.java) |
+| The last 30 minutes of everything | `-XX:StartFlightRecording=name=continuous,maxage=30m,maxsize=200m` with `-XX:FlightRecorderOptions:repository=…,dumppath=…` | the `default` settings, documented as "typically less than 1 %" ([Q10.13](#q10-13)) | the repository on the volume; `jcmd JFR.dump` on demand; after a crash, an emergency recording in `dumppath` (default: the working directory) [Doc: jcmd man page, JFR.configure](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html) |
+| The heap at the first OOM | `-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=<dir> -XX:HeapDumpGzipLevel=1` | none until the error | `java_pid<pid>.hprof.gz` in the directory ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)) |
+| What happens after the OOM | `-XX:+ExitOnOutOfMemoryError` (exit 3) or `-XX:+CrashOnOutOfMemoryError` (fatal-error log, core dump if enabled) | none | — ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)) |
+| A JVM crash | `-XX:ErrorFile=…/hs_err_pid%p.log` | none | volume; the default is the working directory [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) |
+| Native memory by JVM area | `-XX:NativeMemoryTracking=summary` | a small tracking overhead, reported as its own category ([§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)) | `jcmd VM.native_memory` on demand; it cannot be switched on later [Lab: NativeMemoryTrackingTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s10/NativeMemoryTrackingTest.java) |
+| Threads, histograms, heap dumps on demand | nothing: the attach mechanism is on by default | none until used | taken by the operator ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)) |
+
+`%p` expands to the process id in `-Xlog` file names, `ErrorFile`, `HeapDumpPath` and the JFR `filename` [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html), so restarted processes never overwrite each other's evidence; a heap dump refuses to overwrite an existing file at all ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)).
+
+*Why the heap dump on OOM (ledger architect-md-04-13).* A leak's evidence is the object graph at its fullest, and the only moment it is guaranteed to be in memory is the error itself. At that moment the dump costs nothing extra (the process is about to die or be replaced), it is written before any `OnOutOfMemoryError` command runs and only once per process [Src: HotSpot jdk-25-ga, debug.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/utilities/debug.cpp), and without it the next step is waiting days for the leak to grow again on a live instance. Its limit: it fires for heap, Metaspace, compressed class space and array-size errors, not for direct-buffer or native-thread errors ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)). Both flags are manageable, so a fleet that forgot them can be armed with `jcmd VM.set_flag`, but the launch command is where they belong [Lab: JcmdCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s05/JcmdCommandsTest.java).
+
+*The interaction to design for: the OOM flag decides whether the recording survives.* JFR writes the `dumponexit` file from a shutdown hook, a Java thread that allocates [Src: JDK 25, ShutdownHook.java](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/classes/jdk/jfr/internal/ShutdownHook.java), and `ExitOnOutOfMemoryError` leaves through `os::_exit(3)`, "quick exit with no cleanup hooks run" [Src: HotSpot jdk-25-ga, debug.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/utilities/debug.cpp). A crash takes another path: the JVM's error handler writes an *emergency* recording named `hs_err_pid<pid>.jfr` into the `dumppath` directory, or the working directory when none is set [Src: HotSpot jdk-25-ga, jfrEmergencyDump.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/jfr/recorder/repository/jfrEmergencyDump.cpp), and the `hs_err` log names its location. The lab found that out the hard way: before it set `dumppath`, every crash run left an `hs_err_pid<pid>.jfr` in the lab's working directory. The lab ran the policy above in a 32 MB child that filled its heap, three ways [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java):
+
+| OOM flag | Exit code | Heap dump, GC log | `dumponexit` file | Repository chunk |
+|---|---|---|---|---|
+| `-XX:+ExitOnOutOfMemoryError` | 3 | written | created, 0 bytes | present, unreadable (`RecordingFile` throws `IOException`; `jfr summary` reported the file "stuck in locked stream state") |
+| `-XX:+CrashOnOutOfMemoryError` (core dumps off) | non-zero (1 in the lab), plus `hs_err_pid<pid>.log` | written | 0 bytes, but an emergency recording `hs_err_pid<pid>.jfr` is written to `dumppath` | readable; both files hold the GC events up to the crash |
+| neither | 1 (the error ended `main`) | written | written by the hook if it can run in the full heap: under Serial in every run, under G1 empty in nine manual runs and written in one test run (2026-12-15) | — |
+
+So the choice is a trade-off, not a default. `ExitOnOutOfMemoryError` gives the fastest clean restart and a heap dump, and no JFR history of the minutes before the error; `CrashOnOutOfMemoryError` keeps that history in the emergency recording and the repository chunk and adds a fatal-error log, at the cost of a crash report on every OOM, and a core dump unless `-XX:-CreateCoredumpOnCrash` turns it off; neither flag leaves a half-alive process ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means) Production scenario). A sound policy picks one of the first two and keeps the GC log and the heap dump for the OOM case, which are written either way.
+
+*Where artifacts go and who can read them.* A mounted volume sized for the largest heap dump (about the size of the heap, [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)), copied off before the next incident fills it; volume mechanics are [49](49-containers-kubernetes-and-aws.md)'s. Heap dumps hold every string in the heap, recordings hold the JVM's arguments and environment [Lab: JfrCommandsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s06/JfrCommandsTest.java), and thread dumps map the code: access-controlled storage, a retention period, and never a ticket attachment ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size), [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)).
+
+**Code.** The policy as a launch command. The lab runs these options with its own paths, adding the OOM flag under test [Lab: Q10OutputsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java); NMT, whose cost is §10's, is not in that run.
+
+```bash
+java -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/diagnostics/dumps -XX:HeapDumpGzipLevel=1 \
+     -XX:+ExitOnOutOfMemoryError \
+     -XX:ErrorFile=/diagnostics/logs/hs_err_pid%p.log \
+     -Xlog:gc*,safepoint:file=/diagnostics/logs/gc-%p.log:time,uptime,level,tags:filecount=10,filesize=20m \
+     -XX:FlightRecorderOptions:repository=/diagnostics/jfr/repository,dumppath=/diagnostics/jfr \
+     -XX:StartFlightRecording=name=continuous,maxage=30m,maxsize=200m,dumponexit=true,filename=/diagnostics/jfr/exit-%p.jfr \
+     -XX:NativeMemoryTracking=summary \
+     -jar quote-service.jar
+```
+
+**Follow-ups an interviewer will ask.**
+- *What can still be added to a running JVM, and what cannot?* The heap-dump flags (manageable, `VM.set_flag`), a recording (`JFR.start`) and a log configuration (`VM.log`, [09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)) can be added live; NMT cannot ([§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)), and a recording started now has no history. That is the argument for the launch command.
+- *How do you know the policy works?* Force an `OutOfMemoryError` in a staging instance once per platform change and check that the dump, the logs and the recording (or its absence, with `ExitOnOutOfMemoryError`) appear on the volume with the right names and permissions; a wrong `HeapDumpPath` fails silently, with one `Unable to create` line ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)).
+- *If the JFR history before an OOM matters and you keep `ExitOnOutOfMemoryError`?* Dump the continuous recording on a schedule (`jcmd JFR.dump maxage=…`) or stream it out with `RecordingStream` ([Q10.13](#q10-13)); what was written before the exit is then outside the process.
+
+**Trap to avoid.** Turning on `dumponexit=true` and assuming the recording of an OOM will be there. With `ExitOnOutOfMemoryError` the hook never runs and the file is empty; without it, the hook has to allocate in the heap that just ran out.
+
+</details>
 
 <a id="q10-20"></a>
 ### Q10.20 · Concept · Shallow vs retained size, the dominator tree and paths to GC roots: how a heap analyser finds a leak
+<!-- ledger: architect-md-04-11, honeywell-optum-md-01-36 -->
+
+An interviewer asks: "You have two heap dumps of a leaking service, taken hours apart, open in Eclipse MAT. Explain shallow size, retained size, the dominator tree and the path to GC roots, and how you use them, and the comparison of the two dumps, to name the leak."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** *Shallow size* is the memory of one object by itself. *Retained size* is what would be freed if that object were collected: the object plus everything reachable only through it. Object X *dominates* Y when every path from the GC roots to Y goes through X; arranging objects under their nearest dominator gives the *dominator tree*, and an object's retained size is the sum of its subtree, so one tree gives every retained size at once. A leak suspect is an object near the top of that tree that retains a large share of the heap, usually a collection where many small objects accumulate; its *path to GC roots*, ignoring weak and soft references, names the field that keeps it alive. Two dumps cannot be compared object by object, because object ids are addresses that change; compare aggregates (class counts, retained sizes of the suspects), find what grew, and chase the owner of what grew.
+
+**Full explanation.** The definitions are the ones Eclipse MAT documents, and they are tool-neutral: any heap analyser computes the same things from the same HPROF file [Doc: Eclipse MAT, Shallow vs. Retained Heap](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/shallowretainedheap.html) [Doc: Eclipse MAT, Dominator Tree](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/dominatortree.html). [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size) draws a session cache and its dominator tree, computed by the lab's model; the answer needs only three facts from it:
+
+- **Shallow size ranks the wrong objects first.** In that model the two `byte[]` payloads are the largest objects, and each is kept alive by a 24-byte `Session`. A histogram (shallow bytes by class) therefore puts `byte[]` at the top of almost every Java heap; in the lab's real leak, `[B`, `HashMap$Node` and the boxed keys outranked the leaking class [Lab: HistogramGrowthTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HistogramGrowthTest.java).
+- **Retained size is "would be freed", not "is reachable from".** The registry reaches both sessions but retains only one, because a request thread also reaches the second: removing the registry would not free it. Shared objects are retained by their nearest common dominator, which can be the analyser's virtual root above all GC roots [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java).
+- **Only strong references keep objects alive.** An object reached only through a weak or soft reference retains nothing in the model, and a path to GC roots that runs through one is a false lead; MAT's query excludes such paths when asked [Doc: Eclipse MAT, Path to GC Roots](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/reference/inspections/path_to_gc_roots.html).
+
+*The method, in order.* (1) Open the dominator tree, sorted by retained size: the top entries are the candidates, and MAT's Leak Suspects report flags any that retains at least 10% of the heap by default. (2) Inside a candidate, find the *accumulation point*, "an object with a big difference between the retained size of itself and the largest retained size of a child object": a map's table or a list's array, under which thousands of small entries each retain little [Doc: Eclipse MAT, Running Leak Suspect Report](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/runningleaksuspectreport.html). (3) Ask for its path to GC roots, excluding weak and soft references: the chain ends at a static field, a thread, or a JNI reference, and the field just above the accumulation point is the one the code must stop filling. (4) Inspect a few entries to learn *what* accumulates (keys, timestamps, the request that added them).
+
+*Comparing two dumps.* Object ids in a dump "are just the addresses at which the objects are located", and collectors move objects, so MAT compares aggregates, such as histograms and the retained sets of chosen objects, rather than individual objects [Doc: Eclipse MAT, Comparing Objects](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/comparingdata.html). The question the comparison answers is "what grows?": the application class whose instance count rose between the dumps, in step with traffic, and the retained size of its owner. Two class histograms answer the first half far more cheaply than two dumps (in the lab, the leaking class grew by exactly the 20,000 entries added between them [Lab: HistogramGrowthTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HistogramGrowthTest.java)), so in practice one histogram diff picks the class and one dump finds its owner ([Q10.22](#q10-22) is that hunt).
+
+**Follow-ups an interviewer will ask.**
+- *Why does the analyser add a root that is not a real object?* The dominator relation is defined from a single start node, and a heap has many GC roots (static fields of loaded classes, thread stacks, JNI references, [09 §1](09-jvm-garbage-collection.md#1-reachability-gc-roots-and-what-a-collector-guarantees)); a virtual root pointing at all of them makes one tree, and objects reachable from two different roots hang directly under it [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java).
+- *My dump is 20 GB and MAT runs out of memory on my laptop. Now what?* MAT's memory need follows the object count, about 28.25 bytes per object plus about 1,000 per class by its own estimate, and its documentation advises parsing large dumps from the command line on a bigger machine and opening the result elsewhere [Doc: Eclipse MAT, Memory Analyzer Configuration](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/configure_mat.html). A smaller test heap reproducing the leak is often faster still.
+- *The top of the dominator tree is a `ConcurrentHashMap` inside a framework class. Is the framework leaking?* Usually not: follow the path to GC roots and look at what the entries are and who put them there. A framework cache keyed by something your code creates per request (a new key object, a lambda, a class loader) grows because of your code, and the fix is on your side.
+
+**Trap to avoid.** Treating retained size as "everything reachable from this object". An object can reach gigabytes and retain almost nothing, because something else also reaches those objects; retained size answers "what would collecting this free?", which is the question a leak fix has to answer.
+
+</details>
 
 <a id="q10-21"></a>
 ### Q10.21 · Difference · A leak vs a large working set: post-GC occupancy trends, and why "memory is high" proves nothing
+<!-- ledger: architect-md-04-09, data-storage-md-01-19, architect-md-04-10 -->
+
+An interviewer shows a dashboard: heap usage at 80–95% of `-Xmx` most of the day. "Is this service leaking? What would you look at to tell a leak from a service that simply needs that much memory, and why does 'memory is high' prove nothing?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A leak is a set of objects the application still references but will never use again, so it grows without bound; a working set is what the application needs live for its current load, so it is large but bounded. Current heap usage cannot tell them apart, because it includes garbage that the next collection will free, and a JVM is allowed to fill its heap before it collects. The signal is the **floor**: old-generation occupancy *after* the collections that clean the old generation, read as a trend over hours. A leak raises the floor steadily, independent of traffic, until the error; a working set returns to the same floor (or moves with load and comes back down). Confirm a rising floor with two class histograms, which show the class that keeps growing.
+
+**Full explanation.** The JDK's own definition is the starting point: a Java leak is an application that "is unintentionally holding references to objects", and the Troubleshooting Guide warns that `OutOfMemoryError: Java heap space` "does not necessarily imply a memory leak", because a heap too small for the real working set throws it too [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Memory Leaks](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshooting-memory-leaks.html). Both cases look the same on a "heap used" graph; they differ in what survives.
+
+| | Leak | Large working set |
+|---|---|---|
+| What the objects are | referenced, never used again (a cache without a bound, a listener never removed) | in use: sessions, caches with a bound, data being processed |
+| Post-collection old-generation floor | rises over hours and days, also at night | level; follows load and comes back down |
+| Two class histograms an hour apart | one application class (and its map nodes) grows every time | counts move up and down |
+| `OutOfMemoryError` | eventually, whatever the heap size; a bigger heap only delays it | only if the heap is smaller than the peak working set |
+| Fix | remove the reference or bound the collection | size the heap from the measured live set, or need less memory |
+
+*Why the floor, and where to read it.* Between collections, usage climbs with every allocation, garbage included, so its peaks mean nothing; what a collection leaves behind is what the application still references. `MemoryPoolMXBean.getCollectionUsage()` returns exactly that, "the memory usage after the Java virtual machine most recently expended effort in recycling unused objects in this memory pool" [Doc: Java 25 API, MemoryPoolMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/MemoryPoolMXBean.html). Watch the old generation, where long-lived objects end up ([09 §2](09-jvm-garbage-collection.md#2-generations-the-generational-hypothesis-young-and-old-minor-major-and-full-collections)), and read it after the collections that actually clean it: full collections, or the old-generation cycles of G1, ZGC and Shenandoah, which the GC log shows with the heap size before and after ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). Young collections alone are a poor signal: they promote survivors, so the old generation grows between old-generation cleanups even without a leak.
+
+*What the lab showed.* With the same traffic, a child that kept 1 MB of sessions per round raised its old-generation floor by more than half a megabyte every round for ten rounds, while a bounded version moved between about 2.4 and 4.6 MB with no upward trend; the test asserts the rise per round for one and the absence of a trend for the other, never a flat line, because the bounded floor also moves as survivors are compacted [Lab: PostGcOccupancyTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/PostGcOccupancyTest.java). That noise is why one reading proves nothing and a trend over hours does.
+
+*Why "memory is high" proves nothing.* Three different numbers hide behind it. Heap *used* includes garbage until the next collection. Heap *committed* can grow up to `-Xmx` and stay there, simply because the JVM may use it ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs)). And a container's memory graph shows the process's resident memory, which includes Metaspace, thread stacks, code cache and direct buffers, none of them in the heap ([§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)). High is normal for all three; only a rising post-collection floor is a leak signal, and only a growing area in NMT is an off-heap one.
+
+**Follow-ups an interviewer will ask.**
+- *The floor rises for two hours after each deploy, then stays level. Leak?* No: caches filling up to their bounds, connection pools reaching their size, and reference data loaded on first use all grow after a start and then stop. A leak keeps rising after the warm-up and at night, when traffic is low.
+- *The floor is level but close to `-Xmx`, and full collections are frequent. What is it?* A working set too big for the heap: the collector works hard to free little. Size the heap from the measured live set with headroom ([09 §8](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs), [Q09.23](09-jvm-garbage-collection.md#q09-23)), or reduce what is kept per request.
+- *What do you alert on?* The post-collection old-generation usage per instance, with a trend rule over hours (a slope, or "higher than the same hour yesterday"), not a threshold on current usage, which fires on every busy minute and on every healthy instance that likes to fill its heap.
+
+**Trap to avoid.** Calling a leak from one high reading, or ruling one out from one normal reading. Both need the same thing: the floor after old-generation collections, compared over hours.
+
+</details>
 
 <a id="q10-22"></a>
 ### Q10.22 · Production scenario · Memory grows for four days, then `OutOfMemoryError`: the leak hunt from histograms to a heap-dump diff
+<!-- ledger: architect-md-04-12, architect-md-04-14, architect-md-04-01 -->
+
+An order service runs 12 pods with `-Xmx4g`. Every three to four days, pods die one after the other with `java.lang.OutOfMemoryError: Java heap space`, always in the evening. The heap graph is a saw-tooth whose low points rise a little every day. The team's proposals are a nightly restart and `-Xmx8g`. Walk through the hunt: what you check, what you capture, how you find the culprit, and what you do about the restart and the bigger heap.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** First confirm it is a leak and not a working set: the old-generation floor after collections, over the four days, rises steadily, also at night. Then find *what* grows: two class histograms an hour apart on one pod show the application class whose count only rises. Then find *who holds it*: a live heap dump from a pod taken out of traffic, its dominator tree, the accumulation point, and the path to GC roots, which names the field that keeps adding. The usual owners are a cache or static map without a bound, listeners never removed, `ThreadLocal`s on pooled threads, class loaders kept after a redeploy, and per-request state stored in something long-lived. Fix the reference or bound the collection, and prove it by the floor going flat. The restart and the bigger heap are stopgaps with an end date: they change when the error arrives, not whether.
+
+**Full explanation.**
+
+*What the symptoms say.* "Java heap space" names the heap, not native memory or Metaspace ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)). Days to failure, rising low points and a failure in the evening (the daily peak adds its working set to the leak) fit a slow leak; this is the "managed memory is a leaky abstraction" pattern of [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom): the collector hides the growth for days, collects more often as the free space shrinks, and only then does the error arrive.
+
+*Hypotheses, ranked.*
+
+1. A leak through a long-lived collection that only grows (a cache keyed by something that is never repeated, a static map of "active" things that are never removed).
+2. Listeners or callbacks registered per request or per connection and never removed ([Q01.26](01-java-oop-fundamentals.md#q01-26)).
+3. `ThreadLocal` values set on pooled threads and never removed, which live as long as the pool's threads ([11](11-concurrency-threads-and-jmm.md)).
+4. A working set that grew with the data (more products, larger carts): bounded, but now larger than the heap at the peak.
+
+Class-loader leaks after a redeploy would show `Metaspace` errors rather than (or before) heap space ([Q08.18](08-jvm-memory-and-class-loading.md#q08-18)), and interned strings are not a suspect by themselves: in HotSpot 25 an interned string that nothing references is collected [Lab: InternedStringTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/InternedStringTest.java).
+
+*Evidence, cheapest first, from one pod.*
+
+1. **The floor.** Old-generation occupancy after old-generation collections, per pod, over the four days, from the GC log or the metric ([Q10.21](#q10-21)). Rising also overnight separates 1–3 from 4; level overnight and only higher at the peak points at 4 [Lab: PostGcOccupancyTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/PostGcOccupancyTest.java).
+2. **Two class histograms an hour apart**, under traffic, `jcmd <pid> GC.class_histogram` (each is a full collection and a heap walk with the application stopped, so a few seconds on a 4 GB heap is the price, [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)). Sort the difference by instance count and skip the JDK containers at the top: in the lab's leak, the cache-entry class grew by exactly the 20,000 entries added, `HashMap$Node` by at least as many, and `[B` stayed first by bytes [Lab: HistogramGrowthTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HistogramGrowthTest.java). The growing application class names the type that leaks.
+3. **One live heap dump** of a pod taken out of traffic (the dump stops the application for the whole walk, [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo) Production scenario), late in its cycle so the leak dominates: `jcmd <pid> GC.heap_dump -gz=1 /diagnostics/dumps/orders-%p.hprof`. Live is enough: a leaked object is reachable by definition [Lab: HeapDumpsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/HeapDumpsTest.java). If the policy of [Q10.19](#q10-19) was in place, the dump written at the last OOM is already on the volume.
+4. **In the analyser**, the growing class's owner: the dominator tree's top entry retaining a large share, its accumulation point, and the path to GC roots without weak and soft references ([Q10.20](#q10-20)). The answer has the form "`OrderEvents.LISTENERS` (static) → `ArrayList` → `Object[]` → 1.8 million `OrderListener` lambdas", which names a line of code [Lab: DominatorTreeTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/DominatorTreeTest.java).
+
+*The comparison over days.* If one dump is not conclusive (a big cache that is legitimately large), take a second a day later and compare aggregates: the suspect's retained size and the growing class's count should have grown by about the same daily amount the floor did. Object-by-object diffs are meaningless across dumps, because ids are addresses [Doc: Eclipse MAT, Comparing Objects](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/comparingdata.html).
+
+*Fix.* Remove the reference at the end of its life (unregister the listener on close, `ThreadLocal.remove()` in a `finally`), key caches by what actually repeats, and give every long-lived collection a bound: a maximum size, an expiry, or both. The proof is the next days' floor: level, as in the lab's bounded run [Lab: PostGcOccupancyTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s08/PostGcOccupancyTest.java).
+
+*The restart and the bigger heap (ledger architect-md-04-14).* Both are acceptable *stopgaps* while the hunt runs, with a date to remove them, because they keep users served. Neither is a fix: the leaking reference is still in the code, so a restart only resets the clock (and a missed restart or a traffic spike brings the error back at an unplanned hour), and `-Xmx8g` moves the failure from day four to about day eight, with longer old-generation collections before it and twice the memory request per pod ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)). Worse, a restart schedule destroys the evidence every night; keep one pod unrestarted, or out of rotation, so the leak can be observed.
+
+*Prevention and what to monitor.* The post-collection old-generation floor per pod with a trend alert ([Q10.21](#q10-21)); `HeapDumpOnOutOfMemoryError` to a volume in every launch command ([Q10.19](#q10-19)); a code-review rule that every long-lived collection has a bound and every registration has a matching removal; and a soak test (hours at steady load) in the release pipeline, which shows a rising floor before production does.
+
+**Follow-ups an interviewer will ask.**
+- *Why not just take a heap dump at the first sign and skip the histograms?* A dump of a 4 GB heap stops the pod for the whole walk and writes a file about the heap's size, and the analyser needs memory per object ([Q10.20](#q10-20)); two histograms cost two shorter pauses and a few kilobytes, and they tell you which class to look for in the dump. The dump answers the question the histograms cannot: who holds it.
+- *The histogram's fastest-growing class is `byte[]`. Now what?* Look further down: `byte[]` is behind every `String` and buffer, so it grows with any leak. The application class growing in step with it, or the dominator of those arrays in the dump, is the lead ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)).
+- *Can JFR find a leak without a dump?* Partly: its `jdk.OldObjectSample` event samples objects that survive, with "the time of allocation, the allocation stack trace, and the path back to the GC root" [Doc: JDK 25 Troubleshooting Guide, Troubleshoot Memory Leaks](https://docs.oracle.com/en/java/javase/25/troubleshoot/troubleshooting-memory-leaks.html). It is cheap enough for production and names where leaked objects were allocated, which a dump does not.
+
+**Trap to avoid.** Closing the incident with the nightly restart. The graph will look healthy for months, the leak keeps growing every day inside each restart window, and the first traffic peak that compresses four days into two brings the error back with no evidence collected.
+
+</details>
 
 <!-- /TASK: QB-M10-03 -->
 

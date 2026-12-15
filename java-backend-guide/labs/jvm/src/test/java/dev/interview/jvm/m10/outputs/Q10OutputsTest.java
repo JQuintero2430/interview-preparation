@@ -1,18 +1,40 @@
 package dev.interview.jvm.m10.outputs;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.interview.jvm.m10.s01.CompilationLine;
 import dev.interview.jvm.m10.s02.UncommonTrap;
+import dev.interview.jvm.m10.s08.HeapFiller;
+import dev.interview.jvm.m10.support.JdkTool;
+import dev.interview.jvm.m10.support.RunningJvm;
 import dev.interview.jvm.support.ChildJvm;
+import java.io.IOException;
+import java.lang.management.LockInfo;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedEvent;
 import jdk.jfr.consumer.RecordedFrame;
@@ -52,6 +74,13 @@ class Q10OutputsTest {
             "jdk.ObjectAllocationSample#enabled", "true",
             "jdk.ObjectAllocationSample#throttle", "1000/s",
             "jdk.ObjectAllocationSample#stackTrace", "true");
+
+    private static final ThreadMXBean THREADS = ManagementFactory.getThreadMXBean();
+    private static final Duration STATE_TIMEOUT = Duration.ofSeconds(10);
+
+    private static final String Q17_STOCK = Q10_17.class.getName() + "$Stock";
+    private static final String NONFAIR_SYNC = "java.util.concurrent.locks.ReentrantLock$NonfairSync";
+    private static final String ADDRESS = "<(0x\\p{XDigit}+)>";
 
     private static final Pattern CREATE_VM = Pattern.compile("\\[startuptime\\] Create VM, (\\d+\\.\\d+) secs$");
 
@@ -230,6 +259,364 @@ class Q10OutputsTest {
                         .satisfies(top -> assertThat(top.getMethod().getType().getName())
                                 .doesNotStartWith(Q10_15.class.getName())));
         assertThat(searchWeight).isGreaterThan(totalWeight / 2);
+    }
+
+    // Q10.16: one thread per blocking call, each waiting for something that never comes until the test releases it.
+    // The monitor waiter can only be released by its holder leaving the monitor; every other waiter is interrupted.
+    @Test
+    @DisplayName("Q10.16 · per blocking call: the state a thread reports, the class of the object it waits on, and"
+            + " whether the JVM knows an owner")
+    void q10_16_waitsByCall() throws Exception {
+        var cache = new Q16PriceCache();
+        var waitTarget = new Q16PriceCache();
+        var lock = new ReentrantLock();
+        var holdersIn = new CountDownLatch(2);
+        var release = new CountDownLatch(1);
+        Thread monitorHolder = daemon("monitor-holder", () -> {
+            synchronized (cache) {
+                holdersIn.countDown();
+                release.await();
+            }
+        });
+        Thread lockHolder = daemon("lock-holder", () -> {
+            lock.lock();
+            try {
+                holdersIn.countDown();
+                release.await();
+            } finally {
+                lock.unlock();
+            }
+        });
+        holdersIn.await();
+        var queue = new ArrayBlockingQueue<String>(1);
+        var neverRun = new FutureTask<String>(() -> "never");
+        var neverCompleted = new CompletableFuture<String>();
+        Map<String, Thread> waiters = new LinkedHashMap<>();
+        waiters.put("synchronized", daemon("enters-monitor", () -> {
+            synchronized (cache) {
+                cache.hits++;
+            }
+        }));
+        waiters.put("Object.wait", daemon("waits-on-object", () -> {
+            synchronized (waitTarget) {
+                waitTarget.wait();
+            }
+        }));
+        waiters.put("Thread.sleep", daemon("sleeps", () -> Thread.sleep(Duration.ofMinutes(5))));
+        waiters.put("ReentrantLock.lock", daemon("locks-reentrant-lock", lock::lockInterruptibly));
+        waiters.put("Semaphore.acquire", daemon("acquires-semaphore", () -> new Semaphore(0).acquire()));
+        waiters.put("BlockingQueue.take", daemon("takes-from-queue", queue::take));
+        waiters.put("BlockingQueue.poll(timeout)", daemon("polls-queue", () -> queue.poll(5, TimeUnit.MINUTES)));
+        waiters.put("Future.get", daemon("gets-future", neverRun::get));
+        waiters.put("CompletableFuture.join", daemon("joins-completable-future", neverCompleted::join));
+        try {
+            Map<String, String> seen = new LinkedHashMap<>();
+            for (var waiter : waiters.entrySet()) {
+                awaitWaiting(waiter.getValue());
+                seen.put(
+                        waiter.getKey(),
+                        describe(THREADS.getThreadInfo(waiter.getValue().threadId())));
+            }
+            assertThat(seen)
+                    .containsExactly(
+                            Map.entry(
+                                    "synchronized",
+                                    "BLOCKED " + Q16PriceCache.class.getName() + " owner=monitor-holder"),
+                            Map.entry("Object.wait", "WAITING " + Q16PriceCache.class.getName() + " owner=none"),
+                            Map.entry("Thread.sleep", "TIMED_WAITING none owner=none"),
+                            Map.entry("ReentrantLock.lock", "WAITING " + NONFAIR_SYNC + " owner=lock-holder"),
+                            Map.entry(
+                                    "Semaphore.acquire",
+                                    "WAITING java.util.concurrent.Semaphore$NonfairSync owner=none"),
+                            Map.entry(
+                                    "BlockingQueue.take",
+                                    "WAITING java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject"
+                                            + " owner=none"),
+                            Map.entry(
+                                    "BlockingQueue.poll(timeout)",
+                                    "TIMED_WAITING"
+                                            + " java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject"
+                                            + " owner=none"),
+                            Map.entry("Future.get", "WAITING java.util.concurrent.FutureTask owner=none"),
+                            Map.entry(
+                                    "CompletableFuture.join",
+                                    "WAITING java.util.concurrent.CompletableFuture$Signaller owner=none"));
+        } finally {
+            release.countDown();
+            waiters.values().forEach(Thread::interrupt);
+            monitorHolder.join(STATE_TIMEOUT);
+            lockHolder.join(STATE_TIMEOUT);
+        }
+    }
+
+    @Test
+    @DisplayName("Q10.17 · the deadlock report names exactly the two threads of the cycle, one waiting for the"
+            + " ReentrantLock and one for the Stock monitor; the threads queued behind them are not in it")
+    void q10_17_deadlockReport(@TempDir Path dir) throws Exception {
+        String dump = q17Dump(dir);
+        String report = between(dump, "Found one Java-level deadlock:", "Java stack information for the threads");
+
+        assertThat(dump).contains("Found 1 deadlock.");
+        assertThat(Pattern.compile("\"([^\"]+)\"").matcher(report).results().map(match -> match.group(1)))
+                .containsOnly("order-worker-1", "ledger-flusher");
+        assertThat(report)
+                .containsPattern("\"order-worker-1\":\n  waiting for ownable synchronizer 0x\\p{XDigit}+, \\(a "
+                        + Pattern.quote(NONFAIR_SYNC) + "\\),\n  which is held by \"ledger-flusher\"")
+                .containsPattern("\"ledger-flusher\":\n  waiting to lock monitor 0x\\p{XDigit}+ \\(object"
+                        + " 0x\\p{XDigit}+, a " + Pattern.quote(Q17_STOCK) + "\\),\n  which is held by"
+                        + " \"order-worker-1\"");
+    }
+
+    @Test
+    @DisplayName("Q10.17 · the queued threads point at the cycle: three request threads BLOCKED on the monitor"
+            + " order-worker-1 holds, the report job parked on the lock ledger-flusher owns (visible with -l)")
+    void q10_17_queuedThreads(@TempDir Path dir) throws Exception {
+        String dump = q17Dump(dir);
+        String stock =
+                group(entry(dump, "order-worker-1"), "- locked " + ADDRESS + " \\(a " + Pattern.quote(Q17_STOCK));
+        String ledger = group(
+                entry(dump, "ledger-flusher"),
+                "Locked ownable synchronizers:\n\t- " + ADDRESS + " \\(a " + Pattern.quote(NONFAIR_SYNC));
+
+        for (String request : List.of("http-nio-8080-exec-1", "http-nio-8080-exec-2", "http-nio-8080-exec-3")) {
+            String entry = entry(dump, request);
+            assertThat(entry).contains("java.lang.Thread.State: BLOCKED (on object monitor)");
+            assertThat(group(entry, "- waiting to lock " + ADDRESS)).isEqualTo(stock);
+        }
+        String report = entry(dump, "report-job");
+        assertThat(report).contains("java.lang.Thread.State: WAITING (parking)");
+        assertThat(group(report, "- parking to wait for\\s+" + ADDRESS)).isEqualTo(ledger);
+        assertThat(entry(dump, "ledger-flusher")).contains("java.lang.Thread.State: BLOCKED (on object monitor)");
+        assertThat(entry(dump, "order-worker-1")).contains("java.lang.Thread.State: WAITING (parking)");
+    }
+
+    @Test
+    @DisplayName("Q10.18 · one pool for requests and their parts: a burst as large as the pool parks every worker on"
+            + " a part's FutureTask, the parts stay queued, nothing completes and no deadlock is reported")
+    void q10_18_sharedPoolStarves() throws Exception {
+        ThreadPoolExecutor shared = Q10_18.pool("quote-worker", 2);
+        try {
+            var service = new Q10_18.QuoteService(shared, shared);
+            List<Future<Long>> burst =
+                    List.of(service.handle(List.of("A-1", "B-22")), service.handle(List.of("C-333", "D-4444")));
+            List<Thread> workers = poolThreads("quote-worker-", 2);
+            for (Thread worker : workers) {
+                awaitWaiting(worker);
+                ThreadInfo info = THREADS.getThreadInfo(worker.threadId());
+                assertThat(describe(info)).isEqualTo("WAITING java.util.concurrent.FutureTask owner=none");
+            }
+            assertThat(shared.getQueue()).hasSize(4);
+            assertThat(shared.getActiveCount()).isEqualTo(2);
+            assertThat(THREADS.findDeadlockedThreads()).isNull();
+            assertThat(burst).noneMatch(Future::isDone);
+        } finally {
+            shared.shutdownNow();
+            assertThat(shared.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    @DisplayName("Q10.18 · the fix, a separate pool for the parts: the same burst completes with the right totals")
+    void q10_18_separatePoolsComplete() throws Exception {
+        ThreadPoolExecutor requests = Q10_18.pool("quote-request", 2);
+        ThreadPoolExecutor parts = Q10_18.pool("quote-part", 2);
+        try {
+            var service = new Q10_18.QuoteService(requests, parts);
+            Future<Long> first = service.handle(List.of("A-1", "B-22"));
+            Future<Long> second = service.handle(List.of("C-333", "D-4444"));
+            assertThat(first.get(10, TimeUnit.SECONDS)).isEqualTo(700L);
+            assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(1_100L);
+        } finally {
+            requests.shutdownNow();
+            parts.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("Q10.19 · heap OOM with -XX:+ExitOnOutOfMemoryError: exit 3, the heap dump and the GC log are"
+            + " written, the flight recording is lost (dumponexit file empty, repository chunk unreadable)")
+    void q10_19_exitLosesTheRecording(@TempDir Path dir) throws Exception {
+        ChildJvm.Result result = runPolicy(dir, List.of("-XX:+ExitOnOutOfMemoryError"));
+
+        assertThat(result.exitCode()).as("child output %s", result.lines()).isEqualTo(3);
+        assertThat(result.lines()).contains("Terminating due to java.lang.OutOfMemoryError: Java heap space");
+        assertThat(files(dir.resolve("dumps"))).singleElement().satisfies(dump -> {
+            assertThat(dump.getFileName().toString()).matches("java_pid\\d+\\.hprof\\.gz");
+            assertThat(Files.size(dump)).isPositive();
+        });
+        assertThat(files(dir.resolve("logs")))
+                .anySatisfy(log -> assertThat(log.getFileName().toString()).matches("gc-\\d+\\.log"));
+        assertThat(exitRecording(dir))
+                .satisfies(file -> assertThat(Files.size(file)).isZero());
+        Path chunk = repositoryChunk(dir);
+        assertThatThrownBy(() -> RecordingFile.readAllEvents(chunk)).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    @DisplayName("Q10.19 · heap OOM with -XX:+CrashOnOutOfMemoryError: an hs_err file, an emergency recording"
+            + " hs_err_pid<pid>.jfr in the dumppath directory and a readable repository chunk, both with the GC events")
+    void q10_19_crashKeepsTheRepository(@TempDir Path dir) throws Exception {
+        ChildJvm.Result result = runPolicy(dir, List.of("-XX:+CrashOnOutOfMemoryError", "-XX:-CreateCoredumpOnCrash"));
+
+        assertThat(result.exitCode()).as("child output %s", result.lines()).isNotIn(0, 3);
+        assertThat(result.lines()).contains("Aborting due to java.lang.OutOfMemoryError: Java heap space");
+        assertThat(files(dir.resolve("logs")))
+                .anySatisfy(log -> assertThat(log.getFileName().toString()).matches("hs_err_pid\\d+\\.log"));
+        assertThat(Files.size(exitRecording(dir))).isZero();
+        Path emergency = files(dir.resolve("jfr")).stream()
+                .filter(file -> file.getFileName().toString().matches("hs_err_pid\\d+\\.jfr"))
+                .findFirst()
+                .orElseThrow();
+        for (Path recording : List.of(emergency, repositoryChunk(dir))) {
+            assertThat(RecordingFile.readAllEvents(recording))
+                    .anyMatch(event -> event.getEventType().getName().equals("jdk.GarbageCollection"));
+        }
+    }
+
+    @Test
+    @DisplayName("Q10.19 · heap OOM with neither flag: the dumponexit recording comes from a shutdown hook that runs"
+            + " in the full heap; under G1 it is empty or written (both seen), under Serial it was written")
+    void q10_19_shutdownHookRunsInAFullHeap(@TempDir Path dir) throws Exception {
+        ChildJvm.Result g1 = runPolicy(dir.resolve("g1"), List.of("-XX:+UseG1GC"));
+        ChildJvm.Result serial = runPolicy(dir.resolve("serial"), List.of("-XX:+UseSerialGC"));
+
+        assertThat(List.of(g1.exitCode(), serial.exitCode())).containsOnly(1);
+        Path g1Recording = exitRecording(dir.resolve("g1"));
+        if (Files.size(g1Recording) > 0) {
+            assertThat(RecordingFile.readAllEvents(g1Recording)).isNotEmpty();
+        }
+        assertThat(RecordingFile.readAllEvents(exitRecording(dir.resolve("serial"))))
+                .anyMatch(event -> event.getEventType().getName().equals("jdk.GarbageCollection"));
+    }
+
+    static final class Q16PriceCache {
+        int hits;
+    }
+
+    @FunctionalInterface
+    private interface Blocking {
+        void run() throws Exception;
+    }
+
+    // Interrupts end every wait in the Q10.16 and Q10.18 threads; the test releases them in finally.
+    private static Thread daemon(String name, Blocking body) {
+        return Thread.ofPlatform().name(name).daemon().start(() -> {
+            try {
+                body.run();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+    }
+
+    // A thread's state is only observable: poll it with a deadline (no API signals "now waiting").
+    private static void awaitWaiting(Thread thread) {
+        long deadline = System.nanoTime() + STATE_TIMEOUT.toNanos();
+        while (!waitingOrBlocked(thread.getState())) {
+            assertThat(System.nanoTime())
+                    .as("%s never waited", thread.getName())
+                    .isLessThan(deadline);
+            LockSupport.parkNanos(Duration.ofMillis(5).toNanos());
+        }
+    }
+
+    private static boolean waitingOrBlocked(Thread.State state) {
+        return state == Thread.State.BLOCKED || state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING;
+    }
+
+    private static String describe(ThreadInfo info) {
+        LockInfo lock = info.getLockInfo();
+        String owner = info.getLockOwnerName();
+        return info.getThreadState() + " " + (lock == null ? "none" : lock.getClassName()) + " owner="
+                + (owner == null ? "none" : owner);
+    }
+
+    private static List<Thread> poolThreads(String prefix, int expected) {
+        long deadline = System.nanoTime() + STATE_TIMEOUT.toNanos();
+        List<Thread> found = List.of();
+        while (found.size() < expected && System.nanoTime() < deadline) {
+            found = Thread.getAllStackTraces().keySet().stream()
+                    .filter(thread -> thread.getName().startsWith(prefix))
+                    .toList();
+            LockSupport.parkNanos(Duration.ofMillis(5).toNanos());
+        }
+        assertThat(found).hasSize(expected);
+        return found;
+    }
+
+    private static String q17Dump(Path dir) throws Exception {
+        try (RunningJvm service = RunningJvm.start(Q10_17.class, List.of(), dir)) {
+            JdkTool.Result dump = JdkTool.run("jcmd", String.valueOf(service.pid()), "Thread.print", "-l");
+            assertThat(dump.exitCode()).as("jcmd output %s", dump.lines()).isZero();
+            return dump.text();
+        }
+    }
+
+    private static String between(String text, String start, String end) {
+        int from = text.indexOf(start);
+        int to = text.indexOf(end, from);
+        assertThat(from).as("'%s' in the dump", start).isNotNegative();
+        assertThat(to).as("'%s' in the dump", end).isGreaterThan(from);
+        return text.substring(from, to);
+    }
+
+    // One thread's entry: from its header line to the blank line before the next thread's header.
+    private static String entry(String dump, String threadName) {
+        int from = dump.indexOf("\n\"" + threadName + "\" #");
+        assertThat(from).as("entry of %s", threadName).isNotNegative();
+        int to = dump.indexOf("\n\n\"", from + 1);
+        return to < 0 ? dump.substring(from) : dump.substring(from, to);
+    }
+
+    private static String group(String text, String regex) {
+        Matcher matcher = Pattern.compile(regex).matcher(text);
+        assertThat(matcher.find()).as("/%s/ in %s", regex, text).isTrue();
+        return matcher.group(1);
+    }
+
+    // The Q10.19 policy: dump, GC log and error file to their own directories, a continuous recording with its
+    // repository and its emergency dump path (dumppath, otherwise the working directory) on the same volume and a dump
+    // on exit; extra holds the out-of-memory flag under test.
+    private static ChildJvm.Result runPolicy(Path dir, List<String> extra) throws Exception {
+        for (String sub : List.of("dumps", "logs", "jfr")) {
+            Files.createDirectories(dir.resolve(sub));
+        }
+        List<String> options = new ArrayList<>(List.of(
+                "-Xmx32m",
+                "-XX:+HeapDumpOnOutOfMemoryError",
+                "-XX:HeapDumpPath=" + dir.resolve("dumps"),
+                "-XX:HeapDumpGzipLevel=1",
+                "-XX:ErrorFile=" + dir.resolve("logs") + "/hs_err_pid%p.log",
+                "-Xlog:gc*,safepoint:file=" + dir.resolve("logs") + "/gc-%p.log:time,uptime,level,tags"
+                        + ":filecount=10,filesize=20m",
+                "-XX:FlightRecorderOptions:repository=" + dir.resolve("jfr").resolve("repository") + ",dumppath="
+                        + dir.resolve("jfr"),
+                "-XX:StartFlightRecording=name=continuous,maxage=30m,maxsize=200m,dumponexit=true,filename="
+                        + dir.resolve("jfr") + "/exit-%p.jfr"));
+        options.addAll(extra);
+        return ChildJvm.run(HeapFiller.class.getName(), options, List.of());
+    }
+
+    private static List<Path> files(Path directory) throws IOException {
+        try (Stream<Path> walk = Files.walk(directory)) {
+            return walk.filter(Files::isRegularFile).toList();
+        }
+    }
+
+    private static Path exitRecording(Path dir) throws IOException {
+        return files(dir.resolve("jfr")).stream()
+                .filter(file -> file.getFileName().toString().matches("exit-\\d+\\.jfr"))
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private static Path repositoryChunk(Path dir) throws IOException {
+        return files(dir.resolve("jfr").resolve("repository")).stream()
+                .filter(file -> file.getFileName().toString().endsWith(".jfr"))
+                .findFirst()
+                .orElseThrow();
     }
 
     private static Path recordCatalogService(Path dir) throws Exception {
