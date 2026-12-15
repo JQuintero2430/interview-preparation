@@ -1681,6 +1681,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Benchmark.java
 - https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Warmup.java
 - https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Measurement.java
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html#threadId()
+- https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/thread.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp
+- https://www.oracle.com/java/technologies/javase/25-relnote-issues.html
 
 ## 17 spring-transactions
 

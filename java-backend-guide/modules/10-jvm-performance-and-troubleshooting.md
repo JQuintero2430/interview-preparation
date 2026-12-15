@@ -4609,10 +4609,321 @@ A third trap sharpens the second: the boxed stream allocates about 16 MB in its 
 </details>
 <!-- /TASK: EX-M10-01 -->
 
-<!-- TASK: EX-M10-02 -->
 <a id="ex10-2"></a>
 ### Exercise 10.2 · A thread-dump analyser
-<!-- /TASK: EX-M10-02 -->
+
+**Problem.** The orders service stops answering at peak hour. CPU is low, the health check is green, and the on-call engineer did what [§7](#7-thread-dumps-states-deadlocks-and-contention) recommends: three `jcmd <pid> Thread.print -l` dumps, a few seconds apart, saved before the restart. Each dump is a few hundred lines per few dozen threads, and the `grep | sort | uniq -c` recipe of [§7](#7-thread-dumps-states-deadlocks-and-contention)'s Code finds the busiest lock address but not its owner, not a cycle, and not what changed between the three files. Write `ThreadDumpReport`, a parser and analyser for JDK 25 dumps, so that the next incident starts from a report instead of a text editor.
+
+```java
+// Partial: the public API the exercise asks for; each method is one acceptance criterion
+public static ThreadDumpReport parse(Stream<String> lines)          // (1)
+public List<ThreadEntry> threads()                                    // (1) name, Java id, nid, cpu=, state, frames, locks
+public int unknownLines()                                             // (1)
+public Map<Thread.State, List<String>> byState()                      // (2)
+public List<Contention> contention()                                  // (3) lock, owner (may be empty), waiters
+public List<Set<String>> deadlocks()                                  // (4) from the wait-for graph
+public List<Set<String>> reportedDeadlocks()                          // (4) what the JVM printed, for comparison
+public List<HotStack> hotStacks(int depth, int limit)                 // (5)
+public static List<StuckThread> stuck(List<ThreadDumpReport> dumps)   // (6) dumps oldest first
+```
+
+**Constraints.** The input is the text of `jcmd <pid> Thread.print -l` or `jstack -l <pid>` from JDK 25, as [§7](#7-thread-dumps-states-deadlocks-and-contention) describes it; no third-party parser. A line the parser does not recognise is counted and skipped, never an exception: a dump from another JDK build must still produce a report. Deadlocks are computed from the parsed locks, not copied from the dump's "Found one Java-level deadlock" section; that section is parsed only to compare. The tests run on real dumps of child JVMs (route R6 of the lab), plus small text fixtures for the cases a real dump does not produce on demand; no test asserts an address, a thread count of the JVM's own threads or a time. The code follows the lab's rules: small methods, no long `if`/`switch` chains, a named pattern where one replaces branching.
+
+**Acceptance criteria.**
+- [ ] (1) Every platform thread of a dump is reported with its name, `nid` and top frame, and every Java thread with its state; an unknown line is counted, never fatal; `jstack -l` output and a JDK 17 header (hexadecimal `nid`) are read too.
+- [ ] (2) Java threads are grouped by `Thread.State`, with counts that add up to the number of Java threads.
+- [ ] (3) For each monitor or ownable synchronizer with blocked threads: its owner (empty when the dump names none) and its waiters, ranked by the number of waiters. A thread inside `Object.wait()` does not count as the owner of the monitor it waits on.
+- [ ] (4) Deadlock cycles found from the wait-for graph (thread → lock it is blocked on → owner) agree with the dump's own report on a real monitor deadlock and a real `ReentrantLock` deadlock, find nothing in a service without a cycle, and leave out a thread that only queues behind a cycle.
+- [ ] (5) The top frames shared by the most `RUNNABLE` threads come first (a hot-spot hint); threads in other states are not counted.
+- [ ] (6) Given dumps taken seconds apart, the threads in the same state and top method in all of them ("stuck") are reported with the CPU time each used in between; a thread that moved, or is missing from one dump, is not; fewer than two dumps is an error.
+
+<details><summary>Hint 1</summary>
+
+Look at one real entry ([§7](#7-thread-dumps-states-deadlocks-and-contention), "Anatomy of one entry") and classify each line by how it starts: a quote and ` nid=` (a thread header), three spaces and `java.lang.Thread.State:`, a tab and `at`, a tab and `- ` (a lock line), a tab and `- <0x` under `Locked ownable synchronizers:`. Each class becomes one regular expression and one action, and the parser is a loop over a table of them, not a chain of `if`s. Then notice that the dump has sections: after `Found one Java-level deadlock:` the same shapes mean something else (thread names followed by a colon, and stacks that repeat threads you have already read), so the table depends on the section.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Ownership is the hard part. A `- locked <a>` line further down a stack means the frame entered the monitor, but if the top of the same stack says `- waiting on <a>` or `- waiting to re-lock in wait() <a>`, the thread released it in `Object.wait()` ([§7](#7-thread-dumps-states-deadlocks-and-contention), "The lock lines"). And a `ReentrantLock` has an owner in the dump only under `Locked ownable synchronizers:`, which `-l` prints. Once every lock address maps to at most one owner, notice that each thread is blocked on at most one lock: following "blocked on → owner" from any thread is a single path, so finding a cycle needs no general graph algorithm.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Read the text once into plain records, then answer each question from the records: the parser knows the dump format, and nothing after it does.
+
+1. **Records.** A `ThreadEntry` holds a thread's name, its Java id (`#30`, absent for the JVM's own threads such as `VM Thread`), its `nid`, its `cpu=` value, its state, its frames and two lock facts: the locks it holds and the lock it is blocked on. A `Frame` splits `at dev.x.Cache.read(Cache.java:42)` into the method and the location, because comparisons across threads and dumps use the method: a thread looping inside one method is stopped at a different line each time.
+2. **A rule table per section.** `DumpParser` is a Strategy table: for each section of the dump (the threads, the deadlock summary, the deadlock stacks) an ordered list of rules, each a pattern that must match the whole line and an action. The first matching rule applies; a line no rule accepts increments `unknownLines`. A header starts a new entry; `Found one Java-level deadlock:` closes the last entry and switches to the summary section, where `"name":` lines are collected as one reported cycle; `Java stack information for the threads listed above:` switches to a section whose lines are recognised and ignored. The patterns come from what HotSpot 25 prints: the header ([§7](#7-thread-dumps-states-deadlocks-and-contention)), the lock-line wordings in `vframe.cpp`, and the extra lines `javaThread.cpp` prints for some threads, `Carrying virtual thread #<id>` in place of the state line on a carrier thread and `Compiling: …` or `No compile task` on a compiler thread [Src: HotSpot jdk-25-ga, vframe.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp) [Src: HotSpot jdk-25-ga, javaThread.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/javaThread.cpp). A JDK 17 header has no `[os id]` after the Java id and prints `nid` in hexadecimal [Src: HotSpot jdk-17-ga, thread.cpp](https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/thread.cpp) [Src: HotSpot jdk-17-ga, osThread.cpp](https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/osThread.cpp); the header pattern makes the id optional and the `nid` decimal or `0x` hexadecimal.
+3. **Lock lines into lock facts.** `- locked` adds a held monitor; `- waiting to lock` and `- parking to wait for` set the lock the thread is blocked on; `- waiting on` (inside `wait()`, waiting for a notification, not for a lock) marks the monitor as released; `- waiting to re-lock in wait()` marks it released *and* blocked on, since HotSpot prints that wording only for a thread whose state is `BLOCKED` on monitor entry [Src: HotSpot jdk-25-ga, vframe.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp). Each wording maps to one method in a `Map`, not a `switch`. When the entry is built, the held locks are the `locked` monitors minus the released ones, plus the ownable synchronizers.
+4. **The wait-for graph.** `WaitForGraph` maps each lock address to its owner. Contention groups the blocked threads by lock and sorts by the number of waiters. For deadlocks, each thread has at most one outgoing edge (blocked on one lock, which has at most one owner), so the walk from a thread is a path that ends, reaches a thread an earlier walk already settled, or meets itself; only the last is a new cycle, and only the threads from the meeting point on are in it.
+5. **Hot stacks.** Group the `RUNNABLE` threads that have frames by the methods of their top `depth` frames and rank the groups by size.
+6. **Stuck threads.** Match threads across dumps by Java id, which `Thread.threadId()`'s Javadoc calls "unique" and unchanged "during its lifetime" [Doc: Java 25 API, Thread.threadId()](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html#threadId()); names are not enough, because a pool can replace a dead thread with a new one of the same name. A thread of the last dump is stuck when every dump has it, in the same state, with the same top method. Report the growth of its `cpu=` between the first and the last dump, which [§7](#7-thread-dumps-states-deadlocks-and-contention) names as the field that separates waiting from looping.
+
+The parser's rule tables and its loop:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/ex2/DumpParser.java
+    private static final List<Rule> ANYWHERE = List.of(
+            Rule.of("Found one Java-level deadlock:", DumpParser::startCycle), Rule.known("\\s*"), Rule.known("=+"));
+
+    private static final Map<Section, List<Rule>> RULES = Map.of(
+            Section.THREADS,
+            List.of(
+                    Rule.of("\"(.*)\" (?:#(\\d+) )?.*?\\bnid=(0x[0-9a-f]+|\\d+)\\b.*", DumpParser::startThread),
+                    Rule.of(" +java\\.lang\\.Thread\\.State: ([A-Z_]+)(?: \\(.*\\))?", DumpParser::state),
+                    Rule.of("\tat (.+)", DumpParser::frame),
+                    Rule.of(
+                            "\t- (locked|waiting to lock|waiting on|waiting to re-lock in wait\\(\\)|parking to wait for)"
+                                    + " +<(0x[0-9a-f]+)> \\(a (.+)\\)",
+                            DumpParser::lockLine),
+                    Rule.of("\t- <(0x[0-9a-f]+)> \\(a (.+)\\)", DumpParser::ownedSynchronizer),
+                    Rule.known("\t- None"),
+                    Rule.known("\t- eliminated .+"),
+                    Rule.known("\t- waiting on the Class initialization monitor for .+"),
+                    Rule.known("\t- .+ <no object reference available>"),
+                    Rule.known(" +Locked ownable synchronizers:"),
+                    Rule.known(" +Carrying virtual thread #\\d+"), // a carrier: no state line
+                    Rule.known(" +(?:Compiling: .+|No compile task)"), // compiler threads
+                    Rule.known("\\d+:"), // jcmd: the target's pid
+                    Rule.known("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}"), // jstack: the time of the dump
+                    Rule.known("Full thread dump .+"),
+                    Rule.known(" +JDK version: .+"),
+                    Rule.known("Threads class SMR info:"),
+                    Rule.known("_\\w+=.*"),
+                    Rule.known("(?:0x[0-9a-f]+,? ?)+"),
+                    Rule.known("\\}"),
+                    Rule.known("JNI global refs: .+")),
+            Section.DEADLOCK_SUMMARY,
+            List.of(
+                    Rule.of("\"(.+)\":", DumpParser::cycleMember),
+                    Rule.known("  \\S.*"), // "waiting to lock monitor ...", "which is held by ..."
+                    Rule.of("Java stack information for the threads listed above:", DumpParser::startCycleStacks)),
+            Section.DEADLOCK_STACKS,
+            List.of(
+                    Rule.known("\".+\":"),
+                    Rule.known("\tat .+"),
+                    Rule.known("\t- .+"),
+                    Rule.known("Found \\S+ deadlocks?\\.")));
+
+    // What each lock-line wording means for the thread: one map entry per wording instead of a switch.
+    private static final Map<String, BiConsumer<EntryBuilder, LockRef>> LOCK_LINES = Map.of(
+            "locked", EntryBuilder::locked,
+            "waiting to lock", EntryBuilder::blockedOn,
+            "waiting on", EntryBuilder::releasedInWait,
+            "waiting to re-lock in wait()", EntryBuilder::relocking,
+            "parking to wait for", EntryBuilder::blockedOn);
+
+    private void accept(String line) {
+        boolean applied = Stream.concat(ANYWHERE.stream(), RULES.get(section).stream())
+                .map(rule -> apply(rule, line))
+                .filter(Optional::isPresent)
+                .findFirst()
+                .map(Optional::get)
+                .orElse(false);
+        if (!applied) {
+            unknownLines++;
+        }
+    }
+
+    // Empty when the pattern does not match; otherwise whether the action could use the line.
+    private Optional<Boolean> apply(Rule rule, String line) {
+        Matcher match = rule.pattern().matcher(line);
+        return match.matches() ? Optional.of(rule.action().test(this, match)) : Optional.empty();
+    }
+```
+
+The graph, whole, because it answers criteria 3 and 4:
+
+```java
+package dev.interview.jvm.m10.ex2;
+
+import static java.util.Comparator.comparing;
+import static java.util.stream.Collectors.groupingBy;
+import static java.util.stream.Collectors.mapping;
+import static java.util.stream.Collectors.toCollection;
+import static java.util.stream.Collectors.toList;
+
+import dev.interview.jvm.m10.ex2.ThreadDumpReport.Contention;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+
+// The "waits for a lock held by" relation of one dump: thread -> the lock it is blocked on -> the thread that holds
+// that lock. Contention reads the relation per lock; deadlocks are its cycles. A lock nobody is shown to hold (a
+// Semaphore, a latch, a ReentrantLock in a dump taken without -l) ends a path: the dump cannot say who would release
+// it.
+final class WaitForGraph {
+
+    private final List<ThreadEntry> threads;
+    private final Map<String, ThreadEntry> ownerByAddress = new HashMap<>();
+
+    WaitForGraph(List<ThreadEntry> threads) {
+        this.threads = threads;
+        threads.forEach(thread -> thread.held().forEach(lock -> ownerByAddress.putIfAbsent(lock.address(), thread)));
+    }
+
+    // Every lock at least one thread is blocked on, the most waited-for first (ties in dump order).
+    List<Contention> contention() {
+        Map<LockRef, List<String>> waiters = threads.stream()
+                .filter(thread -> thread.blockedOn().isPresent())
+                .collect(groupingBy(
+                        thread -> thread.blockedOn().orElseThrow(),
+                        LinkedHashMap::new,
+                        mapping(ThreadEntry::name, toList())));
+        return waiters.entrySet().stream()
+                .map(entry -> new Contention(entry.getKey(), ownerName(entry.getKey()), entry.getValue()))
+                .sorted(comparing(
+                                (Contention contention) -> contention.waiters().size())
+                        .reversed())
+                .toList();
+    }
+
+    // Each cycle once, as the sorted names of its threads. Threads that wait for a deadlocked thread without being
+    // part of the cycle are not in it.
+    List<Set<String>> deadlocks() {
+        Set<ThreadEntry> settled = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<Set<String>> cycles = new ArrayList<>();
+        threads.forEach(start -> cycleFrom(start, settled).ifPresent(cycles::add));
+        return cycles;
+    }
+
+    // Each thread waits for at most one lock, so the walk from a thread is a single path: it ends at a thread that
+    // waits for nothing or for a lock without a known owner, reaches a thread an earlier walk settled, or runs into
+    // itself, and only the last case is a new cycle.
+    private Optional<Set<String>> cycleFrom(ThreadEntry start, Set<ThreadEntry> settled) {
+        Map<ThreadEntry, Integer> position = new IdentityHashMap<>();
+        List<ThreadEntry> path = new ArrayList<>();
+        ThreadEntry current = start;
+        while (current != null && !settled.contains(current) && !position.containsKey(current)) {
+            position.put(current, path.size());
+            path.add(current);
+            current = next(current);
+        }
+        settled.addAll(path);
+        if (current == null || !position.containsKey(current)) {
+            return Optional.empty();
+        }
+        return Optional.of(path.subList(position.get(current), path.size()).stream()
+                .map(ThreadEntry::name)
+                .collect(toCollection(TreeSet::new)));
+    }
+
+    private ThreadEntry next(ThreadEntry thread) {
+        return thread.blockedOn()
+                .map(lock -> ownerByAddress.get(lock.address()))
+                .orElse(null);
+    }
+
+    private Optional<String> ownerName(LockRef lock) {
+        return Optional.ofNullable(ownerByAddress.get(lock.address())).map(ThreadEntry::name);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/ex2/WaitForGraph.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/ex2/WaitForGraph.java)</sub>
+
+The result records, the hot stacks and the comparison of dumps:
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/ex2/ThreadDumpReport.java
+    // A lock and the threads blocked on it; owner is empty when the dump names no holder (a Semaphore, a latch).
+    public record Contention(LockRef lock, Optional<String> owner, List<String> waiters) {}
+
+    // The top frames (methods only) that several RUNNABLE threads share, and those threads.
+    public record HotStack(List<String> methods, List<String> threads) {}
+
+    // A thread found in the same state and top method in every dump; cpuGrowthMillis is the CPU time it used between
+    // the first dump and the last (flat: waiting; growing: looping).
+    public record StuckThread(String name, Thread.State state, String method, OptionalDouble cpuGrowthMillis) {}
+
+    // (5) Groups RUNNABLE threads by their top `depth` methods and ranks the groups by size (ties in dump order).
+    public List<HotStack> hotStacks(int depth, int limit) {
+        Map<List<String>, List<String>> byPrefix = threads.stream()
+                .filter(thread -> thread.state().equals(Optional.of(Thread.State.RUNNABLE)))
+                .filter(thread -> !thread.frames().isEmpty())
+                .collect(groupingBy(
+                        thread -> topMethods(thread, depth), LinkedHashMap::new, mapping(ThreadEntry::name, toList())));
+        return byPrefix.entrySet().stream()
+                .map(entry -> new HotStack(entry.getKey(), entry.getValue()))
+                .sorted(comparing((HotStack hot) -> hot.threads().size()).reversed())
+                .limit(limit)
+                .toList();
+    }
+```
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/ex2/StuckThreads.java
+    static List<StuckThread> find(List<ThreadDumpReport> dumps) {
+        if (dumps.size() < 2) {
+            throw new IllegalArgumentException("comparing needs at least two dumps, got " + dumps.size());
+        }
+        List<Map<Long, ThreadEntry>> byId =
+                dumps.stream().map(StuckThreads::index).toList();
+        return byId.getLast().values().stream()
+                .filter(last -> last.topFrame().isPresent())
+                .filter(last -> byId.stream().allMatch(dump -> samePlace(dump.get(id(last)), last)))
+                .map(last -> stuck(byId.getFirst().get(id(last)), last))
+                .toList();
+    }
+
+    private static Map<Long, ThreadEntry> index(ThreadDumpReport dump) {
+        return dump.threads().stream()
+                .filter(ThreadEntry::isJavaThread)
+                .collect(toMap(StuckThreads::id, identity(), (first, second) -> first, LinkedHashMap::new));
+    }
+
+    private static boolean samePlace(ThreadEntry earlier, ThreadEntry last) {
+        return earlier != null
+                && earlier.state().equals(last.state())
+                && Objects.equals(
+                        earlier.topFrame().map(Frame::method), last.topFrame().map(Frame::method));
+    }
+```
+
+A manual run of the analyser on the lab's dumps (2026-12-15, JDK 25.0.5.1; a scratch program printing the report's methods, run once) shows what an on-call engineer would read. On one `Thread.print -l` dump of §7's `BusyService`, 33 threads (26 Java threads), 0 unknown lines:
+
+```text
+RUNNABLE 10 [Reference Handler, Signal Dispatcher, Service Thread, Monitor Deflation Thread, C2 CompilerThread0, C1 CompilerThread0, Notification Thread, request-0, VirtualThread-unblocker, Attach Listener]
+BLOCKED 4 [cache-reader-1, cache-reader-2, cache-reader-3, notified-waiter]
+WAITING 6 [Finalizer, request-1, request-2, request-3, request-4, request-5]
+TIMED_WAITING 6 [main, Common-Cleaner, cache-owner, notifier, ForkJoinPool-1-worker-1, ForkJoinPool-1-delayScheduler]
+5 waiting for java.util.concurrent.Semaphore$NonfairSync owner=(none) [request-1, request-2, request-3, request-4, request-5]
+3 waiting for dev.interview.jvm.m10.s07.BusyService$PriceCache owner=cache-owner [cache-reader-1, cache-reader-2, cache-reader-3]
+1 waiting for java.lang.Object owner=notifier [notified-waiter]
+1 waiting for java.util.concurrent.ForkJoinPool owner=(none) [ForkJoinPool-1-worker-1]
+deadlocks=[] reported=[]
+```
+
+The top line is the starved pool, and its empty owner is the finding: nothing in the dump names the thread that holds the permit (`request-0`, `RUNNABLE` in a socket read), exactly as [§7](#7-thread-dumps-states-deadlocks-and-contention) warns; the report narrows the search to "who acquires this `Semaphore` and does not release it", which only the code answers. The `notified-waiter` line shows criterion 3's rule at work: that thread's stack has a `- locked` line for the same object, and the report still names `notifier` as the owner. On three dumps of `HotLoopService` one second apart, the stuck list held eight threads: the three `pricing-N` threads in `HotLoopService$PriceLoop.spin` with 2,425 to 2,474 ms of CPU time each between the first and the last dump, and five with a growth of 0.0 ms: `settlement` parked on its latch, and `main`, `Reference Handler`, `Finalizer` and `Common-Cleaner`, which are idle by design. "Stuck" is a filter, not a verdict: the CPU growth separates the loop from the wait, and the names separate the service's threads from the JVM's.
+
+**How each criterion is met.**
+- (1) `readsEveryThreadOfARealDump` counts the header lines of a real `BusyService` dump (a quote and ` nid=`) and asserts as many entries, zero unknown lines, `cache-reader-1` as `BLOCKED` with the `nid` equal to the OS id in its header's brackets and `BusyService.readCache` as its top method, and `VM Thread` as a thread without Java id or state. `readsAJstackDump` parses `jstack -l` output of the same JVM with zero unknown lines and checks five of the service's threads equal, field by field except `cpu=`, to the `jcmd` result. The fixtures `countsUnknownLines` (one foreign line between two frames: counted once, both threads and both frames still read) and `readsAHexadecimalNid` (`nid=0x1a2b` read as 6,699) cover what a JDK 25 dump never contains [Lab: ThreadDumpReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpReportTest.java) [Lab: ThreadDumpFixturesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpFixturesTest.java).
+- (2) `groupsThreadsByState` asserts exactly the four `BLOCKED` threads, the five pool waiters among the `WAITING` ones, `request-0` among the `RUNNABLE` ones, and that the group sizes add up to the number of Java threads [Lab: ThreadDumpReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpReportTest.java).
+- (3) `ranksContention` asserts the order above (pool first with no owner, then the cache monitor owned by `cache-owner`), `notifier` as the owner of the object `notified-waiter` waits for, and a descending ranking; `namesReentrantLockOwners` asserts that in a `-l` dump of the `ReentrantLock` deadlock each lock's waiter and owner are the two ledger threads crosswise [Lab: ThreadDumpReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpReportTest.java).
+- (4) `findsTheMonitorDeadlock` and `findsTheReentrantLockDeadlockOnlyWithOwners` assert that the graph's cycles equal the JVM's on both real deadlocks; the second also parses a dump of the same JVM taken without `-l`, where the JVM still reports the cycle and the graph finds none, because the text no longer names who holds each `ReentrantLock`. `reportsNoDeadlockWithoutACycle` asserts no cycle either way on `BusyService`. The fixture `findsALongerCycleAndLeavesTheQueueOut` builds a three-thread cycle with a fourth thread queued on one of its locks and no JVM section: the graph reports the three, and the queued thread appears only as a second waiter in the contention list [Lab: ThreadDumpReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpReportTest.java) [Lab: ThreadDumpFixturesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpFixturesTest.java).
+- (5) `ranksHotStacks` asserts that the first group of a `HotLoopService` dump starts at `PriceLoop.spin` and holds exactly the three `pricing-N` threads, and that `settlement`, which is `WAITING`, is in no group [Lab: ThreadDumpReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpReportTest.java).
+- (6) `findsStuckThreadsAcrossDumps` takes three dumps half a second apart and asserts the three spinning threads as stuck, `RUNNABLE`, in `PriceLoop.spin`, with positive CPU growth, and `settlement` as stuck and `WAITING` with less CPU growth than any spinning thread: an invariant, not a number. The fixture `leavesMovingAndMissingThreadsOut` asserts that a thread whose top method changed and a thread absent from the first dump are not reported, and that one dump is rejected [Lab: ThreadDumpReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpReportTest.java) [Lab: ThreadDumpFixturesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpFixturesTest.java).
+
+All 14 tests were green in 3 of 3 runs (2026-12-15), including the two that depend on scheduling (criteria 5 and 6), so no criterion needed a weaker fallback.
+
+**Alternative approach:** parse the JSON dump of `jcmd <pid> Thread.dump_to_file -format=json <file>` instead of the text. It has a published schema, so the parser cannot be broken by a change in wording; it lists virtual threads, which `Thread.print` does not; and in Java 25 it carries lock information (`blockedOn`, `waitingOn`, `parkBlocker`, `monitorsOwned`) [Doc: Java 25 API, HotSpotDiagnosticMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/jdk.management/com/sun/management/HotSpotDiagnosticMXBean.html) [Doc: JDK 25 release notes, JDK-8356870](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html). Inside the service, `ThreadMXBean.dumpAllThreads(true, true)` returns the same facts as `ThreadInfo` objects (lock name, lock owner, locked monitors and synchronizers) with no text at all [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). **Trade-offs:** the JSON dump has no deadlock report to compare with, and it is not what most runbooks, support tickets and `kill -3` logs contain; incidents hand you text, often from a JVM you cannot attach to any more. `ThreadMXBean` works only from inside the process, which is the right place for a watchdog ([§7](#7-thread-dumps-states-deadlocks-and-contention)'s `DeadlockDetector`) and the wrong place for analysing a dump someone attached to a ticket. The text parser is the one that works on any dump you are given, at the price of depending on HotSpot's wording, which is why unknown lines are counted rather than fatal: a rising count is the signal to update the rules.
+
+**Interviewer follow-ups.**
+- *"Your report says the pool's lock has no owner. How do you find the culprit?"* From the code, not the dump: list where the pool's `Semaphore` (or connection pool) is acquired and released, then look in the dump for threads inside the code between the two, usually `RUNNABLE` in a socket read or `WAITING` on something else. `request-0` here is such a thread. [Q10.18](#q10-18) ranks this as its first hypothesis, a starved connection pool whose holders' frames name the slow call: fix the dependency or its timeout first, because a bigger pool only moves the queue downstream.
+- *"Would this find a deadlock between two services, or two database transactions?"* No. Each Java thread involved is `RUNNABLE` in a socket read, blocked on nothing the dump knows, so the graph has no edge ([§7](#7-thread-dumps-states-deadlocks-and-contention), "What the detector cannot see"). The evidence is on the other side: the database's lock views, or a trace that shows each call waiting on the other.
+- *"The service runs on virtual threads. What changes?"* `Thread.print` lists platform threads only, so the waiting requests are missing from the text; use `Thread.dump_to_file -format=json` and parse the JSON (the alternative above), and expect no deadlock report there ([§7](#7-thread-dumps-states-deadlocks-and-contention), "Virtual threads"; module [14](14-concurrency-virtual-threads.md)).
+- *"Can it run automatically when latency alerts fire?"* Yes, with limits: three dumps a few seconds apart, analysed off the host, with the report attached to the alert. Each dump is a safepoint pause whose cost grows with the thread count ([§7](#7-thread-dumps-states-deadlocks-and-contention), failure modes), so the trigger fires once per incident, not on a timer, and the dumps are treated as internal data because they name every class on every stack.
+
+**Tests:** [ThreadDumpReportTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpReportTest.java) (real dumps; child mains §7's [BusyService](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/BusyService.java) and [DeadlockedService](../labs/jvm/src/test/java/dev/interview/jvm/m10/s07/DeadlockedService.java), and [HotLoopService](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/HotLoopService.java)) and [ThreadDumpFixturesTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex2/ThreadDumpFixturesTest.java) (edge cases).
+
+</details>
 
 <!-- TASK: EX-M10-03 -->
 <a id="ex10-3"></a>
