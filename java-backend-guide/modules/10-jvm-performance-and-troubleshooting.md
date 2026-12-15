@@ -4303,6 +4303,310 @@ The first two are JVM-wide stops: every request in flight during a pause gets sl
 <!-- TASK: EX-M10-01 -->
 <a id="ex10-1"></a>
 ### Exercise 10.1 · Benchmark it right
+
+**Problem.** A pull request replaces the boxed stream that sums an order's line amounts with a loop over an `int[]`. Its evidence is one printout: `array loop is 8.4x faster`. The program behind it is the kind [§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies) warns about: it builds the inputs, calls each method once between two `System.nanoTime()` reads, and divides.
+
+```java
+package dev.interview.jvm.m10.ex1;
+
+import java.util.List;
+import java.util.Locale;
+
+// The starting code of Exercise 10.1, kept as it was written: one call of each method, each between two
+// System.nanoTime() reads, in the JVM that just started. The ratio it prints is the number the exercise teaches
+// not to trust.
+public final class NaiveTimer {
+
+    static final int DEFAULT_SIZE = 1_000_000;
+
+    private NaiveTimer() {}
+
+    public static void main(String[] args) {
+        int size = args.length > 0 ? Integer.parseInt(args[0]) : DEFAULT_SIZE;
+        int[] amounts = Sums.amounts(size);
+        List<Integer> boxed = Sums.boxed(amounts);
+
+        long start = System.nanoTime();
+        int streamSum = Sums.boxedStream(boxed);
+        long streamNanos = System.nanoTime() - start;
+
+        start = System.nanoTime();
+        int loopSum = Sums.arrayLoop(amounts);
+        long loopNanos = System.nanoTime() - start;
+
+        System.out.println("boxed stream " + streamNanos + " ns, sum " + streamSum);
+        System.out.println("array loop " + loopNanos + " ns, sum " + loopSum);
+        System.out.printf(Locale.ROOT, "array loop is %.1fx faster%n", (double) streamNanos / loopNanos);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/ex1/NaiveTimer.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/ex1/NaiveTimer.java)</sub>
+
+Seven runs of it on the lab machine printed ratios from 7.5 to 9.4 (2026-12-15, JDK 25.0.5.1, 4 CPUs; the sums were always 499500000). One of them:
+
+```text
+boxed stream 28713632 ns, sum 499500000
+array loop 3398769 ns, sum 499500000
+array loop is 8.4x faster
+```
+
+The reviewer asks for a number they can trust. Write `SumBenchmark`, a JMH benchmark of the same two methods of `Sums`, and explain why the printout's ratio is not the answer.
+
+**Constraints.** JMH 1.37, as in [§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies). The benchmark calls the production methods `Sums.boxedStream` and `Sums.arrayLoop` unchanged, never copies of them. It lives in the lab's test sources, because that is where the build runs JMH's annotation processor. It measures two input sizes, 1,000 and 100,000 amounts. The tests may not assert a time, which depends on the machine; they assert what is structural (the shape of the class, which results exist, bytes allocated per operation). A test run of the benchmark must take seconds, not the minutes a real measurement takes, without changing the class.
+
+**Acceptance criteria.**
+- [ ] (1) Every `@Benchmark` method returns its result or consumes it in a `Blackhole`: no method is `void` without a `Blackhole` parameter (checked by reflection).
+- [ ] (2) The inputs live in a `@State` object, built in a `@Setup` method from a non-final `@Param` size, never in `static` or `final` fields (checked by reflection).
+- [ ] (3) The class declares at least one fork and explicit warm-up and measurement iterations (checked on the annotations).
+- [ ] (4) A short run through `Runner` with `-prof gc` reports a score for both methods at every size, `gc.alloc.rate.norm` of 0 B/op for the array loop (below one byte, JMH's rounding of zero) and more than one byte per element for the boxed stream.
+- [ ] (5) A written answer explains why the naive timer's ratio does not transfer, citing two traps from [§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies), each backed by what the lab shows about the naive run.
+
+<details><summary>Hint 1</summary>
+
+Write down, for each line of `NaiveTimer`, what JMH does instead: who builds the inputs and when, who calls the method and how many times, who uses the result, and who decides how long to run. Each answer is an annotation or a parameter: `@State` and `@Setup`, `@Benchmark`, the return value, `@Fork`, `@Warmup`, `@Measurement`. For the two sizes, `@Param` on a field runs the benchmark once per value. Then ask how a test could check those choices without running anything: annotations are visible to reflection at run time.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+For criterion 5, do not argue from memory; ask the JVM what the naive run executed. Run `NaiveTimer` with `-XX:+PrintCompilation` and look for the two `Sums` methods. How many times is each called? Which compiled versions appear, and which of them can a call that is already running switch to ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation))? Keep the compilation log apart from the program's own lines: both go to standard output by default, and their lines interleave.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Translate each habit of the naive timer into the JMH mechanism that replaces it, then make each translation checkable: three by reflection on the class, one by running JMH with the `gc` profiler, and one by looking at what the naive run really executed.
+
+1. **The inputs.** `NaiveTimer` builds its arrays in `main`. In JMH they become non-final instance fields of a `@State` class, built by a `@Setup` method, which runs outside the measured time (at `Level.Trial` by default, once per fork). The size is a `@Param` field: JMH injects its value "before any `Setup` method is called", and the Javadoc asks for `@Param` fields to be non-final fields of `@State` classes [Src: JMH 1.37, Param.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Param.java) [Src: JMH 1.37, Setup.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Setup.java). Non-final instance fields are also what keeps constant folding away [Doc: JMHSample_10_ConstantFold](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_10_ConstantFold.java).
+2. **The call.** Each `@Benchmark` method makes one call and returns the sum; the generated harness loops, counts and passes every returned value to a `Blackhole` ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)). A `@Benchmark` method must be public, and its parameters may only be `@State` objects or JMH classes such as `Blackhole` [Src: JMH 1.37, Benchmark.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Benchmark.java).
+3. **The run shape.** `@Fork(3)`, `@Warmup(iterations = 5, time = 1)` and `@Measurement(iterations = 5, time = 1)` write down what a real measurement uses. Each of the three annotations "may be overridden with the runtime options", so a test passes its own short settings without touching the class [Src: JMH 1.37, Fork.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Fork.java) [Src: JMH 1.37, Warmup.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Warmup.java) [Src: JMH 1.37, Measurement.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Measurement.java). Leaving an attribute out is not the same as choosing JMH's default: the annotations' default values are markers (`BLANK_FORKS` and `BLANK_ITERATIONS` are both `-1`), so a check can tell "declared" from "left to the defaults or the command line" (read from the 1.37 jar with `javap -constants`).
+4. **The checks as rules.** `BenchmarkRule` is a Strategy written as an enum: each constant inspects a class by reflection and returns what it found wrong, so a rule that holds returns an empty list and a test reads like the criterion. The rules run against `SumBenchmark` and against `TrapSumBenchmark`, the naive code moved into `@Benchmark` methods with its habits intact (void methods, `static final` inputs, no `@State`, no run shape). That class compiles and JMH generates a harness for it, which is the point of the fixture: nothing in the toolchain stops these traps, so the rules have to, and the trap class proves each rule can fail.
+5. **The allocation check.** A test runs JMH through `Runner` with one fork, two warm-up and three measurement iterations of 300 ms and the `gc` profiler, and reads `gc.alloc.rate.norm` for each benchmark and size. Bytes per operation do not depend on the machine's speed, so they can be asserted where a time cannot.
+6. **The written answer.** Run the naive timer with `-XX:+PrintCompilation -XX:+DisplayVMOutputToStderr` and the two streams sent to separate files, then compare its timings with JMH's at the same size.
+
+The two methods under test, unchanged by the exercise:
+
+```java
+package dev.interview.jvm.m10.ex1;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.IntStream;
+
+// The two ways of summing order-line amounts that Exercise 10.1 compares. Both return the same int for the same
+// amounts, so a benchmark of one against the other compares like with like.
+public final class Sums {
+
+    private Sums() {}
+
+    // Every partial sum above 127 is boxed into a new Integer: the Integer cache covers only -128 to 127.
+    public static int boxedStream(List<Integer> amounts) {
+        return amounts.stream().reduce(0, Integer::sum);
+    }
+
+    public static int arrayLoop(int[] amounts) {
+        int sum = 0;
+        for (int amount : amounts) {
+            sum += amount;
+        }
+        return sum;
+    }
+
+    // Amounts 0 to 999, repeating: the same values for the array and for the list built from it.
+    public static int[] amounts(int size) {
+        return IntStream.range(0, size).map(i -> i % 1_000).toArray();
+    }
+
+    public static List<Integer> boxed(int[] amounts) {
+        return Arrays.stream(amounts).boxed().toList();
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/ex1/Sums.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/ex1/Sums.java)</sub>
+
+The benchmark:
+
+```java
+package dev.interview.jvm.m10.ex1;
+
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.openjdk.jmh.annotations.Benchmark;
+import org.openjdk.jmh.annotations.BenchmarkMode;
+import org.openjdk.jmh.annotations.Fork;
+import org.openjdk.jmh.annotations.Measurement;
+import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.OutputTimeUnit;
+import org.openjdk.jmh.annotations.Param;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.Setup;
+import org.openjdk.jmh.annotations.State;
+import org.openjdk.jmh.annotations.Warmup;
+
+// Exercise 10.1's solution: NaiveTimer's comparison as a JMH benchmark. The inputs are non-final fields of this
+// @State object, built by a Trial-level @Setup from the @Param size, outside the measured time; each method returns
+// its sum, which the generated harness consumes in a Blackhole. The annotations set the run shape for a real
+// measurement; runtime options (a test's short run, a command line) override them.
+@State(Scope.Thread)
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
+@Fork(3)
+@Warmup(iterations = 5, time = 1)
+@Measurement(iterations = 5, time = 1)
+public class SumBenchmark {
+
+    @Param({"1000", "100000"})
+    private int size;
+
+    private int[] amounts;
+    private List<Integer> boxedAmounts;
+
+    @Setup
+    public void fill() {
+        amounts = Sums.amounts(size);
+        boxedAmounts = Sums.boxed(amounts);
+    }
+
+    @Benchmark
+    public int boxedStream() {
+        return Sums.boxedStream(boxedAmounts);
+    }
+
+    @Benchmark
+    public int arrayLoop() {
+        return Sums.arrayLoop(amounts);
+    }
+}
+```
+<sub>Source: [labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmark.java](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmark.java)</sub>
+
+Two of the three rules (the third, `RUN_SHAPE_IS_DECLARED`, compares the three annotations' values with 1, and the private helpers collect `@Benchmark` methods, `@State` classes and non-synthetic fields; see the file):
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/BenchmarkRule.java
+// The three structural rules of Exercise 10.1, read by reflection from a benchmark class (Strategy as an enum: each
+// rule inspects the class and names what it found wrong; an empty list means the rule holds). They check what a
+// reviewer checks before reading any score; they cannot tell whether the numbers are right.
+enum BenchmarkRule {
+
+    // Criterion 1: a result that nobody uses lets the JIT remove the work.
+    RESULTS_ARE_CONSUMED {
+        @Override
+        List<String> violations(Class<?> benchmark) {
+            return benchmarkMethods(benchmark)
+                    .filter(method -> method.getReturnType() == void.class && !takesBlackhole(method))
+                    .map(method -> method.getName() + " returns void and takes no Blackhole")
+                    .toList();
+        }
+    },
+
+    // Criterion 2: inputs the JIT can see as constants let it fold the computation.
+    INPUTS_COME_FROM_STATE {
+        @Override
+        List<String> violations(Class<?> benchmark) {
+            Set<Class<?>> states = stateClasses(benchmark);
+            List<String> found = new ArrayList<>();
+            if (states.isEmpty()) {
+                found.add("no @State class holds the inputs");
+            }
+            if (states.stream().flatMap(BenchmarkRule::fields).noneMatch(BenchmarkRule::isMutableParam)) {
+                found.add("no non-final @Param field sets the input size");
+            }
+            if (states.stream().flatMap(BenchmarkRule::methods).noneMatch(m -> m.isAnnotationPresent(Setup.class))) {
+                found.add("no @Setup method builds the inputs");
+            }
+            Stream.concat(Stream.of(benchmark), states.stream())
+                    .distinct()
+                    .flatMap(BenchmarkRule::fields)
+                    .filter(field -> isInput(field.getType()) && isFinalOrStatic(field))
+                    .forEach(field -> found.add(field.getName() + " is a static or final input field"));
+            return found;
+        }
+    },
+```
+
+The run with the `gc` profiler:
+
+```java
+// Excerpt of labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmarkTest.java
+    @Test
+    @DisplayName("Ex10.1 · (4) a short run with -prof gc scores both methods at every size; the array loop allocates"
+            + " 0 B/op and the boxed stream more than 1 B per element")
+    void gcProfilerRunSeparatesTheTwoSums(@TempDir Path workDir) throws Exception {
+        Collection<RunResult> results = new Runner(new OptionsBuilder()
+                        .include(Pattern.quote(SumBenchmark.class.getName() + "."))
+                        .forks(1)
+                        .warmupIterations(2)
+                        .warmupTime(SHORT)
+                        .measurementIterations(3)
+                        .measurementTime(SHORT)
+                        .addProfiler("gc")
+                        .shouldFailOnError(true)
+                        .output(workDir.resolve("jmh.log").toString())
+                        .build())
+                .run();
+
+        assertThat(results)
+                .extracting(SumBenchmarkTest::label)
+                .containsExactlyInAnyOrder(
+                        "arrayLoop@1000", "arrayLoop@100000", "boxedStream@1000", "boxedStream@100000");
+        assertThat(results)
+                .allSatisfy(run -> assertThat(run.getPrimaryResult().getScore()).isPositive());
+        assertThat(results).allSatisfy(SumBenchmarkTest::assertAllocation);
+    }
+
+    // Within JMH's rounding, "0 B/op" is a value below one byte: JMH prints it as ≈ 10⁻³ (§4's manual run).
+    private static void assertAllocation(RunResult run) {
+        double bytesPerOperation = bytesPerOperation(run);
+        if (method(run).equals("arrayLoop")) {
+            assertThat(bytesPerOperation).as(label(run)).isLessThan(1.0);
+        } else {
+            assertThat(bytesPerOperation).as(label(run)).isGreaterThan(size(run));
+        }
+    }
+```
+
+A real measurement uses the class's own annotations (`java -cp <test class path> org.openjdk.jmh.Main 'ex1\.SumBenchmark\.' -prof gc`, 2026-12-15, JDK 25.0.5.1, 4 CPUs, `Blackhole mode: compiler`; the `gc.alloc.rate`, `gc.count` and `gc.time` lines cut). `Cnt` is 15 because 3 forks × 5 measurement iterations were kept:
+
+```text
+Benchmark                                    (size)  Mode  Cnt        Score     Error   Units
+SumBenchmark.arrayLoop                         1000  avgt   15        0.254 ±   0.003   us/op
+SumBenchmark.arrayLoop:gc.alloc.rate.norm      1000  avgt   15        0.002 ±   0.001    B/op
+SumBenchmark.arrayLoop                       100000  avgt   15       27.151 ±   0.870   us/op
+SumBenchmark.arrayLoop:gc.alloc.rate.norm    100000  avgt   15        0.190 ±   0.006    B/op
+SumBenchmark.boxedStream                       1000  avgt   15        3.881 ±   0.333   us/op
+SumBenchmark.boxedStream:gc.alloc.rate.norm    1000  avgt   15    15896.027 ±   0.002    B/op
+SumBenchmark.boxedStream                     100000  avgt   15      472.091 ±  31.276   us/op
+SumBenchmark.boxedStream:gc.alloc.rate.norm  100000  avgt   15  1599899.328 ±   0.220    B/op
+```
+
+The loop is about 15 times faster at 1,000 amounts and 17 times at 100,000, and the error bars are far apart at both sizes. The boxed stream allocates about 16 bytes per amount, a new `Integer` for nearly every partial sum ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)); in the cut lines, its measurement ran about 150 collections per size and the loop's none. The loop's 0.190 B/op at 100,000 is not an allocation of the loop: the cut `gc.alloc.rate` lines show the same 0.007 MB/s at both sizes, about 7 KB per one-second iteration, which is the harness's own allocation divided by the number of calls; at 27 µs per call there are about a hundred times fewer calls to divide it by than at 0.25 µs.
+
+**How each criterion is met.**
+- (1) Both methods return their `int`, which the generated harness consumes. `resultsAreConsumed` asserts that `RESULTS_ARE_CONSUMED` finds nothing in `SumBenchmark` and names both void methods of `TrapSumBenchmark` [Lab: SumBenchmarkTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmarkTest.java).
+- (2) `SumBenchmark` is its own `@State(Scope.Thread)`, with a non-final `@Param` size and a `@Setup` method building two non-final instance fields. `inputsComeFromState` asserts that `INPUTS_COME_FROM_STATE` finds nothing there, and five violations in the trap class: no `@State`, no `@Param`, no `@Setup`, and the two `static final` inputs; `inputsMayComeFromAParameterState` checks that the rule also accepts the alternative below [Lab: SumBenchmarkTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmarkTest.java).
+- (3) `runShapeIsDeclared` asserts that `@Fork`, `@Warmup` and `@Measurement` are present with values of at least 1 on `SumBenchmark` and that all three are reported missing on the trap class [Lab: SumBenchmarkTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmarkTest.java).
+- (4) `gcProfilerRunSeparatesTheTwoSums` asserts exactly four results (two methods × two sizes), a positive score for each, less than one byte per operation for the loop and more bytes per operation than amounts for the stream. It was green in 3 of 3 runs (2026-12-15), so the criterion keeps its full form, not the "both report a value" fallback the plan allows [Lab: SumBenchmarkTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmarkTest.java).
+- (5) The written answer is below; `naiveTimerMeasuresColdCode` asserts the compilation facts it relies on [Lab: NaiveTimerTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/NaiveTimerTest.java).
+
+**The written answer: why 8.4× does not transfer.** At the naive timer's own size, 1,000,000 amounts, JMH measured the loop at 301 ± 33 µs and the stream at 5,334 ± 577 µs, a ratio of about 17.7 (`-p size=1000000 -f 2`, otherwise the class's annotations, one run, 2026-12-15). The naive timer's calls took about 3.3 ms and 26 to 31 ms: each about 11 and 5 times slower than steady state, by different factors, so the ratio came out at half the real one. Here the naive number understated the gain; with other code it overstates it. Two traps of [§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies) explain it:
+
+- **No warm-up.** Each method is timed on its first and only call. Leaving the interpreter for good takes many calls: a method is compiled for normal calls after hundreds of invocations ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)), and for a method with something to profile, like these two, the move from tier 3 to tier 4 (C2) counts the invocations made in tier-3 code, which HotSpot 25 keeps separately in the method's profile [Src: HotSpot jdk-25-ga, compilationPolicy.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.hpp) [Src: HotSpot jdk-25-ga, compilationPolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.cpp). A single call that started in the interpreter makes none. The test asserts the consequence: in the naive run, no tier-4 compilation of either `Sums` method is a normal one [Lab: NaiveTimerTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/NaiveTimerTest.java). The code JMH measures, steady-state C2 code entered by ordinary calls, never ran in the naive timer.
+- **A long-running call measured as one timing (the "timing loop" trap).** Inside its one call, `arrayLoop` loops a million times, so the JVM replaces the running interpreter frame by on-stack replacement at the loop back-edge ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)). In 3 of 3 manual runs, `-XX:+PrintCompilation` showed three compilations of `arrayLoop`, all triggered by that one call (it is the only one): a tier-3 OSR version, a tier-3 version for normal calls and a tier-4 OSR version, after which the tier-3 OSR code was retired with `made not entrant: OSR invalidation of lower level`. The normal-call version is compiled because HotSpot raises a method's normal level to its OSR level "to avoid OSRs during each invocation" [Src: HotSpot jdk-25-ga, compilationPolicy.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/compiler/compilationPolicy.cpp), but the running call cannot switch to it, and no later call ever comes. The 3.3 ms is a blend of interpreter code, whichever OSR versions were installed in time, and compilation running at the same time, in proportions that depend on the machine and the compile queue. The stream's single call blends its own mix, through the stream library's code, so the two blends have nothing in common to divide out.
+
+A third trap sharpens the second: the boxed stream allocates about 16 MB in its one call (JMH measured 15,999,933 B/op at 1,000,000 amounts, `-prof gc`, one fork, 2026-12-15), so a collection may land inside its timing, and none can be caused by the loop, which allocates nothing.
+
+**Alternative approach:** keep the inputs in a separate `@State` class (for example a `public static class Amounts` with `Scope.Benchmark`) that each `@Benchmark` method receives as a parameter, and leave `SumBenchmark` itself without state. This is how one fixture is shared between several benchmark classes, or one state is shared by all threads in a multi-threaded run. `SharedStateSumBenchmark` in the lab is this version, and all three rules accept it, because `INPUTS_COME_FROM_STATE` collects the `@State` types the methods receive as well as the class itself (`inputsMayComeFromAParameterState`) [Lab: SumBenchmarkTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmarkTest.java). **Trade-offs:** a separate state class adds a type and a parameter to each method for no gain in this exercise, where one class measures two methods over the same inputs; it pays off once several benchmark classes need the same fixture. Running the benchmark from a separate Maven project built from `jmh-java-benchmark-archetype`, as the JMH README recommends ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)), gives more reliable numbers than a test run; the test run here asserts structure and allocation only, so it needs no such isolation.
+
+**Interviewer follow-ups.**
+- *"The loop is 17 times faster. Will the endpoint be 17 times faster?"* No. The benchmark measures one operation in isolation; the endpoint's gain is that operation's share of the request's time, which only a profile of the real service shows ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)), and a load test then measures the result ([Q10.11](#q10-11)). The allocation change is the part more likely to matter under load: 16 bytes per amount less garbage means fewer young collections across every request that sums.
+- *"A colleague adds `@Fork(0)` so the benchmark runs faster in the IDE. What do you say?"* `0` means "no fork" [Src: JMH 1.37, Fork.java](https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/annotations/Fork.java): both benchmarks then run in the IDE's JVM, one after the other, and their profiles mix ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies), [JMHSample_12_Forking](https://github.com/openjdk/jmh/blob/1.37/jmh-samples/src/main/java/org/openjdk/jmh/samples/JMHSample_12_Forking.java)). `RUN_SHAPE_IS_DECLARED` rejects the class, since it requires at least one fork; for a quick look, override the forks on the command line and leave the class's shape for the real run.
+- *"Why do the tests not assert that the loop is faster?"* Because a time depends on the machine, the load on it and the JVM's compile decisions, and a timing assertion is either loose enough to be useless or tight enough to fail on a busy CI runner. Bytes per operation are a property of the code, measured the same on any machine with this JDK, so the test asserts those, and the speed-up is reported by a person from a real run with its errors ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)).
+- *"How would you keep this benchmark useful after the merge?"* Run it on one dedicated machine on a schedule, store `-rf json` results with the `# VM version` and `# Blackhole mode` lines, and review the trend rather than gate builds on a threshold ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies), failure modes).
+
+**Tests:** [SumBenchmarkTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmarkTest.java) (criteria 1 to 4; fixtures [TrapSumBenchmark](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/TrapSumBenchmark.java) and [SharedStateSumBenchmark](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SharedStateSumBenchmark.java)) and [NaiveTimerTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/NaiveTimerTest.java) (criterion 5).
+
+</details>
 <!-- /TASK: EX-M10-01 -->
 
 <!-- TASK: EX-M10-02 -->

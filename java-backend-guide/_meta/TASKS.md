@@ -2433,11 +2433,11 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261215-0601-claudecode-cloud (main session)
 
 ### EX-M10-01 · M · Ex10.1 · Benchmark it right
-- Status: `todo` · Deps: SEC-M10-04, -06 · needs: none
+- Status: `done` · Deps: SEC-M10-04, -06 · needs: none
 - Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (region `EX-M10-01`), lab `m10/ex1/**` (main: starting code if any, and the solution; test: one test per criterion; benchmarks in test sources), `SOURCES.md`
 - Inputs: [M10](modules/M10.md) §6 row Ex10.1; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses.
 - Acceptance: QUALITY-BAR E1 anatomy; every M10 §6 criterion has a test `@DisplayName("Ex10.1 · …")` and every such test maps to a criterion (E2); a criterion that depends on JIT, GC or benchmark timing keeps the fallback M10 §6 states if it is not green in 3 of 3 runs; the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261215-1201-claudecode-cloud (main session)
 
 ### EX-M10-02 · M · Ex10.2 · A thread-dump analyser
 - Status: `todo` · Deps: SEC-M10-05, -07, -11 · needs: none
