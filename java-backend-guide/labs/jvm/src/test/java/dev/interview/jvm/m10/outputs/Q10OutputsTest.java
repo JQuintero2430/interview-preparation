@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import dev.interview.jvm.m10.s01.CompilationLine;
 import dev.interview.jvm.m10.s02.UncommonTrap;
 import dev.interview.jvm.m10.s08.HeapFiller;
+import dev.interview.jvm.m10.s10.NativeMemoryGrower;
 import dev.interview.jvm.m10.support.JdkTool;
 import dev.interview.jvm.m10.support.RunningJvm;
 import dev.interview.jvm.support.ChildJvm;
@@ -83,6 +84,17 @@ class Q10OutputsTest {
     private static final String ADDRESS = "<(0x\\p{XDigit}+)>";
 
     private static final Pattern CREATE_VM = Pattern.compile("\\[startuptime\\] Create VM, (\\d+\\.\\d+) secs$");
+
+    private static final Pattern Q24_DIRECT = Pattern.compile(
+            "java\\.lang\\.OutOfMemoryError: Cannot reserve 1048576 bytes of direct buffer memory \\(allocated:"
+                    + " (\\d+), limit: (\\d+)\\)");
+    private static final long Q24_BUFFER = 1024 * 1024;
+
+    private static final Class<?> Q26_GROWER = NativeMemoryGrower.class;
+    private static final long Q26_GROWTH_KB = 64 * 1024;
+    private static final Pattern Q26_OTHER_SITE = Pattern.compile("\\(malloc=\\d+KB type=Other \\+(\\d+)KB");
+
+    private static final Pattern Q28_NUMBERS = Pattern.compile("max=(\\d+) total=(\\d+) free=(\\d+)");
 
     @Test
     @DisplayName("Q10.02 · the program prints its two results whatever the JIT does")
@@ -499,6 +511,175 @@ class Q10OutputsTest {
     }
 
     // Interrupts end every wait in the Q10.16 and Q10.18 threads; the test releases them in finally.
+    @Test
+    @DisplayName("Q10.24 · A: direct buffers under -Xmx32m end with \"Cannot reserve\", and the limit in the message is"
+            + " the maximum heap the program printed")
+    void q10_24_responsesHitTheDirectLimit() throws Exception {
+        ChildJvm.Result result = runQ24("responses", "-Xmx32m");
+
+        assertThat(result.exitCode()).isEqualTo(1);
+        long maxMemory = Long.parseLong(group(String.join("\n", result.lines()), "maxMemory=(\\d+)"));
+        Matcher message = Q24_DIRECT.matcher(String.join("\n", result.lines()));
+        assertThat(message.find())
+                .as("direct-buffer message in %s", result.lines())
+                .isTrue();
+        long allocated = Long.parseLong(message.group(1));
+        long limit = Long.parseLong(message.group(2));
+        assertThat(limit).isEqualTo(maxMemory);
+        assertThat(allocated).isLessThanOrEqualTo(limit).isGreaterThan(limit - Q24_BUFFER);
+    }
+
+    @Test
+    @DisplayName("Q10.24 · B: hidden classes under -Xmx512m -XX:MaxMetaspaceSize=24m end with \"Metaspace\"")
+    void q10_24_tenantsExhaustMetaspace() throws Exception {
+        ChildJvm.Result result = runQ24("tenants", "-Xmx512m", "-XX:MaxMetaspaceSize=24m");
+
+        assertThat(result.exitCode()).isEqualTo(1);
+        assertThat(result.lines()).contains("Exception in thread \"main\" java.lang.OutOfMemoryError: Metaspace");
+    }
+
+    @Test
+    @DisplayName("Q10.24 · C: new byte[0x7fffffff] under -Xmx3g ends with \"Requested array size exceeds VM limit\"")
+    void q10_24_corruptLengthIsRefusedBeforeAnyMemory() throws Exception {
+        ChildJvm.Result result = runQ24("frame", "-Xmx3g");
+
+        assertThat(result.exitCode()).isEqualTo(1);
+        assertThat(result.lines())
+                .contains("Exception in thread \"main\" java.lang.OutOfMemoryError: Requested array size exceeds VM"
+                        + " limit");
+    }
+
+    @Test
+    @DisplayName("Q10.24 · D: one 200 MiB long[] under -Xmx128m ends with \"Java heap space\", with its stack trace")
+    void q10_24_oneRequestLargerThanTheHeap() throws Exception {
+        ChildJvm.Result result = runQ24("export", "-Xmx128m");
+
+        assertThat(result.exitCode()).isEqualTo(1);
+        assertThat(result.lines())
+                .contains("Exception in thread \"main\" java.lang.OutOfMemoryError: Java heap space")
+                .anyMatch(line -> line.contains("Q10_24.export("));
+    }
+
+    @Test
+    @DisplayName("Q10.26 · detail commands against a JVM started with summary tracking answer \"Detail tracking is"
+            + " not enabled\" and exit 0")
+    void q10_26_detailNeedsDetailAtStartUp(@TempDir Path dir) throws Exception {
+        try (var jvm = RunningJvm.start(Q26_GROWER, List.of("-XX:NativeMemoryTracking=summary", "-Xmx32m"), dir)) {
+            var result = JdkTool.jcmd(jvm.pid(), "VM.native_memory", "detail");
+
+            assertThat(result.exitCode()).isZero();
+            assertThat(result.lines()).contains("Detail tracking is not enabled");
+        }
+    }
+
+    @Test
+    @DisplayName("Q10.26 · detail.diff puts the 64 MiB of direct buffers on one call site of type Other whose frames"
+            + " are native code, never the Java method that allocated them")
+    void q10_26_detailDiffNamesNativeCallSites(@TempDir Path dir) throws Exception {
+        var options = List.of("-XX:NativeMemoryTracking=detail", "-Dm10.grow=direct", "-Xmx64m");
+        try (var jvm = RunningJvm.start(Q26_GROWER, options, dir)) {
+            assertThat(JdkTool.jcmd(jvm.pid(), "VM.native_memory", "baseline").lines())
+                    .contains("Baseline taken");
+            Files.createFile(dir.resolve("grow"));
+            awaitLine(jvm, line -> line.startsWith("grown "));
+            List<String> diff =
+                    JdkTool.jcmd(jvm.pid(), "VM.native_memory", "detail.diff").lines();
+
+            List<List<String>> otherSites = callSites(diff).stream()
+                    .filter(site -> growthKb(site, Q26_OTHER_SITE) >= Q26_GROWTH_KB)
+                    .toList();
+            assertThat(otherSites).hasSize(1);
+            assertThat(otherSites.getFirst())
+                    .noneMatch(line -> line.contains("NativeMemoryGrower") || line.contains("ByteBuffer"));
+        }
+    }
+
+    @Test
+    @DisplayName("Q10.28 · G1, -Xms16m -Xmx64m: maxMemory is -Xmx, totalMemory starts near -Xms and grows as the heap"
+            + " is used, freeMemory is part of totalMemory")
+    void q10_28_runtimeMemoryNumbers() throws Exception {
+        ChildJvm.Result result =
+                ChildJvm.run(Q10_28.class.getName(), List.of("-XX:+UseG1GC", "-Xms16m", "-Xmx64m"), List.of());
+
+        assertThat(result.exitCode()).isZero();
+        long[] start = q28Numbers(result.lines(), "start");
+        long[] kept = q28Numbers(result.lines(), "kept 40 MiB");
+        assertThat(start[0]).isEqualTo(64L << 20);
+        assertThat(kept[0]).isEqualTo(start[0]);
+        assertThat(start[1]).isGreaterThanOrEqualTo(16L << 20).isLessThan(32L << 20);
+        assertThat(kept[1]).isGreaterThan(start[1] + (24L << 20)).isLessThanOrEqualTo(kept[0]);
+        assertThat(start[2]).isLessThan(start[1]);
+        assertThat(kept[2]).isLessThan(kept[1]);
+    }
+
+    @Test
+    @DisplayName("Q10.28 · Serial, -Xmx64m: maxMemory reports less than -Xmx")
+    void q10_28_serialMaxMemoryIsBelowXmx() throws Exception {
+        ChildJvm.Result result =
+                ChildJvm.run(Q10_28.class.getName(), List.of("-XX:+UseSerialGC", "-Xms16m", "-Xmx64m"), List.of());
+
+        assertThat(result.exitCode()).isZero();
+        assertThat(q28Numbers(result.lines(), "start")[0]).isLessThan(64L << 20).isGreaterThan(56L << 20);
+    }
+
+    private static ChildJvm.Result runQ24(String program, String... options) throws Exception {
+        return ChildJvm.run(Q10_24.class.getName(), List.of(options), List.of(program));
+    }
+
+    private static void awaitLine(RunningJvm jvm, Predicate<String> line) throws IOException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        while (System.nanoTime() < deadline) {
+            if (jvm.output().stream().anyMatch(line)) {
+                return;
+            }
+            LockSupport.parkNanos(Duration.ofMillis(20).toNanos());
+        }
+        throw new AssertionError("expected line never printed: " + jvm.output());
+    }
+
+    // The call-site blocks of an NMT detail report: the frame lines of one site followed by its "(malloc=…)" line,
+    // separated from the next site by a blank line.
+    private static List<List<String>> callSites(List<String> lines) {
+        List<List<String>> sites = new ArrayList<>();
+        List<String> current = new ArrayList<>();
+        for (String line : lines) {
+            if (line.isBlank()) {
+                if (!current.isEmpty()) {
+                    sites.add(List.copyOf(current));
+                }
+                current = new ArrayList<>();
+            } else {
+                current.add(line);
+            }
+        }
+        if (!current.isEmpty()) {
+            sites.add(List.copyOf(current));
+        }
+        return sites;
+    }
+
+    private static long growthKb(List<String> site, Pattern sizeLine) {
+        return site.stream()
+                .map(sizeLine::matcher)
+                .filter(Matcher::find)
+                .mapToLong(matcher -> Long.parseLong(matcher.group(1)))
+                .findFirst()
+                .orElse(0);
+    }
+
+    // max, total, free from the line "<moment>: max=… total=… free=…".
+    private static long[] q28Numbers(List<String> lines, String moment) {
+        String line = lines.stream()
+                .filter(candidate -> candidate.startsWith(moment + ": "))
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("no '" + moment + "' line in " + lines));
+        Matcher matcher = Q28_NUMBERS.matcher(line);
+        assertThat(matcher.find()).as(line).isTrue();
+        return new long[] {
+            Long.parseLong(matcher.group(1)), Long.parseLong(matcher.group(2)), Long.parseLong(matcher.group(3))
+        };
+    }
+
     private static Thread daemon(String name, Blocking body) {
         return Thread.ofPlatform().name(name).daemon().start(() -> {
             try {
