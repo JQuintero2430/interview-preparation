@@ -2461,7 +2461,7 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261216-0601-claudecode-cloud (main session)
 
 ### HOUSE-26 · S · Incoming links to 10 from 01, 02, 04, 05, 06 narrowed to their sections (found by CLOSE-M10)
-- Status: `todo` · Deps: CLOSE-M10 · needs: none
+- Status: `done` · Deps: CLOSE-M10 · needs: none
 - Files touched: `modules/01-java-oop-fundamentals.md`, `modules/02-java-equality-immutability-records.md`, `modules/04-java-collections-internals.md`, `modules/05-java-lambdas-streams-optional.md`, `modules/06-java-exceptions-strings-io.md` (link targets and link text only, at the sentences listed below, plus the one removal in 06 l.492), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: [M10](modules/M10.md) §2 "Incoming promises"; the 10 section headings; the sentences below (line numbers as of 2026-12-16; find each by its quoted words if they moved).
 - Finding: every in-text link into 10 targets the module file without an anchor. CLOSE-M10 checked each promise against the module. Section anchors (module `10-jvm-performance-and-troubleshooting.md`): §1 `#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation`, §2 `#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization`, §3 `#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache`, §4 `#4-microbenchmarking-with-jmh-and-why-naive-timing-lies`, §5 `#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo`, §6 `#6-profiling-with-jdk-flight-recorder-and-mission-control`, §7 `#7-thread-dumps-states-deadlocks-and-contention`, §8 `#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size`, §9 `#9-outofmemoryerror-kinds-and-what-each-one-means`, §10 `#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking`.
@@ -2478,10 +2478,10 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
   - Unanswered promise: 06 l.492 (`StackOverflowError` table row, "[02], [10]"): 10 does not diagnose stack overflows (only §9's JVMS paragraph names the error), so remove the `, [10](…)` link and keep `[02]`.
   - Unchanged (module-level by design): 01 Connections l.3061, 02 Connections l.2712, 04 Connections l.3464, 06 Connections l.3180.
 - Acceptance: each listed link targets its section anchor (link text `10 § N`, as HOUSE-16 did); 06 l.492 keeps only `[02]`; nothing else in those sentences changes; `grep -c '10-jvm-performance-and-troubleshooting.md)' modules/0[1-6]*.md` counts only the four unchanged links; Standard checks rows 5 and 6.
-- Done by: 
+- Done by: S20261216-1201-claudecode-cloud, claude-opus-5-5 (main session)
 
 ### HOUSE-27 · S · Incoming links to 10 from 08 and 09 narrowed to their sections, two unanswered promises reworded (found by CLOSE-M10)
-- Status: `todo` · Deps: CLOSE-M10 · needs: none
+- Status: `done` · Deps: CLOSE-M10 · needs: none
 - Files touched: `modules/08-jvm-memory-and-class-loading.md`, `modules/09-jvm-garbage-collection.md` (link targets and link text only, at the sentences listed below, plus the two rewordings), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: as HOUSE-26 (same section anchors); line numbers as of 2026-12-16.
   - → §1: 08 l.66 ("The JIT (just-in-time) compilers"); 08 l.80 (code cache row, "diagnosed in [10]"); 08 l.909 ("what the JIT compiler turns it into"); 08 l.2642 ("the compilers are [10]"); 09 l.61 ("the JIT (just-in-time) compiler"); 09 l.1745 ("C2 (the optimizing JIT compiler").
@@ -2498,10 +2498,10 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
   - Unanswered promise 2: 09 l.1759 ("Why the JIT compiles some loops as counted loops and what strip mining costs in throughput is [10]"): 10 §2 covers counted loops (unrolling, range-check elimination) but not loop strip mining's throughput cost. Reword to promise only the counted-loop optimizations, linked to 10 § 2.
   - Unchanged (module-level by design): 08 header `Leads to` l.5, 08 Connections l.4009, 09 header `Leads to` l.5, 09 Connections `Read next` l.4110.
 - Acceptance: each listed link targets its section anchor (link text `10 § N`); the two rewordings add no new fact; `grep -c '10-jvm-performance-and-troubleshooting.md)' modules/0[89]*.md` counts only the four unchanged links; Standard checks rows 5 and 6.
-- Done by: 
+- Done by: S20261216-1201-claudecode-cloud, claude-opus-5-5 (main session)
 
 ### REVIEW-M10 · L
-- Status: `todo` · Deps: CLOSE-M10 · needs: none
+- Status: `in_progress` · Deps: CLOSE-M10 · needs: none
 - Files touched: `_meta/reviews/REVIEW-M10.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: RUN.md §4 (independent review); the module file; [M10](modules/M10.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
 - Acceptance: run in a session different from every `Done by` session of M10's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M10; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
