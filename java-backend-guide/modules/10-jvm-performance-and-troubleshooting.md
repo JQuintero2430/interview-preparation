@@ -2731,12 +2731,14 @@ The `-d` (delay between frames) is a documented `top` option alongside `-b`, `-n
 Questions that drill this section: [Q10.22](#q10-22), [Q10.27](#q10-27), [Q10.29](#q10-29), [Q10.30](#q10-30); the diagnostics policy that makes the playbook possible is [Q10.19](#q10-19).
 
 ## Summary
-<!-- TASK: CLOSE-M10 -->
-<!-- /TASK: CLOSE-M10 -->
+Every method starts in the interpreter, which runs bytecode one instruction at a time and records a profile: call and loop counters, branches taken, receiver classes seen. A method whose counters cross their thresholds is compiled in background threads while the program keeps running, first by C1 (tier 3, still profiling), then by C2 (tier 4), which bets on that profile; trivial methods stay at tier 1, a method over 8,000 bytecode bytes is never compiled, and most methods never are. The compiled code lives in the code cache, and when the cache fills the JVM stops compiling without failing, so every method that becomes hot afterwards stays slow. "Java is interpreted, so it is slow" describes only cold code ([§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation)). C2's most important bet is inlining, and devirtualization makes it possible for virtual calls: a call site that has seen one or two receiver classes becomes class checks plus inlined code, while one that sees three or more in comparable shares stays a real virtual call. Every path the profile says never runs gets an uncommon trap; when a bet fails, the frame is deoptimized back into the interpreter, the code is made not entrant and the method is recompiled later, never with a wrong result. Virtual calls are not slow and `final` is not an optimization: class hierarchy analysis already inlines a method with one loaded implementation ([§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)). Start-up (loading and linking until the service can answer) and warm-up (profiling and compiling until it answers at full speed) are different problems. CDS archives parsed classes, AppCDS and dynamic archives extend that to application classes, and the AOT cache of Java 24 and 25, made by a training run, holds classes already loaded and linked and, since 25, method profiles; it holds no compiled code, so every production JVM still compiles its hot methods, only sooner. A cache made for another JDK, class path or configuration is refused with a warning under the default `AOTMode=auto`, and in the lab the refused run used no archive at all ([§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)). A hand-written timing loop measures the JIT's state, not the code: no warm-up, on-stack replacement, dead-code elimination of unused results and constant folding of constant inputs. JMH makes the experiment fair with forks, discarded warm-up iterations, `@State` inputs and a `Blackhole`, and reports an error; more iterations only make a wrong benchmark more precise, and a JMH score is the cost of one operation in isolation, not production latency ([§4](#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)).
+
+`jcmd` reaches a running JVM through the attach mechanism, a local Unix-domain socket that the JVM opens on the first request and only for the same operating-system user, so it needs no JMX port; `jstack`, `jmap` and `jinfo` are older single-purpose clients of the same mechanism, and `jps` and `jstat` only read the performance-data file. Flags are read and manageable flags written without stopping anything, but a thread dump, a class histogram and a heap dump are safepoint operations that stop every application thread, and the histogram and the dump first force a full collection unless `-all` is given: a histogram is not free. The heap size and the collector cannot be changed at run time ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)). JDK Flight Recorder records typed events into thread-local buffers and a disk repository; its `default` settings are documented as typically under 1% overhead and meant for continuous production use, so the recording runs from launch, bounded by age and size, and the recent window is dumped at incident time. CPU samples are statistical, and a flame graph's width is a share of samples, never time order; the top of a hot-methods table is self time, while the decision is about the path that makes the method hot. A CPU profile shows where running threads spend CPU, so a service that is slow because it waits needs JFR's lock and park events or thread dumps instead. JFR has been part of OpenJDK since Java 11, and since Java 25 it corrects its samples for safepoint bias ([§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)). In a thread dump the state says why a thread is not running and the lock line says what it waits for: `BLOCKED` is only for entering a `synchronized` monitor, every `java.util.concurrent` lock, queue and future parks the thread as `WAITING` or `TIMED_WAITING`, and `RUNNABLE` does not mean on a CPU, since a thread in a socket read is `RUNNABLE`. The JVM reports cycles over monitors and ownable synchronizers, not pool starvation or deadlocks through the database, and one dump cannot tell stuck from paused: three dumps a few seconds apart can ([§7](#7-thread-dumps-states-deadlocks-and-contention)). A heap dump records every object and its references. An object's retained size is what its removal would free, the dominator tree gives every retained size at once, and the path to GC roots names the field that keeps a suspect alive. The class with the most instances or bytes is rarely the leak, because histograms rank shallow sizes and containers come first; a leak is a post-collection floor that rises over hours, not memory that is high. A live dump never misses a leak, because leaked objects are reachable by definition, and a nightly restart only resets the floor ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)).
+
+`OutOfMemoryError` means that one memory area refused an allocation, and its message names the area. Of HotSpot 25's seven messages, only `Java heap space` and `GC overhead limit exceeded` (Parallel only) are about the heap; the others name Metaspace, the compressed class space, direct buffers (limited by default to the maximum heap size), native threads, or an array length no memory could satisfy. The error ends only the thread it reaches, so a pool survives it half-alive, and `ExitOnOutOfMemoryError` acts on the errors HotSpot itself reports, not on direct-buffer or native-thread errors: a bigger heap is the answer to one kind only ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)). An `OOMKilled` pod is different: the kernel enforces the container's limit on the whole process's resident memory with `SIGKILL`, exit code 137, and no Java code runs. The heap is one area among several, so raising `-Xmx` after a kernel kill brings the next one sooner. Native Memory Tracking, chosen at start-up, lists the JVM's own areas with a baseline and a diff to show what grew, but not the memory native libraries allocate themselves; an idle thread commits far less than `-Xss`; and the JVM rounds a CPU quota up to whole processors and sizes its GC threads and the common pool from that ([§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)). The playbook captures evidence before it changes anything, because restarts and flag changes destroy what explains the incident: for a CPU spike, which thread burns the CPU, from `top -H` matched to `nid` across three dumps; for memory that grows over days, the post-collection floor, two histograms and a live dump; for deaths at peak hour with a normal heap, the exit code and the error message, then NMT; for a bad p99 with a good median, GC pauses, time to safepoint, locks, pools and downstream calls, in the order their evidence is cheapest. High CPU does not mean slow code, a fix by restart is not proof of a one-off, and a low CPU average can hide throttling ([§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)).
 
 ## Question bank
 
-<!-- TASK: QB-M10-01 -->
 <a id="q10-01"></a>
 ### Q10.01 · Concept · How does the JVM run your bytecode: the interpreter, C1, C2 and tiered compilation
 <!-- ledger: core-java-240-01-11 -->
@@ -3114,9 +3116,7 @@ Do not reach for `-XX:TieredStopAtLevel=1` to save compile time: it removes C2 f
 
 </details>
 
-<!-- /TASK: QB-M10-01 -->
 
-<!-- TASK: QB-M10-02 -->
 <a id="q10-09"></a>
 ### Q10.09 · Bug hunt · This `System.nanoTime()` loop "proves" a 40× speed-up: find what it really measured
 
@@ -3475,9 +3475,7 @@ Three cautions when reading any profile:
 
 </details>
 
-<!-- /TASK: QB-M10-02 -->
 
-<!-- TASK: QB-M10-03 -->
 <a id="q10-16"></a>
 ### Q10.16 · Concept · Thread states in a dump: RUNNABLE, BLOCKED, WAITING, TIMED_WAITING, and what each lock line means
 
@@ -3883,9 +3881,7 @@ Class-loader leaks after a redeploy would show `Metaspace` errors rather than (o
 
 </details>
 
-<!-- /TASK: QB-M10-03 -->
 
-<!-- TASK: QB-M10-04 -->
 <a id="q10-23"></a>
 ### Q10.23 · Concept · `OutOfMemoryError` kinds: each message, which memory ran out, and the first evidence to collect
 <!-- ledger: architect-md-04-16, honeywell-optum-md-01-81, architect-md-04-17, architect-md-04-18, architect-md-04-19, architect-md-04-20, architect-md-04-22 -->
@@ -4296,11 +4292,9 @@ The first two are JVM-wide stops: every request in flight during a pause gets sl
 
 </details>
 
-<!-- /TASK: QB-M10-04 -->
 
 ## Hands-on exercises
 
-<!-- TASK: EX-M10-01 -->
 <a id="ex10-1"></a>
 ### Exercise 10.1 · Benchmark it right
 
@@ -4607,7 +4601,6 @@ A third trap sharpens the second: the boxed stream allocates about 16 MB in its 
 **Tests:** [SumBenchmarkTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SumBenchmarkTest.java) (criteria 1 to 4; fixtures [TrapSumBenchmark](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/TrapSumBenchmark.java) and [SharedStateSumBenchmark](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/SharedStateSumBenchmark.java)) and [NaiveTimerTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex1/NaiveTimerTest.java) (criterion 5).
 
 </details>
-<!-- /TASK: EX-M10-01 -->
 
 <a id="ex10-2"></a>
 ### Exercise 10.2 · A thread-dump analyser
@@ -5162,9 +5155,78 @@ All 9 tests were green in 3 of 3 runs (2026-12-16), so no criterion needed the w
 </details>
 
 ## Check your understanding
-<!-- TASK: CLOSE-M10 -->
-<!-- /TASK: CLOSE-M10 -->
+**Explain it back.**
+1. To a teammate who says "Java is interpreted, so it will always lose to C++" and wants to mark every method `final`: how a method moves from the interpreter through C1 to C2, what the profile records, how inlining and devirtualization turn a virtual call into class checks plus inlined code, what happens when a third receiver class reaches a hot call site, and what deoptimization does when a bet fails.
+2. To a platform engineer whose new pods answer slowly for the first minute after every deploy: the difference between start-up and warm-up, what CDS, a dynamic archive and the Java 25 AOT cache each store (and that none of them stores compiled code), what a training run is, why a refused cache goes unnoticed, and which of the options shortens which problem.
+3. To a developer whose `System.nanoTime()` loop "proves" a 40× speed-up: which JIT behaviours made the number meaningless, what JMH's forks, warm-up iterations, `@State` objects and `Blackhole` each prevent, how to read the error it reports, and which question a benchmark, a load test and a production profile each answer.
+4. To an on-call engineer who has never attached to a production JVM: what `jcmd` can do and how it reaches the process, which commands stop every application thread and why a class histogram is one of them, what a continuous JFR recording costs and how to dump its last minutes, and how to read a flame graph without mistaking its width for time.
+5. To a teammate holding three thread dumps of a service whose request threads are all busy while CPU is idle: what each thread state and lock line means, why `RUNNABLE` can be a thread waiting on a socket, which deadlocks the JVM reports and which it cannot see, and how the dumps tell a deadlock from pool starvation.
+6. To an SRE whose pods die at peak hour, sometimes with an `OutOfMemoryError` and sometimes with exit code 137 and a flat heap: what each of the seven messages names, how a kernel kill differs from a Java error, what Native Memory Tracking shows and misses, why a bigger `-Xmx` can make things worse, and how to tell a leak from a large working set before taking a heap dump.
+
+**Flashcards.**
+
+<details><summary>A hot interface call has seen three implementations, in comparable shares. What does C2 compile there?</summary>
+
+An ordinary virtual call, and nothing behind it is inlined; with one or two classes it would have compiled class checks plus inlined code ([Q10.03](#q10-03)).
+
+</details>
+
+<details><summary>Does the Java 25 AOT cache contain compiled machine code?</summary>
+
+No: it holds classes already loaded and linked, plus method profiles; each production JVM still compiles its hot methods, only sooner ([Q10.07](#q10-07)).
+
+</details>
+
+<details><summary>A benchmark method computes a value and never returns or consumes it. What does it measure?</summary>
+
+Possibly nothing: the JIT can delete work whose result is unused. Return the value or pass it to a `Blackhole` ([Q10.10](#q10-10)).
+
+</details>
+
+<details><summary>Which of these stop every application thread: <code>jcmd VM.flags</code>, <code>jcmd Thread.print</code>, <code>jcmd GC.class_histogram</code>?</summary>
+
+The thread dump and the class histogram: both are safepoint operations, and the histogram first runs a full collection unless `-all` is given. `VM.flags` reads the flags directly ([Q10.12](#q10-12)).
+
+</details>
+
+<details><summary>A thread is blocked reading from a socket. What state does the thread dump show?</summary>
+
+`RUNNABLE`: the state only says the thread is not waiting for a Java lock or condition, and the JVM cannot tell computing from waiting in native code ([Q10.16](#q10-16)).
+
+</details>
+
+<details><summary>The class histogram's first row is <code>byte[]</code>. Is that the leak?</summary>
+
+Rarely: a histogram ranks shallow sizes, so arrays and containers come first. The leak is the class that keeps growing and the object that retains it, found through the dominator tree and the path to GC roots ([Q10.20](#q10-20)).
+
+</details>
+
+<details><summary>Heap usage reaches 90% before every collection. Is it a leak?</summary>
+
+Not by itself: the signal is the old-generation occupancy after collections, as a trend over hours. A rising floor is a leak; a floor that stays level is a working set ([Q10.21](#q10-21)).
+
+</details>
+
+<details><summary>No <code>-XX:MaxDirectMemorySize</code> is set. How much direct-buffer memory may the JVM allocate?</summary>
+
+As much as the maximum heap size, `Runtime.maxMemory()`, on top of the heap itself ([Q10.23](#q10-23)).
+
+</details>
+
+<details><summary>A pod restarts with exit code 137 and the reason <code>OOMKilled</code>. Should you raise <code>-Xmx</code>?</summary>
+
+No: the kernel killed the whole process with `SIGKILL` (128 + 9) for crossing the container limit, and a bigger heap leaves less room for the memory outside it that grew ([Q10.25](#q10-25)).
+
+</details>
+
+<details><summary>A container has a CPU limit of 1.5. What does <code>Runtime.availableProcessors()</code> return?</summary>
+
+2: the JVM rounds the quota up to whole processors and sizes its GC threads and the common `ForkJoinPool` from that ([Q10.28](#q10-28)).
+
+</details>
 
 ## Connections
-<!-- TASK: CLOSE-M10 -->
-<!-- /TASK: CLOSE-M10 -->
+- **Builds on:** [08. JVM memory and class loading § 1. Runtime data areas](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), the areas whose budget [§9](#9-outofmemoryerror-kinds-and-what-each-one-means) reads from each error message and [§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking) measures with Native Memory Tracking, including the code cache that [§1](#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation) fills; [§ 3. Allocation](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement), the escape analysis that is one of C2's optimizations in [§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization); [§ 4. Class loading, linking and initialization](08-jvm-memory-and-class-loading.md#4-class-loading-linking-and-initialization), the start-up work that [§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)'s archives and AOT cache move to a training run; [Q08.18](08-jvm-memory-and-class-loading.md#q08-18), the class-loader leak behind [§9](#9-outofmemoryerror-kinds-and-what-each-one-means)'s `Metaspace` message; [09. JVM garbage collection § 1. Reachability](09-jvm-garbage-collection.md#1-reachability-gc-roots-and-what-a-collector-guarantees), the reason a leak is a live reference that [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)'s path to GC roots can name; [§ 8. Sizing and tuning](09-jvm-garbage-collection.md#8-sizing-and-tuning-heap-size-pause-goals-containers-and-gc-logs), the heap sizing and GC log that [§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking) proves against the container budget and [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom) reads first; [§ 9. Safepoints](09-jvm-garbage-collection.md#9-safepoints-and-time-to-safepoint), the stop that [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)'s dumps and histograms require and the second suspect in [Q10.30](#q10-30); [01. OOP fundamentals § 8. Polymorphism](01-java-oop-fundamentals.md#8-polymorphism-overloading-overriding-and-dispatch), the virtual dispatch that [§2](#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization) devirtualizes; [05. Lambdas, streams and `Optional` § 2. How lambdas compile](05-java-lambdas-streams-optional.md#2-how-lambdas-compile-and-capture-invokedynamic-and-effectively-final), the `invokedynamic` bootstrap that [§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache) counts as start-up work and the AOT cache resolves ahead of time; [06. Exceptions, strings and I/O § 4. The JVM's errors](06-java-exceptions-strings-io.md#4-custom-exceptions-the-cost-of-stack-traces-and-the-jvms-errors) and [§ 5. Uncaught exceptions](06-java-exceptions-strings-io.md#5-exceptions-at-boundaries-and-uncaught-exceptions), the `OutOfMemoryError` as an `Error` that ends one thread, which [§9](#9-outofmemoryerror-kinds-and-what-each-one-means) turns into a diagnosis per message.
+- **Read next:** [11. Threads and the JMM](11-concurrency-threads-and-jmm.md), because the threads this module reads in dumps, samples in profiles and counts in native memory are created, coordinated and leaked there: the thread life cycle behind [§7](#7-thread-dumps-states-deadlocks-and-contention)'s states, and the `ThreadLocal` values on pooled threads that [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size) lists among the usual leak owners.
+- **Uses these ideas later:** [12. Locks, atomics and concurrent collections](12-concurrency-locks-atomics-collections.md) (deadlock theory and lock ordering for the cycles that [§7](#7-thread-dumps-states-deadlocks-and-contention) only detects, and the `park`-based locks behind JFR's `ThreadPark` events); [13. Executors and `CompletableFuture`](13-concurrency-executors-and-completablefuture.md) (bounded pools, the cure for [Q10.18](#q10-18)'s starvation and for the thread explosion in [Q10.29](#q10-29)); [14. Virtual threads](14-concurrency-virtual-threads.md) (`Thread.dump_to_file` for dumps with millions of threads, and carriers that take a hot virtual thread's CPU time in [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)); [21. Spring Boot Actuator and operations](21-spring-boot-actuator-and-operations.md) (Boot's packaging of [§3](#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)'s AOT cache, with a training run that exits once the context is refreshed, native images, and [§7](#7-thread-dumps-states-deadlocks-and-contention)'s thread dumps served over HTTP through Actuator); [42. Resilience patterns](42-resilience-patterns.md) (timeouts, bounded backlogs and hedged requests against the tail amplification of [Q10.30](#q10-30)); [44. Observability: logging, metrics and SLOs](44-observability-logging-metrics-slos.md) (the percentile dashboards and the post-collection floor that [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom) reads in its first five minutes); [49. Containers, Kubernetes and AWS](49-containers-kubernetes-and-aws.md) (requests, limits and startup probes, the pod side of [§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)'s `OOMKilled` and [Q10.08](#q10-08)'s restart loop); [54. Architect production scenarios](54-architect-production-scenarios.md) (cross-tier bottleneck drills that start from [§11](#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)'s playbook).
+- **Comparisons:** [Angular guide, 31. Performance § 1. Measure first](../../angular-fullstack-guide/modules/31-performance.md#1-measure-first-the-loop-lab-versus-field-and-what-each-tool-answers), whose lab-versus-field split is [Q10.11](#q10-11)'s benchmark-versus-production-profile choice, and whose DevTools flame chart runs along time while [§6](#6-profiling-with-jdk-flight-recorder-and-mission-control)'s flame graph sorts by share of samples, so the same picture is read two ways. [§ 8. Memory leaks](../../angular-fullstack-guide/modules/31-performance.md#8-memory-leaks-heap-snapshots-detached-nodes-and-the-devtools-workflow), where two heap snapshots compared after repeating one action and a retainer path to the first object you own are the browser's form of [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)'s histogram diff and path to GC roots, and where the leaked detached DOM node plays the part of the session left in a long-lived map.

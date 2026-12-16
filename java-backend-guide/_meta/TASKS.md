@@ -2454,10 +2454,50 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261216-0001-claudecode-cloud (main session)
 
 ### CLOSE-M10 · M
-- Status: `todo` · Deps: every SEC, QB and EX task of M10 · needs: none
+- Status: `done` · Deps: every SEC, QB and EX task of M10 · needs: none
 - Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (the three `CLOSE-M10` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 10), `_meta/sources/*.md` (status `written` for the 20 primary rows listed in M10 §3), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the whole module; [M10](modules/M10.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
 - Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/10-jvm-performance-and-troubleshooting.md` prints 0; every ledger row of M10 §3 whose primary target is 10 is `written` with its question or section (secondary rows untouched); every incoming promise listed in M10 §2 lands on a section or question of 10 that answers it, or a HOUSE task is queued to narrow or fix those links (as HOUSE-14 and HOUSE-16 did for 08 and 09); the SOURCES.md 10 block holds every URL of the module; Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 10 has no flag.
+- Done by: S20261216-0601-claudecode-cloud (main session)
+
+### HOUSE-26 · S · Incoming links to 10 from 01, 02, 04, 05, 06 narrowed to their sections (found by CLOSE-M10)
+- Status: `todo` · Deps: CLOSE-M10 · needs: none
+- Files touched: `modules/01-java-oop-fundamentals.md`, `modules/02-java-equality-immutability-records.md`, `modules/04-java-collections-internals.md`, `modules/05-java-lambdas-streams-optional.md`, `modules/06-java-exceptions-strings-io.md` (link targets and link text only, at the sentences listed below, plus the one removal in 06 l.492), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [M10](modules/M10.md) §2 "Incoming promises"; the 10 section headings; the sentences below (line numbers as of 2026-12-16; find each by its quoted words if they moved).
+- Finding: every in-text link into 10 targets the module file without an anchor. CLOSE-M10 checked each promise against the module. Section anchors (module `10-jvm-performance-and-troubleshooting.md`): §1 `#1-how-the-jvm-runs-your-code-the-interpreter-c1-c2-and-tiered-compilation`, §2 `#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization`, §3 `#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache`, §4 `#4-microbenchmarking-with-jmh-and-why-naive-timing-lies`, §5 `#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo`, §6 `#6-profiling-with-jdk-flight-recorder-and-mission-control`, §7 `#7-thread-dumps-states-deadlocks-and-contention`, §8 `#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size`, §9 `#9-outofmemoryerror-kinds-and-what-each-one-means`, §10 `#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking`.
+  - → §1: 01 l.53 ("the JIT to [10]"); 01 l.145 ("Hot methods are JIT-compiled"); 05 l.2084 ("its effect depends on the JIT").
+  - → §2: 01 l.863 ("How the JIT removes the lookup (inlining, devirtualization)"); 01 l.922 ("how the JIT removes it"); 01 l.2482 ("Is a virtual call slow?"); 06 l.483 (C2 and `OmitStackTraceInFastThrow`, answered by Q10.04 in §2's drill list).
+  - → §3: 05 l.302 ("Measuring and reducing startup cost").
+  - → §4: 02 l.709 and l.808 ("Measure before trading immutability away"); 05 l.2239 ("benchmarking is [10]").
+  - → §5: 02 l.144 ("a heap histogram … showing far more instances").
+  - → §6: 01 l.1538 ("profiling in [10]"); 01 l.2730 ("boxing in hot loops allocates"); 02 l.1699 ("without a profile showing `hashCode`"); 05 l.861 ("an allocation profiler"); 05 l.2073 ("a profiler question"); 06 l.546 (`fillInStackTrace` in a profiler); 06 l.1139 (a custom JFR configuration for `jdk.Deserialization`; §6 teaches the settings files and per-event overrides); 06 l.1823 ("CPU time in `fillInStackTrace`").
+  - → §7: 05 l.550 ("diagnosis is [10]", after `Thread.print`); 05 l.1097 ("To spot saturation, take a thread dump"); 05 l.2260 (`Thread.print`); 06 l.689 ("A thread dump of the stuck process"); 06 l.1940 ("Take a thread dump of the running instance").
+  - → §8: 04 l.1465 ("Measuring and heap dumps are [10]"); 05 l.304 ("covers reading" the heap-dump path through a `$$Lambda` field); 06 l.549 (the heap dump on `OutOfMemoryError`); 06 l.812 ("a heap histogram or dump in which `String` and `byte[]` dominate").
+  - → §9: 06 l.493 (`OutOfMemoryError` table row); 06 l.503 ("Diagnosis, heap dumps and sizing are [10]").
+  - → §10: 06 l.989 (mapped buffers outside the heap); 06 l.2571 ("lives outside the heap until the buffer is collected").
+  - Unanswered promise: 06 l.492 (`StackOverflowError` table row, "[02], [10]"): 10 does not diagnose stack overflows (only §9's JVMS paragraph names the error), so remove the `, [10](…)` link and keep `[02]`.
+  - Unchanged (module-level by design): 01 Connections l.3061, 02 Connections l.2712, 04 Connections l.3464, 06 Connections l.3180.
+- Acceptance: each listed link targets its section anchor (link text `10 § N`, as HOUSE-16 did); 06 l.492 keeps only `[02]`; nothing else in those sentences changes; `grep -c '10-jvm-performance-and-troubleshooting.md)' modules/0[1-6]*.md` counts only the four unchanged links; Standard checks rows 5 and 6.
+- Done by: 
+
+### HOUSE-27 · S · Incoming links to 10 from 08 and 09 narrowed to their sections, two unanswered promises reworded (found by CLOSE-M10)
+- Status: `todo` · Deps: CLOSE-M10 · needs: none
+- Files touched: `modules/08-jvm-memory-and-class-loading.md`, `modules/09-jvm-garbage-collection.md` (link targets and link text only, at the sentences listed below, plus the two rewordings), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: as HOUSE-26 (same section anchors); line numbers as of 2026-12-16.
+  - → §1: 08 l.66 ("The JIT (just-in-time) compilers"); 08 l.80 (code cache row, "diagnosed in [10]"); 08 l.909 ("what the JIT compiler turns it into"); 08 l.2642 ("the compilers are [10]"); 09 l.61 ("the JIT (just-in-time) compiler"); 09 l.1745 ("C2 (the optimizing JIT compiler").
+  - → §2: 08 l.403 ("Inlining decisions (method size, call-site profile, megamorphic calls)"); 08 l.406 ("When and why code deoptimizes"); 08 l.1966 ("the inlining decisions").
+  - → §3: 08 l.562 ("Start-up tuning with them"); 08 l.652 ("reduced with CDS and the AOT cache"); 08 l.659 (JEP 483); 08 l.1105 ("Start-up cost and the ahead-of-time cache").
+  - → §4: 08 l.472, l.1972 ("JMH, [10]"); 08 l.1119, l.1126, l.1127, l.2720 ("a measurement question for [10]"); 08 l.1311 ("measure with a profiler and JMH"); 08 l.1331, l.1369, l.3924 ("a measurement"); 08 l.1526 ("only a benchmark"); 08 l.2796, l.2851, l.2995 (JMH).
+  - → §5: 09 l.183 (`jcmd <pid> VM.flags`); 09 l.933, l.1523 (`jcmd` on the heap of a running JVM); 09 l.3567 ("MXBeans for the live metrics").
+  - → §6: 08 l.473 ("JFR allocation profiling"); 08 l.1313 ("profiling itself is [10]"); 08 l.1916, l.2846 ("recording and reading them"); 09 l.181, l.1777 ("recording and reading"); 09 l.629 ("Measuring before and after a switch"); 09 l.1885 ("a CPU profile of that thread"); 09 l.1897, l.3153 ("sample with JFR instead"); 09 l.2518 ("covers the recording"); 09 l.2999, l.3098 (JFR allocation profile); 09 l.3031 ("a recording started during an incident"); 09 l.3227 ("a CPU profile of that thread").
+  - → §7: 09 l.1390 ("the `Finalizer` thread's stack in a thread dump").
+  - → §8: 08 l.62 ("reading the chain from a root to a leaked object in a heap dump"); 08 l.170 (heap-dump access control; §8 has the **Security:** item); 08 l.315 ("measuring live sets and heap dumps"); 08 l.829 ("the path from a GC root to the old loader"); 08 l.1717 ("The heap-side diagnosis"); 08 l.2450 ("Heap-dump analysis itself"); 08 l.3618 ("reading heap dumps"); 09 l.179, l.1966 ("the path from a root to the leaked objects"); 09 l.1968 ("a heap dump taken on the way"); 09 l.2911 ("The heap-dump workflow").
+  - → §9: 08 l.83 (direct-buffer and thread errors "diagnosed in [10]"); 08 l.1494 ("diagnosis is [10]", direct buffers); 08 l.1895 ("in the end an `OutOfMemoryError`").
+  - → §10: 08 l.70, l.1495, l.3070 (Native Memory Tracking and RSS); 08 l.146, l.164, l.1716 (sizing against the container from measured memory); 08 l.1502 ("the kernel's OOM killer"); 08 l.1705 ("a resident size well above NMT's committed total"); 08 l.1707 ("the baseline-and-diff workflow"); 08 l.2471 ("the container's memory limit stops the process"); 09 l.1486, l.1667, l.1677, l.2934 (Native Memory Tracking on the real service); 09 l.1657 ("[10] separates it from" a Java OOM).
+  - Unanswered promise 1: 08 l.1163 ("How the JIT folds constants and inlines through a handle is [10]"): 10 does not teach constant folding through `static final` method handles. Reword to promise only what §2 teaches ("How the JIT inlines is [10 § 2]") or remove the sentence's link; do not add a new claim.
+  - Unanswered promise 2: 09 l.1759 ("Why the JIT compiles some loops as counted loops and what strip mining costs in throughput is [10]"): 10 §2 covers counted loops (unrolling, range-check elimination) but not loop strip mining's throughput cost. Reword to promise only the counted-loop optimizations, linked to 10 § 2.
+  - Unchanged (module-level by design): 08 header `Leads to` l.5, 08 Connections l.4009, 09 header `Leads to` l.5, 09 Connections `Read next` l.4110.
+- Acceptance: each listed link targets its section anchor (link text `10 § N`); the two rewordings add no new fact; `grep -c '10-jvm-performance-and-troubleshooting.md)' modules/0[89]*.md` counts only the four unchanged links; Standard checks rows 5 and 6.
 - Done by: 
 
 ### REVIEW-M10 · L

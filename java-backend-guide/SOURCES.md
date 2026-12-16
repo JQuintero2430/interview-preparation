@@ -1691,6 +1691,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html#newKeySet()
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Long.html#valueOf(long)
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/WeakHashMap.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/thread.cpp
+- https://openjdk.org/jeps/444
 
 ## 17 spring-transactions
 
