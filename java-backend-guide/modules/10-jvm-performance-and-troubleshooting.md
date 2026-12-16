@@ -4925,10 +4925,241 @@ All 14 tests were green in 3 of 3 runs (2026-12-15), including the two that depe
 
 </details>
 
-<!-- TASK: EX-M10-03 -->
 <a id="ex10-3"></a>
 ### Exercise 10.3 · Find and fix a slow leak
-<!-- /TASK: EX-M10-03 -->
+
+**Problem.** The checkout service's old generation has a rising floor, the [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size) picture: after every collection a little more is left than the time before. The code below is what shipped. Each request opens a `RequestSession` (its cart, serialized, 2 KB in the lab), subscribes a `RepriceListener` for that session to a `PriceFeed` that lives in a static field, and keeps the session in a map by request id. Prove that it leaks, find the leaking classes with tools rather than by reading the code, capture the evidence a heap analyser needs, fix the service, prove the fix with the same measurements, and make sure that the next leak, whatever it is, ends the process loudly instead of leaving it half-alive.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/ex3/LeakySessionService.java
+    private final Map<Long, RequestSession> sessions = new ConcurrentHashMap<>();
+
+    @Override
+    public void handle(long requestId) {
+        RequestSession session = new RequestSession(requestId, cartBytes);
+        feed.subscribe(new RepriceListener(session)); // the handle that would unsubscribe is dropped here
+        sessions.put(requestId, session);
+    }
+```
+
+```java
+// Partial: the API the exercise asks for; each part is one acceptance criterion
+public static HistogramDiff parse(List<String> before, List<String> after)   // (2) two GC.class_histogram outputs
+public List<ClassGrowth> growth()                                             // (2) classes that grew, the most first
+public List<ClassGrowth> classPathGrowth()                                    // (2) the same, without the JDK's classes
+public final class FixedSessionService implements SessionService             // (4) the fix
+```
+
+**Constraints.** Every measurement runs in a child JVM with fixed flags (route R4 of the lab): `-Xmx64m` and the Serial collector, where `System.gc()` is a full collection of both generations, so each reading after a round is the floor, not a point on the saw-tooth. The traffic comes in rounds of 500 requests driven by a test-side main, `SessionTraffic`. Histograms come from `jcmd <pid> GC.class_histogram` against the running child (route R6), and the heap dump from `HotSpotDiagnosticMXBean.dumpHeap` inside it; no test parses HPROF. The fix keeps the feature: a recent session is still readable by request id, and a live session still receives price updates. Assertions use wide margins and invariants (a rise of more than half a megabyte per round of about 1 MB kept; a peak that does not climb), never one exact byte count of the heap.
+
+**Acceptance criteria.**
+- [ ] (1) Over 10 rounds, the shipped service raises the old generation's usage after collection (`MemoryPoolMXBean.getCollectionUsage`) by more than 0.5 MB every round.
+- [ ] (2) `HistogramDiff.parse(before, after)` reads two class histograms of one JVM, skips the lines that are not rows, adds up a class name that has two rows, drops classes that did not grow, and ranks the rest by instance growth, then byte growth. On histograms taken around three rounds of the shipped service, the top two class-path classes are `RequestSession` and `RepriceListener`, each grown by exactly 1,500 instances.
+- [ ] (3) A live heap dump taken in the child with `dumpHeap` after the rounds is a non-empty `.hprof` file that starts with the HPROF header; the shipped service's dump is more than 5 MB larger than the fixed service's.
+- [ ] (4) `FixedSessionService` keeps the floor flat over the same rounds (the peak of the second half is at most 0.5 MB above the peak of the first half), its histogram diff contains neither session class, and it never holds more sessions or listeners than its capacity.
+- [ ] (5) With `-XX:+ExitOnOutOfMemoryError` and 1,000 rounds asked, the shipped service ends with exit code 3 and the line `Terminating due to java.lang.OutOfMemoryError: Java heap space`, after at least 10 rounds and before the last.
+
+<details><summary>Hint 1</summary>
+
+Measure before you read code. "Memory is high" proves nothing ([Q10.21](#q10-21)); the evidence of a leak is the floor after collections rising round over round, and [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)'s `PostGcOccupancy` already reads it. Then compare two histograms by class name, not by rank: in every histogram `[B` and the JDK's containers sit at the top, so the question is not "who is big" but "who grew in step with the requests", and the histogram's module column tells the JDK's classes from yours.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Count the references to one session before you fix anything. The map holds it, and so does the listener the feed holds. A fix that bounds the map and leaves the subscription open keeps every session reachable through the feed, and the floor keeps rising. Ask who *owns* the subscription: whatever evicts a session must also close its subscription, in the same step.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Treat it as the incident it would be: confirm the leak with the cheapest signal, name the classes with histograms, capture a dump for the question histograms cannot answer (who holds them), fix the ownership, re-run the same measurements, and arm the process so that a missed leak ends it.
+
+1. **Confirm it is a leak.** `SessionTraffic` runs rounds of 500 requests, publishes one price, calls `System.gc()` and prints the old generation's usage after that collection ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size), `PostGcOccupancy`) [Doc: Java 25 API, MemoryPoolMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/MemoryPoolMXBean.html). In a manual run of the shipped service (2026-12-16, JDK 25.0.5.1, one run) the floor went from 2,518,304 bytes after round 1 to 12,532,776 after round 10, about 1.1 MB per round: 500 carts of 2 KB plus the objects around each one. A working set would have levelled off after the first round; this one has no ceiling but the heap.
+2. **Name the classes.** Take one histogram after a warm-up round and another three rounds later, and subtract them by class name. Objects move between collections, so two histograms are compared as aggregates, never object by object ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size), "Comparing over time"). HotSpot prints one row per loaded class, so a name loaded by two class loaders has two rows, which the diff adds up; and it prints the `(module@version)` column only for classes of a named module [Src: HotSpot jdk-25-ga, heapInspection.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/heapInspection.cpp). For an application on the class path, a row without a module is the application's or one of its libraries': that is `classPathGrowth()`. The rows are parsed by [§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo)'s `ClassHistogramRow`.
+3. **Find who holds them.** A histogram says what grew, not why it is alive. A live dump does: `dumpHeap(file, true)` in the child after the rounds ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)'s `HeapDumps`). Opened in a heap analyser, the path to GC roots of one `RequestSession`, with weak and soft references excluded [Doc: Eclipse MAT, Path to GC Roots](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/reference/inspections/path_to_gc_roots.html), follows the references the code creates: the static `PRICES` feed → its listener set → a `RepriceListener` → the session, and the service's map → a node → the session. Two paths with no object in common below the roots mean, by the definition of a dominator, that neither the feed nor the map dominates the sessions [Doc: Eclipse MAT, Dominator Tree](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/concepts/dominatortree.html): neither holder shows the sessions in its retained size, and removing either one alone frees nothing. That is why the leak is easier to see as "many small objects of one class", the second kind of suspect in MAT's report [Doc: Eclipse MAT, Running Leak Suspect Report](https://github.com/eclipse-mat/mat/blob/master/plugins/org.eclipse.mat.ui.help/tasks/runningleaksuspectreport.html), than as one big owner.
+4. **Fix the ownership.** Both references must go, and they must go together. `OpenSession` pairs a session with its `Subscription`; `RecentSessions` is an access-ordered `LinkedHashMap` whose `removeEldestEntry` evicts the least recently used entry once the map is over capacity, the LRU idiom of [04 §4](04-java-collections-internals.md#4-ordered-and-special-purpose-maps) [Src: JDK 25, java.util.LinkedHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/LinkedHashMap.java), and closes the evicted entry, which removes its listener from the feed. The override only closes the value and leaves the removal to the map: the Javadoc allows `removeEldestEntry` to change the map itself only if it then returns `false` [Doc: Java 25 API, LinkedHashMap.removeEldestEntry](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/LinkedHashMap.html#removeEldestEntry(java.util.Map.Entry)). The methods are `synchronized`, because in access order even `get` relinks the list ([04 §4](04-java-collections-internals.md#4-ordered-and-special-purpose-maps)).
+5. **Prove the fix with the same measurements.** Same rounds, same flags: the floor must stop climbing, and the diff must stop naming the session classes.
+6. **Make the next leak loud.** With `-XX:+ExitOnOutOfMemoryError` the JVM ends at the first heap-exhaustion error with exit code 3 and a `Terminating due to` line ([§9](#9-outofmemoryerror-kinds-and-what-each-one-means)), so the orchestrator restarts it and the incident has a timestamp, instead of a process that keeps answering health checks while its requests fail.
+
+The diff, whole, because criterion 2 is its contract:
+
+```java
+package dev.interview.jvm.m10.ex3;
+
+import static java.util.Comparator.comparingLong;
+import static java.util.stream.Collectors.toMap;
+
+import dev.interview.jvm.m10.s05.ClassHistogramRow;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+// The difference between two class histograms of the same JVM (`jcmd <pid> GC.class_histogram` or `jmap -histo`),
+// compared by class name: which classes gained instances between them, ranked by instance growth, then byte growth.
+// Names are the key because objects move between collections, so two histograms can only be compared as aggregates.
+// HotSpot prints one row per loaded class, so a name loaded by two class loaders has two rows: they are added up.
+public final class HistogramDiff {
+
+    // A class that grew: instances and bytes are the differences, after minus before.
+    public record ClassGrowth(String className, String module, long instances, long bytes) {
+
+        // HotSpot prints a module only for classes of a named module (the JDK's own, for a class-path application).
+        // No module means the unnamed module: the application and the libraries on its class path.
+        public boolean onClassPath() {
+            return module.isEmpty();
+        }
+    }
+
+    private static final Comparator<ClassGrowth> RANKING = comparingLong(ClassGrowth::instances)
+            .thenComparingLong(ClassGrowth::bytes)
+            .reversed();
+
+    private final List<ClassGrowth> growth;
+
+    private HistogramDiff(List<ClassGrowth> growth) {
+        this.growth = growth;
+    }
+
+    // Lines that are not histogram rows (the pid line, the header, the separator, the "Total" line) are ignored.
+    public static HistogramDiff parse(List<String> before, List<String> after) {
+        Map<String, ClassGrowth> earlier = totals(before);
+        List<ClassGrowth> grown = totals(after).values().stream()
+                .map(later -> minus(later, earlier.get(later.className())))
+                .filter(difference -> difference.instances() > 0)
+                .sorted(RANKING)
+                .toList();
+        return new HistogramDiff(grown);
+    }
+
+    // Every class that gained instances, the most first.
+    public List<ClassGrowth> growth() {
+        return growth;
+    }
+
+    // The same ranking without the JDK's classes: where a leak in application code shows its own class names.
+    public List<ClassGrowth> classPathGrowth() {
+        return growth.stream().filter(ClassGrowth::onClassPath).toList();
+    }
+
+    private static Map<String, ClassGrowth> totals(List<String> histogram) {
+        return ClassHistogramRow.parseAll(histogram).stream()
+                .map(row -> new ClassGrowth(row.className(), row.module(), row.instances(), row.bytes()))
+                .collect(toMap(ClassGrowth::className, total -> total, HistogramDiff::sum));
+    }
+
+    private static ClassGrowth sum(ClassGrowth first, ClassGrowth second) {
+        return new ClassGrowth(
+                first.className(),
+                first.module(),
+                first.instances() + second.instances(),
+                first.bytes() + second.bytes());
+    }
+
+    private static ClassGrowth minus(ClassGrowth later, ClassGrowth earlier) {
+        if (earlier == null) {
+            return later;
+        }
+        return new ClassGrowth(
+                later.className(),
+                later.module(),
+                later.instances() - earlier.instances(),
+                later.bytes() - earlier.bytes());
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/ex3/HistogramDiff.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/ex3/HistogramDiff.java)</sub>
+
+On the shipped service, the whole ranking of a manual run (2026-12-16, histograms after round 1 and after round 4, one run) read:
+
+```text
+java.util.concurrent.ConcurrentHashMap$Node      +3000 instances      +96000 bytes
+[B                                               +1500 instances    +3096000 bytes
+dev.interview.jvm.m10.ex3.RequestSession         +1500 instances      +48000 bytes
+java.lang.Long                                   +1500 instances      +36000 bytes
+dev.interview.jvm.m10.ex3.RepriceListener        +1500 instances      +24000 bytes
+```
+
+Every row is a multiple of the 1,500 requests, which is the signature of a per-request leak, and the rows read like the code: 3,000 map nodes, because each session is in two `ConcurrentHashMap`s (the service's map and the feed's listener set, a key set view of a `ConcurrentHashMap` [Doc: Java 25 API, ConcurrentHashMap.newKeySet](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html#newKeySet())); one cart `byte[]` and one boxed `Long` key per request. The class-path view keeps the two lines that name the application, and that is where the hunt goes next.
+
+The fix: the service pairs each session with its subscription, and the bounded map owns the pair.
+
+```java
+// Excerpt of labs/jvm/src/main/java/dev/interview/jvm/m10/ex3/FixedSessionService.java
+    @Override
+    public void handle(long requestId) {
+        RequestSession session = new RequestSession(requestId, cartBytes);
+        sessions.put(new OpenSession(session, feed.subscribe(new RepriceListener(session))));
+    }
+```
+
+```java
+package dev.interview.jvm.m10.ex3;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Optional;
+
+// A bounded map of open sessions that evicts the least recently used one (a LinkedHashMap in access order with
+// removeEldestEntry) and closes what it evicts, so the evicted session's listener leaves the feed in the same step.
+// Synchronized, because LinkedHashMap is not thread-safe and in access order even get() changes it.
+final class RecentSessions {
+
+    private final Map<Long, OpenSession> sessions;
+
+    RecentSessions(int capacity) {
+        if (capacity < 1) {
+            throw new IllegalArgumentException("capacity must be positive, got " + capacity);
+        }
+        this.sessions = new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, OpenSession> eldest) {
+                boolean full = size() > capacity;
+                if (full) {
+                    eldest.getValue().close();
+                }
+                return full;
+            }
+        };
+    }
+
+    synchronized void put(OpenSession open) {
+        Optional.ofNullable(sessions.put(open.session().requestId(), open)).ifPresent(OpenSession::close);
+    }
+
+    synchronized Optional<RequestSession> get(long requestId) {
+        return Optional.ofNullable(sessions.get(requestId)).map(OpenSession::session);
+    }
+
+    synchronized int size() {
+        return sessions.size();
+    }
+}
+```
+<sub>Source: [labs/jvm/src/main/java/dev/interview/jvm/m10/ex3/RecentSessions.java](../labs/jvm/src/main/java/dev/interview/jvm/m10/ex3/RecentSessions.java)</sub>
+
+With the fix, the same manual run gave floors of 2,549,424, 3,748,504, 3,750,760, then 2,609,600 and 3,737,600 alternately up to round 10 (2026-12-16, one run): the working set of 500 sessions moves as survivors are compacted, and does not climb. The fixed service's diff around the same three rounds had no class-path class at all; its top row was `java.lang.Long` with 128 more instances, and the cause is not a leak. `Long.valueOf` "will always cache values in the range -128 to 127" [Doc: Java 25 API, Long.valueOf(long)](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Long.html#valueOf(long)), so after round 1, when the cache held requests 0 to 499, 128 of its 500 keys were the shared cached instances; after round 4 it held requests 1,500 to 1,999, 500 keys of their own. A diff is a lead, never a verdict: a small constant difference with an explanation is not a trend. The live dumps after ten rounds were 16,241,426 bytes for the shipped service and 5,894,555 for the fixed one, both created `rw-------` (one manual run, 2026-12-16), and with `-XX:+ExitOnOutOfMemoryError` the shipped service printed its last floor at round 55 (44,760,376 bytes) and ended with exit code 3 about 0.9 s after starting (one manual run).
+
+**How each criterion is met.**
+- (1) `shippedServiceRaisesTheFloor` runs ten rounds of the shipped service in a child and asserts that each floor exceeds the previous one by more than 0.5 MB [Lab: SessionLeakTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/SessionLeakTest.java).
+- (2) `histogramDiffRanksTheLeakingClasses` starts the shipped service with `RunningJvm`, runs one round, takes `jcmd GC.class_histogram`, runs three more rounds, takes another, and asserts that the first two entries of `classPathGrowth()` are `RequestSession` and `RepriceListener` with exactly 1,500 instances each (without `-all`, `GC.class_histogram` does not inspect unreachable objects [Doc: jcmd man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/jcmd.html), so garbage from the rounds does not blur the count, and it is exact). The fixtures `ranksByInstanceGrowth` (ties broken by bytes; the pid line, the header, the separator and the `Total` line skipped) and `classPathGrowth` (JDK rows left out, a class with two rows added up, a class that shrank dropped) cover what one real run does not show [Lab: SessionLeakTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/SessionLeakTest.java) [Lab: HistogramDiffTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/HistogramDiffTest.java).
+- (3) `heapDumpOfTheChild` runs ten rounds of each service with a dump directory, reads the `dump <path>` line, and asserts a regular `.hprof` file whose first bytes are `JAVA PROFILE 1.0.2`, the shipped one more than 5 MB larger than the fixed one [Lab: SessionLeakTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/SessionLeakTest.java).
+- (4) `fixedServiceKeepsTheFloorFlat` asserts the peak rule over the fixed service's ten floors, the rule [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)'s `PostGcOccupancyTest` uses for its bounded run; `histogramDiffAfterTheFix` asserts that neither session class appears anywhere in the fixed service's diff; `fixedServiceIsBounded` runs 1,000 requests in-process against both services and asserts 1,000 sessions and 1,000 listeners for the shipped one, 100 of each for the fixed one with capacity 100, the oldest session evicted, and the newest still repriced by the feed [Lab: SessionLeakTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/SessionLeakTest.java).
+- (5) `exitsOnOutOfMemory` asks for 1,000 rounds with `-XX:+ExitOnOutOfMemoryError` and asserts exit code 3, the `Terminating due to java.lang.OutOfMemoryError: Java heap space` line, and between 10 and 999 round lines [Lab: SessionLeakTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/SessionLeakTest.java). The rig handles requests on its main thread, so without the flag the error would end `main` and with it the JVM; in a real service it lands on one request thread and the process runs on, half-alive, which is what [§9](#9-outofmemoryerror-kinds-and-what-each-one-means)'s pool test shows [Lab: PoolOomTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s09/PoolOomTest.java).
+
+All 9 tests were green in 3 of 3 runs (2026-12-16), so no criterion needed the weaker fallback of the plan ("rises between the first and last round").
+
+**Alternative approach:** weak references instead of explicit ownership. The feed could hold its listeners in `Collections.newSetFromMap(new WeakHashMap<>())`, and the session cache could be a `WeakHashMap`, so that the collector removes entries nobody else references [Doc: Java 25 API, WeakHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/WeakHashMap.html) ([09 §7](09-jvm-garbage-collection.md#7-reference-types-cleaner-and-the-end-of-finalization)). **Trade-offs:** in this design nothing but the feed references a `RepriceListener`, so a weakly held listener is collectable at once, and the session silently stops receiving prices after the next collection: the leak becomes lost updates. A `WeakHashMap` keyed by boxed request ids is worse: `Long` keys from -128 to 127 are the permanently cached instances, so those entries are never cleared, and the other keys are referenced by nothing but the map, so their entries go at any collection, long before the checkout ends. Weak maps fit one case, metadata attached to an object whose lifetime someone else already owns, with values that do not refer back to their keys ([Q04.18](04-java-collections-internals.md#q04-18)). Explicit ownership, as in the worked solution, gives a bound you can size and a release you can test (`fixedServiceIsBounded`); the price is that every code path that opens a session must hand it to the owner, which is a code-review rule, not something the collector enforces.
+
+**Interviewer follow-ups.**
+- *"The floor rises, but the class-path diff is empty. Now what?"* The growing objects are the JDK's or a library's on the module path: read the full `growth()` ranking, then take a live dump and follow the path to GC roots of an instance of the top class, because its holder is usually yours (a `ThreadLocal` value on a pooled thread, a class loader kept by one reference after a redeploy, [§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size), "The usual culprits"). If the heap floor is flat and the process still grows, the leak is not in the heap at all: native memory, which [§10](#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)'s Native Memory Tracking separates by category.
+- *"Could CI have caught this?"* Yes, with this exercise's criteria 1 and 4 as a test: a fixed number of rounds in a small heap with a fixed collector, a forced full collection per round, and an assertion on the trend with a wide margin. In the lab each child of `SessionLeakTest` runs well under a second. It catches per-request retention on the paths the test drives; it cannot catch a leak that needs production's traffic mix, which is why the post-collection floor is also a production metric with a trend alert ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size), Failure modes).
+- *"Production has a 24 GB heap. Do you still dump it?"* Not first. Two histograms under traffic cost a heap walk and a few kilobytes, and they named the classes here; a dump costs the same walk plus a file the size of the live heap, and stops the instance while it is written ([§5](#5-the-diagnostic-command-line-tools-jcmd-jstack-jmap-jstat-and-jinfo), Production scenario). Drain the instance, dump to a mounted volume, and analyse on a machine sized for the object count ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size), "The analysis machine is too small").
+- *"Why not set a bigger heap and restart nightly while you look?"* As a stopgap with a date, yes; as the fix, no. Both keep the reference that leaks and only move the failure ([§8](#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size), Misconceptions). Arm `ExitOnOutOfMemoryError` and `HeapDumpOnOutOfMemoryError` in the meantime, so that if the stopgap is not enough the failure is a clean restart with evidence ([Q10.19](#q10-19)).
+
+**Tests:** [SessionLeakTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/SessionLeakTest.java) (child JVMs through the test-side main [SessionTraffic](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/SessionTraffic.java), `jcmd` histograms, heap dumps, the in-process bound) and [HistogramDiffTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/ex3/HistogramDiffTest.java) (fixtures).
+
+</details>
 
 ## Check your understanding
 <!-- TASK: CLOSE-M10 -->

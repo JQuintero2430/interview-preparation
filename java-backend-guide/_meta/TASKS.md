@@ -2447,11 +2447,11 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261215-1801-claudecode-cloud (main session)
 
 ### EX-M10-03 · M · Ex10.3 · Find and fix a slow leak
-- Status: `todo` · Deps: SEC-M10-05, -08, -09 · needs: none
+- Status: `done` · Deps: SEC-M10-05, -08, -09 · needs: none
 - Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (region `EX-M10-03`), lab `m10/ex3/**` (main: starting code if any, and the solution; test: one test per criterion; benchmarks in test sources), `SOURCES.md`
 - Inputs: [M10](modules/M10.md) §6 row Ex10.3; STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses.
 - Acceptance: QUALITY-BAR E1 anatomy; every M10 §6 criterion has a test `@DisplayName("Ex10.3 · …")` and every such test maps to a criterion (E2); a criterion that depends on JIT, GC or benchmark timing keeps the fallback M10 §6 states if it is not green in 3 of 3 runs; the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `jvm`.
-- Done by: 
+- Done by: S20261216-0001-claudecode-cloud (main session)
 
 ### CLOSE-M10 · M
 - Status: `todo` · Deps: every SEC, QB and EX task of M10 · needs: none

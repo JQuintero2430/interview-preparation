@@ -1685,6 +1685,12 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-17-ga/src/hotspot/share/runtime/thread.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/vframe.cpp
 - https://www.oracle.com/java/technologies/javase/25-relnote-issues.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/memory/heapInspection.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/LinkedHashMap.java
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/LinkedHashMap.html#removeEldestEntry(java.util.Map.Entry)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html#newKeySet()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Long.html#valueOf(long)
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/WeakHashMap.html
 
 ## 17 spring-transactions
 
