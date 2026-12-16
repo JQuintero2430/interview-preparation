@@ -1697,6 +1697,15 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/thread.cpp
 - https://openjdk.org/jeps/444
 
+## 11 concurrency-threads-and-jmm
+
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#availableProcessors()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html
+- https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5
+- https://openjdk.org/jeps/444
+
 ## 17 spring-transactions
 
 - https://github.com/spring-projects/spring-boot/blob/v4.1.2/module/spring-boot-jdbc/src/main/java/org/springframework/boot/jdbc/autoconfigure/DataSourceTransactionManagerAutoConfiguration.java
