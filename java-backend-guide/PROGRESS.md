@@ -35,7 +35,7 @@ Status values: `planned`, `planning`, `writing`, `closed`, `reviewed`, `done` (c
 | 08 | [`jvm-memory-and-class-loading`](modules/08-jvm-memory-and-class-loading.md) | core | done | 26/26 Q · 3/3 Ex |
 | 09 | [`jvm-garbage-collection`](modules/09-jvm-garbage-collection.md) | core | done | 28/28 Q · 3/3 Ex |
 | 10 | [`jvm-performance-and-troubleshooting`](modules/10-jvm-performance-and-troubleshooting.md) | core | done | 30/30 Q · 3/3 Ex |
-| 11 | [`concurrency-threads-and-jmm`](modules/11-concurrency-threads-and-jmm.md) | core | planned | 0/30 Q · 0/4 Ex |
+| 11 | [`concurrency-threads-and-jmm`](modules/11-concurrency-threads-and-jmm.md) | core | writing | 0/30 Q · 0/4 Ex |
 | 12 | [`concurrency-locks-atomics-collections`](modules/12-concurrency-locks-atomics-collections.md) | core | planned | 0/30 Q · 0/4 Ex |
 | 13 | [`concurrency-executors-and-completablefuture`](modules/13-concurrency-executors-and-completablefuture.md) | core | planned | 0/28 Q · 0/4 Ex |
 | 14 | [`concurrency-virtual-threads`](modules/14-concurrency-virtual-threads.md) | core | planned | 0/24 Q · 0/3 Ex |

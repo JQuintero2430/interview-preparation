@@ -17,6 +17,7 @@
     <packaging>pom</packaging>
 
     <modules>
+        <module>concurrency</module>
         <module>java-language</module>
         <module>jvm</module>
         <module>persistence</module>
