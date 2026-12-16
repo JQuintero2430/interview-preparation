@@ -2,7 +2,7 @@
 
 Human-facing dashboard, one row per module. Updated by `CLOSE`, `SYLLABUS-REVISE` and `DELETE` tasks. The job's working memory is in `_meta/`: [STATE](_meta/STATE.md) (where the job stands), [TASKS](_meta/TASKS.md) (queue), [ROADMAP](_meta/ROADMAP.md) (phases and module order), [GATES](_meta/GATES.md) (decisions for Jorge), [LOG](_meta/LOG.md) (session log).
 
-**Last updated:** 2026-12-16 (CLOSE-M10, S20261216-0601-claudecode-cloud: row 10 `writing` → `closed`, 30/30 Q · 3/3 Ex)
+**Last updated:** 2026-12-16 (HOUSE-28, S20261216-1201-claudecode-cloud: row 10 `closed` → `done` after REVIEW-M10 and FIX-M10-01..04; "Modules done" count refreshed)
 
 ## Phases
 
@@ -34,7 +34,7 @@ Status values: `planned`, `planning`, `writing`, `closed`, `reviewed`, `done` (c
 | 07 | [`java-modern-language-features`](modules/07-java-modern-language-features.md) | core | done | 26/26 Q · 3/3 Ex |
 | 08 | [`jvm-memory-and-class-loading`](modules/08-jvm-memory-and-class-loading.md) | core | done | 26/26 Q · 3/3 Ex |
 | 09 | [`jvm-garbage-collection`](modules/09-jvm-garbage-collection.md) | core | done | 28/28 Q · 3/3 Ex |
-| 10 | [`jvm-performance-and-troubleshooting`](modules/10-jvm-performance-and-troubleshooting.md) | core | closed | 30/30 Q · 3/3 Ex |
+| 10 | [`jvm-performance-and-troubleshooting`](modules/10-jvm-performance-and-troubleshooting.md) | core | done | 30/30 Q · 3/3 Ex |
 | 11 | [`concurrency-threads-and-jmm`](modules/11-concurrency-threads-and-jmm.md) | core | planned | 0/30 Q · 0/4 Ex |
 | 12 | [`concurrency-locks-atomics-collections`](modules/12-concurrency-locks-atomics-collections.md) | core | planned | 0/30 Q · 0/4 Ex |
 | 13 | [`concurrency-executors-and-completablefuture`](modules/13-concurrency-executors-and-completablefuture.md) | core | planned | 0/28 Q · 0/4 Ex |
@@ -81,7 +81,7 @@ Status values: `planned`, `planning`, `writing`, `closed`, `reviewed`, `done` (c
 | 54 | [`architect-production-scenarios`](modules/54-architect-production-scenarios.md) | core | planned | 0/30 Q · 0/3 Ex |
 | 55 | [`interview-craft`](modules/55-interview-craft.md) | supporting | planned | 0/14 Q · 0/2 Ex |
 
-Modules done: 0/55.
+Modules done: 11/55.
 
 ## Attachments
 

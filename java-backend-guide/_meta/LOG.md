@@ -2709,3 +2709,47 @@ Each session entry (RUN.md §11): Session, Harness, Model, capabilities, U at st
 - HOUSE-27 (S) · 78 in-text links into 10 from 08 (50) and 09 (28) retargeted to their section anchors with link text `10 § N` (same script and per-line assertion as HOUSE-26; line numbers matched). Two unanswered promises reworded without a new fact: 08 l.1163 "How the JIT folds constants and inlines through a handle is [10]'s" → "How the JIT inlines is [10 § 2]'s"; 09 l.1759 "Why the JIT compiles some loops as counted loops and what strip mining costs in throughput is [10]'s" → "What C2 does with a counted loop (unrolling, range-check elimination) is [10 § 2]'s" (both named in 10 §2 l.321, "The rest of C2's toolbox").
   Files: `modules/08-jvm-memory-and-class-loading.md`, `modules/09-jvm-garbage-collection.md`, `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
   Checks: `grep -c '10-jvm-performance-and-troubleshooting.md)' modules/0[89]*.md` → 2, 2 (headers l.5 and Read next l.4009 / l.4110); row 5 `check-links --planned` → "All links resolve.", exit 0; row 6 `module-stats` → exit 0, rows 08, 09 flags none.
+- REVIEW-M10 (L) · An independent review by a fresh read-only general-purpose subagent on sonnet. It received only the module, M10, QUALITY-BAR and STYLE-GUIDE, plus the files they link to, and ran no `mvn`. Verdict: **CHANGES_REQUIRED**, 0 BLOCKER · 0 MAJOR · 4 MINOR · 5 NIT. About 85 claims were checked against JDK 25.0.5.1 runs, sources, JEPs and man pages, and 0 were wrong. The findings cover an unmarked snippet in Q10.29, status markers that are not at first mention, inline ledger IDs in the prose, Java 28 (JEP 544) outside Version notes, and 5 NITs. They became FIX-M10-01..04, queued before Phase D; none was rejected. The main session spot-checked findings 1, 3 and 4 and confirmed them.
+  Files: `_meta/reviews/REVIEW-M10.md` (new), `_meta/TASKS.md` (REVIEW-M10 done; FIX-M10-01..04 added), `_meta/STATE.md`, `_meta/LOG.md`
+  Checks (the reviewer's): `module-stats` row 10 → 30 Q, 3 Ex, 5 PS, flags none; `check-links --planned` → "All links resolve.". The review changed no module or lab file, so rows 2 to 4 do not apply.
+- FIX-M10-03 (S) · REVIEW-M10 finding 3. Removed 23 inline ledger-row references and "(SYLLABUS decision 22)" from 10's reader-facing prose (24 lines). Most removals were plain parentheticals, done with a scripted regex that skips `<!-- ledger -->` lines. Three sentences were reworded without a new fact: l.3983 (Q10.24 direct buffer), Q10.30 (GC and "average" CPU) and Q10.30 (tuning follows the log). A space left before "?" in the Q10.27 follow-up was fixed.
+  Files: `modules/10-jvm-performance-and-troubleshooting.md`, `_meta/reviews/REVIEW-M10.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+  Checks: `grep -v '<!-- ledger' … | grep -cE '<11 source slugs>-[0-9]'` → 0; `grep -c 'SYLLABUS decision'` → 0; the remaining 30 non-comment "ledger" hits are module content (thread names, "the JVM's ledger"); row 5 `check-links --planned` → "All links resolve.", exit 0; row 6 `module-stats` row 10 → 30 Q, 3 Ex, 5 PS, flags none.
+- FIX-M10-02 (S) · REVIEW-M10 findings 2, 4, 7. Markers now sit at first mention: `jdk.CPUTimeSample` (JEP 509) and `jdk.MethodTiming`/`jdk.MethodTrace` (JEP 520) in the §6 table, each with its Doc tag; JEP 518 `[Changed in Java 25: …]` in §6 How it works and in the Misconception; the AOT cache (JEP 483) and profiles (JEP 515) in §3's first paragraph, with Doc tags; `-XX:AOTCacheOutput` (JEP 514) in the §3 steps. The marker texts are copied from the module's existing verified markers. JEP 544 (Java 28) was removed from §3 How it works, the §3 Misconception and Q10.07, which now point to the Version notes. "RSS" and "NMT" are expanded in the §10 Mental model, before the diagram. No new fact was added.
+  Files: `modules/10-jvm-performance-and-troubleshooting.md`, `_meta/reviews/REVIEW-M10.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+  Checks: `grep -n 'JEP 544'` → l.236, l.731 (both Version notes); row 5 `check-links --planned` → "All links resolve.", exit 0; row 6 `module-stats` row 10 → 30 Q, 3 Ex, 5 PS, flags none.
+- FIX-M10-01 (S) · REVIEW-M10 finding 1, lab route. The Q10.29 loops moved into the new `m10/s11/PriceRefreshLoops` (`spinning`, `parking`). The new `PriceRefreshLoopsTest` has 2 tests:
+  - the `poll()` loop uses 200 ms of CPU time on an empty queue, within a bounded wait;
+  - the timed-`poll` loop applies an update, parks in `TIMED_WAITING`, uses less than 20 ms of CPU while the test thread spends 200 ms of its own, and stops within its timeout. The test uses no `Thread.sleep`.
+
+  Q10.29 Code is now a verbatim Excerpt of the lab class, checked by script. The answer has one new "In the lab" sentence with the Lab tag.
+  Files: `modules/10-jvm-performance-and-troubleshooting.md` (Q10.29 only), `labs/jvm/src/main/java/dev/interview/jvm/m10/s11/PriceRefreshLoops.java` (new), `labs/jvm/src/test/java/dev/interview/jvm/m10/s11/PriceRefreshLoopsTest.java` (new), `_meta/reviews/REVIEW-M10.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+  Checks:
+  - row 4 `spotless:apply` → exit 0. It ran online once because the offline run could not resolve the plugin prefix: cold `~/.m2`.
+  - targeted `-Dtest='PriceRefreshLoopsTest'` → 3 of 3 runs green, 2 tests each.
+  - row 3 `JAVA_HOME=/opt/jdk-25 mvn -q -f java-backend-guide/labs/pom.xml -pl jvm -am verify -DexcludedGroups=docker` → exit 0 on the first run, jvm 770 tests, 0 failures, 0 errors, 3:27 min, spotless:check bound to verify. Docker tests were skipped (no daemon).
+  - row 5 → "All links resolve.".
+  - row 6 row 10 → 30 Q, 3 Ex, 5 PS, flags none.
+  - `git status` → only the two new lab files outside `target/`.
+- FIX-M10-04 (S) · REVIEW-M10 findings 5, 6, 8, 9:
+  - §10 Best practices: a "no **Security:** item" sentence, tagged `NativeMemoryTrackingTest`, with links to §8, §6 and §9 for the data-bearing artifacts.
+  - §6: a Framework vs language callout, JFR (JDK, JEP 328, `jdk.jfr`) vs Micrometer and OpenTelemetry (libraries; quotes from the Micrometer 1.17.2 and OpenTelemetry Java 1.62.0 READMEs fetched by `curl`).
+  - l.801: the generated-stub claim was verified against the lab build's `DeadCodeBenchmark_returned_jmhTest.java` and JMH 1.37 `BenchmarkGenerator.java` l.658–667. The tag now cites the generator.
+  - `PoolOomProbe`: a comment says the 200 ms wait is a negative check.
+
+  `docs.micrometer.io` and `opentelemetry.io` are blocked by this session's proxy (403), so the GitHub READMEs at the VERSIONS.md tags were used.
+  Files: `modules/10-jvm-performance-and-troubleshooting.md`, `labs/jvm/src/test/java/dev/interview/jvm/m10/s09/PoolOomProbe.java` (comment only), `SOURCES.md` (3 URLs under 10), `_meta/reviews/REVIEW-M10.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+  Checks:
+  - row 4 `spotless:apply` → exit 0, no reformat.
+  - row 3 `-pl jvm -am verify -DexcludedGroups=docker` (offline) → exit 0 on the first run: jvm 770 tests, 0 failures, 0 errors. Docker tests were skipped (no daemon).
+  - row 5 → "All links resolve.".
+  - row 6 row 10 → 30 Q, 3 Ex, 5 PS, flags none; Framework vs language 5.
+- HOUSE-28 (S) · PROGRESS row 10 `closed` → `done`, because CLOSE-M10, REVIEW-M10 and FIX-M10-01..04 are all `done`. The stale "Modules done: 0/55." line was set to the count of `done` rows, 11/55 (01–10 and 17). The task was added as a row in the Small-task pool table and marked done.
+  Files: `PROGRESS.md`, `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+  Checks: row 5 `check-links --planned` → "All links resolve.", exit 0.
+- Outside-the-guide check: `git status --porcelain -- . ':(exclude)java-backend-guide'` from the repository root → empty. The scratch files (drafts, build logs and fetched READMEs and sources) were in the session scratchpad outside the repository and are deleted. `labs/*/target` is ignored, and no `hs_err`/`.jfr` files were left behind.
+- Tasks this session: HOUSE-26 (S), HOUSE-27 (S), REVIEW-M10 (L, subagent), FIX-M10-03 (S), FIX-M10-02 (S), FIX-M10-01 (S), FIX-M10-04 (S), HOUSE-28 (S). The session stops by choice so that PLAN-M11 starts in a fresh context.
+- Git (scheduled-run override of RUN.md §7): a checkpoint commit `7a666fe` (HOUSE-26, HOUSE-27) was pushed to `origin/main` mid-session at a stop-hook's request, then the final commit `guide: scheduled session 2026-12-16 12:01 America/Bogota`.
+- Open questions for Jorge: none. Note: `docs.micrometer.io` and `opentelemetry.io` are blocked by the cloud proxy, so cite GitHub READMEs or sources at the VERSIONS.md tags instead.
+- Session end: S20261216-1201-claudecode-cloud. E ≈ 0 + 6 × 0.75 (S) + 3.75 (L) ≈ 8.3% (estimate, borrowed cloud Opus row). Open UNVERIFIED = 0. G1, G2 and T1 ticked.
+- Next session should: read STATE.

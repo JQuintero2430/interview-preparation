@@ -50,7 +50,9 @@ public final class PoolOomProbe {
                 20,
                 TimeUnit.MILLISECONDS);
         String cause = causeOf(job); // blocks until the third run has failed
-        Thread.sleep(200); // ten more periods: time for runs that never come
+        // A negative check: nothing signals "no further run", so the only evidence is a bounded wait of ten more
+        // periods (200 ms) after which the run count must still be 3. Not synchronization: no result depends on it.
+        Thread.sleep(200);
         System.out.println("job failed with: " + cause);
         System.out.println("job done: " + job.isDone());
         System.out.println("runs: " + runs.get());

@@ -2501,11 +2501,39 @@ Appended by PLAN-M10 (S20261210-1801-claudecode-cloud). Plan: [M10](modules/M10.
 - Done by: S20261216-1201-claudecode-cloud, claude-opus-5-5 (main session)
 
 ### REVIEW-M10 · L
-- Status: `in_progress` · Deps: CLOSE-M10 · needs: none
+- Status: `done` · Deps: CLOSE-M10 · needs: none
 - Files touched: `_meta/reviews/REVIEW-M10.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: RUN.md §4 (independent review); the module file; [M10](modules/M10.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
 - Acceptance: run in a session different from every `Done by` session of M10's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M10; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
-- Done by: 
+- Done by: S20261216-1201-claudecode-cloud (a fresh read-only general-purpose subagent on sonnet, in a session other than every M10 module-task `Done by`; the main session transcribed its verdict into [REVIEW-M10](reviews/REVIEW-M10.md): CHANGES_REQUIRED, 0 BLOCKER · 0 MAJOR · 4 MINOR · 5 NIT → FIX-M10-01..04; no rejection)
+
+### FIX-M10-01 · S · Q10.29 code block is an unmarked snippet that carries behavior (REVIEW-M10 finding 1)
+- Status: `done` · Deps: REVIEW-M10 · needs: none
+- Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (Q10.29 Code only), `_meta/reviews/REVIEW-M10.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`; if the lab route is taken, the new lab files under `labs/jvm/src/{main,test}/java/dev/interview/jvm/m10/`
+- Inputs: REVIEW-M10 finding 1; STYLE-GUIDE §7.3 (snippet kinds); Q10.29 (about l.4200–4240); `HotThreadsTest` (busy-loop pattern, read-only).
+- Acceptance: the block either is an Excerpt of a lab file whose test asserts the claimed behavior (the spinning loop uses CPU while the queue is empty; the fixed loop parks), or starts with `// Partial: …` and the surrounding text claims no behavior for it; the reviewer's snippet rule holds (every java block is an Excerpt, a Complete, or a marked Partial); Standard checks rows 3 (`jvm`, if Java changed), 4, 5 and 6.
+- Done by: S20261216-1201-claudecode-cloud, claude-opus-5-5 (main session)
+
+### FIX-M10-02 · S · Status markers at first mention, Java 28 outside Version notes, RSS/NMT glosses (REVIEW-M10 findings 2, 4, 7)
+- Status: `done` · Deps: REVIEW-M10 · needs: none
+- Files touched: `modules/10-jvm-performance-and-troubleshooting.md` (the lines named in the findings only), `_meta/reviews/REVIEW-M10.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M10 findings 2, 4, 7; STYLE-GUIDE §4.2 (status markers, later-release content); M10 decision 22; the §3 and §6 Version notes (l.731, l.1531) for the marker wording already verified there.
+- Acceptance: `jdk.CPUTimeSample`, `jdk.MethodTiming`/`jdk.MethodTrace`, JEP 518 sampling, the AOT cache / `-XX:AOTCacheOutput` / JEP 515 profiles carry their status marker at first mention (marker text copied from the existing verified markers, no new claim); `grep -n 'JEP 544'` hits only Version notes; "RSS" and "NMT" are expanded at first use in §10 (diagram or first sentence); Standard checks rows 5 and 6.
+- Done by: S20261216-1201-claudecode-cloud, claude-opus-5-5 (main session)
+
+### FIX-M10-03 · S · Internal bookkeeping (ledger IDs, SYLLABUS decision) in reader-facing prose (REVIEW-M10 finding 3)
+- Status: `done` · Deps: REVIEW-M10 · needs: none
+- Files touched: `modules/10-jvm-performance-and-troubleshooting.md`, `_meta/reviews/REVIEW-M10.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M10 finding 3.
+- Acceptance: `grep -v '<!-- ledger' modules/10-jvm-performance-and-troubleshooting.md | grep -cE '(architect-md|core-java-240|core-java-pdf|data-storage-md|honeywell-optum-md|security-jpa-md|microservices-pdf|spring-pdf|spring-data-jpa-pdf|system-design-pdf|architect-answers-pdf)-[0-9]'` → 0 and no "SYLLABUS decision" in prose; each `<!-- ledger -->` line unchanged; the sentences still read correctly after removal; Standard checks rows 5 and 6.
+- Done by: S20261216-1201-claudecode-cloud, claude-opus-5-5 (main session)
+
+### FIX-M10-04 · S · §10 Security item, §6 Framework vs language callout, JMH stub tag, `PoolOomProbe` bound (REVIEW-M10 findings 5, 6, 8, 9)
+- Status: `done` · Deps: REVIEW-M10 · needs: none
+- Files touched: `modules/10-jvm-performance-and-troubleshooting.md`, `SOURCES.md` (3 URLs under 10), `labs/jvm/src/test/java/dev/interview/jvm/m10/s09/PoolOomProbe.java` (comment or bounded wait only), `_meta/reviews/REVIEW-M10.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M10 findings 5, 6, 8, 9; STYLE-GUIDE §3 (Security item), §6 (Framework vs language); the l.801 claim and the JMH 1.37 generated source (`labs/jvm/target/generated-sources/annotations/…DeadCodeBenchmark_returned_jmhTest.java` after a build, or JMH 1.37 `BenchmarkGenerator`).
+- Acceptance: §10 has a `**Security:**` item or a "no security dimension" sentence, with a basis tag; §6 has a short Framework vs language callout (JFR is the JVM's; Micrometer and OpenTelemetry are libraries), each claim tagged; the l.801 claim is verified against the generated source and its tag cites it, or the claim is removed; `PoolOomProbe` explains or bounds its 200 ms wait; Standard checks rows 3 (`jvm`, if Java changed), 4, 5 and 6.
+- Done by: S20261216-1201-claudecode-cloud, claude-opus-5-5 (main session)
 
 ## Phase D: source removal tasks (RUN.md §10.2, gate G2)
 
@@ -2599,3 +2627,4 @@ Take an S task from here only when nothing in RUN.md §4 steps 1 to 3 fits. HOUS
 | HOUSE-19 | S | done (S20261211-0601-claudecode-cloud) | Remove the two marker lines `<!-- TASK: SEC-M10-01 -->` and `<!-- /TASK: SEC-M10-01 -->` that SEC-M10-01 left in `modules/10-jvm-performance-and-troubleshooting.md` (STYLE-GUIDE §2.4: a task replaces its region, marker lines included; QUALITY-BAR A6). Content unchanged. Files: `modules/10-jvm-performance-and-troubleshooting.md` (2 lines), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`. Acceptance: `grep -c 'TASK: SEC-M10-01'` on the module prints 0; row 5 `check-links --planned` exit 0. |
 | HOUSE-24 | S | todo | `Q10OutputsTest.q10_15_hotMethodAndHotPath` (QB-M10-02) failed once in a targeted run with six CPU-bound processes on four CPUs (S20261215-0001): 13 CPU samples on `catalog-worker` against the test's floor of 30, because the workload runs for a fixed 1.2 s of wall-clock time and the starved thread got little CPU in it. Green in every unloaded run and in the full build. Make the run length depend on CPU time (for example run until the thread's `ThreadMXBean` CPU time reaches about 1 s, with a wall-clock cap) or derive the floor from the samples taken, keeping the invariants; check 10 Q10.15's text still matches. Files: `labs/jvm/src/test/java/dev/interview/jvm/m10/outputs/Q10OutputsTest.java` (that test and its helper only), `modules/10-jvm-performance-and-troubleshooting.md` (Q10.15, only if the run description changes), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`. Acceptance: targeted runs green 5 of 5, two of them with six CPU burners; one full row-3 build green; spotless (row 4). |
 | HOUSE-25 | S | todo | `DevirtualizationTest.newReceiverClass_trapsAndRecompiles` (10 §2) failed again in a full `jvm` build after HOUSE-23 (S20261215-1801, first of two full builds; the second was green): `CallSiteProbe did not finish in 60 s` from `ChildJvm.run`, not the probe's own `IllegalStateException`. A hypothesis to check first: `ChildJvm` reads the child's pipe only after exit, and `-XX:+PrintInlining -XX:+PrintCompilation -Xlog:deoptimization=debug` over many batches may fill the pipe and block the child (09 §1 and 08 §5 moved such logs to files for that reason); otherwise the codelist waits take longer than the bound on a loaded machine. Fix the cause (for example log to a file in a `@TempDir`), keep the assertions. Files: `labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java` (that test and its helper only), `labs/jvm/src/test/java/dev/interview/jvm/m10/s02/CallSiteProbe.java` if needed, 10 §2 only if what the test shows changes (FIX-style edit, logged), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`. Acceptance: targeted runs green 5 of 5, two of them with CPU burners; one full row-3 build green; spotless (row 4). |
+| HOUSE-28 | S | done (S20261216-1201-claudecode-cloud, claude-opus-5-5) | PROGRESS.md row 10 `closed` → `done` (CLOSE-M10, REVIEW-M10 and FIX-M10-01..04 are `done` in TASKS), as HOUSE-18 did for 09; the stale "Modules done: 0/55." line set to the count of `done` rows (11/55). Files: `PROGRESS.md`, `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`. Acceptance: row 5 `check-links --planned` exit 0. |

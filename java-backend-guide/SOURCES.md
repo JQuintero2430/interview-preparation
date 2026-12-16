@@ -1578,6 +1578,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/services/threadService.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/profile.jfc
 - https://openjdk.org/jeps/328
+- https://github.com/openjdk/jmh/blob/1.37/jmh-core/src/main/java/org/openjdk/jmh/generators/core/BenchmarkGenerator.java
+- https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/README.md
+- https://github.com/open-telemetry/opentelemetry-java/blob/v1.62.0/README.md
 - https://openjdk.org/jeps/349
 - https://openjdk.org/jeps/509
 - https://openjdk.org/jeps/518
