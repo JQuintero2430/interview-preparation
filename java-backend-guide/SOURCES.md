@@ -1702,9 +1702,25 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#availableProcessors()
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runnable.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadGroup.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Callable.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java
+- https://openjdk.org/jeps/425
 - https://openjdk.org/jeps/444
+- https://openjdk.org/jeps/505
+- https://www.oracle.com/java/technologies/javase/19-relnote-issues.html
+- https://www.oracle.com/java/technologies/javase/20-relnote-issues.html
+- https://www.oracle.com/java/technologies/javase/21-relnote-issues.html
+- https://www.oracle.com/java/technologies/javase/23-relnote-issues.html
 
 ## 17 spring-transactions
 
