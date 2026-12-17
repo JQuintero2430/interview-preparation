@@ -472,15 +472,342 @@ The cost is coupling: the report logic can only run on a thread of its own, crea
 Drilled in [Q11.03](#q11-03), [Q11.04](#q11-04), [Q11.05](#q11-05) and [Q11.11](#q11-11).
 
 ## 3. Thread states and scheduling: `sleep`, `join` and `yield`
-<!-- TASK: SEC-M11-03 -->
+<!-- ledger: core-java-240-04-14, core-java-pdf-01-57, core-java-240-04-32, core-java-240-04-33, core-java-240-04-34, core-java-240-04-35, core-java-pdf-01-48, core-java-pdf-01-30, core-java-240-04-15, core-java-pdf-02-01, core-java-pdf-02-27, core-java-pdf-03-23, core-java-pdf-01-23, core-java-pdf-01-53, core-java-pdf-03-48, core-java-240-04-17, core-java-pdf-02-43, honeywell-optum-md-01-28, core-java-240-04-36, core-java-pdf-01-41, core-java-240-04-37, core-java-240-04-38, core-java-240-04-39, core-java-240-04-40, core-java-240-04-41, core-java-240-04-42, core-java-240-05-05, core-java-240-05-06 -->
 ### The problem it solves
+
+A dashboard built on the JVM's thread metrics shows 200 request threads, all `RUNNABLE`, and the on-call engineer reads that as "200 threads busy on the CPU": the service needs more cores. The host's CPU is at 4%. The threads are not computing; every one of them is inside a socket read, waiting for a downstream service that stopped answering. `RUNNABLE` never meant "running on a CPU", and adding cores changes nothing.
+
+A second team "fixes" a flaky test by adding `Thread.sleep(500)` before an assertion, then raises it to 2,000 when the build server is busy. The test is slower and still flaky, because a sleep only makes a race less likely; it does not order anything. A third team gives its payment thread `MAX_PRIORITY` so that it "goes first", and nothing changes on their Linux servers, because there the JVM does not pass Java priorities to the operating system at all.
+
+All three needed the same model: what each of the six thread states actually means, who decides which runnable thread gets a CPU, and what `sleep`, `join` and `yield` do and, more importantly, do not promise.
+
 ### Mental model
+
+Go back to the workers from [§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities). A worker who has been hired but not sent out is **new**. A worker who is out on the floor and able to work is **runnable**: maybe at a machine right now, maybe waiting for a free machine, maybe standing at a counter where a supplier (the operating system) is handling their request. The floor manager does not know which of those, and does not care: from the shop's point of view all three are "out working". A worker queueing at a locked door that another worker is behind is **blocked**. A worker sitting by a phone until someone calls (`wait`, `join`, `park`) is **waiting**; one who set an alarm clock as well (`sleep`, or a wait with a timeout) is **timed waiting**. A worker who went home is **terminated**, and never comes back.
+
+Who gets a machine is not the shop's decision at all. The building's facilities team (the operating system) hands out machines to every runnable worker of every company in the building. A Java priority is a note a worker pins to their shirt; the facilities team may read it, or may have a rule never to read notes. `yield` is the worker saying "I can step aside for a moment if anyone is queueing"; `sleep` is "do not give me a machine for at least this long", and they keep any keys they hold while they sleep.
+
+```mermaid
+stateDiagram-v2
+    [*] --> NEW: constructor or unstarted
+    NEW --> RUNNABLE: start
+    RUNNABLE --> BLOCKED: enter synchronized, monitor held by another thread
+    BLOCKED --> RUNNABLE: monitor acquired
+    RUNNABLE --> WAITING: wait, join or park with no time limit
+    WAITING --> RUNNABLE: joined thread ends, unpark, interrupt
+    WAITING --> BLOCKED: notified in wait, must re-enter the monitor
+    RUNNABLE --> TIMED_WAITING: sleep, wait, join or parkNanos with a time limit
+    TIMED_WAITING --> RUNNABLE: time elapses, woken, interrupt
+    RUNNABLE --> TERMINATED: run returns or throws
+    TERMINATED --> [*]
+    note right of RUNNABLE
+        on a CPU, ready for one, or blocked
+        in the OS - socket read, accept, file I/O
+    end note
+```
+
+What to notice: `BLOCKED` is reserved for one thing, waiting to enter (or, after `wait`, re-enter) a `synchronized` monitor; every other way of waiting is `WAITING` or `TIMED_WAITING`, depending only on whether a time limit was given. And a thread blocked in the operating system, such as one waiting for bytes on a socket, stays `RUNNABLE`: the JVM's states describe what the thread is doing in Java, not what the kernel is doing with it.
+
 ### How it actually works
+
+**Six states, and what each one means.** `Thread.State` has exactly six values, and "a thread can be in only one state at a given point in time. These states are virtual machine states which do not reflect any operating system thread states" [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html). The Javadoc defines each one by the calls that cause it:
+
+| State | The Javadoc's definition | Caused by | Checked in the lab |
+|---|---|---|---|
+| `NEW` | "a thread which has not yet started" | a constructor, `Thread.Builder.unstarted` | before `start()` |
+| `RUNNABLE` | "executing in the Java virtual machine but it may be waiting for other resources from the operating system such as processor" | `start()`; returning from any wait | a spinning thread; a thread in `ServerSocket.accept()`; a thread in a socket `read` |
+| `BLOCKED` | "blocked waiting for a monitor lock … to enter a synchronized block/method or reenter a synchronized block/method after calling `Object.wait`" | `synchronized` on a monitor another thread holds | a contender while the test holds the lock |
+| `WAITING` | waiting "for another thread to perform a particular action" | `Object.wait()`, `Thread.join()` and `LockSupport.park()`, each without a timeout | `wait()`, `join()`, `park()` |
+| `TIMED_WAITING` | waiting "for up to a specified waiting time" | `Thread.sleep`, `wait(long)`, `join(long)`, `LockSupport.parkNanos`, `parkUntil` | `sleep`, `join(long)`, `parkNanos` |
+| `TERMINATED` | "The thread has completed execution." | `run()` returning or throwing | after `join()` |
+
+Every row was checked in the lab by putting a thread into that situation and reading `getState()` [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). There is no `RUNNING`, `READY`, `SLEEPING` or `DEAD` state; those words come from operating-system textbooks and older Java books, and they show up in interview answers as if they were Java's.
+
+Three details matter more than the list. First, `BLOCKED` is only for monitors: a thread waiting for a `ReentrantLock`, a `Semaphore`, a `BlockingQueue` or a `Future` is parked inside `java.util.concurrent`, so it is `WAITING` or `TIMED_WAITING`: `ReentrantLock` and `Semaphore` are built on `AbstractQueuedSynchronizer`, which waits with `LockSupport.park`, and `FutureTask.get` parks too [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java) [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java). The lab shows `park()` as `WAITING`, and [12](12-concurrency-locks-atomics-collections.md) teaches those classes. Second, `RUNNABLE` covers a thread blocked in the operating system: in the lab, a thread waiting in `ServerSocket.accept()` on loopback and a thread waiting in a socket `read` both report `RUNNABLE`, their top stack frame is a native method (`Net.accept`, `SocketDispatcher.read0`), and the accepting thread used less than 100 ms of CPU over a 300 ms window (0 ns over 500 ms in a manual probe) [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java). Third, a thread only ever enters a waiting state through its own call: another thread can cause it, by holding the monitor it wants or by being the thread it joins, but the waiting thread's own `synchronized`, `wait`, `join`, `sleep` or `park` is what changes its state.
+
+**`getState()` is for monitoring, not for coordination.** The method's Javadoc says it "is designed for use in monitoring of the system state, not for synchronization control" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). The value is a snapshot that can be wrong by the time you act on it: in the lab, a worker reads as `WAITING`, the test releases it, and a moment later the same thread is `TERMINATED` while the variable still says `WAITING` [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java). Code that does `if (worker.getState() == WAITING) { … }` to decide what to do next has a check-then-act race ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). Coordinate with `join`, latches or queues ([12](12-concurrency-locks-atomics-collections.md)); use states for dumps, metrics and tests that wait for a thread to get somewhere. Reading the same states in a thread dump, with their lock lines, is [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention).
+
+**Who picks the next thread: the scheduler.** A platform thread is "typically mapped 1:1 to kernel threads scheduled by the operating system" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). The JVM does not run a scheduler of its own for platform threads; when there are more runnable threads than cores, the operating system decides which ones run and for how long. The JLS chapter on threads defines what threads may see of each other's memory, and never mentions priorities or a scheduling policy [Doc: JLS 25 ch. 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html), so no order among runnable threads is guaranteed, and correct code never depends on one. Virtual threads are the exception: they are "scheduled by the Java runtime rather than the operating system" on a few carrier platform threads [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), and `sleep`, `join` and `yield` on a virtual thread are handled by that scheduler (the source branches to `VirtualThread` for each) rather than by a system call; that is [14](14-concurrency-virtual-threads.md)'s subject.
+
+**Priorities: a hint the JVM may not even pass on.** `MIN_PRIORITY` is 1, `NORM_PRIORITY` 5 and `MAX_PRIORITY` 10 ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities) covers setting and inheriting them). The JDK 25 `Thread` Javadoc says what the value is (a number, capped by the thread group, fixed at 5 for virtual threads) and nothing about what it does to scheduling [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). What it does is the JVM's and the operating system's business. In HotSpot the flag `ThreadPriorityPolicy` decides: its default, 0, is described as "On Linux thread priorities are ignored because the OS does not support static priority in SCHED_OTHER scheduling class which is the only choice for non-root, non-realtime applications", and 1 ("Aggressive") maps Java priorities over the whole native range and "on Linux/BSD/macOS … requires root privilege or an extended capability" [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). The Linux code matches the description: `os::set_native_priority` returns at once when the policy is 0, and with policy 1 it calls `setpriority` with a nice value from a table that maps Java 1 to nice 4, 5 to nice 0 and 10 to nice −5 [Src: HotSpot jdk-25-ga, os_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp). The lab reads each thread's nice value from `/proc` in a child JVM: by default the `MIN_PRIORITY` and `MAX_PRIORITY` threads have the same nice value as the process, and with `-XX:ThreadPriorityPolicy=1` the `MIN_PRIORITY` thread has nice 4 [Lab: PriorityPolicyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/PriorityPolicyTest.java). Other operating systems map priorities differently, so the portable answer stays the same: a priority is a hint, and a program that is only correct with the right priorities is not correct.
+
+**`sleep`: pause the calling thread, keep the locks.** `sleep` is a static method that always acts on the current thread: `worker.sleep(1000)` compiles and puts the *caller* to sleep, not `worker`. It "causes the currently executing thread to sleep (temporarily cease execution) for the specified number of milliseconds, subject to the precision and accuracy of system timers and schedulers. The thread does not lose ownership of any monitors" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). In the lab a thread sleeps inside `synchronized (lock)`: `Thread.holdsLock(lock)` is true in the sleeper, and a second thread that tries to enter stays `BLOCKED` for as long as the sleeper is `TIMED_WAITING` [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java). When the time is up the thread becomes runnable again; when it actually runs depends on "scheduling and the availability of processors" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3), so a sleep is never an exact delay. The overloads differ at the edges: `sleep(long)` with a negative value throws `IllegalArgumentException("timeout value is negative")`, while `sleep(Duration)` (Java 19) with a negative duration "is a no-op" and returns at once [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java). `sleep` throws `InterruptedException` if the thread is interrupted, and "the interrupted status of the current thread is cleared when this exception is thrown"; in the lab, a thread that interrupts itself and then calls `sleep` throws at once with the flag already false. What to do with that exception is [§4](#4-interruption-cooperative-cancellation-and-interruptedexception)'s subject.
+
+**`sleep` and `yield` carry no memory guarantees.** The JLS is explicit: "neither `Thread.sleep` nor `Thread.yield` have any synchronization semantics". The compiler does not have to write register-cached values back to memory before either call or reload them after, and its own example is the loop `while (!this.done) Thread.sleep(1000);` over a non-`volatile` field: "the compiler is free to read the field `this.done` just once, and reuse the cached value in each execution of the loop. This would mean that the loop would never terminate, even if another thread changed the value of `this.done`" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). A sleep in a polling loop therefore does not make the loop see another thread's write; `volatile` ([§9](#9-volatile-visibility-and-ordering-without-atomicity)) or a lock does. Why this is allowed is the memory model's story ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)).
+
+**`join`: wait for another thread to end, and see what it did.** `join(millis)` "waits at most `millis` milliseconds for this thread to terminate. A timeout of `0` means to wait forever", and `join()` behaves exactly like `join(0)` [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). For platform threads the implementation note says how: "a loop of `this.wait` calls conditioned on `this.isAlive`. As a thread terminates the `this.notifyAll` method is invoked", and it adds that applications should not call `wait`, `notify` or `notifyAll` on `Thread` objects themselves, because they would interfere with that loop. That is why a thread in `join()` is `WAITING` and one in `join(millis)` is `TIMED_WAITING` [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java). Two edge cases differ between overloads, both checked in the lab: `join()` on a thread that was never started returns at once (the thread is not alive), while `join(Duration)` (Java 19) throws `IllegalThreadStateException("Thread not started")`; `join(Duration)` also returns a `boolean`, `false` when the time ran out and the thread is still alive [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java). Like `sleep`, `join` throws `InterruptedException` and clears the flag.
+
+`join` also has memory semantics, unlike `sleep`: "The final action in a thread T1 synchronizes-with any action in another thread T2 that detects that T1 has terminated. T2 may accomplish this by calling `T1.isAlive()` or `T1.join()`" [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4). Everything the joined thread wrote is visible to the joining thread after `join` returns, with no `volatile` and no lock. [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) builds the happens-before rules this edge belongs to; the Code below uses it.
+
+**`yield`: a hint that the thread could step aside.** `yield` is "a hint to the scheduler that the current thread is willing to yield its current use of a processor. The scheduler is free to ignore this hint", and "it is rarely appropriate to use this method" (the Javadoc names debugging, testing and building concurrency control constructs) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). The thread stays `RUNNABLE`, keeps its monitors, and `yield` does not throw `InterruptedException`: in the lab a thread yields in a loop inside `synchronized`, stays `RUNNABLE`, and a contender stays `BLOCKED`; an interrupted thread that yields still has its flag set afterwards [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java). In HotSpot a platform thread's `yield` goes through the native `JVM_Yield` to `os::naked_yield`, which on Linux and the other POSIX systems is a plain `sched_yield()` call [Src: JDK 25, Thread.c](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/native/libjava/Thread.c) [Src: HotSpot jdk-25-ga, jvm.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/prims/jvm.cpp) [Src: HotSpot jdk-25-ga, os_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp); what the kernel does with it depends on who else is runnable on that core.
+
+**`Thread.onSpinWait()`: a hint for busy-wait loops.** Since Java 9 ([JEP 285](https://openjdk.org/jeps/285)), a loop that spins until another thread sets a flag can call `Thread.onSpinWait()` in each iteration. It tells the runtime "that it is busy-waiting", and "the code above would remain correct even if the `onSpinWait` method was not called at all. However on some architectures the Java Virtual Machine may issue the processor instructions to address such code patterns in a more beneficial way" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); JEP 285 calls it "a pure hint" for which "a no-op is a valid implementation" [Doc: JEP 285](https://openjdk.org/jeps/285). The Javadoc's own example spins on a `volatile` field: the hint does nothing for visibility. Spinning is for waits measured in microseconds inside concurrency libraries; application code waits by blocking ([12](12-concurrency-locks-atomics-collections.md)).
+
+> [!NOTE]
+> **Framework vs language (JLS vs HotSpot).** *The JLS* defines what threads may see of each other's writes ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)) and that `sleep` and `yield` have no synchronization semantics, and says nothing about which runnable thread runs next or what a priority does [Doc: JLS 25 ch. 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html). *The `Thread` API* defines the six states, the priority range and the contracts of `sleep`, `join`, `yield` and `onSpinWait`, which are hints wherever scheduling is involved [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). *HotSpot* decides how those hints reach the operating system: on Linux it does not pass priorities on at all under the default `ThreadPriorityPolicy=0`, and `yield` is `sched_yield()` [Src: HotSpot jdk-25-ga, os_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp) [Src: HotSpot jdk-25-ga, os_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp). *The operating system* picks which threads run. An answer that says "the JVM schedules higher-priority threads first" mixes up all four layers.
+
 ### Code
+
+The first example builds one thread per state, so that a test (or a reader with a debugger) can see each state on demand. The approach: one factory method per situation, each returning an unstarted daemon thread whose task puts it in that state and ends cleanly when it is interrupted or its socket is closed.
+
+1. `spinner` loops on a flag with `Thread.onSpinWait()`: `RUNNABLE` on a CPU.
+2. `sleeper` sleeps for an hour: `TIMED_WAITING`; `waiter` calls `wait()` in a loop: `WAITING` (and the monitor is free while it waits); `joiner` joins another thread: `WAITING`.
+3. `contender` tries to enter a `synchronized` block: `BLOCKED` while someone else holds the monitor.
+4. `acceptor` and `reader` block in the operating system on a socket: `RUNNABLE`, though they use no CPU.
+
+```java
+package dev.interview.concurrency.m11.s03;
+
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+// Unstarted daemon threads, each built to sit in one Thread.State once started (M11 §3). Every scene ends when the
+// thread is interrupted, when its socket is closed, or when the thing it waits for happens.
+public final class StateScenes {
+
+    private StateScenes() {}
+
+    // RUNNABLE: busy on a CPU (or ready to be), checking a flag in a loop.
+    public static Thread spinner(String name, AtomicBoolean stop) {
+        return daemon(name, () -> {
+            while (!stop.get()) {
+                Thread.onSpinWait();
+            }
+        });
+    }
+
+    // TIMED_WAITING: inside Thread.sleep.
+    public static Thread sleeper(String name) {
+        return daemon(name, () -> {
+            try {
+                Thread.sleep(Duration.ofHours(1));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    // WAITING: inside lock.wait(), which released the monitor of lock.
+    public static Thread waiter(String name, Object lock) {
+        return daemon(name, () -> {
+            synchronized (lock) {
+                try {
+                    while (true) {
+                        lock.wait();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+    }
+
+    // BLOCKED: trying to enter a synchronized block whose monitor another thread holds.
+    public static Thread contender(String name, Object lock) {
+        return daemon(name, () -> {
+            synchronized (lock) {
+                // entered: the scene is over as soon as the monitor is free
+            }
+        });
+    }
+
+    // WAITING: inside target.join(), until target terminates.
+    public static Thread joiner(String name, Thread target) {
+        return daemon(name, () -> {
+            try {
+                target.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+    }
+
+    // RUNNABLE, although it uses no CPU: blocked in the operating system, waiting for a connection.
+    public static Thread acceptor(String name, ServerSocket server) {
+        return daemon(name, () -> {
+            try (Socket accepted = server.accept()) {
+                accepted.getInputStream().close();
+            } catch (IOException e) {
+                // the server socket was closed: the scene is over
+            }
+        });
+    }
+
+    // RUNNABLE, although it uses no CPU: blocked in the operating system, waiting for bytes.
+    public static Thread reader(String name, Socket socket) {
+        return daemon(name, () -> {
+            try {
+                socket.getInputStream().read();
+            } catch (IOException e) {
+                // the socket was closed: the scene is over
+            }
+        });
+    }
+
+    private static Thread daemon(String name, Runnable scene) {
+        return Thread.ofPlatform().name(name).daemon(true).unstarted(scene);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s03/StateScenes.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s03/StateScenes.java)</sub>
+
+Each scene reports the state its comment names, and the two socket scenes report `RUNNABLE` with a native method on top of the stack [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java).
+
+A test that needs a thread to *be* somewhere before it acts cannot sleep and hope ([Failure modes](#failure-modes-and-operations-2)), and there is no event for "this thread is now blocked". The approach: poll with a deadline, and fail with a message that names the thread and its actual state.
+
+1. `awaitState` reads `getState()` until it matches, parking for a millisecond between reads, and throws once the deadline (5 s by default) has passed.
+2. `awaitWaiting` accepts either waiting state, for code that may or may not use a timeout.
+3. `awaitInNative` covers the case the states cannot show: a thread blocked in the operating system is `RUNNABLE` before and during the call, so it waits until the top stack frame is a native method.
+
+```java
+package dev.interview.concurrency.m11.support;
+
+import java.time.Duration;
+import java.util.concurrent.locks.LockSupport;
+
+// Waits, with a deadline, until another thread is where a test needs it. No API signals "this thread is now
+// blocked", so the only option is to poll getState() (or the stack) with short timed parks (M11 §3). Read-only
+// after SEC-M11-03: §4, §6, §7 and the exercises reuse it instead of sleeping.
+public final class ThreadStates {
+
+    public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(5);
+
+    private static final long POLL_NANOS = Duration.ofMillis(1).toNanos();
+
+    private ThreadStates() {}
+
+    public static void awaitState(Thread thread, Thread.State expected) {
+        awaitState(thread, expected, DEFAULT_TIMEOUT);
+    }
+
+    public static void awaitState(Thread thread, Thread.State expected, Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (thread.getState() != expected) {
+            failIfLate(deadline, thread, "state " + expected);
+            LockSupport.parkNanos(POLL_NANOS);
+        }
+    }
+
+    // WAITING or TIMED_WAITING: the thread called wait, join, sleep or park, with or without a timeout.
+    public static void awaitWaiting(Thread thread) {
+        long deadline = System.nanoTime() + DEFAULT_TIMEOUT.toNanos();
+        while (!isWaiting(thread.getState())) {
+            failIfLate(deadline, thread, "WAITING or TIMED_WAITING");
+            LockSupport.parkNanos(POLL_NANOS);
+        }
+    }
+
+    // The thread is executing a native method, for example blocked in the operating system on a socket. Its state
+    // stays RUNNABLE before and during the call, so only the stack shows that it got there.
+    public static void awaitInNative(Thread thread) {
+        long deadline = System.nanoTime() + DEFAULT_TIMEOUT.toNanos();
+        while (!inNative(thread)) {
+            failIfLate(deadline, thread, "a native method");
+            LockSupport.parkNanos(POLL_NANOS);
+        }
+    }
+
+    private static boolean isWaiting(Thread.State state) {
+        return state == Thread.State.WAITING || state == Thread.State.TIMED_WAITING;
+    }
+
+    private static boolean inNative(Thread thread) {
+        StackTraceElement[] stack = thread.getStackTrace();
+        return stack.length > 0 && stack[0].isNativeMethod();
+    }
+
+    private static void failIfLate(long deadline, Thread thread, String target) {
+        if (System.nanoTime() - deadline > 0) {
+            throw new IllegalStateException(
+                    thread.getName() + " did not reach " + target + "; it is " + thread.getState());
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m11/support/ThreadStates.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/support/ThreadStates.java)</sub>
+
+This is a test helper and uses `getState()` exactly as the Javadoc intends, to observe; the threads under test are still coordinated with latches, `join` and monitors. The rest of this module's lab uses it instead of sleeping.
+
+The third example uses `join` as a hand-off. The approach: split an array in two, sum the left half on a worker thread and the right half on the caller, and combine after `join`.
+
+1. The worker writes its result into a one-element array, a plain write with no `volatile` and no lock.
+2. The caller sums its own half in the meantime, so both halves are computed at once.
+3. `worker.join()` waits for the worker to terminate; the JLS §17.4.4 edge guarantees that the caller then sees the worker's write.
+
+```java
+package dev.interview.concurrency.m11.s03;
+
+// join() as a hand-off: the worker writes its result to a plain array slot, with no volatile and no lock, and the
+// caller reads it only after join() returns. Everything the worker did happens-before join() returns (JLS §17.4.4).
+public final class SplitSum {
+
+    private SplitSum() {}
+
+    public static long sum(long[] values) throws InterruptedException {
+        int middle = values.length / 2;
+        long[] leftResult = new long[1]; // written by the worker, read by the caller after join()
+        Thread worker = Thread.ofPlatform().name("sum-left").start(() -> leftResult[0] = sumRange(values, 0, middle));
+        long right = sumRange(values, middle, values.length); // the caller works on the other half meanwhile
+        worker.join(); // waits for termination; without it, leftResult[0] may still be 0 or not yet visible
+        return leftResult[0] + right;
+    }
+
+    private static long sumRange(long[] values, int from, int to) {
+        long total = 0;
+        for (int i = from; i < to; i++) {
+            total += values[i];
+        }
+        return total;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s03/SplitSum.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s03/SplitSum.java)</sub>
+
+`SplitSum.sum` over 1 to 100,000 returns 5,000,050,000 in 20 of 20 repetitions [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java). The repetitions do not prove the guarantee (a missing edge can go unnoticed for millions of runs, [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)); the JLS rule does. Remove the `join()` and the caller may add a `0` that the worker has not written yet. For real work, an executor and a `Future` ([13](13-concurrency-executors-and-completablefuture.md)) give the same hand-off with a pool and error handling.
+
 ### Failure modes and operations
+
+- **Counting `RUNNABLE` threads as CPU load.** A thread blocked in a socket read, an `accept`, a JDBC call waiting for the database or a file read is `RUNNABLE` [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java), so a metric of "runnable threads" (from `ThreadMXBean`, a JMX exporter or a dump) mixes threads that compute with threads that wait for the network. Measure CPU per thread instead: the `cpu=` field of two dumps a few seconds apart ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), or per-thread CPU time ([10 §11](10-jvm-performance-and-troubleshooting.md#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)), and look at the top frames: a native socket or file method on top means waiting.
+- **`sleep`-based polling.** A loop that checks a condition and sleeps between checks adds up to one full interval of latency to every event, wakes up for nothing when there is no event, and, over a non-`volatile` field, may never see the change at all [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). Block on something that is signalled instead: `join`, `wait`/`notifyAll` ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)), a `BlockingQueue` or a latch ([12](12-concurrency-locks-atomics-collections.md)), a scheduled executor for periodic work ([13](13-concurrency-executors-and-completablefuture.md)).
+- **`sleep` to "fix" a race in a test.** A sleep makes one interleaving more likely on the machine where it was tuned; a busier build server picks another, and the test fails again, only slower. Wait for the condition itself, with a bound: a latch, `join` with a timeout, or a polling helper with a deadline such as `ThreadStates` above.
+- **Sleeping while holding a lock.** `sleep` keeps every monitor the thread holds [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java), so a retry back-off or a rate-limit pause inside `synchronized` turns into every other caller `BLOCKED` for the whole pause. In a dump that is one `TIMED_WAITING (sleeping)` thread holding a lock and a queue of `BLOCKED` threads waiting for it ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). Move the pause outside the lock.
+- **Priorities used for correctness.** Code that is only right when one thread runs before another, with priorities to arrange it, behaves differently per operating system and JVM flag, and on Linux with HotSpot's default policy the priorities do nothing [Lab: PriorityPolicyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/PriorityPolicyTest.java). Make the order explicit with `join`, a latch or a queue.
+- **Unbounded waits.** `join()`, `wait()` and `park()` wait forever, so one thread that never ends or never signals leaves its waiter `WAITING` indefinitely. Prefer the timed forms where a bound makes sense (`join(Duration)` returns `false` on timeout instead of hanging) and decide what to do when the time runs out.
+
+> [!IMPORTANT]
+> **Production scenario: 200 `RUNNABLE` threads and an idle CPU.** *As the interviewer frames it:* "Our checkout service alerts on 'request threads saturated: 200 of 200 RUNNABLE'. The on-call doubled the pod's CPU limit; nothing improved. Host CPU is 4%, p99 latency went from 150 ms to 30 s, and the error rate is rising. What is going on, and what would you do?"
+> **Reasoning.** 200 runnable threads with an idle CPU is a contradiction only if `RUNNABLE` means "on a CPU", and it does not: it also covers threads blocked in the operating system [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html) [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java). Hypotheses, in order: (1) the threads wait on a slow or dead dependency over the network; (2) they wait on disk; (3) they really compute, and the CPU metric is wrong or throttled. Evidence: take two or three thread dumps a few seconds apart (`jcmd <pid> Thread.print`, [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). If the request threads' `cpu=` values do not grow and their top frames are a native socket read under the HTTP client of the fraud-check call, hypothesis 1 is confirmed; per-thread CPU ([10 §11](10-jvm-performance-and-troubleshooting.md#11-a-troubleshooting-playbook-cpu-spikes-slow-leaks-and-peak-hour-oom)) and the client's latency metric tell the same story. Hypothesis 3 would show growing `cpu=` and application frames on top. Fix: set connect and read timeouts on the client (`HttpURLConnection`, for one, waits forever unless you set them, [07 §8](07-java-modern-language-features.md#8-httpclient-and-the-library-changes-worth-knowing)), and stop one dependency from taking every request thread (a separate bounded pool or a concurrency limit for that call, [13](13-concurrency-executors-and-completablefuture.md)). More CPU could never help, because no thread was waiting for a CPU. Prevention: alert on per-thread CPU and on the dependency's latency, not on the count of `RUNNABLE` threads, and treat "all request threads busy" as a symptom to diagnose with a dump.
+
+> [!NOTE]
+> **Version notes.** Java 5: `Thread.State` and `getState()` added (`@since 1.5`) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Java 9: `Thread.onSpinWait()` [Doc: JEP 285](https://openjdk.org/jeps/285). Java 19: `sleep(Duration)` and `join(Duration)` added (`@since 19`) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Java 21: virtual threads final [Final since Java 21, JEP 444]; on a virtual thread, `sleep`, `join` and `yield` are handled by the JDK's virtual-thread scheduler (in the JDK 25 source each method branches to `VirtualThread`, [14](14-concurrency-virtual-threads.md)). Java 25 (default): the `long` overloads are unchanged, so code from Java 8 behaves the same; prefer the `Duration` overloads in new code for their units and, for `join`, the `boolean` result.
+
 ### Best practices and anti-patterns
+
+- **Read thread states as observations, never as signals**, because `getState()` is "designed for use in monitoring … not for synchronization control" and its value can be stale before you act on it; coordinate with `join`, latches or queues.
+- **Diagnose "busy" threads by CPU time and top frames, not by state**, because `RUNNABLE` includes every thread blocked in the operating system.
+- **Never `sleep` to order threads or to wait for a condition**, because a sleep guarantees no ordering and no visibility [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3); block on the condition itself.
+- **Do not sleep, block on I/O or wait on another lock while holding a monitor**, because every other thread that needs that monitor is `BLOCKED` for the whole time.
+- **Use `join` (or a `Future`) to hand results from a thread you own**, because its happens-before edge makes the writes visible without extra synchronization; prefer `join(Duration)` with a bound and check its result.
+- **Prefer the `Duration` overloads of `sleep` and `join`**, because the unit is in the type and `join(Duration)` reports whether the thread ended.
+- **Leave `yield` and `onSpinWait` to concurrency libraries**, because both are hints whose effect depends on the JVM, the operating system and the hardware; application code blocks instead of spinning.
+- **Do not call `wait`, `notify` or `notifyAll` on `Thread` objects, and do not lock them for your own purposes**, because `join` is built on `wait`/`notifyAll` on the same object and the Javadoc recommends against it.
+- **Security:** never let a request choose a sleep or wait duration (a "retry after" or "delay" parameter) without a cap, because each sleeping request holds a thread, and a client that sets long delays can occupy every request thread with a handful of calls.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-03 -->
+
+- **"There is a `RUNNING` state."** Correction: Java has six states and running and ready are both `RUNNABLE`; the Javadoc says the states "do not reflect any operating system thread states" [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html). Why it exists: operating-system courses draw a ready/running/blocked diagram, and many Java tutorials copied it.
+- **"A thread waiting for I/O is `BLOCKED`."** Correction: it is `RUNNABLE`; `BLOCKED` is only for waiting on a monitor [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java). Why it exists: "blocking I/O" uses the same word, and the operating system does consider the thread blocked.
+- **"A thread waiting for a `ReentrantLock` is `BLOCKED`."** Correction: it is parked, so `WAITING` or `TIMED_WAITING` [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html); the lab shows `park()` as `WAITING`. Why it exists: in everyday language any thread that cannot get a lock is "blocked".
+- **"`sleep` releases the lock."** Correction: "the thread does not lose ownership of any monitors" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java) [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java); only `wait` releases the monitor it is called on ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)). Why it exists: `sleep` and `wait` both pause a thread and both throw `InterruptedException`, so they get described together.
+- **"`t.sleep(1000)` makes thread `t` sleep."** Correction: `sleep` is static and always pauses the calling thread [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Why it exists: Java allows a static method to be called through an instance expression, so the call looks like it targets `t`.
+- **"`yield` gives the CPU to another thread."** Correction: it is a hint that "the scheduler is free to ignore" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); with no other runnable thread on that core the caller simply continues, and the thread stays `RUNNABLE` and keeps its monitors. Why it exists: the name promises more than the method, and on a single-core machine it often did look like a hand-over.
+- **"A higher priority thread runs first."** Correction: the JLS specifies no scheduling order, and in HotSpot on Linux priorities are not passed to the operating system by default [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp) [Lab: PriorityPolicyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/PriorityPolicyTest.java). Why it exists: the Java 8 `Thread` Javadoc said "threads with higher priority are executed in preference to threads with lower priority" [Doc: Java 8 API, Thread](https://docs.oracle.com/javase/8/docs/api/java/lang/Thread.html); the JDK 25 Javadoc no longer says it.
+- **"`join(0)` returns at once" or "`sleep(0)` and `join(0)` are the same kind of zero."** Correction: for `join`, a timeout of 0 "means to wait forever" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Why it exists: `sleep(0)` means no pause at all, and the two methods look alike.
+
+Drilled in [Q11.06](#q11-06), [Q11.07](#q11-07) and [Q11.08](#q11-08).
 
 ## 4. Interruption: cooperative cancellation and `InterruptedException`
 <!-- TASK: SEC-M11-04 -->

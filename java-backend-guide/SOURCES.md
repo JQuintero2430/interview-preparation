@@ -1700,11 +1700,19 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 ## 11 concurrency-threads-and-jmm
 
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#availableProcessors()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html
+- https://docs.oracle.com/javase/8/docs/api/java/lang/Thread.html
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/prims/jvm.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runnable.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java
@@ -1714,6 +1722,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/native/libjava/Thread.c
+- https://openjdk.org/jeps/285
 - https://openjdk.org/jeps/425
 - https://openjdk.org/jeps/444
 - https://openjdk.org/jeps/505
