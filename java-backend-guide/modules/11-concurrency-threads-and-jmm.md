@@ -1115,15 +1115,285 @@ In the lab, the reader delivers two lines, then sits in a native read; a bare `i
 Drilled in [Q11.09](#q11-09), [Q11.10](#q11-10) and [Q11.11](#q11-11).
 
 ## 5. Race conditions and atomicity: check-then-act and read-modify-write
-<!-- TASK: SEC-M11-05 -->
+<!-- ledger: honeywell-optum-md-01-25 (secondary: honeywell-optum-md-01-74) -->
 ### The problem it solves
+
+A shop's flash sale has one lamp left. Two customers press Buy within the same millisecond. Each request thread reads the stock, sees 1, decides the sale can go ahead, and writes 0. Both orders are confirmed, both customers are charged, and the warehouse has one lamp to ship. Nothing failed: no exception, no error log, and the stock ends at 0 exactly as it should.
+
+On the same service, a hit counter on the product page shows 13,000 views when the access log has 20,000. The code is a field in a singleton bean (one instance shared by every request thread, [15](15-spring-ioc-and-bean-lifecycle.md)) and one line, `count++`. It passed every unit test, because the unit tests ran on one thread.
+
+Both bugs have the same shape: several threads share mutable state (data that more than one thread can reach and change), and an action that looks like one step is really several steps that other threads can run in between. This section teaches why that happens, the two shapes the bug takes (read-modify-write and check-then-act), the difference between a *race condition* and a *data race*, and the ways to fix it, which the rest of the module and [12](12-concurrency-locks-atomics-collections.md) then build in detail.
+
 ### Mental model
+
+Picture a shared whiteboard with a tally on it and two clerks who each add one sale. Each clerk walks to the board, reads the number, walks back to the desk to work out the number plus one, and walks back to write it. If both read 5 before either writes, both write 6, and one sale vanishes. Each clerk did their own job correctly; the loss comes from the order in which their steps happened to mix.
+
+The fix is not "clerks should be more careful". It is to make the three steps one indivisible action: a key to the room that only one clerk holds at a time (a lock), a board that does the addition itself (an atomic operation), or separate boards that are added up at the end (no sharing).
+
+```mermaid
+sequenceDiagram
+    participant A as Thread A
+    participant C as count (heap field)
+    participant B as Thread B
+    A->>C: read count (5)
+    B->>C: read count (5)
+    A->>A: add 1 in its own register (6)
+    B->>B: add 1 in its own register (6)
+    A->>C: write 6
+    B->>C: write 6
+    Note over C: two increments ran, count went up by one
+```
+
+What to notice: each thread's three steps are correct in isolation, and the final write of each is a correct write of the value it computed; the bug is only in the interleaving, which is why it depends on timing and load.
+
 ### How it actually works
+
+**What threads can share.** In the JLS's words, "all instance fields, static fields, and array elements are stored in heap memory" and can be shared between threads, while "local variables …, formal method parameters …, and exception handler parameters … are never shared between threads and are unaffected by the memory model" [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1). A local variable that holds a *reference* is private, but the object it points at is on the heap and is shared as soon as another thread gets the same reference ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law), [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)). Every bug in this section lives in a field or an array element that two threads reach.
+
+**Atomicity.** An action is *atomic* when every other thread sees it either not started or finished, never half done. Reading or writing an `int` field is atomic in that sense (only a non-`volatile` `long` or `double` write may be split, "treated as two separate writes: one to each 32-bit half" [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7), [Q11.23](#q11-23)); `count++` is not. The JLS defines the postfix increment as a read and a store: "the value 1 is added to the value of the variable and the sum is stored back into the variable" [Doc: JLS 25 §15.14.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.14.2). The compiled code shows the steps one by one. For `RacyCounter.increment()` below, `javap -c` prints:
+
+```text
+  public void increment();
+    Code:
+         0: aload_0
+         1: dup
+         2: getfield      #7                  // Field count:I
+         5: iconst_1
+         6: iadd
+         7: putfield      #7                  // Field count:I
+        10: return
+```
+
+`getfield` fetches the field's value onto the thread's own operand stack, `iadd` pops two `int`s and pushes their sum, and `putfield` stores the top of the stack into the field [Doc: JVMS 25 §6.5 getfield](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.getfield) [Doc: JVMS 25 §6.5 iadd](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.iadd) [Doc: JVMS 25 §6.5 putfield](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.putfield) [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java). Between the read at offset 2 and the write at offset 7, the value lives only in that thread's frame ([08 §6](08-jvm-memory-and-class-loading.md#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions) teaches reading this output). Another thread that reads the field in that window reads the old value, and its write later overwrites this one. That is a **lost update**: two read-modify-writes on the same variable, the second overwriting the first without having seen it. The JIT compiler may turn these bytecodes into different machine code, but nothing makes the three steps indivisible unless the program asks for it (a lock, an atomic class), so the bytecode is the honest picture of what can interleave.
+
+**The two shapes of a compound action.** Almost every atomicity bug is one of two shapes:
+- *Read-modify-write*: read a value, compute a new one from it, write it back. `count++`, `total += amount`, `list = append(list, x)`, `balance = balance - price`. The bug is a lost update.
+- *Check-then-act*: test a condition, then act on the assumption that it still holds. "If stock is above zero, sell one", "if the key is absent, create and put", "if the file does not exist, create it", lazy initialization of a field. The bug is acting on a stale check: two threads both pass the check, and both act. The security name for the same bug is TOCTOU, time of check to time of use.
+
+Both shapes are fixed the same way: the whole compound action has to become atomic with respect to every other action on the same state, not just each step on its own. The lab has one of each: `RacyCounter` is a read-modify-write, and `RacyInventory` and `ClientCache.getCheckThenAct` are check-then-acts [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java) [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java).
+
+**A thread-safe class does not make a compound action atomic.** `RacyInventory` below keeps its stock in a `ConcurrentHashMap`. Every `get` and `put` is thread-safe; the class Javadoc even guarantees that an update "bears a *happens-before* relation with any (non-null) retrieval for that key reporting the updated value" [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java). Yet `reserve` checks with one call and acts with another, and two buyers can both read 1. Thread safety of the parts says nothing about the whole, which is why "use a concurrent collection" is not by itself a fix ([04](04-java-collections-internals.md#q04-08) makes the same point about `Vector`'s per-method locks). What a concurrent map *does* offer is compound operations that it performs as one atomic step: for `computeIfAbsent`, "the entire method invocation is performed atomically. The supplied function is invoked exactly once per invocation of this method if the key is absent, else not at all"; `compute` and `merge` carry the same "performed atomically" guarantee [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java). Moving the check and the act *into* one such call fixes the cache below; how those operations work inside is [12](12-concurrency-locks-atomics-collections.md)'s.
+
+**Race condition vs data race.** The two terms are often used as synonyms. They are not, and interviews probe the difference ([Q11.13](#q11-13)).
+- A **race condition** is a correctness bug: the result depends on the timing or interleaving of threads. It is a property of the program's logic, and the JLS does not define the term.
+- A **data race** is a term the JLS defines. Two accesses to the same variable are "conflicting if at least one of the accesses is a write" [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1), and "when a program contains two conflicting accesses (§17.4.1) that are not ordered by a happens-before relationship, it is said to contain a data race" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). *Happens-before* is the ordering that locks, `volatile`, `start`, `join` and the concurrent classes create between threads; [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) builds it.
+
+`RacyCounter` has both: two threads write `count` with nothing ordering them (a data race), and the total depends on timing (a race condition). The other two combinations both exist:
+- *A race condition without a data race.* `RacyInventory` touches its state only through `ConcurrentHashMap`, so every read is ordered after the write it sees: no data race. It still oversells, because the check and the act are separate. The JLS says so itself: "sequential consistency and/or freedom from data races still allows errors arising from groups of operations that need to be perceived atomically and are not" [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3). Removing data races is necessary, not sufficient.
+- *A data race without a wrong result.* A plain `boolean warned` field that many threads set to `true` after logging a deprecation warning once has a data race: conflicting writes with no happens-before between them. If two threads both log, nothing is harmed, so the result looks correct. It is still a bug in Java, for two reasons. The JLS's strongest guarantee, "if a program is correctly synchronized, then all executions of the program will appear to be sequentially consistent", applies only to programs free of data races [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5), so the moment a racy field carries meaning (a stop flag, a reference to a freshly built object) the reasoning "it only matters a little" stops being valid. And a compiler may read a non-`volatile` field once and reuse the value, which can turn "eventually sees `true`" into "never sees it" ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield) quoted the JLS example; [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) and [§9](#9-volatile-visibility-and-ordering-without-atomicity) explain it). The JLS limits the damage in one direction only: "a data race cannot cause incorrect behavior such as returning the wrong length for an array" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5); it says nothing comforting about the field's value.
+
+**What the lab can and cannot show.** A test can prove that a correct program is correct for the runs it makes, and that a broken program stays inside the outcomes the language permits. It cannot prove that a race happens, because whether two threads overlap depends on the machine, the load and the JIT. So the §5 tests assert only what holds for every interleaving. For the counter, every write stores one more than a value the field held, and the first value is 0, so the total is at least 1 and at most 20,000; the test asserts exactly that range over 20 repetitions, and the `synchronized` version is asserted to be exactly 20,000 in all 20 [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java). As an observation, not a guarantee: in three manual runs of the same scenario on 2026-12-17 (JDK 25.0.5.1, a 4-CPU Linux container, 20 rounds each, the threads released by one latch as in the test), the racy total was below 20,000 in 6 or 7 of the first 8 rounds of each run, as low as 10,681, and exactly 20,000 in every later round of the same JVM; in one run with the JIT compiler disabled (`-Xint`), all 20 rounds lost updates. The bug did not go away when the JVM warmed up; it only stopped showing. That is the strongest argument for fixing it by construction rather than by testing.
+
+**The fixes, and where each is taught.** There are three ways to make a compound action safe, and every thread-safety technique in Java is one of them:
+1. *Make it atomic.* Hold one lock across the whole check-then-act or read-modify-write (`synchronized`, [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy); `ReentrantLock`, [12](12-concurrency-locks-atomics-collections.md)), or use one operation that is atomic by contract (`AtomicInteger.incrementAndGet`, `ConcurrentHashMap.compute`, `computeIfAbsent`, `merge`, [12](12-concurrency-locks-atomics-collections.md)). `volatile` is *not* one of them: it fixes visibility, not atomicity ([§9](#9-volatile-visibility-and-ordering-without-atomicity)).
+2. *Do not share it.* Keep the state on one thread: a local variable, a per-thread value ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)), or per-thread partial results combined at the end ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)'s example).
+3. *Do not mutate it.* An immutable object can be shared freely once safely published ([§10](#10-safe-publication-final-fields-and-double-checked-locking), [02 §5](02-java-equality-immutability-records.md#5-immutability)).
+In the lab, the lock fixes the counter and the inventory, and `computeIfAbsent` fixes the cache [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java) [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java); [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization) compares the three as design choices.
+
+**When the shared state is in the database.** A JVM lock protects state inside one JVM. Most production lost updates are the same read-modify-write shape across processes: two service instances read a row, both compute, both write. A `synchronized` method cannot help, because the other instance has its own lock. That is the database's problem to solve, with row locks, optimistic versions or atomic `UPDATE … SET quantity = quantity - 1` statements ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks), [24](24-jpa-performance-and-locking.md)). In 17's lab, two transactions each read a quantity of 10 and wrote 9, and the row ended at 9 instead of 8 [Lab: LockingJdbcTest](../labs/spring-transactions/src/test/java/dev/interview/springtransactions/m17/s10/LockingJdbcTest.java); and a client that retries a payment after a timeout needs idempotency, not a lock ([54](54-architect-production-scenarios.md)).
+
 ### Code
+
+The first example is the read-modify-write bug in its smallest form, and its fix. The approach: show the field and the `count++` that loses updates, then the same class with both methods `synchronized`, so that each increment runs whole and the final read sees every finished increment.
+
+1. `RacyCounter.increment()` is the `getfield`, `iadd`, `putfield` sequence shown above, with no lock.
+2. `SynchronizedCounter` puts `increment()` and `get()` under the same monitor (the object's own lock, [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). Both methods need it: the writer for atomicity, the reader for visibility ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)).
+
+```java
+package dev.interview.concurrency.m11.s05;
+
+// A hit counter with a lost-update bug (M11 §5). count++ is three steps, a read, an add and a write, and nothing
+// stops two threads from interleaving them, so two increments can store the same value and one of them is lost.
+public final class RacyCounter {
+
+    private int count;
+
+    public void increment() {
+        count++; // getfield, iconst_1, iadd, putfield: another thread can run between the read and the write
+    }
+
+    public int get() {
+        return count;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/RacyCounter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/RacyCounter.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s05;
+
+// The same counter with the read-modify-write made atomic (M11 §5): both methods lock this object's monitor, so an
+// increment runs whole before or after any other, and get() sees every increment that finished before it (§6, §8).
+public final class SynchronizedCounter {
+
+    private int count;
+
+    public synchronized void increment() {
+        count++;
+    }
+
+    public synchronized int get() {
+        return count;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/SynchronizedCounter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/SynchronizedCounter.java)</sub>
+
+In the lab, two threads released together each call `increment()` 10,000 times: the racy total stays between 1 and 20,000, and the synchronized total is exactly 20,000 in 20 of 20 repetitions [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java). [Q11.12](#q11-12) asks what the racy version can print.
+
+The second example is check-then-act, the flash-sale bug. The approach: keep the stock in a `ConcurrentHashMap` and check, then act, in two calls; then fix it by running the check and the act under one lock, which no longer needs a concurrent map at all.
+
+1. `RacyInventory.reserve` reads the units with `getOrDefault` (the check) and writes `units - 1` with `put` (the act). Between the two calls, another buyer can run the same check against the same value.
+2. `Inventory.reserve` has the same body, but the method is `synchronized`, so no other `reserve` or `unitsLeft` on that inventory runs between the check and the act.
+3. Because every access to `Inventory`'s map holds the lock, a plain `HashMap` is enough; the lock, not the map, makes the class thread-safe.
+
+```java
+package dev.interview.concurrency.m11.s05;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+// Stock reservation with a check-then-act bug (M11 §5). Each map call is thread-safe, but the check (get) and the
+// act (put) are two calls: two buyers can both see one unit left and both reserve it. There is no data race here,
+// because every access goes through ConcurrentHashMap; the bug is a race condition in the compound action.
+public final class RacyInventory {
+
+    private final Map<String, Integer> unitsBySku;
+
+    public RacyInventory(Map<String, Integer> initialUnits) {
+        this.unitsBySku = new ConcurrentHashMap<>(initialUnits);
+    }
+
+    public boolean reserve(String sku) {
+        int units = unitsBySku.getOrDefault(sku, 0);
+        if (units == 0) { // check
+            return false;
+        }
+        unitsBySku.put(sku, units - 1); // act, on a value another buyer may have changed since the check
+        return true;
+    }
+
+    public int unitsLeft(String sku) {
+        return unitsBySku.getOrDefault(sku, 0);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/RacyInventory.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/RacyInventory.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s05;
+
+import java.util.HashMap;
+import java.util.Map;
+
+// The fix for RacyInventory (M11 §5): the check and the act run under one lock, so no other reserve can run between
+// them. The map itself is a plain HashMap: every access to it holds this object's monitor, so the lock, not the map,
+// makes the class thread-safe.
+public final class Inventory {
+
+    private final Map<String, Integer> unitsBySku;
+
+    public Inventory(Map<String, Integer> initialUnits) {
+        this.unitsBySku = new HashMap<>(initialUnits);
+    }
+
+    public synchronized boolean reserve(String sku) {
+        int units = unitsBySku.getOrDefault(sku, 0);
+        if (units == 0) {
+            return false;
+        }
+        unitsBySku.put(sku, units - 1);
+        return true;
+    }
+
+    public synchronized int unitsLeft(String sku) {
+        return unitsBySku.getOrDefault(sku, 0);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/Inventory.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/Inventory.java)</sub>
+
+In the lab, eight buyers released together try to reserve the last unit. With `RacyInventory`, at least one and at most eight succeed and the stock ends at 0, which is all the test asserts; with `Inventory`, exactly one succeeds in 20 of 20 repetitions [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java). As an observation: in the three manual runs described above, two or three buyers got the single unit in 1 to 4 of each run's 20 rounds.
+
+The third example is check-then-act in lazy creation, where the fix is one atomic map operation instead of a lock. The approach: cache one expensive client (a connection pool, an HTTP client) per endpoint; show the get-then-put version that can create several, then the `computeIfAbsent` version that creates one.
+
+1. `getCheckThenAct` looks the endpoint up; if it is absent, it calls the factory and puts the result. Several threads can find it absent at once, and each creates a client. The last `put` wins, and the other clients were handed to their callers but are no longer in the cache: they are never reused and never closed.
+2. `get` passes the factory to `computeIfAbsent`, which performs the lookup, the creation and the insertion as one atomic operation, so the factory runs once and every caller receives the same client.
+3. The factory runs while the map holds a lock on that key's bin (in the JDK 25 source, a `synchronized` block on the bin's first node), so it must be short, and "the mapping function must not modify this map during computation"; the Javadoc also warns that "some attempted update operations on this map by other threads may be blocked while computation is in progress" [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java).
+
+```java
+package dev.interview.concurrency.m11.s05;
+
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.function.Function;
+
+// A lazily filled cache of expensive clients, one per endpoint (M11 §5). getCheckThenAct shows the bug: several
+// threads can find the key absent and each create a client; the last put wins and the other clients are leaked.
+// get() makes the check and the creation one atomic map operation.
+public final class ClientCache<C> {
+
+    private final ConcurrentMap<String, C> clients = new ConcurrentHashMap<>();
+    private final Function<String, C> factory;
+
+    public ClientCache(Function<String, C> factory) {
+        this.factory = factory;
+    }
+
+    public C getCheckThenAct(String endpoint) {
+        C client = clients.get(endpoint);
+        if (client == null) { // check
+            client = factory.apply(endpoint); // act: other threads may be creating their own client right now
+            clients.put(endpoint, client);
+        }
+        return client;
+    }
+
+    public C get(String endpoint) {
+        // One atomic map operation: the factory runs once for an absent key, and every caller gets that client.
+        return clients.computeIfAbsent(endpoint, factory);
+    }
+
+    public int size() {
+        return clients.size();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/ClientCache.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s05/ClientCache.java)</sub>
+
+In the lab, eight threads released together ask for the same endpoint. With `getCheckThenAct`, the factory runs between one and eight times, the map ends with one entry, and the callers never hold more distinct clients than were created; with `get`, the factory runs exactly once and all eight callers receive the same instance, in 20 of 20 repetitions [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java). As an observation: in the three manual runs, the check-then-act version created two or three clients in 5 or 6 of each run's 20 rounds.
+
 ### Failure modes and operations
+
+- **Lost updates that appear only under load.** A read-modify-write loses updates only when two threads overlap inside it, so the loss grows with concurrency: invisible with one user, a few per thousand at moderate load, more on a machine with more cores or during a spike. The symptom is a number that is too low (counts, totals, balances) or a limit that is exceeded (stock, quotas, seats), never an exception [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java). The evidence is a reconciliation against an independent record: the access log against the counter, the payment provider against the orders table. Where it lives in the JVM, the fix is to make the action atomic; where it lives in the database, see [17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks).
+- **Races that tests never catch.** A unit test usually runs on one thread, and a concurrent test can run thousands of times without the threads overlapping at the critical instruction. In the lab, the same racy counter lost updates in every round with the JIT compiler disabled and only in early rounds with it enabled (the observation above) [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java). Review shared mutable state by reading the code: list every field a singleton or a shared object holds, and name the lock, the atomic operation or the confinement that protects each one. A concurrent test is still worth writing to check the *fix* (an invariant over many runs), not to prove the bug.
+- **Compound actions over individually thread-safe calls.** `if (!map.containsKey(k)) map.put(k, v)`, `if (list.isEmpty()) list.add(x)`, `map.put(k, map.get(k) + 1)` on a `ConcurrentHashMap`, a `Collections.synchronizedList` or a `Vector`: each call is safe, the sequence is not ([04](04-java-collections-internals.md#q04-08)) [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java). Replace the sequence with one atomic call (`putIfAbsent`, `computeIfAbsent`, `merge`) or hold one lock across it.
+- **Leaked resources from duplicate creation.** A check-then-act cache of clients, connection pools or thread pools creates extras under a cold-start burst; the extras are never closed. They show up as more open connections or more threads than the configuration allows, right after a deployment or a cache eviction, when many requests miss at once. `computeIfAbsent` creates one [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java); a long creation inside it can block other updates to the map while it runs [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java), so keep the factory fast or create the client outside the map at startup.
+- **Contention after the fix.** One lock around a hot counter serializes every thread that touches it, and the serial part caps the speed-up ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law), [Q11.29](#q11-29)). In a thread dump the symptom is many threads `BLOCKED` on the same monitor ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). Short critical sections, atomics and striped counters are the remedies: `LongAdder`'s Javadoc recommends it over `AtomicLong` for statistics such as counters, because "under high contention, expected throughput of this class is significantly higher" [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java) ([12](12-concurrency-locks-atomics-collections.md)).
+
+> [!IMPORTANT]
+> **Production scenario: the API quota that lets customers through at three times the limit.** *As the interviewer frames it:* "Each API key may make 100 calls a minute. The check is an in-memory `ConcurrentHashMap` of counts per key: read the count, reject if it is 100, otherwise put count + 1. In load tests and in production on quiet days it works. During a partner's batch import, their key made 290 calls in one minute on a single instance, and nothing was logged as an error. What happened, and how do you fix it?"
+> **Reasoning.** The quota is a check-then-act and a read-modify-write on the same entry: dozens of the partner's requests arrive on different threads, read the same count, all pass the check and all write count + 1, so both the decision and the count are wrong. The concurrent map does not help, because each `get` and `put` is atomic but the pair is not, exactly as in `RacyInventory` [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java). Evidence: the access log shows 290 accepted calls for one key in one minute against a counter that never passed 100; the overshoot appears only when one key sends many concurrent requests, which a load test with many keys and one request each never does. Fix: make the check and the increment one atomic step, either one lock per key around both or a single `ConcurrentHashMap.compute` call whose function does both, since `compute` is "performed atomically" [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java) ([12](12-concurrency-locks-atomics-collections.md) shows the code). If the service runs on several instances, a per-instance counter is the wrong design altogether: the quota needs one atomic counter in a shared store, a cross-instance design that belongs to [54](54-architect-production-scenarios.md). Prevention: a concurrent test that releases many requests for one key together and asserts the invariant "accepted ≤ limit", run many times.
+
 ### Best practices and anti-patterns
+
+- **Find every piece of shared mutable state first, and give each one a named protection**, because a race needs shared, mutable state, and removing either property removes the bug class ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
+- **Make the whole compound action atomic, not each step**, because thread-safe parts do not compose: `get` then `put` on a concurrent map is still a race [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java).
+- **Prefer one atomic library operation (`computeIfAbsent`, `merge`, `compute`, `incrementAndGet`) to a hand-written check-then-act**, because the library documents its atomicity and you cannot get the interleaving wrong.
+- **Guard reads of shared mutable state with the same lock as the writes**, because the reader needs the lock for visibility even though a single read is atomic ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)).
+- **Do not write a test whose assertion is that a race happens**, because whether threads overlap depends on the machine and the JIT, and such a test is flaky; assert the invariant of the fixed code, or the permitted range of the broken code.
+- **Avoid "it is just a counter, a few lost counts do not matter"**, because the same unprotected field that loses counts also has a data race, which removes the JLS's sequential-consistency guarantee for the program ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)), and metrics that are silently wrong under load mislead exactly when you need them.
+- **Security:** treat every check that guards money, stock or access (a balance before a withdrawal, a coupon's remaining uses, a rate limit, "the file does not exist yet") as a time-of-check-to-time-of-use hazard and make the check and the use one atomic step, because attackers can send many concurrent requests on purpose to pass one check several times (redeem the same coupon twice, withdraw the same balance twice), which a server that is correct for sequential requests does not resist.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-05 -->
+
+- **"`count++` is one operation."** Correction: it is a read, an add and a write, `getfield`, `iadd`, `putfield` in the bytecode, and another thread can run between them [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java). Why it exists: in source it is one token on one line, and on one thread it behaves as a single step.
+- **"A thread-safe collection makes my code thread-safe."** Correction: it makes each call safe; a sequence of calls (check then put, get then put) is still a race condition, as `RacyInventory` shows [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java). Why it exists: the class names promise "concurrent" or "synchronized", and the documentation of individual methods is read as a promise about the whole program.
+- **"Race condition and data race are the same thing."** Correction: a data race is the JLS's term for two conflicting accesses not ordered by happens-before [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5); a race condition is a timing-dependent wrong result. A program can have a race condition with no data race (`RacyInventory`) or a data race with no visible wrong result. Why it exists: in everyday speech "race" covers both, and most textbook examples (`count++`) have both at once.
+- **"It passed 1,000 test runs, so it is safe."** Correction: a test run shows that one set of interleavings worked on one machine with one JIT state; in the lab the same racy counter lost updates in every round under `-Xint` and stopped showing it once compiled (the observation above). Why it exists: for sequential code, a passing test is good evidence, and that habit is carried over to concurrent code, where it is not.
+- **"Making the field `volatile` fixes `count++`."** Correction: `volatile` makes each read and write visible to other threads, but the read and the write are still two actions, so updates are still lost ([§9](#9-volatile-visibility-and-ordering-without-atomicity), [Q11.22](#q11-22)). Why it exists: `volatile` is the keyword people learn for "variables shared between threads", and it does fix the visibility half of the problem.
+
+Drilled in [Q11.12](#q11-12) and [Q11.13](#q11-13).
 
 ## 6. `synchronized`: monitors, intrinsic locks and reentrancy
 <!-- TASK: SEC-M11-06 -->
