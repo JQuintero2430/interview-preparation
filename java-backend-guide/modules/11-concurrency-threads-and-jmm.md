@@ -810,15 +810,309 @@ public final class SplitSum {
 Drilled in [Q11.06](#q11-06), [Q11.07](#q11-07) and [Q11.08](#q11-08).
 
 ## 4. Interruption: cooperative cancellation and `InterruptedException`
-<!-- TASK: SEC-M11-04 -->
+<!-- ledger: core-java-240-04-43, core-java-pdf-03-08, core-java-pdf-01-27, core-java-240-05-07 -->
 ### The problem it solves
+
+A user starts an export of two years of orders, sees it will take twenty minutes, and presses Cancel. The UI says "cancelled". On the server, the export thread keeps reading rows, building the file and calling the storage service until it finishes, because the cancel endpoint called `interrupt()` on the thread and the export loop never looked. Ten users who change their minds leave ten threads and ten database connections busy with work nobody will download.
+
+A second service is redeployed. The orchestrator sends the stop signal, Spring closes its executors, `shutdownNow()` returns, and the pod still takes the full 30-second grace period to stop, because one worker catches `InterruptedException` around its `sleep`, logs it, and goes back to polling. The orchestrator then kills the process in the middle of a batch.
+
+Both teams expected a way to *make* a thread stop. Java has none that is safe. What it has is a protocol: one thread asks, and the other thread checks, cleans up and stops at a point it chooses. This section teaches that protocol: the interrupt status, which calls respond to it and how, the two correct ways to handle `InterruptedException`, and what to do with the calls that ignore interruption altogether.
+
 ### Mental model
+
+Interruption is a note slipped under a worker's door: "please stop what you are doing". Slipping the note does not touch the worker. If the worker is asleep at their desk (`sleep`), waiting by the phone (`wait`, `join`) or standing in a queue (`BlockingQueue.take`), the note wakes them up and they find it at once, as an `InterruptedException`. If the worker is busy computing, the note sits on the floor until they glance at it, and a worker who never glances never stops. If the worker is on the phone with a supplier who is not answering (a classic socket read), the note does not reach them at all; the only way to free them is to cut the line (close the socket).
+
+What the worker does with the note is their decision. A good worker who cannot finish the job tells their manager that they were asked to stop (propagates the exception), or puts the note back on the desk where the manager will see it (restores the status) before leaving. A bad worker reads the note, throws it in the bin and carries on: the request is lost, and nobody else can see it was ever made.
+
+```mermaid
+sequenceDiagram
+    participant C as Controller (cancel endpoint, shutdownNow)
+    participant W as Worker thread
+    W->>W: Thread.sleep(pause) inside the work loop
+    C->>W: worker.interrupt() sets the interrupt status
+    Note over W: sleep wakes, clears the status,<br/>throws InterruptedException
+    alt the method can declare it
+        W->>W: propagate InterruptedException to the caller
+    else run() or an interface that cannot declare it
+        W->>W: Thread.currentThread().interrupt() restores the status
+    end
+    W->>W: finally: release resources, record CANCELLED
+    W-->>C: run() returns, the thread terminates
+    C->>W: join(timeout) returns true
+```
+
+What to notice: the controller's only action is `interrupt()`, which returns at once; every decision after that (where to stop, what to clean up, what to report) is made by the worker, at a point where its own data is consistent. That is what makes interruption safe where `Thread.stop` was not.
+
 ### How it actually works
+
+**The interrupt status, and the three methods that touch it.** Every thread has one boolean, its *interrupt status* (also called the interrupt flag). `t.interrupt()` sets it; `t.isInterrupted()` reads it without changing it; the static `Thread.interrupted()` reads the *current* thread's status and clears it, so "if this method were to be called twice in succession, the second call would return false" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). In the lab, a thread that interrupts itself reads `true`, `true` from two `isInterrupted()` calls and then `true`, `false` from two `Thread.interrupted()` calls [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). The JLS defines the same action: `interrupt` sets the status to true and, if the thread is in some object's wait set, removes it from that set; `isInterrupted` observes the status, and "the static method `Thread.interrupted` may be invoked by a thread to observe and clear its own interruption status" [Doc: JLS 25 §17.2.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.3). Two details of the JDK 25 source are worth knowing. `interrupt()` writes the Java field first and then calls into the VM, "Setting the interrupt status must be done before reading nioBlocker" (the channel hook below). And interrupting a thread that is not alive "need not have any effect", but "in the JDK Reference Implementation, interruption of a thread that is not alive still records that the interrupt request was made" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java): in the lab, a thread interrupted before `start()` sees its status already set when its `run` begins [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java).
+
+**What wakes up, and why.** In HotSpot, the VM side of `interrupt()` is `JavaThread::interrupt`, which unparks three per-thread events: the one `Thread.sleep` waits on, the one `LockSupport.park` waits on ("For JSR166 LockSupport.park"), and the one monitor waits use ("For ObjectMonitor") [Src: HotSpot jdk-25-ga, javaThread.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/javaThread.cpp). A thread blocked anywhere else, such as inside a `read` system call on a socket, is not waiting on any of those events, so nothing wakes it. That one fact explains the whole table below: every call that responds to interruption is either built on sleep, park or monitor wait, or registers its own hook for the interrupt (the NIO channels).
+
+| The thread is blocked in | What `interrupt()` does | Status afterwards | Checked in the lab |
+|---|---|---|---|
+| `Thread.sleep` | wakes it; `InterruptedException` ("sleep interrupted") | cleared | yes |
+| `Object.wait` | removes it from the wait set; it re-acquires the monitor, then `InterruptedException` | cleared | yes, including the re-acquire |
+| `Thread.join` | wakes it (`join` is a `wait` loop, [§3](#3-thread-states-and-scheduling-sleep-join-and-yield)); `InterruptedException` | cleared | yes |
+| `BlockingQueue.take` and `put` (the other `java.util.concurrent` waits: [12](12-concurrency-locks-atomics-collections.md)) | wakes it; `InterruptedException` | cleared | `take` |
+| `LockSupport.park` | returns normally, no exception | still set | yes |
+| I/O on an `InterruptibleChannel` (`SocketChannel`, `FileChannel`, `Pipe`) | closes the channel; `ClosedByInterruptException` | still set | yes (a `Pipe` read) |
+| `Selector.select` | returns at once, as if `wakeup` were called | still set | yes |
+| a read or `accept` on a classic `java.net.Socket`, on a platform thread | nothing | set, unread | yes |
+| entering a `synchronized` block (`BLOCKED`) | nothing; it keeps waiting for the monitor | set, unread | yes |
+| a CPU-bound loop | nothing, unless the loop checks | set, until read | yes |
+
+The rows come from the `Thread.interrupt` Javadoc ("its interrupt status will be cleared and it will receive an `InterruptedException`" for `wait`, `join` and `sleep`; the channel is closed and the status set for an `InterruptibleChannel`; a `Selector` returns "just as if the selector's `wakeup` method were invoked"; otherwise the status is just set) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), the `LockSupport.park` Javadoc (it returns when "some other thread interrupts the current thread", or spuriously, and callers must re-check the condition) [Src: JDK 25, java.util.concurrent.locks.LockSupport](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/LockSupport.java), and the `BlockingQueue` methods' `@throws InterruptedException if interrupted while waiting` [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java). Every row was checked by blocking a thread in that call, interrupting it, and recording the exception and the status the thread saw; each call ended within 2 s of the interrupt except the classic socket read [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). An interrupt that arrives *before* the call has the same effect as one that arrives during it, because these calls check the status before they block (for `wait`, the JLS lists that check before the thread joins the wait set) [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1). In the lab `sleep(Duration.ofHours(1))` on an already interrupted thread throws "sleep interrupted" at once, and a channel read on an interrupted thread closes the channel and throws immediately, as the `InterruptibleChannel` Javadoc promises [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java) [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java).
+
+**`wait` throws only after it gets the monitor back.** The JLS is precise: the interrupt removes the thread from the wait set, and "this wait will, after re-locking m's monitor, throw `InterruptedException`" [Doc: JLS 25 §17.2.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.3). In the lab, the test holds the monitor while it interrupts a waiting thread: the waiter moves from `WAITING` to `BLOCKED` and has not thrown yet; once the test leaves its `synchronized` block, the waiter throws, and inside its `catch` it holds the monitor and its status is `false` [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). So a waiter's `catch` block runs with the lock held, and an interrupt is never a way around a lock. When an interrupt and a `notify` race, the JLS allows the thread either to return normally with the interrupt still pending or to throw, never to lose both: if it throws, "some other thread in the wait set must be notified" [Doc: JLS 25 §17.2.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.4). [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups) builds on this.
+
+**Channels register a hook; classic sockets on platform threads do not.** An `InterruptibleChannel` is interruptible by contract: if a thread blocked in its I/O is interrupted, "the channel [is] closed, the blocked thread [receives] a `ClosedByInterruptException`, and the blocked thread's interrupt status [is] set" [Src: JDK 25, java.nio.channels.InterruptibleChannel](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/channels/InterruptibleChannel.java). The mechanism is the hook that `interrupt()` reads: before blocking, `AbstractInterruptibleChannel.begin()` registers an `Interruptible` as the thread's `nioBlocker`, and `interrupt()` calls it, which closes the channel and so unblocks the system call [Src: JDK 25, java.nio.channels.spi.AbstractInterruptibleChannel](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/channels/spi/AbstractInterruptibleChannel.java) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Note the price: the channel is closed, not just the operation, so the interrupted thread cannot "retry the read"; the channel is gone for every thread that uses it. A classic `java.net.Socket` has no such hook for a platform thread: its Javadoc lists only two cases in which a read is interruptible, a socket that belongs to a `SocketChannel`, and a virtual thread on the default implementation, where the interrupt closes the socket and the read throws `SocketException` with the status set [Src: JDK 25, java.net.Socket](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/Socket.java). In the lab, a platform thread blocked in a loopback socket `read` is still blocked 300 ms after `interrupt()`, with its status set and unread; closing the socket from another thread ends the read with an `IOException` within 2 s [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). The old deprecation page already gave that advice: "if a thread is waiting on a known socket, you can close the socket to cause the thread to return immediately" [Doc: Java Thread Primitive Deprecation, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/doc-files/threadPrimitiveDeprecation.html). Any library that reads from a classic `Socket` on a platform thread inherits this behavior, which is why its read timeout matters more than any interrupt ([Failure modes](#failure-modes-and-operations-3)). How virtual threads change it is [14](14-concurrency-virtual-threads.md)'s subject.
+
+**Code that computes must ask.** Nothing interrupts a thread that is running Java code: the status is set and stays set until someone reads it [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). In the lab, a loop that never reads the status runs a million more iterations after `interrupt()`, and the thread is still alive with `isInterrupted()` true; the same work written to poll the status stops within 2 s [Lab: CancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/CancellationTest.java). Poll often enough for the cancel latency you need, but not on every tiny step; the Code below polls every 1,024 iterations.
+
+**The two correct responses to `InterruptedException`.** `InterruptedException` is a checked exception, and by the time code catches it the status has already been cleared, so the catch block holds the only remaining evidence of the request [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). There are two correct things to do with it:
+1. *Propagate it.* Declare `throws InterruptedException` and let it pass (or catch, clean up and rethrow). The method then tells every caller, in its signature, that it blocks and can be cancelled. This is right for library and service code that blocks: `Retry.withPause` below does it.
+2. *Restore the status and return.* Where the method cannot declare it (`Runnable.run`, a callback, an interface you do not own), call `Thread.currentThread().interrupt()` and end the work, so the code that owns the thread (a pool's worker loop, a framework) can see the request. The deprecation page calls it reasserting the exception: a method "not declared to throw this (checked) exception … should 'reinterrupt itself'" [Doc: Java Thread Primitive Deprecation, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/doc-files/threadPrimitiveDeprecation.html).
+
+Swallowing it (an empty `catch`, or a `catch` that logs and continues) is the bug: the status is false, the next blocking call blocks normally, and the request has vanished [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). Wrapping it into an unchecked exception is acceptable only if the status is restored first, as the adapter in [05 §9](05-java-lambdas-streams-optional.md#9-checked-exceptions-and-resources-in-lambdas-and-streams) does; how a service layer should treat it is [06 §5](06-java-exceptions-strings-io.md#5-exceptions-at-boundaries-and-uncaught-exceptions) and [Q06.14](06-java-exceptions-strings-io.md#q06-14). The mirror image is code that decides to *throw* `InterruptedException` itself after polling: it should clear the status as it throws, so that it behaves like the JDK's own blocking methods. The JDK does exactly that, `if (Thread.interrupted() … ) throw new InterruptedException();` in `AbstractQueuedSynchronizer.acquireInterruptibly` [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java). That is the one place `Thread.interrupted()` belongs; everywhere else, `isInterrupted()` reads without destroying the evidence.
+
+**Interruption is also a memory edge.** "If thread T1 interrupts thread T2, the interrupt by T1 synchronizes-with any point where any other thread (including T2) determines that T2 has been interrupted (by having an `InterruptedException` thrown or by invoking `Thread.interrupted` or `Thread.isInterrupted`)" [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4). So a reason the controller writes to a plain field *before* calling `interrupt()` (for example "cancelled by user 42") is visible to the worker once it sees the interrupt. [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) builds the happens-before rules this edge belongs to.
+
+**Why there is no forced stop.** `Thread.stop` made the target throw `ThreadDeath` wherever it happened to be, and "stopping a thread caused it to unlock all the monitors that it had locked … If any of the objects previously protected by these monitors were in an inconsistent state, other threads may have viewed these objects in an inconsistent state"; the damage "could manifest itself at any time after the actual damage occurs, even hours or days in the future" [Doc: Java Thread Primitive Deprecation, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/doc-files/threadPrimitiveDeprecation.html). Picture a transfer that debited one account and was stopped before crediting the other: the lock is released, and every other thread sees the money gone. Catching `ThreadDeath` to repair the damage was impractical, because it could be thrown almost anywhere, including inside the repair. `Thread.suspend` had the opposite flaw: it froze the target with its locks held, so "if the thread that would resume the target thread attempts to lock this monitor prior to calling resume, deadlock results" [Doc: Java Thread Primitive Deprecation, Java SE 8](https://docs.oracle.com/javase/8/docs/technotes/guides/concurrency/threadPrimitiveDeprecation.html). Interruption avoids both problems by giving the decision to the target, which stops only at points where its own state is consistent. Today `stop()` throws `UnsupportedOperationException` and `suspend()`/`resume()` no longer exist (callout below; [07 §10](07-java-modern-language-features.md#10-migration-paths-from-java-8-to-25) has the timeline). Pools and frameworks cancel the same way: `Future.cancel(true)` asks that "the thread executing this task should be interrupted" [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java), and `ExecutorService.shutdownNow()` makes "best-effort attempts" that "typical implementations" carry out with `Thread.interrupt` [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java); both rely on the tasks to respond ([13](13-concurrency-executors-and-completablefuture.md)).
+
 ### Code
+
+The first example is cancellable computation. The approach: a CPU-bound loop has no blocking call that could throw, so it reads the status itself at a regular interval, and when it finds a request it throws `InterruptedException` exactly as a JDK blocking method would.
+
+1. Every 1,024 candidates, the loop calls `Thread.interrupted()`, which reads and clears the status.
+2. If it was set, the loop throws `InterruptedException` with a message saying how far it got. Clearing while throwing keeps the JDK convention: a caller that catches the exception finds the status cleared, as it would after `sleep`.
+3. The method declares `throws InterruptedException`, so every caller must decide what cancellation means for it.
+
+```java
+package dev.interview.concurrency.m11.s04;
+
+// A CPU-bound task that can be cancelled (M11 §4). Nothing interrupts a thread that is computing: the loop must ask.
+// It polls every 1,024 candidates and, when asked to stop, throws InterruptedException after Thread.interrupted()
+// has cleared the status, the same convention as the JDK's own blocking methods.
+public final class PrimeCounter {
+
+    private static final int POLL_MASK = 1023;
+
+    private PrimeCounter() {}
+
+    public static long countPrimesBelow(long limit) throws InterruptedException {
+        long count = 0;
+        for (long candidate = 2; candidate < limit; candidate++) {
+            if ((candidate & POLL_MASK) == 0 && Thread.interrupted()) {
+                throw new InterruptedException("prime count cancelled at " + candidate);
+            }
+            if (isPrime(candidate)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    static boolean isPrime(long n) {
+        for (long divisor = 2; divisor * divisor <= n; divisor++) {
+            if (n % divisor == 0) {
+                return false;
+            }
+        }
+        return n >= 2;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s04/PrimeCounter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s04/PrimeCounter.java)</sub>
+
+Interrupted at any point, `countPrimesBelow(Long.MAX_VALUE)` throws within 2 s with the status cleared, and `countPrimesBelow(100_000)` returns 9,592 when left alone [Lab: CancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/CancellationTest.java).
+
+The second example shows the two responses side by side. The approach: a retry helper that blocks between attempts *propagates* `InterruptedException`, and the `Runnable` that uses it, which cannot declare the exception, *restores* the status.
+
+1. `Retry.withPause` catches only `IOException`. An `InterruptedException` from the attempt or from `Thread.sleep(pause)` passes through, so a cancelled caller never starts another attempt.
+2. `StockSyncTask.run` catches `InterruptedException`, calls `Thread.currentThread().interrupt()` and returns. It does not report a failure, because a cancellation is not one.
+3. A real `IOException` after the last attempt goes to the failure callback.
+
+```java
+package dev.interview.concurrency.m11.s04;
+
+import java.io.IOException;
+import java.time.Duration;
+
+// Retries an I/O call with a pause between attempts (M11 §4). It catches only IOException, so an
+// InterruptedException, from the call or from the pause, propagates: a caller that is being cancelled must not keep
+// retrying, and the declared exception tells every caller that this method can be cancelled.
+public final class Retry {
+
+    @FunctionalInterface
+    public interface Attempt<T> {
+        T call() throws IOException, InterruptedException;
+    }
+
+    private Retry() {}
+
+    public static <T> T withPause(Attempt<T> attempt, int maxAttempts, Duration pause)
+            throws IOException, InterruptedException {
+        if (maxAttempts < 1) {
+            throw new IllegalArgumentException("maxAttempts must be at least 1");
+        }
+        IOException last = null;
+        for (int i = 1; i <= maxAttempts; i++) {
+            try {
+                return attempt.call();
+            } catch (IOException e) {
+                last = e;
+            }
+            if (i < maxAttempts) {
+                Thread.sleep(pause); // throws InterruptedException at once if the thread is interrupted
+            }
+        }
+        throw last;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s04/Retry.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s04/Retry.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s04;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
+
+// A Runnable boundary (M11 §4): run() cannot declare InterruptedException, so it catches it, restores the interrupt
+// status for the code that owns the thread, and returns. A cancellation is not a failure, so it is not reported as one.
+public final class StockSyncTask implements Runnable {
+
+    private static final int MAX_ATTEMPTS = 5;
+    private static final Duration PAUSE = Duration.ofSeconds(1);
+
+    private final Retry.Attempt<Integer> fetchStock;
+    private final IntConsumer onStock;
+    private final Consumer<IOException> onFailure;
+
+    public StockSyncTask(Retry.Attempt<Integer> fetchStock, IntConsumer onStock, Consumer<IOException> onFailure) {
+        this.fetchStock = fetchStock;
+        this.onStock = onStock;
+        this.onFailure = onFailure;
+    }
+
+    @Override
+    public void run() {
+        try {
+            onStock.accept(Retry.withPause(fetchStock, MAX_ATTEMPTS, PAUSE));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // cannot rethrow from run(): keep the request visible to the owner
+        } catch (IOException e) {
+            onFailure.accept(e);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s04/StockSyncTask.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s04/StockSyncTask.java)</sub>
+
+In the lab, a `StockSyncTask` whose inventory call always fails is interrupted during its first one-second pause: it ends within 2 s, after one attempt, without calling the failure callback, and the thread's status is `true` after `run()` returns; a `Runnable` that swallows the exception leaves it `false` [Lab: CancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/CancellationTest.java) [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). Catching `Exception` instead of `IOException` in `Retry` would catch the `InterruptedException` too, and the loop would retry a cancelled call; the narrow `catch` is what makes the helper cancellable.
+
+The third example handles a call that ignores interruption. The approach: own the resource the thread is blocked on, and cancel by closing it.
+
+1. The reader runs on its own platform thread and reads lines from a classic `Socket` until the stream ends.
+2. `cancel()` interrupts the thread, which covers any code that checks the status, and then closes the socket, which is what actually unblocks the read.
+3. The read then fails with an `IOException`, the `try`-with-resources closes the reader, and the thread ends.
+
+```java
+package dev.interview.concurrency.m11.s04;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.function.Consumer;
+
+// Reads lines from a classic java.net.Socket on its own platform thread (M11 §4). Thread.interrupt() does not unblock
+// a platform thread that is blocked in a read on such a socket, so cancel() also closes the socket: the blocked read
+// then fails with an IOException and the thread ends.
+public final class SocketLineReader {
+
+    private final Socket socket;
+    private final Consumer<String> onLine;
+    private final Thread thread;
+
+    public SocketLineReader(String name, Socket socket, Consumer<String> onLine) {
+        this.socket = socket;
+        this.onLine = onLine;
+        this.thread = Thread.ofPlatform().name(name).daemon(true).unstarted(this::readLines);
+    }
+
+    public Thread start() {
+        thread.start();
+        return thread;
+    }
+
+    public void cancel() {
+        thread.interrupt(); // enough for code that checks the status, not for the blocked read
+        try {
+            socket.close(); // this is what unblocks the read
+        } catch (IOException e) {
+            // already closed: nothing left to unblock
+        }
+    }
+
+    private void readLines() {
+        try (BufferedReader in =
+                new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))) {
+            for (String line = in.readLine(); line != null; line = in.readLine()) {
+                onLine.accept(line);
+            }
+        } catch (IOException e) {
+            // the socket was closed by cancel() or by the peer: the reader ends
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s04/SocketLineReader.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s04/SocketLineReader.java)</sub>
+
+In the lab, the reader delivers two lines, then sits in a native read; a bare `interrupt()` leaves it blocked for the 300 ms the test waits, and `cancel()` ends it within 2 s [Lab: CancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/CancellationTest.java). [Exercise 11.1](#ex11-1) combines all three techniques in one cancellable worker.
+
 ### Failure modes and operations
+
+- **A swallowed `InterruptedException`.** A `catch` that logs and continues, or an empty one, clears the only record of the request [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). The thread goes back to its next `sleep` or `take` and blocks normally. Under load nothing looks wrong; at shutdown, `shutdownNow()` returns and `awaitTermination` times out, and at deployment the old instance runs until the orchestrator's grace period ends and kills it, possibly mid-batch ([06 §5](06-java-exceptions-strings-io.md#5-exceptions-at-boundaries-and-uncaught-exceptions) has the executor side). The evidence is a thread dump of the stuck process: the worker is back in `TIMED_WAITING (sleeping)` or parked in `take` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), and the log shows "interrupted" lines followed by more work. [Q11.10](#q11-10) works through this incident.
+- **`catch (Exception e)` around blocking code.** It catches `InterruptedException` with everything else, so a retry or error-handling loop treats a cancellation as a transient failure and tries again. Catch the specific exceptions you can handle, and let `InterruptedException` propagate or handle it first.
+- **The wrong method for reading the status.** `Thread.interrupted()` clears the status, so calling it "just to check" destroys the request for every component further up the stack [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). Use `Thread.currentThread().isInterrupted()` to check, and `Thread.interrupted()` only right before throwing `InterruptedException`.
+- **Blocking reads with no timeout.** A platform thread in a classic socket read ignores interruption [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java), so a peer that stops sending holds the thread until the connection is closed. Cancelling a `Future` or shutting down its pool does not help. Set a read timeout: `Socket.setSoTimeout` makes "a `read()` call on the `InputStream` associated with this `Socket` … block for only this amount of time", then throw `SocketTimeoutException`, and "a timeout of zero is interpreted as an infinite timeout" [Src: JDK 25, java.net.Socket](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/Socket.java). Set the equivalent read timeout on every client library that offers one.
+- **An interrupt that closes a shared channel.** Interrupting a thread during I/O on an `InterruptibleChannel` closes the channel for everyone [Src: JDK 25, java.nio.channels.InterruptibleChannel](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/channels/InterruptibleChannel.java) [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). A `FileChannel` shared by several request threads breaks for all of them when one request is cancelled. Give each cancellable task its own channel, or reopen on `ClosedByInterruptException`.
+- **Cancel latency of computing code.** A loop that polls the status every N iterations stops within N iterations of the request; a loop that calls a long library routine between polls stops only when the routine returns. Size N for the cancel latency you need, and remember that a call into code that never polls cannot be stopped by an interrupt until it returns.
+
+> [!WARNING]
+> **Legacy / deprecated.** *`Thread.stop()`* [Deprecated for removal since Java 18 — use interrupt()]: "terminally deprecated in this release so that it can be degraded in a future release and eventually removed" [Doc: JDK 18 release notes](https://www.oracle.com/java/technologies/javase/18-relnote-issues.html); since Java 20, "the method has been changed to throw `UnsupportedOperationException`", and `ThreadDeath` is deprecated for removal [Doc: JDK 20 release notes](https://www.oracle.com/java/technologies/javase/20-relnote-issues.html). *`Thread.suspend()` and `resume()`* [Removed in Java 23]: degraded to throw `UnsupportedOperationException` in Java 20 and removed in Java 23, so old bytecode that calls them fails with `NoSuchMethodError` [Doc: JDK 23 release notes](https://www.oracle.com/java/technologies/javase/23-relnote-issues.html). The `ThreadGroup` versions went the same way ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). Migration: replace `stop` with an interrupt (plus a `volatile` flag if the loop also needs a reason, [§9](#9-volatile-visibility-and-ordering-without-atomicity)) that the target checks at safe points, close the resource for a thread blocked in classic I/O, and replace `suspend`/`resume` with a state the target waits on (`wait`/`notifyAll`, [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups), or a lock and condition, [12](12-concurrency-locks-atomics-collections.md)).
+
+> [!NOTE]
+> **Version notes.** Java 1.2: `stop`, `suspend` and `resume` deprecated ("since Java 1.2 (1998)", "since JDK 1.2 (1998)") [Doc: JDK 18 release notes](https://www.oracle.com/java/technologies/javase/18-relnote-issues.html) [Doc: JDK 20 release notes](https://www.oracle.com/java/technologies/javase/20-relnote-issues.html). Java 1.4: NIO channels with `InterruptibleChannel` (`@since 1.4`) [Src: JDK 25, java.nio.channels.InterruptibleChannel](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/channels/InterruptibleChannel.java). Java 13: `Socket` and `ServerSocket` reimplemented on an NIO-based implementation that is "easy to adapt to work with user-mode threads" [Final since Java 13, JEP 353](https://openjdk.org/jeps/353); a platform thread blocked in a classic socket read still ignores interruption in Java 25 [Src: JDK 25, java.net.Socket](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/Socket.java). Java 18: `Thread.stop` terminally deprecated [Doc: JDK 18 release notes](https://www.oracle.com/java/technologies/javase/18-relnote-issues.html). Java 20: `Thread.stop` throws `UnsupportedOperationException`; `suspend` and `resume` degraded the same way [Doc: JDK 20 release notes](https://www.oracle.com/java/technologies/javase/20-relnote-issues.html). Java 21: virtual threads [Final since Java 21, JEP 444]; on a virtual thread, an interrupt wakes a classic socket read and closes the socket [Src: JDK 25, java.net.Socket](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/Socket.java) ([14](14-concurrency-virtual-threads.md)). Java 23: `suspend` and `resume` removed [Doc: JDK 23 release notes](https://www.oracle.com/java/technologies/javase/23-relnote-issues.html).
+
 ### Best practices and anti-patterns
+
+- **Treat `interrupt()` as a request and design every long task to honor it**, because Java has no safe way to force a thread to stop and `Thread.stop` no longer works [Doc: JDK 20 release notes](https://www.oracle.com/java/technologies/javase/20-relnote-issues.html).
+- **Propagate `InterruptedException` from methods that block, by declaring it**, because the signature then tells every caller that the method can be cancelled and lets the owner of the thread decide.
+- **Where you cannot declare it, restore the status with `Thread.currentThread().interrupt()` and return**, because catching the exception cleared the status and the owner of the thread can no longer see the request.
+- **Never swallow it, and never report a cancellation as an error**, because a swallowed interrupt makes shutdown hang, and an error log for every cancelled task trains people to ignore error logs.
+- **Check with `isInterrupted()`, and use `Thread.interrupted()` only when you are about to throw `InterruptedException`**, because `Thread.interrupted()` clears the status as it reads it.
+- **Do cleanup in `finally`, not in the `catch` for `InterruptedException`**, because cancellation is only one of the ways the work can end, and the cleanup must run for all of them.
+- **Close the resource to cancel a thread blocked in non-interruptible I/O, and set a timeout on every blocking read**, because a classic socket read on a platform thread ignores `interrupt()`.
+- **Interrupt only threads you own** (your worker, a `Future` you submitted), because the status of a pool thread or a framework thread belongs to the code that runs it; cancel someone else's work through its API (`Future.cancel`, `shutdownNow`, [13](13-concurrency-executors-and-completablefuture.md)).
+- **Security:** set read timeouts on every socket that talks to a peer you do not control, because a thread blocked in a classic read cannot be interrupted, and a client that opens connections and sends nothing (a slow-read attack) can hold one platform thread per connection until the pool is exhausted; the deprecation page names "deliberate denial-of-service attacks" among the cases interruption cannot handle [Doc: Java Thread Primitive Deprecation, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/doc-files/threadPrimitiveDeprecation.html).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-04 -->
+
+- **"`interrupt()` stops the thread."** Correction: it sets a status and wakes a few kinds of blocking call; a thread that computes, or that is blocked in classic socket I/O, keeps going [Lab: CancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/CancellationTest.java) [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). Why it exists: the method name sounds like an action on the thread, and `Thread.stop` once was one.
+- **"Catching `InterruptedException` and logging it is handling it."** Correction: the status was cleared when the exception was thrown, so after the log line nobody can tell the thread was asked to stop [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); propagate it or restore the status. Why it exists: it is a checked exception that appears around every `sleep`, IDEs generate a `catch` that prints the stack trace, and "handle checked exceptions" is read as "catch them".
+- **"Every blocking call responds to interrupt."** Correction: `sleep`, `wait`, `join`, parking and interruptible channels do; a classic `Socket` read on a platform thread does not, and neither does a `synchronized` block that is waiting for a monitor (`BLOCKED`): in the lab, the interrupted thread keeps waiting for the lock and enters it later with the status still set [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). Why it exists: most of the blocking calls people use daily in tests (`sleep`, `join`, queues) do respond.
+- **"`Thread.interrupted()` and `isInterrupted()` are the same check."** Correction: the static `interrupted()` tests the current thread and clears the status; `isInterrupted()` tests any thread and leaves it unchanged [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). Why it exists: the names differ by two letters, and both return the same `true` the first time.
+- **"After an interrupt, the waiting thread jumps out of `wait()` at once."** Correction: it must re-acquire the monitor first, so it stays `BLOCKED` while another thread holds it, and its `catch` runs with the lock held [Doc: JLS 25 §17.2.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.3) [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). Why it exists: for `sleep` and `join`, which hold no monitor of their own, the exception does arrive at once.
+- **"An interrupted thread goes to the ready state and gets the exception later."** Correction: a thread interrupted in `sleep`, `wait` or `join` wakes up and throws `InterruptedException` from that call with the status cleared; there is no separate "ready" state, and a runnable thread gets no exception at all [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Why it exists: operating-system state diagrams with a "ready" state were copied into Java tutorials ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)).
+
+Drilled in [Q11.09](#q11-09), [Q11.10](#q11-10) and [Q11.11](#q11-11).
 
 ## 5. Race conditions and atomicity: check-then-act and read-modify-write
 <!-- TASK: SEC-M11-05 -->
