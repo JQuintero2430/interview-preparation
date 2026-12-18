@@ -117,6 +117,7 @@ Latest = newest GA found on 2026-10-25. "Managed by Boot 4.1.2" = value in `spri
 
 | Feature | JEP | JDK 21 | JDK 25 (latest LTS) | JDK 26 | JDK 27 (latest release) |
 |---|---|---|---|---|---|
+| Variable handles (`VarHandle` access modes and fences) | 193 (Closed/Delivered, release 9; openjdk.org/jeps/193, checked 2026-12-18) | final | final | not re-read | not re-read |
 | Spin-wait hint `Thread.onSpinWait()` | 285 (Closed/Delivered, release 9; openjdk.org/jeps/285, checked 2026-12-17) | final | final | not re-read | not re-read |
 | Reimplemented legacy socket API (`Socket`, `ServerSocket` on `NioSocketImpl`) | 353 (Closed/Delivered, release 13; openjdk.org/jeps/353, checked 2026-12-17) | final | final | not re-read | not re-read |
 | Virtual threads | 444 (Closed/Delivered, release 21) | final | final | final | final |

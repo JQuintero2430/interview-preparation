@@ -2017,15 +2017,301 @@ In the lab, `take` on an empty buffer leaves the consumer `WAITING` until a `put
 Drilled in [Q11.08](#q11-08), [Q11.17](#q11-17) and [Q11.18](#q11-18), and in [Exercise 11.2](#ex11-2).
 
 ## 8. The Java Memory Model: visibility, reordering and happens-before
-<!-- TASK: SEC-M11-08 -->
+<!-- ledger: honeywell-optum-md-01-24 -->
 ### The problem it solves
+
+A pricing service keeps its discount rules in memory. A loader thread rebuilds them every few minutes: it fills a fresh table, then sets a plain `boolean loaded = true` so that request threads know they can read it. Request threads check `loaded` and, when it is set, read the table. Every test passes, on every laptop, for months. Then the service moves to a larger machine with a different processor, and a handful of requests a day price orders with no discount at all: they saw `loaded == true` and an empty table. In the same release, a shutdown hook sets a plain `stopping` flag, and one background worker keeps running until the orchestrator kills the pod. Nobody can reproduce either bug under a debugger.
+
+Neither bug is the atomicity problem of [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write): each read and each write is a single action that no other thread can interleave with. The problem is that one thread wrote and another thread read, and nothing in the program said that the read must come *after* the write in any sense the platform has to respect. Java's answer is a specification, the **Java Memory Model** (JMM, JLS chapter 17), which says exactly which writes a read is allowed to see. It does not describe caches or CPUs. It gives one rule set, *happens-before*, which every JVM on every processor must honor, and it promises that a program that follows the rules behaves as if its threads simply took turns. Interviewers use this section to separate people who have memorized "use `volatile`" from people who can explain *why* the loader above is broken and prove that a fix is correct.
+
 ### Mental model
+
+Picture each thread as an employee working from a private notebook in a shared office. They copy figures from the office whiteboard into the notebook, work from the notebook, and copy results back to the whiteboard when it suits them, in whatever order is convenient. Two employees can work on the same figures for hours and never see each other's latest numbers. The office has exactly one kind of reliable communication: a **hand-off** that both people take part in. Employee A finishes writing, then *releases* something (puts the key back on the hook, drops a note in the mailbox, ends their shift); employee B later *acquires* that same thing (takes the key from the hook, opens the mailbox, sees A has gone home). Everything A wrote before the release is guaranteed to be in front of B after the acquire. Without such a hand-off, B may see any mix of old and new figures, in any order, or the old ones forever.
+
+The notebook is a picture, not the mechanism: real reorderings come from the JIT compiler and from the processor as much as from caches, and the JMM deliberately says nothing about any of them. What the picture gets right is the rule: **visibility is not about time, it is about hand-offs.** A write that happened "a second ago" on the wall clock is not guaranteed to be seen; a write that is linked to the read by a chain of hand-offs is.
+
+```mermaid
+flowchart LR
+    subgraph A["thread A (writer)"]
+        A1["data = 42"] -->|program order| A2["ready = true"]
+        A2 -->|program order| A3["unlock m"]
+    end
+    subgraph B["thread B (reader)"]
+        B1["lock m"] -->|program order| B2["read ready: true"]
+        B2 -->|program order| B3["read data: 42"]
+    end
+    A3 -->|"synchronizes-with (same monitor m)"| B1
+```
+
+What to notice: the only arrow between the threads is the unlock of `m` to the later lock of `m`, and it is enough, because happens-before is transitive: `data = 42` → `unlock m` → `lock m` → `read data`. Remove that one arrow (no lock, as in `RacyHandoff` below) and no chain connects the write of `data` to its read, so the read may see `0`.
+
 ### How it actually works
+
+**Why programs get reordered.** The JLS opens its memory-model section with a two-thread example. Initially `A == B == 0`; thread 1 runs `r2 = A; B = 1;` and thread 2 runs `r1 = B; A = 2;`. The result `r2 == 2` and `r1 == 1` looks impossible, since each thread would have to read a value the other writes later. It is allowed: "compilers are allowed to reorder the instructions in either thread, when this does not affect the execution of that thread in isolation", and once thread 1's two statements are swapped the result is easy to produce. The JLS names the sources: "A Just-In-Time compiler in a Java Virtual Machine implementation may rearrange code, or the processor. In addition, the memory hierarchy of the architecture on which a Java Virtual Machine implementation is run may make it appear as if code is being reordered. In this chapter, we shall refer to anything that can reorder code as a compiler" [Doc: JLS 25 §17.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4). Its second example shows a compiler reusing a value it already read (forward substitution), so that from another thread's point of view `p.x` "has changed from 0 to 3 and then changed back". The model does not forbid these optimizations; it restricts which *results* a program may show: "An implementation is free to produce any code it likes, as long as all resulting executions of a program produce a result that can be predicted by the memory model" [Doc: JLS 25 §17.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4). A loop that re-reads a plain flag is the classic victim: the compiler may read it once and keep the value, so the loop never ends ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield) quotes the JLS's own `while (!this.done)` example [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3)).
+
+**Store buffers, in one paragraph.** HotSpot's own source describes the hardware side for the most common server processors. A *total store order* (TSO) machine, the model x86 follows, can be seen "as an abstract machine where loads are executed immediately when encountered (hence loadload reordering not happening) but enqueues stores in a FIFO queue for asynchronous serialization (neither storestore or loadstore reordering happening). The only reordering happening is storeload due to the queue asynchronously serializing stores" [Src: HotSpot jdk-25-ga, orderAccess.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/orderAccess.hpp). That one reordering is enough to produce the JLS's next surprise: with `B = 1; r2 = A;` in one thread and `A = 2; r1 = B;` in the other, both reads can return 0, because each thread's store is still in its queue when it loads the other variable; the JLS lists that outcome as "allowed by happens-before consistency, but not sequential consistency" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Weaker processors reorder more, and compilers reorder on every processor. The JMM is written so that a programmer never has to know which.
+
+**Layer 1: actions, program order, and the synchronization order.** The model is about *shared variables*: "All instance fields, static fields, and array elements are stored in heap memory"; local variables and parameters "are never shared between threads and are unaffected by the memory model", and two accesses to the same variable are *conflicting* "if at least one of the accesses is a write" [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1). Threads perform *inter-thread actions*: plain reads and writes, and *synchronization actions*: volatile reads and writes, locks and unlocks of monitors, the first and last action of a thread, and actions that start a thread or detect that it ended [Doc: JLS 25 §17.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.2). Each thread's actions have a *program order*, the order its own code says. All synchronization actions of an execution form one *synchronization order*, a total order consistent with each thread's program order [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3) [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4). Plain reads and writes are deliberately left out of that total order: that freedom is what lets compilers and processors optimize them.
+
+**The edges between threads: *synchronizes-with*.** Synchronization actions create the only links between threads. The JLS lists them [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4):
+- "An unlock action on monitor *m* synchronizes-with all subsequent lock actions on *m*" ("subsequent" in the synchronization order), the edge [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy) relies on.
+- "A write to a volatile variable *v* synchronizes-with all subsequent reads of *v* by any thread" ([§9](#9-volatile-visibility-and-ordering-without-atomicity)).
+- "An action that starts a thread synchronizes-with the first action in the thread it starts."
+- "The write of the default value (zero, false, or null) to each variable synchronizes-with the first action in every thread", which is why no thread can see a field from "before" its object existed: conceptually, "every object is created at the start of the program with its default initialized values".
+- "The final action in a thread T1 synchronizes-with any action in another thread T2 that detects that T1 has terminated", by `T1.isAlive()` or `T1.join()` ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)).
+- An interrupt "synchronizes-with any point where any other thread (including T2) determines that T2 has been interrupted" ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)).
+
+"The source of a synchronizes-with edge is called a *release*, and the destination is called an *acquire*" [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4): the two words the notebook picture used, and the vocabulary of `VarHandle` and of C++ that interviewers borrow.
+
+**Layer 2: happens-before.** "If one action *happens-before* another, then the first is visible to and ordered before the second." The relation is built from three rules: actions of one thread in program order; every synchronizes-with edge; and transitivity ("if hb(x, y) and hb(y, z), then hb(x, z)"). There is one historical extra: "a happens-before edge from the end of a constructor of an object to the start of a finalizer" for that object, which matters only to finalization ([09 §7](09-jvm-garbage-collection.md#7-reference-types-cleaner-and-the-end-of-finalization) covers its removal path). The JLS then spells out the consequences every Java developer uses: an unlock happens-before every subsequent lock of that monitor; a `volatile` write happens-before every subsequent read of that field; "a call to `start()` on a thread happens-before any actions in the started thread"; "all actions in a thread happen-before any other thread successfully returns from a `join()` on that thread"; and "the default initialization of any object happens-before any other actions (other than default-writes) of a program" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). The `wait` methods behave through their lock and unlock actions ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)); `sleep` and `yield` have none ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)).
+
+**Happens-before is not "earlier in time".** The JLS is explicit: "the presence of a happens-before relationship between two actions does not necessarily imply that they have to take place in that order in an implementation. If the reordering produces results consistent with a legal execution, it is not illegal." And the other way round: "Writes in one thread that are in a data race with reads in another thread may, for example, appear to occur out of order to those reads" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). A write that ran a full second before a read on the wall clock, with no edge between them, gives no guarantee at all; a write and a read linked by an edge are ordered whatever the clock says. Happens-before is a promise about *what can be observed*, not a timeline.
+
+**Which write may a read see?** A read *r* of variable *v* "is allowed to observe a write *w* to *v*" if *r* does not happen-before *w* and "there is no intervening write *w'* to *v*" with hb(*w*, *w'*) and hb(*w'*, *r*). "Informally, a read *r* is allowed to see the result of a write *w* if there is no happens-before ordering to prevent that read" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Two consequences decide most interview questions:
+- If the only writes to *v* are the default write and *w*, and hb(*w*, *r*), then *r* must see *w*: the default write is hidden behind *w*, which is "intervening".
+- If some write to *v* is not ordered with *r* either way (a data race), *r* may see it *or* the older value. That is the whole explanation of the stale read: not a cache that "has not refreshed yet", but a read that the rules allow to see an older write.
+
+**How to prove that a read sees a write.** This is the method interviewers want to hear, and the one [Exercise 11.3](#ex11-3) asks for in writing:
+1. Name the write *w* and the read *r*, and the threads they run in.
+2. Find a chain from *w* to *r*: program order inside the writer up to a release (an unlock, a `volatile` write, `start`, the thread's end, a `java.util.concurrent` "release" such as `put` or `submit`), a synchronizes-with edge to the matching acquire in the reader (a lock of the *same* monitor, a read of the *same* `volatile`, the started thread's first action, `join`, `take`, `get`), then program order inside the reader up to *r*.
+3. Check that every other write to the same variable is ordered before *w* or after *r*; if one is unordered, the program has a data race on that variable and *r* may see either value.
+
+No chain, no guarantee, whatever the timing.
+
+**Edges from `java.util.concurrent`.** The concurrency library adds edges of its own, stated in the package documentation: "Actions in a thread prior to placing an object into any concurrent collection happen-before actions subsequent to the access or removal of that element from the collection in another thread"; "Actions in a thread prior to the submission of a `Runnable` to an `Executor` happen-before its execution begins. Similarly for `Callable`s submitted to an `ExecutorService`"; "Actions taken by the asynchronous computation represented by a `Future` happen-before actions subsequent to the retrieval of the result via `Future.get()` in another thread"; releasing synchronizer methods (`Lock.unlock`, `Semaphore.release`, `CountDownLatch.countDown`) happen-before a successful acquiring method on the same object (`Lock.lock`, `Semaphore.acquire`, `Condition.await`, `CountDownLatch.await`); and similar rules for `Exchanger`, `CyclicBarrier` and `Phaser` [Doc: java.util.concurrent package summary, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility). That is why handing an object to a pool, or through a `BlockingQueue`, needs no `volatile` on its fields. The classes themselves are [12](12-concurrency-locks-atomics-collections.md)'s and [13](13-concurrency-executors-and-completablefuture.md)'s; the edges are this section's.
+
+**Layer 3: the guarantee for correct programs.** With happens-before, the JLS defines the term [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) introduced: "When a program contains two conflicting accesses (§17.4.1) that are not ordered by a happens-before relationship, it is said to contain a *data race*." A program is *correctly synchronized* "if and only if all sequentially consistent executions are free of data races", and then comes the sentence the whole model exists for: "If a program is correctly synchronized, then all executions of the program will appear to be sequentially consistent" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). *Sequential consistency* is the intuitive model: all actions in one total order consistent with each thread's program order, "each individual action is atomic and is immediately visible to every thread" [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3). The JLS calls the guarantee "extremely strong": "Programmers do not need to reason about reorderings to determine that their code contains data races". In practice: make every conflicting access ordered by happens-before, and you may reason as if the threads took turns. This is often called the *data-race-free* (DRF) guarantee. It is not a guarantee of correctness: "Sequential consistency and/or freedom from data races still allows errors arising from groups of operations that need to be perceived atomically and are not" [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3); [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)'s check-then-act is still wrong in a program without a single data race.
+
+**What a racy program may do, and what it may not.** Once a program has a data race, its reads may see stale values and its writes may appear out of order to other threads, as above. The model still has floors:
+- *No values out of thin air.* The JLS shows that happens-before consistency alone would let `r1 = x; if (r1 != 0) y = 1;` and `r2 = y; if (r2 != 0) x = 1;` justify each other's writes, a value with "no first cause"; the causality rules of §17.4.8 exist to forbid that [Doc: JLS 25 §17.4.8](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.8). Every value a racy read returns was written by some write to that variable (or is its default). The formal commit procedure behind this is not interview material.
+- *No broken JVM invariants.* "The semantics of operations other than inter-thread actions, such as reads of array lengths …, executions of checked casts …, and invocations of virtual methods …, are not directly affected by data races. Therefore, a data race cannot cause incorrect behavior such as returning the wrong length for an array" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). A race corrupts your data, never the type system.
+- *No word tearing.* "Every field and array element is considered distinct; updates to one field or element must not interact with reads or updates of any other field or element. In particular, two threads that update adjacent elements of a byte array separately must not interfere" [Doc: JLS 25 §17.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6).
+- *One exception to "a read sees some whole write": 64-bit primitives.* "A single write to a non-volatile `long` or `double` value is treated as two separate writes: one to each 32-bit half", so a racy reader may combine halves of two writes. "Writes and reads of volatile `long` and `double` values are always atomic", and "writes to and reads of references are always atomic, regardless of whether they are implemented as 32-bit or 64-bit values". Splitting is "implementation-specific", and the JLS asks programmers "to declare shared 64-bit values as volatile or synchronize their programs correctly" [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7) ([Q11.23](#q11-23)).
+
+**Three questions, not one.** Every shared variable raises three separate questions, and a tool can answer one without the others:
+
+| Mechanism | Atomicity of one read or write | Atomicity of a compound action (`x++`, check-then-act) | Visibility and ordering across threads |
+|---|---|---|---|
+| Plain field | yes, except non-`volatile` `long` and `double` [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7) | no | none without an edge from elsewhere [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) |
+| `volatile` field | yes, `long` and `double` included [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7) | no ([§9](#9-volatile-visibility-and-ordering-without-atomicity)) | write → every later read of that field [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) |
+| `synchronized` on one monitor | yes | yes, for code that takes the same monitor ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)) | unlock → every later lock of that monitor [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) |
+| `Thread.start` / `join` | not applicable | not applicable | `start()` → the new thread; the thread's actions → return from `join()` [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) |
+| `java.util.concurrent` hand-off | per class | per method (12) | release method → matching acquire method [Doc: java.util.concurrent, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility) |
+
+`final` fields have their own rule for objects shared without any edge ([§10](#10-safe-publication-final-fields-and-double-checked-locking), JLS §17.5), and atomics and `VarHandle` give single-variable atomic updates ([12](12-concurrency-locks-atomics-collections.md)).
+
+**Below `volatile`: `VarHandle` access modes and fences.** Since Java 9, `java.lang.invoke.VarHandle` gives finer control over one variable. Its Javadoc defines four strengths: "*Plain* read (`get`) and write (`set`) accesses are guaranteed to be bitwise atomic only for references and for primitive values of at most 32 bits, and impose no observable ordering constraints with respect to threads other than the executing thread. *Opaque* operations are bitwise atomic and coherently ordered with respect to accesses to the same variable. In addition to obeying Opaque properties, *Acquire* mode reads and their subsequent accesses are ordered after matching *Release* mode writes and their previous accesses. In addition to obeying Acquire and Release properties, all *Volatile* operations are totally ordered with respect to each other" [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). It also has static fences (`fullFence`, `acquireFence`, `releaseFence`, `loadLoadFence`, `storeStoreFence`), and it describes `getAcquire` and `setRelease` as having effects "compatible with `memory_order_acquire`" and "`memory_order_release`" in C and C++ terms [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). These modes are for library authors who have proved that a weaker ordering is enough; application code uses locks, `volatile` and the concurrent classes. [12](12-concurrency-locks-atomics-collections.md) teaches the API.
+
 ### Code
+
+The first example puts the JLS's reordering example into an object, twice: once with a data race and once with a lock. The approach: one interface, two implementations with the same two fields, so the only difference is the happens-before edge.
+
+1. `Handoff` declares `publish(int)` for the writer and `poll()` for the reader. It refuses `0`, because `0` is the default value every thread may see and would hide the difference.
+2. `RacyHandoff` writes `data` and then `ready` as plain fields. A reader that sees `ready == true` has no edge to the write of `data`.
+3. `LockedHandoff` makes the same writes and reads while holding one private monitor. The writer's unlock synchronizes-with the reader's later lock, which gives the chain the diagram above shows.
+
+```java
+package dev.interview.concurrency.m11.s08;
+
+import java.util.OptionalInt;
+
+// One value handed from a writer thread to a reader thread (M11 §8): the writer calls publish once, readers poll until
+// a value is present. RacyHandoff and LockedHandoff implement it with the same two fields, without and with a
+// happens-before edge between the writer and the reader.
+public interface Handoff {
+
+    // Publishes value. 0 is refused because it is the default value every thread may see (JLS §17.4.4), so a reader
+    // that got 0 could not tell "the default" from "the value".
+    void publish(int value);
+
+    // The published value, or empty while this thread does not see the ready flag set.
+    OptionalInt poll();
+
+    static int requireNonDefault(int value) {
+        if (value == 0) {
+            throw new IllegalArgumentException("0 is the default value of an int field; publish a non-zero value");
+        }
+        return value;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s08/Handoff.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s08/Handoff.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s08;
+
+import java.util.OptionalInt;
+
+// BROKEN on purpose (M11 §8): two plain fields written by one thread and read by another, with no happens-before edge
+// between the write and the read. That is a data race (JLS §17.4.5). A reader that sees ready == true may still see
+// data == 0, because nothing orders the two writes as another thread sees them; and a reader that keeps polling may
+// never see ready change at all (JLS §17.3). LockedHandoff is the fix; §9 shows the volatile fix.
+public final class RacyHandoff implements Handoff {
+
+    private int data; // plain: no lock, no volatile
+    private boolean ready; // plain: no lock, no volatile
+
+    @Override
+    public void publish(int value) {
+        int checked = Handoff.requireNonDefault(value);
+        data = checked;
+        ready = true;
+    }
+
+    @Override
+    public OptionalInt poll() {
+        return ready ? OptionalInt.of(data) : OptionalInt.empty();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s08/RacyHandoff.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s08/RacyHandoff.java)</sub>
+
+What may `RacyHandoff.poll()` return to a reader thread while another thread calls `publish(42)`? The writes of `data` and `ready` are each in a data race with the reads, so each read may see the default write or the writer's write [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5): empty (`ready` seen as `false`), `0` (`ready` seen as `true`, `data` still the default) or `42`. Nothing else: no value comes out of thin air [Doc: JLS 25 §17.4.8](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.8), and an `int` is never torn [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7). A reader that polls in a loop may also see empty forever [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). The lab asserts exactly that permitted set, with a reader that gives up after 200 ms: in every repetition the result was one of the three, and the test does not claim that `0` ever shows up [Lab: HandoffTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s08/HandoffTest.java). A test that asserted the bad outcome would be flaky by design: the JMM permits it, no JVM is obliged to produce it ([STYLE-GUIDE §7.5](../STYLE-GUIDE.md#75-nondeterministic-behavior)).
+
+```java
+package dev.interview.concurrency.m11.s08;
+
+import java.util.OptionalInt;
+
+// The fix for RacyHandoff (M11 §8): the same two plain fields, now written and read only while holding one private
+// monitor. The writer's unlock happens-before every later lock of the same monitor (JLS §17.4.5), so a reader whose
+// lock comes after that unlock sees ready == true and, through program order and transitivity, data as well.
+public final class LockedHandoff implements Handoff {
+
+    private final Object lock = new Object();
+    private int data; // guarded by lock
+    private boolean ready; // guarded by lock
+
+    @Override
+    public void publish(int value) {
+        int checked = Handoff.requireNonDefault(value);
+        synchronized (lock) {
+            data = checked;
+            ready = true;
+        } // unlock: the release end of the edge
+    }
+
+    @Override
+    public OptionalInt poll() {
+        synchronized (lock) { // lock: the acquire end of the edge
+            return ready ? OptionalInt.of(data) : OptionalInt.empty();
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s08/LockedHandoff.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s08/LockedHandoff.java)</sub>
+
+The proof, in the three steps above: the write `data = 42` comes before the unlock in the writer's program order; the unlock synchronizes-with every later lock of `lock`; in the reader, the lock comes before the reads in program order; the only other write to `data` is the default write, which happens-before everything. So a reader whose lock follows the writer's unlock sees `ready == true` and must see `data == 42`; a reader whose lock comes first sees `ready == false` and returns empty. `0` is impossible. In the lab, a writer and a reader released together by a barrier ran 50 times; the reader polled until it saw a value, and the value was `42` every time [Lab: HandoffTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s08/HandoffTest.java). The repetitions show the invariant holding on one machine; the guarantee comes from the JLS, not from the count.
+
+The second example uses the edges that need no lock and no `volatile` at all. The approach: move plain arrays between threads using only `start`, `join`, and an executor, so each assertion depends on one named edge.
+
+1. `sumOnNewThread` receives an array the caller filled, starts a thread that sums it into a one-element array, and joins it. The `start` edge makes the input visible to the new thread; the `join` edge makes the result visible to the caller.
+2. `filledOnNewThread` lets the new thread allocate and fill the array; the caller reads even the reference only after `join` returns.
+3. `doubledOnPool` submits a task that reads the caller's input and writes an output array, then waits on `Future.get()`. The task returns nothing: the output reaches the caller only through the `submit` and `get` edges of the `java.util.concurrent` documentation.
+
+```java
+package dev.interview.concurrency.m11.s08;
+
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+
+// Plain arrays moved between threads by the happens-before edges of Thread.start, Thread.join, and an executor's
+// submit and Future.get (M11 §8). No field or array here is volatile and no code locks: each read sees the write it
+// needs only because a JLS rule (§17.4.5) or a java.util.concurrent guarantee orders the write before it.
+public final class Edges {
+
+    private Edges() {}
+
+    // start edge: the caller wrote input before start(), so the new thread sees every element.
+    // join edge: the new thread wrote result[0] before it ended, so the caller sees it once join() returns.
+    public static long sumOnNewThread(int[] input) throws InterruptedException {
+        long[] result = new long[1];
+        Thread worker = Thread.ofPlatform().name("m11-s08-sum").start(() -> result[0] = sum(input));
+        worker.join();
+        return result[0];
+    }
+
+    // join edge alone: the array is created and filled by the new thread; the caller reads even the reference to it
+    // only after join() returns.
+    public static int[] filledOnNewThread(int length) throws InterruptedException {
+        int[][] holder = new int[1][];
+        Thread worker = Thread.ofPlatform().name("m11-s08-fill").start(() -> holder[0] = countingUpTo(length));
+        worker.join();
+        return holder[0];
+    }
+
+    // submit edge: input was written before submit(), so the task sees it. Future.get edge: everything the task did
+    // happens-before get() returns, so the caller sees output although the task returns nothing.
+    public static int[] doubledOnPool(ExecutorService pool, int[] input)
+            throws InterruptedException, ExecutionException {
+        int[] output = new int[input.length];
+        Future<?> done = pool.submit(() -> {
+            for (int i = 0; i < input.length; i++) {
+                output[i] = input[i] * 2;
+            }
+        });
+        done.get();
+        return output;
+    }
+
+    private static long sum(int[] values) {
+        long total = 0;
+        for (int value : values) {
+            total += value;
+        }
+        return total;
+    }
+
+    private static int[] countingUpTo(int length) {
+        int[] values = new int[length];
+        for (int i = 0; i < length; i++) {
+            values[i] = i + 1;
+        }
+        return values;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s08/Edges.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s08/Edges.java)</sub>
+
+In the lab, the started thread summed 100,000 elements written before `start()` and the caller read the exact expected total after `join()`; an array allocated and filled by another thread was complete when read after `join()`; and an output array written by a pool task was complete after `Future.get()`, in 20 of 20 repetitions each [Lab: EdgesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s08/EdgesTest.java). Notice that even the tests need an edge to *see* a result: `HandoffTest` brings the reader's answer back through `join`. There is no way to observe another thread's work without one, which is the clearest argument that the edges are not optional.
+
 ### Failure modes and operations
+
+- **Bugs that appear on another processor.** HotSpot's own runtime code implements the four classic barrier kinds differently per platform: on Linux x86, `loadload`, `storestore` and `loadstore` are only compiler barriers and `storeload` is a real fence [Src: HotSpot jdk-25-ga, orderAccess_linux_x86.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_x86/orderAccess_linux_x86.hpp), while on Linux AArch64 they are acquire, release and full memory fences [Src: HotSpot jdk-25-ga, orderAccess_linux_aarch64.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_aarch64/orderAccess_linux_aarch64.hpp). The difference is the hardware: x86 already keeps those orders (the TSO description above), AArch64 does not. So a data race that never misbehaved on x86 servers can start to after a move to ARM instances. The program was wrong on both; only the odds changed. A migration between CPU architectures deserves a review of hand-rolled synchronization, not only a performance test.
+- **Bugs that appear after warm-up, or after an unrelated change.** The JIT compiles hot code differently from the interpreter ([10 §2](10-jvm-performance-and-troubleshooting.md#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)): a plain flag read can be hoisted out of a loop once the loop is compiled, as the JLS's own example allows [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). The same bug can appear or vanish when inlining decisions change because someone edited a neighbouring method, or after a JDK upgrade.
+- **Tests that pass by luck, and "it works in the debugger".** A test cannot show the absence of a data race: an execution that happened to see the right values says nothing about the executions the JMM also allows. A debugger, a breakpoint, a `println` or a log line changes timing and usually adds synchronization of its own, so the symptom disappears exactly when someone looks. Prove the edges by reading the code (the three steps above); use a stress harness such as OpenJDK's jcstress, "an experimental harness and a suite of tests to aid the research in the correctness of concurrency support in the JVM, class libraries, and hardware" [Doc: OpenJDK jcstress](https://openjdk.org/projects/code-tools/jcstress/), when you write the low-level code itself (this guide's labs do not, [STYLE-GUIDE §7.5](../STYLE-GUIDE.md#75-nondeterministic-behavior)).
+- **Under load.** More cores and more threads touching the same data make racy interleavings more frequent, so a race that cost one wrong price a month in staging costs dozens a day at peak. The opposite trap: "fixing" the race with a lock around everything moves the problem to contention ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)), so choose the narrowest edge that proves the read: an immutable snapshot published once ([§9](#9-volatile-visibility-and-ordering-without-atomicity), [§10](#10-safe-publication-final-fields-and-double-checked-locking)), a concurrent collection, or a hand-off through a queue.
+- **What to observe.** A data race leaves no exception, no log line and no metric of its own. The evidence is indirect: impossible states in business data (a total that does not equal the sum of its lines, a price of zero), a thread dump showing a worker `RUNNABLE` in a loop it should have left ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), and failures that correlate with a deploy to new hardware or a JDK upgrade rather than with traffic content. Nothing in the JVM's configuration repairs a racy program; the fix is an edge in the code.
+
+> [!NOTE]
+> **Framework vs language (JLS vs HotSpot).** *The JLS* (chapter 17) defines which values a read may return: actions, synchronizes-with, happens-before, and the guarantee that correctly synchronized programs appear sequentially consistent [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). It never mentions caches, fences or CPUs: "anything that can reorder code" is "a compiler" [Doc: JLS 25 §17.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4). *The `java.util.concurrent` documentation* adds library edges on top [Doc: java.util.concurrent, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility). *HotSpot* decides how to deliver the guarantees on each processor, with compiler restrictions and barrier instructions chosen per platform; its runtime's barrier interface "is based on the JSR-133 Cookbook for Compiler Writers" [Src: HotSpot jdk-25-ga, orderAccess.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/orderAccess.hpp). Reason from the JLS, never from "x86 is strongly ordered": the JIT reorders on x86 too, and the same bytecode runs on ARM.
+
+> [!NOTE]
+> **Version notes.** Java 1.4 and earlier: the original chapter 17 "has been found to be hard to understand and has subtle, often unintended, implications"; it did not discuss "the interaction between synchronization and final fields", and under it "immutable objects (such as String instances) might be observed to change" [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133). Java 5: JSR 133, the "Java Memory Model and Thread Specification Revision" (final release 30 September 2004), was planned for delivery with the J2SE "Tiger" release [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133), which is J2SE 5.0 [Doc: JSR 176](https://jcp.org/en/jsr/detail?id=176). Its proposed areas of revision were volatile variables, final variables and immutable objects, and of double-checked locking and similar idioms it says "almost all such idioms are invalid under the existing semantics, and are expected to remain invalid under the proposed semantics" [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133) ([§9](#9-volatile-visibility-and-ordering-without-atomicity), [§10](#10-safe-publication-final-fields-and-double-checked-locking) give the details). Java 9: `VarHandle` added the plain, opaque, acquire/release and volatile access modes and the fence methods [Final since Java 9, JEP 193] [Doc: JEP 193](https://openjdk.org/jeps/193) [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java).
+
 ### Best practices and anti-patterns
+
+- **For every field that more than one thread touches, name the happens-before edge that orders each write before each read**, because without one the read may see any write the JLS allows, including stale values, and no amount of testing proves otherwise [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+- **Aim for correctly synchronized code and then reason as if threads took turns**, because the JLS guarantees sequential consistency only to programs without data races; one racy field removes that guarantee for the reasoning about it.
+- **Prefer edges you get for free from the library: hand data to a thread before `start`, read results after `join` or `Future.get`, pass objects through a `BlockingQueue` or a concurrent map**, because these edges are documented and need no hand-written `volatile` or lock [Doc: java.util.concurrent, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility).
+- **Make the reader take the same lock as the writer, or read the same `volatile` the writer wrote**, because an edge exists only between a release and an acquire of the *same* monitor or variable; a lock on a different object orders nothing.
+- **Keep data that crosses threads immutable where you can**, because an object that is never written after it is safely published needs no further edges ([§10](#10-safe-publication-final-fields-and-double-checked-locking), [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
+- **Declare shared `long` and `double` fields `volatile` or guard them with a lock**, because the JLS allows a plain 64-bit write to be split into two 32-bit halves [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7).
+- **Do not "fix" a visibility bug with `Thread.sleep`, a `println` or a retry**, because none of them creates an edge (`sleep` and `yield` "have no synchronization semantics" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3)); they only change the odds until the next hardware or JIT change.
+- **Leave `VarHandle` access modes weaker than volatile, and explicit fences, to library code with a written proof**, because the cost saved is small next to the cost of a wrong ordering argument; [12](12-concurrency-locks-atomics-collections.md) shows where they belong.
+- **Security:** never let security-relevant state (a validated path, a permission set, a token's claims) reach another thread through a data race, because a racy reader may see stale or partial state; JSR 133 was motivated in part by the old model letting an immutable `String` "first appear to have the value '/tmp', and on later observation appear to have the value '/usr'", which its proposal says "has clear and serious implications for security" [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133). Publish such objects through an edge, and make them immutable with `final` fields ([§10](#10-safe-publication-final-fields-and-double-checked-locking)).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-08 -->
+
+- **"Visibility problems are about CPU caches, so on x86 they cannot happen."** Correction: the JLS counts the JIT compiler, the processor and the memory hierarchy as sources of reordering, and calls them all "a compiler" [Doc: JLS 25 §17.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4); a JIT may read a plain flag once and never again on any processor [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3), and even x86 reorders a store with a later load through its store queue [Src: HotSpot jdk-25-ga, orderAccess.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/orderAccess.hpp). Why it exists: caches are the most familiar hardware picture, x86 caches are coherent, and most developers have only seen visibility bugs explained with a cache diagram.
+- **"`synchronized` only gives mutual exclusion."** Correction: an unlock also happens-before every later lock of the same monitor, so the lock publishes everything written before the unlock [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) [Lab: HandoffTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s08/HandoffTest.java). Why it exists: the keyword is introduced with counters and critical sections, where exclusion is the visible effect, and the visibility half is taught later if at all.
+- **"Happens-before means happens earlier in time."** Correction: "the presence of a happens-before relationship between two actions does not necessarily imply that they have to take place in that order in an implementation", and two actions with no such relationship may appear in any order to a third thread, however far apart they were on the clock [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Why it exists: the name. "Happens-before" describes what may be observed, and the everyday meaning of the words describes time.
+- **"A data race only matters for `long` and `double`."** Correction: torn 64-bit values are one effect of a data race [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7); stale reads, writes seen out of order, and loops that never see a flag change affect every type, `boolean` and references included [Doc: JLS 25 §17.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4) [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). Why it exists: "reads and writes of `int` are atomic" is true, and atomicity of one access is mistaken for visibility and ordering.
+- **"If a write happened long enough ago, every thread sees it eventually."** Correction: the JMM has no notion of "eventually" for plain fields: a read may see any write it is allowed to observe, and with a data race that includes the old value, indefinitely; the JLS's own polling example "would never terminate" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). Why it exists: on most hardware stores do drain to memory quickly, so short experiments look like eventual visibility; the compiler's hoisted read is what makes the long-running version hang.
+- **"A program without data races is correct."** Correction: the JLS says freedom from data races "still allows errors arising from groups of operations that need to be perceived atomically and are not" [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3); a check-then-act on a `ConcurrentHashMap` has no data race and still oversells ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). Why it exists: "data race" and "race condition" are used as synonyms, so fixing one is assumed to fix the other ([Q11.13](#q11-13)).
+
+Drilled in [Q11.13](#q11-13), [Q11.19](#q11-19), [Q11.20](#q11-20), [Q11.21](#q11-21) and [Q11.23](#q11-23), and in [Exercise 11.3](#ex11-3) and [Exercise 11.4](#ex11-4).
 
 ## 9. `volatile`: visibility and ordering without atomicity
 <!-- TASK: SEC-M11-09 -->
