@@ -1774,6 +1774,14 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://www.oracle.com/java/technologies/javase/20-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/21-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/23-relnote-issues.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2
+- https://github.com/openjdk/jdk/blob/jdk-24-ga/src/hotspot/share/jfr/metadata/metadata.xml
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/jfr/metadata/metadata.xml
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/objectMonitor.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/Condition.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc
 
 ## 17 spring-transactions
 

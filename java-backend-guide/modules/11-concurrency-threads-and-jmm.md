@@ -1793,15 +1793,228 @@ In the lab, the source blocks a fetch of GBP/USD until the test releases it. Mea
 Drilled in [Q11.14](#q11-14), [Q11.15](#q11-15), [Q11.16](#q11-16) and [Q11.29](#q11-29).
 
 ## 7. `wait`, `notify` and `notifyAll`: guarded blocks and spurious wake-ups
-<!-- TASK: SEC-M11-07 -->
+<!-- ledger: core-java-240-05-01, core-java-240-05-02, core-java-240-05-03, core-java-240-05-04, core-java-pdf-02-24 -->
 ### The problem it solves
+
+[§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy) made shared state safe to touch, one thread at a time. It did not give threads a way to *wait for each other*. A payment service hands work from request threads to a few background workers through a shared queue. The first version of the worker loop asks the queue for an item and, when it is empty, asks again at once: every idle worker spins at 100% of a core, the service's CPU graph stays flat at the top all night, and the autoscaler adds pods to a system that is doing nothing. The second version adds `Thread.sleep(500)` between attempts. The CPU drops, and now every payment that arrives just after a worker went to sleep waits up to half a second before anyone looks at it, which is the whole latency budget of the endpoint ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield) has the same anti-pattern from the polling side).
+
+What the worker needs is to *sleep until the queue is not empty*, and to be woken by the thread that made it not empty. That is a *condition*: a fact about shared state that one thread waits for and another makes true. Java's built-in answer, available on every object, is the trio `wait`, `notify` and `notifyAll`, used inside a pattern called the *guarded block*. Interviewers ask about it constantly, because it is short to write and easy to get wrong in four different ways: calling it without the lock, using `if` instead of `while`, using `notify` where `notifyAll` is needed, and believing that a wake-up means the condition is now true.
+
 ### Mental model
+
+Go back to [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)'s meeting room with one key. A guest who holds the key, walks in, and finds the room not ready (no coffee yet) cannot just stand inside holding the key: then nobody could ever come in to bring the coffee. So the room has a **waiting lounge** next to it (the *wait set*). `wait()` means: "hang the key back on the hook, go and sit in the lounge, and do nothing until someone calls you". Someone else takes the key, brings the coffee, and on the way out calls into the lounge: `notify()` calls one guest out (nobody promises which), `notifyAll()` calls everybody out. A guest who is called out does not get the room straight away: they queue for the key with everyone else, and the caller still holds it until they leave.
+
+The rule that makes the pattern correct is what the guest does when they finally get the key back: **look again**. Being called out of the lounge is a *hint* that something changed, not a promise that the room is ready. Another guest may have taken the coffee first; the caller may have called for a different reason; and Java even allows a guest to wander out of the lounge without anyone calling. So the guest checks the room, and if it is still not ready, goes back to the lounge. That "check, wait, check again" loop is the guarded block.
+
+```mermaid
+sequenceDiagram
+    participant C as consumer
+    participant M as lock's monitor
+    participant P as producer
+    C->>M: synchronized (lock): enter
+    Note over C: while (items.isEmpty())
+    C->>M: wait(): release the monitor, join the wait set (WAITING)
+    P->>M: synchronized (lock): enter
+    Note over P: items.add(x)
+    P->>M: notifyAll(): move waiters out of the wait set
+    Note over C: woken, but BLOCKED: the producer still holds the monitor
+    P->>M: leave the block: release
+    C->>M: re-acquire the monitor, wait() returns
+    Note over C: re-check: items not empty, so take x
+    C->>M: leave the block: release
+```
+
+What to notice: the consumer re-checks the condition after `wait()` returns because the wake-up carries no promise, only a hint; and between being woken and returning, it is `BLOCKED`, because `notifyAll()` does not hand over the monitor.
+
 ### How it actually works
+
+**Every object has a wait set, and three methods manage it.** "Every object, in addition to having an associated monitor, has an associated *wait set*. A wait set is a set of threads." It starts empty, and "wait sets are manipulated solely through the methods `Object.wait`, `Object.notify`, and `Object.notifyAll`" (interruption can also remove a thread, below) [Doc: JLS 25 §17.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2). That is why the methods live on `Object` and not on `Thread`: they act on *an object's* monitor and wait set, the same per-object monitor that `synchronized` locks, and the thread they affect is always the current one (for `wait`) or an unnamed member of that object's wait set (for `notify`). Putting them on `Thread` would make no sense: a thread does not wait "on itself", it waits for a condition guarded by some shared object. The one-word summary interviewers accept: *inter-thread communication* in Java is a shared object's monitor plus its wait set; `BlockingQueue` and `Condition` ([12](12-concurrency-locks-atomics-collections.md)) are the higher-level forms.
+
+**You must own the monitor, of that very object.** For `wait`, let *n* be the number of times the calling thread has locked the object's monitor without unlocking it: "If *n* is zero (i.e., thread *t* does not already possess the lock for target *m*), then an `IllegalMonitorStateException` is thrown" [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1); `notify` and `notifyAll` have the same rule [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2). The `notify` Javadoc lists the three ways to own a monitor: a `synchronized` instance method of that object, a `synchronized` statement on it, or, for a `Class` object, a `static synchronized` method of that class [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). Owning *a* monitor is not enough. In the lab, `lock.wait()` called inside `synchronized (other)` throws `IllegalMonitorStateException` with the HotSpot message `current thread is not owner`, and so do `wait`, `notify` and `notifyAll` called with no lock at all [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java). The rule is not bureaucracy: the condition a thread waits for is shared state, and the only way to check it and start waiting without a gap in which another thread could change it and notify (a *lost wake-up*) is to do both while holding the lock that guards the state. The compiler cannot check it, because any expression of any type can be the receiver; it is a run-time check.
+
+**What `wait()` does, step by step.** The JLS gives the sequence for a thread *t* calling `wait` on *m* with *n* lock entries [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1):
+1. If *t* is already interrupted, `InterruptedException` is thrown at once and the interrupt status is cleared.
+2. *t* "is added to the wait set of object *m*, and performs *n* unlock actions on *m*": it releases the monitor *completely*, every reentrant entry included.
+3. *t* runs nothing until it is removed from the wait set, by a `notify` that selects it, a `notifyAll`, an interrupt, the timeout of a timed wait, or "an internal action by the implementation" (a spurious wake-up, below).
+4. *t* "performs *n* lock actions on *m*": it re-acquires the monitor and restores the entry count, competing with every other thread for it. While it waits for the monitor here, its state is `BLOCKED`, which the `Thread.State` Javadoc defines as waiting "to enter a synchronized block/method or reenter a synchronized block/method after calling `Object.wait`" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java).
+5. If it was removed by an interrupt, `wait` then throws `InterruptedException`, after re-locking ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception) shows it in the lab).
+
+The Javadoc's summary: "on return from the `wait` method, the synchronization state of the object and of thread `T` is exactly as it was when the `wait` method was invoked" [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). In the lab, a thread that entered the monitor twice and then called `wait()` let the test thread enter the same monitor while it waited; after being notified it held the monitor again inside the inner block, still after leaving it (one entry left), and not after the outer block [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java).
+
+**Only that object's monitor is released.** "Note that only the locks on this object are relinquished; any other objects on which the current thread may be synchronized remain locked while the thread waits" [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). In the lab, a thread inside `synchronized (other) { synchronized (lock) { lock.wait(); } }` kept `other` while it waited, and a second thread trying to enter `other` stayed `BLOCKED` until the waiter was notified and left both blocks [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java). If the thread that would call `notify` on `lock` first needs `other`, neither thread ever proceeds: the *nested monitor lockout*, a deadlock that the waiting thread causes without looking like it holds anything.
+
+**`notify` picks one, `notifyAll` takes everyone, and neither releases the monitor.** For `notify`, "if *m*'s wait set is not empty, a thread *u* that is a member of *m*'s current wait set is selected and removed from the wait set. There is no guarantee about which thread in the wait set is selected." Then: "*u*'s lock actions upon resumption cannot succeed until some time after *t* fully unlocks the monitor for *m*". For `notifyAll`, "all threads are removed from *m*'s wait set, and thus resume", but "only one of them at a time will lock the monitor required during the resumption of wait" [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2). The Javadoc adds that the awakened thread "enjoys no reliable privilege or disadvantage in being the next thread to lock this object" [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). Three things follow:
+- A notification is not stored. If the wait set is empty, `notify` does nothing, so a thread that starts waiting *after* the notification waits for the next one. The condition, not the notification, carries the information; that is why the waiter checks a field before it ever calls `wait`.
+- The notifier keeps the monitor until it leaves its `synchronized` block, so it can call `notifyAll` first and change the state after; what matters is that the state is right when it unlocks. In the lab, with three threads waiting for a flag, the test thread set the flag and called `notify()` while holding the monitor: exactly one waiter moved to `BLOCKED` and two stayed `WAITING`; when the test left the block, the `BLOCKED` one finished, and the other two stayed `WAITING` although their condition was now true. With `notifyAll()` instead, all three moved to `BLOCKED` and then finished one after another [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java).
+- Being woken is not the same as the condition being true for *you*. In the lab, three threads waited for a token, the test put in one token and called `notifyAll()`: all three returned from `wait()`, exactly one took the token, and the other two found zero tokens and went back to `WAITING` [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java).
+
+**Spurious wake-ups, and why the loop is not optional.** The list of things that can remove a thread from a wait set ends with: "An internal action by the implementation. Implementations are permitted, although not encouraged, to perform 'spurious wake-ups', that is, to remove threads from wait sets and thus enable resumption without explicit instructions to do so. Notice that this provision necessitates the Java coding practice of using `wait` only within loops that terminate only when some logical condition that the thread is waiting for holds" [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1). The Javadoc says such a wake-up "will rarely occur in practice" but "applications must guard against it", and its `@apiNote` recommends "a `while` loop around the call to `wait`" [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). Spurious wake-ups are the least common reason for the loop, though. The common ones are the two above: `notifyAll` wakes threads whose condition is still false, and between the notification and the moment a woken thread gets the monitor back, another thread (a newcomer that was never waiting) can enter and consume what was produced. With `if`, the woken thread runs its action on a condition nobody re-checked: a consumer takes from an empty buffer ([Q11.18](#q11-18) walks through it).
+
+**Timed waits.** `wait(timeoutMillis)` also ends when "the specified amount of real time has elapsed, more or less"; `wait(0)` means no timeout, and a negative timeout throws `IllegalArgumentException` [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java) (in the lab, with the message `timeout value is negative` [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java)). `wait` returns `void`, so it does not say *why* it returned: notified, timed out or woken spuriously look the same. The caller re-checks the condition and the clock, which is why the Javadoc's idiom recomputes the remaining time inside the loop; a thread waiting with a timeout reports `TIMED_WAITING` ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)).
+
+**Interruption meets notification.** If a waiting thread is both notified and interrupted, it may either return normally with the interrupt still pending, or throw `InterruptedException`; but "notifications cannot be lost due to interrupts": if a thread that was picked by `notify` leaves by throwing, "then some other thread in the wait set must be notified" [Doc: JLS 25 §17.2.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.4). How a waiting thread handles `InterruptedException` (restore the status or propagate) is [§4](#4-interruption-cooperative-cancellation-and-interruptedexception)'s subject.
+
+**Inside HotSpot.** In HotSpot 25, the first `wait` or `notify` on an object inflates its lock into an `ObjectMonitor` ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)), which keeps the wait set as a circular doubly linked list: `wait` appends the thread at the tail, saves its recursion count and exits the monitor, then parks. `notify` dequeues "the very first waiter" and moves it to the monitor's entry list, the queue of threads waiting to (re)enter; it does not unpark it, so the thread runs only once the notifier releases the monitor. `notifyAll` repeats that for every waiter [Src: HotSpot jdk-25-ga, objectMonitor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/objectMonitor.cpp). So today's HotSpot happens to notify the longest-waiting thread first. That is an implementation detail with no guarantee behind it (the JLS above says so), and the entry-list order after that is HotSpot's too; code that depends on either is wrong on the next JVM, or the next HotSpot release. The same source file carries a comment worth quoting in an interview: "a not-uncommon synchronization bug is to use `notify()` when `notifyAll()` is more appropriate, potentially resulting in stranded threads; this is one example of a lost wakeup".
+
+**When `notify` is enough.** `notify` wakes exactly one thread, which is cheaper than waking all of them only to send most back to sleep. It is safe only when all three of these hold: every waiter waits for the *same* condition (one kind of waiter), each notification enables *at most one* waiter to proceed (one item, one permit), and a woken thread that cannot use it does not swallow the signal. A bounded buffer breaks the first rule: producers wait for "not full" and consumers for "not empty" on the same monitor, so a `notify` from a consumer can wake another consumer instead of a producer, and once every thread is waiting nobody is left to notify anyone. The one-object monitor has one wait set; `Condition` objects from `java.util.concurrent.locks` "factor out the `Object` monitor methods (`wait`, `notify` and `notifyAll`) into distinct objects to give the effect of having multiple wait-sets per object" [Src: JDK 25, java.util.concurrent.locks.Condition](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/Condition.java), which is how `ArrayBlockingQueue` keeps separate `notEmpty` and `notFull` queues and can signal exactly the right kind of waiter [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java). [12](12-concurrency-locks-atomics-collections.md) teaches both; in application code they replace hand-written `wait`/`notify`, which survives mainly inside libraries, in legacy code, and in interviews.
+
 ### Code
+
+The first example is the smallest useful guarded block: a one-shot gate that threads wait at until another thread opens it. The approach: one `boolean` guarded by a private lock, a `while` loop around `wait`, and `notifyAll` because every waiter is waiting for the same event and all of them may pass.
+
+1. `open()` takes the lock, sets the flag, and calls `notifyAll()`. The order inside the block does not matter, because the waiters cannot run until `open()` releases the lock.
+2. `await()` takes the lock and waits while the gate is closed. Each return from `wait()` re-checks the flag.
+3. `await(Duration)` computes a deadline once, and on every pass through the loop recomputes the time left: a wake-up that finds the gate still closed must not restart the full timeout. It returns `false` when the time is up. It passes at least 1 ms to `wait`, because `wait(0)` means "wait forever".
+
+```java
+package dev.interview.concurrency.m11.s07;
+
+import java.time.Duration;
+
+// A one-shot gate built on a guarded block (M11 §7): threads wait until some thread opens it, then all of them pass.
+// The condition lives in a field guarded by a private lock; every wait sits in a loop that re-checks it, and open()
+// uses notifyAll because every waiter is waiting for the same event and all of them may proceed.
+public final class Gate {
+
+    private final Object lock = new Object();
+    private boolean open; // guarded by lock
+
+    public void open() {
+        synchronized (lock) {
+            open = true;
+            lock.notifyAll(); // wakes every waiter; each re-checks open after it gets the lock back
+        }
+    }
+
+    public void await() throws InterruptedException {
+        synchronized (lock) {
+            while (!open) { // a loop, not an if: a wake-up is a hint to re-check, not a promise
+                lock.wait();
+            }
+        }
+    }
+
+    // The timed form of the Javadoc idiom: recompute the time left after every wake-up, because a wake-up that finds
+    // the gate still closed (a spurious one, or a notify for something else) must not restart the full timeout.
+    public boolean await(Duration timeout) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        synchronized (lock) {
+            while (!open) {
+                long leftNanos = deadline - System.nanoTime();
+                if (leftNanos <= 0) {
+                    return false;
+                }
+                lock.wait(Math.max(1, leftNanos / 1_000_000)); // wait(0) would mean "forever"
+            }
+            return true;
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s07/Gate.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s07/Gate.java)</sub>
+
+In the lab, three threads waiting at a closed gate are all `WAITING`, and one `open()` lets all three through; a timed `await` reports `TIMED_WAITING` and returns `true` when the gate opens, and returns `false`, never before its timeout, when it stays closed [Lab: GateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/GateTest.java). The JDK's `CountDownLatch` with a count of 1 is this class done properly ([12](12-concurrency-locks-atomics-collections.md)); writing it by hand is for understanding, not for production.
+
+The second example is the classic producer–consumer bounded buffer, the textbook guarded block with two conditions. The approach: an `ArrayDeque` guarded by a private lock; producers wait while it is full, consumers while it is empty, and both kinds wait on the same monitor.
+
+1. `put` waits in a loop while the deque holds `capacity` items, then adds at the tail and calls `notifyAll()`, because the buffer is no longer empty and some consumer may be waiting.
+2. `take` waits in a loop while the deque is empty, then removes from the head and calls `notifyAll()`, because the buffer is no longer full and some producer may be waiting.
+3. Both use `notifyAll`, not `notify`: producers and consumers share one wait set, and a `notify` could wake a thread of the wrong kind (the "When `notify` is enough" rules above).
+4. `size()` takes the lock too, so a reader sees every finished `put` and `take` ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)'s visibility rule).
+
+```java
+package dev.interview.concurrency.m11.s07;
+
+import java.util.ArrayDeque;
+import java.util.Objects;
+
+// The classic producer-consumer bounded buffer, built only on one object's monitor (M11 §7). put waits while the
+// buffer is full and take while it is empty. Producers and consumers wait on the same monitor for two different
+// conditions, so every state change uses notifyAll: a notify could wake a thread of the wrong kind and leave the
+// one that could proceed asleep. Production code uses a BlockingQueue instead (12).
+public final class GuardedBuffer<T> {
+
+    private final Object lock = new Object();
+    private final ArrayDeque<T> items; // guarded by lock
+    private final int capacity;
+
+    public GuardedBuffer(int capacity) {
+        if (capacity < 1) {
+            throw new IllegalArgumentException("capacity must be at least 1: " + capacity);
+        }
+        this.capacity = capacity;
+        this.items = new ArrayDeque<>(capacity);
+    }
+
+    public void put(T item) throws InterruptedException {
+        Objects.requireNonNull(item, "item");
+        synchronized (lock) {
+            while (items.size() == capacity) { // full: wait for a take
+                lock.wait();
+            }
+            items.addLast(item);
+            lock.notifyAll(); // the buffer is no longer empty
+        }
+    }
+
+    public T take() throws InterruptedException {
+        synchronized (lock) {
+            while (items.isEmpty()) { // empty: wait for a put
+                lock.wait();
+            }
+            T item = items.removeFirst();
+            lock.notifyAll(); // the buffer is no longer full
+            return item;
+        }
+    }
+
+    public int size() {
+        synchronized (lock) {
+            return items.size();
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s07/GuardedBuffer.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s07/GuardedBuffer.java)</sub>
+
+In the lab, `take` on an empty buffer leaves the consumer `WAITING` until a `put`, and a `put` on a full one leaves the producer `WAITING` until a `take`. With three producers and three consumers moving 6,000 distinct items through a buffer of capacity 4, the consumers received exactly the items produced, none lost and none twice, in 20 of 20 repetitions in each run [Lab: GuardedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/GuardedBufferTest.java). [Exercise 11.2](#ex11-2) extends this buffer with timed `offer` and `poll`, interruption guarantees and a written argument for `while` and `notifyAll`; its alternative solution uses a `ReentrantLock` with two `Condition`s.
+
 ### Failure modes and operations
+
+- **`if` instead of `while`.** The thread acts on a condition it checked before it slept. It works in every test with one consumer and fails in production with several, or after a `notifyAll`, or when a newcomer takes the item between the notification and the re-acquire: the consumer removes from an empty deque (`NoSuchElementException`) or a producer overfills the buffer. [Q11.18](#q11-18) reproduces it. The fix is the loop, every time, with no exceptions for "there is only one consumer".
+- **`notify` with more than one kind of waiter.** Producers and consumers on one monitor, or waiters for different conditions on one shared lock: a `notify` wakes the wrong kind, which re-checks, waits again, and the notification is gone. Under the right timing every thread ends up `WAITING` and nobody is left to notify, a hang with no deadlock cycle to report and no CPU in use. HotSpot's own source calls it "stranded threads" and "a lost wakeup" [Src: HotSpot jdk-25-ga, objectMonitor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/objectMonitor.cpp). Use `notifyAll`, or separate `Condition`s ([12](12-concurrency-locks-atomics-collections.md)).
+- **Waiting on, or notifying, the wrong object.** Waiting on `lock` while notifying `this` (or a different instance) wakes nobody; calling `notify()` without holding that object's monitor throws `IllegalMonitorStateException` [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java). The exception usually appears the first time a notification is sent from an unsynchronized path, often far from where the waiting code was written.
+- **A signal sent before anyone waits.** A notification that finds an empty wait set is discarded [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2). Code that "waits for the notify" without a condition field waits forever when the notifier happens to run first. Always wait for state, never for an event.
+- **Waiting forever, and nested monitor lockout.** An untimed `wait` on a condition that never becomes true (the producer died, the notifier threw before notifying) leaves the thread `WAITING` indefinitely; and a thread that waits while holding a second monitor keeps it [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java), so a notifier that needs that monitor never arrives. Bound waits that depend on another component with a timed `wait` and decide what a timeout means; never call `wait` while holding another lock.
+- **Under load: the herd and the queue behind the monitor.** `notifyAll` with many waiters wakes all of them, and they re-acquire the monitor "one at a time" [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2), so each event costs one wake-up and one monitor hand-off per waiter even when only one can proceed. With dozens of threads on one buffer, this shows up as threads cycling between `BLOCKED` and `WAITING` and as contention on the monitor; the remedy is fewer waiters per monitor or separate conditions, not `notify`.
+- **What to observe.** A thread dump shows waiters as `WAITING (on object monitor)` with `- waiting on <0x…>`, and a woken thread that cannot get the monitor back as `BLOCKED` with `- waiting to re-lock in wait() <0x…>` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) reads both). A whole pool `WAITING` on the same object with nothing `RUNNABLE` is the signature of a stranded-waiter hang. JDK Flight Recorder records `jdk.JavaMonitorWait` events (the monitor's class, the notifier thread, the timeout, and whether it timed out), enabled in the default configuration with a 20 ms threshold; Java 25 adds `jdk.JavaMonitorNotify` (the number of threads notified), disabled by default [Src: HotSpot jdk-25-ga, metadata.xml](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/jfr/metadata/metadata.xml) [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control) for recordings).
+
+> [!NOTE]
+> **Version notes.** Java 5: `BlockingQueue`, `Condition` and `CountDownLatch` arrived (`@since 1.5`), the higher-level replacements for hand-written guarded blocks [Src: JDK 25, java.util.concurrent.locks.Condition](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/Condition.java) ([12](12-concurrency-locks-atomics-collections.md)). Java 21 to 23: a virtual thread ([14](14-concurrency-virtual-threads.md)) that called `Object.wait()` stayed pinned to its carrier platform thread; the scheduler compensated "by ensuring that a spare platform thread is available while a virtual thread is waiting" [Doc: JEP 491](https://openjdk.org/jeps/491). Java 24: "the `Object.wait()` method, and its timed-wait variants, will similarly unmount a virtual thread when waiting and blocking to re-acquire a monitor" [Changed in Java 24: JEP 491] [Doc: JEP 491](https://openjdk.org/jeps/491). Java 25 (default): `wait` no longer pins a virtual thread, and JFR has a `jdk.JavaMonitorNotify` event, which the JDK 24 event metadata does not have [Src: HotSpot jdk-25-ga, metadata.xml](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/jfr/metadata/metadata.xml) [Src: HotSpot jdk-24-ga, metadata.xml](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/hotspot/share/jfr/metadata/metadata.xml).
+
 ### Best practices and anti-patterns
+
+- **Always call `wait` in a `while` loop that re-tests the condition**, because a return from `wait` can come from a `notifyAll` meant for others, from a spurious wake-up, or after another thread already consumed what was produced [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1) [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java).
+- **Wait for a condition on guarded state, never for "a notification"**, because notifications are not stored and one sent before the wait is lost; the field is what tells a late waiter that the event already happened.
+- **Check the condition, wait, and change the state that others wait for, all under the same lock, and notify on that same object**, because that is what rules out the lost wake-up, and anything else throws `IllegalMonitorStateException` or wakes nobody.
+- **Prefer `notifyAll`; use `notify` only when every waiter waits for the same condition and one notification lets at most one of them proceed**, because a `notify` that picks the wrong kind of waiter can strand every thread.
+- **Wait and notify on a private lock object, not on `this` or a `Thread`**, because outside code that can lock the object can also `notifyAll` on it or hold it, and `Thread` objects are already used by `join` for exactly this ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)).
+- **Never call `wait` while holding another monitor**, because `wait` releases only its own object's monitor, and the notifier may need the other one.
+- **Use a timed wait, with the remaining time recomputed in the loop, when the condition depends on something that can fail**, because an untimed wait on a dead producer never ends, and recomputing keeps wake-ups from stretching the deadline.
+- **In new code, use `BlockingQueue`, `CountDownLatch`, `Semaphore` or `Condition` instead of hand-written `wait`/`notify`**, because they encode the loop, the separate conditions and the timeouts correctly and are tested by the JDK ([12](12-concurrency-locks-atomics-collections.md)).
+- **Security:** never wait on a lock that untrusted or third-party code can reach (a public object, an interned string, a `Class` object), because any code that can name it can hold its monitor so that your woken threads can never re-acquire it, which stalls every waiter as a denial of service; a private lock object closes that door.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-07 -->
+
+- **"`notify` wakes the thread that waited longest" (or "the one with the highest priority").** Correction: "There is no guarantee about which thread in the wait set is selected" [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2); the Javadoc calls the choice "arbitrary" [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java), and priority is not mentioned at all. Why it exists: HotSpot 25 does dequeue the first waiter [Src: HotSpot jdk-25-ga, objectMonitor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/objectMonitor.cpp), so experiments look FIFO; and older tutorials paraphrased "one of the waiting threads" as "the waiting thread".
+- **"`notify` releases the lock" (or "the woken thread runs immediately").** Correction: the woken thread's "lock actions upon resumption cannot succeed until some time after *t* fully unlocks the monitor" [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2); in the lab it stayed `BLOCKED` until the notifier left its block [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java). Only `wait` releases the monitor. Why it exists: "notify" sounds like a hand-off, and some summary tables list `wait`, `notify` and `notifyAll` together under "releases the lock".
+- **"Spurious wake-ups never happen in practice, so `if` is fine."** Correction: the loop is needed even on a JVM that never wakes a thread spuriously, because `notifyAll` wakes threads whose condition is false and another thread can consume the item before the woken one re-acquires the monitor [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java); and the JLS permits spurious wake-ups anyway [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1). Why it exists: spurious wake-ups are the reason the Javadoc names, they are indeed rare, and so the whole loop gets dismissed with them.
+- **"`wait` and `notify` are `Thread` methods."** Correction: they are `final` methods of `Object`, because they operate on an object's monitor and wait set [Doc: JLS 25 §17.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2). Why it exists: they are about threads, they are taught next to `sleep` and `join` (which are `Thread` methods), and `Thread` is itself an `Object`, so `someThread.wait()` compiles.
+- **"Being inside some `synchronized` block is enough to call `wait`."** Correction: the caller must own the monitor of the object it calls `wait` on; inside `synchronized (other)`, `lock.wait()` throws `IllegalMonitorStateException` [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java). Why it exists: the rule is usually stated as "call `wait` from synchronized code", which leaves out *whose* monitor.
+- **"`wait` releases all the locks the thread holds."** Correction: only the monitor of the object it was called on, every reentrant entry of it, is released; other monitors stay held [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java) [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java). Why it exists: "wait releases the lock" is true in the one-lock examples every tutorial uses.
+- **"`notify`, `notifyAll` and `wait` all throw `InterruptedException`."** Correction: only `wait` does; `notify` and `notifyAll` never block, so there is nothing to interrupt, and their Javadoc lists only `IllegalMonitorStateException` [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). Why it exists: the three are always listed together, and the checked exception of one is attributed to all.
+
+Drilled in [Q11.08](#q11-08), [Q11.17](#q11-17) and [Q11.18](#q11-18), and in [Exercise 11.2](#ex11-2).
 
 ## 8. The Java Memory Model: visibility, reordering and happens-before
 <!-- TASK: SEC-M11-08 -->
