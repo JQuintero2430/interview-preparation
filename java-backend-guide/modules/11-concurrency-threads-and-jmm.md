@@ -1396,15 +1396,401 @@ In the lab, eight threads released together ask for the same endpoint. With `get
 Drilled in [Q11.12](#q11-12) and [Q11.13](#q11-13).
 
 ## 6. `synchronized`: monitors, intrinsic locks and reentrancy
-<!-- TASK: SEC-M11-06 -->
+<!-- ledger: core-java-pdf-01-10, core-java-240-04-23, core-java-240-04-24, core-java-pdf-03-69, core-java-240-04-22, core-java-240-04-25, core-java-240-04-26, core-java-240-04-27, core-java-240-04-28, core-java-pdf-01-26, core-java-240-04-29, core-java-240-04-30, core-java-pdf-02-33, core-java-240-04-21, core-java-pdf-01-25, core-java-240-04-31 -->
 ### The problem it solves
+
+[§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) ended with two broken classes and a one-word fix: the hit counter lost a third of its increments until both methods were marked `synchronized`, and the flash sale stopped overselling once `reserve` was. That word is the most used, and most misused, concurrency tool in Java, and interviews probe exactly where people's picture of it is wrong.
+
+Here is the misuse that reaches production. A currency service caches exchange rates in a `HashMap`, and the first developer, knowing `HashMap` is not thread-safe, marks the lookup method `synchronized`. On a miss, the method calls a remote rate provider. On a normal day the provider answers in 20 ms and nobody notices anything. One morning the provider slows to 3 seconds. Now every request to the service, including the 99% whose rate is already cached, waits behind whichever thread is talking to the provider: the method holds one lock for the whole remote call, so the service handles one request at a time. Latency jumps from milliseconds to seconds, CPU sits near idle, and the thread pool fills up with threads that are doing nothing but waiting.
+
+Both stories turn on the same questions: *which* lock does `synchronized` take, *what* does holding it stop, and *for how long* is it held? This section answers them from the language rules down to what HotSpot does with the object header, and shows how to pick the lock and keep its scope small.
+
 ### Mental model
+
+Every Java object comes with a lock attached, like a meeting room that has exactly one key hanging by the door. `synchronized` means "take this room's key before running this code, and hang it back when you leave". Whoever holds the key is the *owner*; anyone else who wants the same key waits in the corridor, doing nothing, until it comes back. Three details make the analogy accurate:
+
+- The key belongs to the **room (the object)**, not to the code that asks for it. Two different `synchronized` methods of one object ask for the same key, so they exclude each other; the same method called on two different objects asks for two keys, so the calls run together. Code that does not ask for a key walks straight in: holding the key does not lock the room's contents against people who never knock.
+- The owner can **walk through the door again** without waiting for itself. The key has a tally of how many times its owner has entered, and it goes back on the hook only when the tally returns to zero. This is *reentrancy*.
+- When the owner leaves, **however it leaves**, normally or because something was thrown, the key goes back on the hook.
+
+```mermaid
+flowchart LR
+    T(["thread reaches synchronized"]) --> Q{"free, or already mine?"}
+    Q -- "yes: count + 1" --> O["owner runs the code"]
+    Q -- "no" --> E["entry set: BLOCKED"]
+    E -- "owner's count reaches 0" --> Q
+    O -- "wait() (§7)" --> W["wait set: WAITING"]
+    W -- "notify, timeout, interrupt" --> E
+    O -- "exit, normal or by exception: count - 1" --> X(["released when count is 0"])
+```
+
+What to notice: a thread that cannot get the monitor is `BLOCKED` in the *entry set* and is waiting to *enter*; a thread in the *wait set* gave the monitor up on purpose with `wait()` and is waiting to be *notified* ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)); and a notified thread does not continue at once, it goes back to competing for entry like everyone else.
+
 ### How it actually works
+
+**Every object has a monitor.** The JLS builds all of Java's lock-based synchronization on one construct: "Each object in Java is associated with a monitor, which a thread can lock or unlock. Only one thread at a time may hold a lock on a monitor. Any other threads attempting to lock that monitor are blocked until they can obtain a lock on that monitor" [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1). A *monitor* is that per-object lock (plus the wait set of [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)); it is also called the object's *intrinsic lock*, to tell it apart from the explicit `Lock` objects of `java.util.concurrent.locks` ([12](12-concurrency-locks-atomics-collections.md)). There is no "method lock" and no "class lock" as separate things: there are only objects' monitors, and the two forms of `synchronized` differ in which object they pick.
+
+**The two forms, and which monitor each one locks.**
+- A **`synchronized` statement** (a "synchronized block") names the object: `synchronized (expression) { … }`. The expression "must be a reference type, or a compile-time error occurs"; it is evaluated first, "if the value of the Expression is null, a NullPointerException is thrown", and otherwise the thread locks the monitor of that object, runs the block, and unlocks it "if execution of the Block completes normally" and also "if execution of the Block completes abruptly for any reason" [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19). In the lab, `synchronized` on an `int` field fails to compile with `unexpected type` / `required: reference` / `found: int`, and `synchronized` on a `null` reference throws `NullPointerException` [Lab: SynchronizedBytecodeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/SynchronizedBytecodeTest.java) [Lab: ReentrancyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/ReentrancyTest.java).
+- A **`synchronized` method** picks the object for you. "For a class (`static`) method, the monitor associated with the `Class` object for the method's class is used. For an instance method, the monitor associated with `this` (the object for which the method was invoked) is used." The JLS spells out the equivalence: a `synchronized` instance method behaves exactly like a method whose body is wrapped in `synchronized (this) { … }`, and these "are the same monitors that can be used by the `synchronized` statement" [Doc: JLS 25 §8.4.3.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.3.6).
+
+So a `synchronized` instance method and a `synchronized (this)` block in another class contend for the same monitor. In the lab, a helper thread enters `synchronized (counter)` and holds it; another thread that calls `counter.book()`, a `synchronized` method, is then reported `BLOCKED` until the helper leaves [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). `BLOCKED` is the `Thread.State` "for a thread blocked waiting for a monitor lock" ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java).
+
+**What holding a monitor does not stop.** A lock excludes only code that asks for the *same* lock. The JLS says it outright: "Acquiring the lock associated with an object does not in itself prevent other threads from accessing fields of the object or invoking un-synchronized methods on the object" [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19). While one thread holds an instance's monitor, other threads can still run that instance's unsynchronized methods, `synchronized` methods of *other* instances (other monitors), and `static synchronized` methods of the class (the `Class` object's monitor). In the lab, all three ran to completion while a helper held the instance's monitor; and in reverse, holding the `SeatCounter.class` monitor blocked the `static synchronized` method but not the instance method `book()` [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). Two consequences follow. First, every access to a piece of shared state must go through the *same* lock, reads included, or the lock protects nothing: the protection is a convention that the code keeps, not a property of the object. Second, a `static` field guarded by an instance lock is not guarded at all, because two instances hold two different monitors while they touch one field ([Q11.16](#q11-16)). Instance and class monitors are independent; and since a class loaded by two class loaders has two `Class` objects ([08 §5](08-jvm-memory-and-class-loading.md#5-class-loaders-delegation-identity-custom-loaders-and-leaks)), "the class lock" is really one lock per loaded copy of the class.
+
+**Mutual exclusion and visibility.** A monitor gives two guarantees, and interviews expect both. Mutual exclusion is the one above: one owner at a time, so a compound action inside the lock runs whole with respect to every other holder of that lock ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). Visibility comes from the memory model: "An unlock on a monitor *happens-before* every subsequent lock on that monitor" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Everything a thread wrote before it released the monitor is visible to the next thread that acquires the same monitor. That is why `SeatCounter.booked()` is `synchronized` even though reading one `int` is already atomic: without the lock, nothing orders the reader after the writer, and the reader may see a stale value ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) builds the happens-before rules this one belongs to).
+
+**Reentrancy.** "A thread *t* may lock a particular monitor multiple times; each unlock reverses the effect of one lock operation" [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1), and "a single thread may acquire a lock more than once" [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19). The JVM keeps an *entry count*: `monitorenter` on a monitor the thread already owns "reenters the monitor, incrementing its entry count", and `monitorexit` decrements it; "if as a result the value of the entry count is zero, the thread exits the monitor and is no longer its owner" [Doc: JVMS 25 §6.5 monitorenter](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.monitorenter) [Doc: JVMS 25 §6.5 monitorexit](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.monitorexit). Without reentrancy, ordinary object-oriented code would deadlock on itself: a `synchronized` method that calls another `synchronized` method of the same object, or a `synchronized` override that calls `super`, which locks the same `this`. In the lab, a thread holding an `AuditedAccount`'s monitor calls its `deposit` override, which calls `super.deposit`: three entries on one monitor, and `Thread.holdsLock` reports `true` inside and `false` after the outer block ends [Lab: ReentrancyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/ReentrancyTest.java). `Thread.holdsLock(obj)` "returns `true` if and only if the current thread holds the monitor lock on the specified object" and is "designed to allow a program to assert that the current thread already holds a specified lock" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java).
+
+**Exceptions release the monitor.** Both forms unlock on abrupt completion (the JLS text above). The JVM implements it differently for each form, and the bytecode shows how. A `synchronized` method carries the `ACC_SYNCHRONIZED` flag, which "is checked by the method invocation instructions": the thread "enters a monitor, invokes the method itself, and exits the monitor whether the method invocation completes normally or abruptly" [Doc: JVMS 25 §2.11.10](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.11.10). A `synchronized` statement compiles to `monitorenter` and `monitorexit` instructions, plus an exception handler that runs `monitorexit` and rethrows, because "exit from the monitor entered prior to the execution of the `synchronized` statement is achieved using the Java Virtual Machine's exception handling mechanism" [Doc: JVMS 25 §6.5 monitorexit](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.monitorexit). The Code below shows both in `javap` output. In the lab, after `withdraw` throws inside its `synchronized` method, the caller no longer holds the monitor and another thread acquires it at once [Lab: ReentrancyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/ReentrancyTest.java). Releasing the lock is not the same as leaving the object consistent: if the exception is thrown halfway through an update, the next owner sees the half-done state, so check before you mutate (as `withdraw` does) or restore state before throwing.
+
+**What a waiting thread cannot do.** A thread `BLOCKED` on a monitor waits without a timeout, and interrupting it does not end the wait: `interrupt()` only sets its flag, and the thread enters the monitor when it is free, with the flag still set. In the lab, a thread interrupted while `BLOCKED` stayed `BLOCKED`, entered `book()` when the holder left, and found its interrupt flag set afterwards [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). `synchronized` also has no way to try the lock and give up. `ReentrantLock` adds exactly these: a timed `tryLock(long, TimeUnit)`, `lockInterruptibly()`, an optional fairness policy (`new ReentrantLock(true)`) and several condition queues per lock (`newCondition()`) [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java); [12](12-concurrency-locks-atomics-collections.md) teaches it, and deadlock and lock ordering with it.
+
+**Choosing the lock object.** Since the lock is whatever object the code names, the choice decides who else can take it:
+- `this` (a `synchronized` method or `synchronized (this)`) is shared with every caller that holds a reference to the object. Any of them can write `synchronized (yourObject)` and hold your lock for as long as it likes, by design or by accident.
+- A **`private final Object lock = new Object()`** is reachable only by the class's own code, so the class alone decides who holds it and for how long. `final` matters: if the field could be reassigned, two threads could read two different objects from it and lock two different monitors (the bytecode below copies the reference into a local before `monitorenter`, so a thread always exits the monitor it entered, but nothing makes two threads enter the same one).
+- A **string literal** is a bad lock: "a string literal always refers to the same instance of class `String`", because literals are interned [Doc: JLS 25 §3.10.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10.5), so `synchronized ("LOCK")` in two unrelated classes is one shared lock. A **boxed value** (`Integer`, `Long`) is worse, for the same reason plus caching and identity rules: [Q02.22](02-java-equality-immutability-records.md#q02-22) covers it.
+- **`getClass()`** as a lock for `static` state differs between a class and its subclasses (each has its own `Class` object), so base and subclass instances do not exclude each other; name the class literal (`Inventory.class`) or use a private static lock object.
+
+**Inside HotSpot.** The JLS defines what a monitor guarantees; how it is built is the JVM's choice. The JVMS says so: "the association of a monitor with an object may be managed in various ways that are beyond the scope of this specification" [Doc: JVMS 25 §6.5 monitorenter](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.monitorenter). In HotSpot 25, the default locking mode is *lightweight locking*: an uncontended `monitorenter` swings the object's mark word into a "fast-locked" state with one compare-and-swap and pushes the object onto a small per-thread *lock stack*; reentry by the same thread is recorded on that stack too [Src: HotSpot jdk-25-ga, lightweightSynchronizer.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/lightweightSynchronizer.cpp) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). When another thread contends, or the owner calls `wait` or `notify`, the lock is *inflated* into an `ObjectMonitor`, a separate structure with an owner, a recursion count, an entry list of "threads blocked on entry or reentry" and the wait set, and the mark word's two lock bits then say "monitor" [Src: HotSpot jdk-25-ga, synchronizer.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/synchronizer.cpp) [Src: HotSpot jdk-25-ga, objectMonitor.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/objectMonitor.hpp) [Src: HotSpot jdk-25-ga, markWord.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp). The header bits themselves are [08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s subject. The practical reading: an uncontended `synchronized` costs one compare-and-swap on entry; what makes `synchronized` slow is *contention*, threads queuing for a monitor that someone holds too long. The older schemes, biased locking and stack locking, are in the Version notes below.
+
+**Virtual threads.** A virtual thread ([14](14-concurrency-virtual-threads.md)) that blocks inside `synchronized` used to *pin* its carrier platform thread, keeping it from running other virtual threads. Since Java 24, JEP 491 arranges "for virtual threads that block in such constructs to release their underlying platform threads for use by other virtual threads" [Doc: JEP 491](https://openjdk.org/jeps/491), so in Java 25 `synchronized` no longer has that cost; [14](14-concurrency-virtual-threads.md) covers the cases that still pin.
+
 ### Code
+
+The first example shows which monitor each kind of method takes. The approach: one class with `synchronized` instance methods, an unsynchronized method and `static synchronized` methods, so that a test can hold one monitor and check what still runs.
+
+1. `book()` and `booked()` are `synchronized` instance methods: both lock `this`, so they exclude each other on one `SeatCounter`, and the reader sees every finished `book()`.
+2. `venue()` reads a `final` field and takes no lock; it is never blocked by the instance's monitor.
+3. `countersOpened()` and `opened()` are `static synchronized`: they lock `SeatCounter.class`, a different monitor, which guards the `static` field. The constructor calls `opened()`, so the static count is updated under the class lock, not under the new instance's lock.
+
+```java
+package dev.interview.concurrency.m11.s06;
+
+// Which monitor each kind of method locks (M11 §6). The instance methods marked synchronized lock this object; the
+// static ones lock SeatCounter.class; venue() locks nothing. Holding one of those monitors blocks only the code that
+// asks for the same monitor.
+public final class SeatCounter {
+
+    private static int countersOpened;
+
+    private final String venue;
+    private int booked;
+
+    public SeatCounter(String venue) {
+        this.venue = venue;
+        opened();
+    }
+
+    public synchronized void book() { // locks this
+        booked++;
+    }
+
+    public synchronized int booked() { // locks this too: the read needs the lock for visibility (§8)
+        return booked;
+    }
+
+    public String venue() { // no lock: a final field, safe to read without one (§10)
+        return venue;
+    }
+
+    public static synchronized int countersOpened() { // locks SeatCounter.class
+        return countersOpened;
+    }
+
+    private static synchronized void opened() { // locks SeatCounter.class
+        countersOpened++;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/SeatCounter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/SeatCounter.java)</sub>
+
+In the lab, a helper thread holds `synchronized (counter)`: a thread calling `counter.book()` is `BLOCKED`, while `counter.venue()`, `book()` on another `SeatCounter` and `SeatCounter.countersOpened()` all finish; when the helper holds `SeatCounter.class` instead, `countersOpened()` is `BLOCKED` and `book()` finishes [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). [Q11.14](#q11-14) asks for this from memory.
+
+The second example is reentrancy and exceptions. The approach: an account whose `synchronized` methods call each other, plus a subclass whose `synchronized` override calls `super`; every call lands on the monitor of the same object.
+
+1. `transferTo` holds this account's monitor and calls `withdraw`, which asks for the same monitor: the entry count goes to 2 and back, and the thread never waits for itself.
+2. `transferTo` then calls `target.deposit`, which takes a *second* monitor while holding the first. That is legal, and it is how deadlocks start: two threads transferring in opposite directions can each hold one monitor and wait for the other. Lock ordering is [12](12-concurrency-locks-atomics-collections.md)'s; the lab's test transfers in one direction only.
+3. `withdraw` validates before it mutates, so when it throws, the balance is untouched, and the monitor is released by the JVM on the way out.
+4. `AuditedAccount.deposit` overrides a `synchronized` method with a `synchronized` method and calls `super.deposit`: one more entry on the same `this`.
+
+```java
+package dev.interview.concurrency.m11.s06;
+
+// Reentrancy and exceptions under one monitor (M11 §6). transfer() holds this object's lock and calls deposit(),
+// which asks for the same lock again: the thread already owns it, so it re-enters instead of waiting for itself.
+// withdraw() throws inside the synchronized method, and the JVM releases the lock on the way out.
+public class Account {
+
+    private long balance;
+
+    public synchronized void deposit(long amount) {
+        balance += amount;
+    }
+
+    public synchronized void withdraw(long amount) {
+        if (amount > balance) {
+            throw new IllegalArgumentException("insufficient funds: balance " + balance + ", requested " + amount);
+        }
+        balance -= amount;
+    }
+
+    public synchronized void transferTo(Account target, long amount) {
+        withdraw(amount); // re-enters this object's monitor
+        target.deposit(amount); // takes target's monitor while holding this one (lock ordering: §6, 12)
+    }
+
+    public synchronized long balance() {
+        return balance;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/Account.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/Account.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s06;
+
+import java.util.ArrayList;
+import java.util.List;
+
+// The classic reentrancy case (M11 §6): a synchronized override calls the synchronized super method. Both lock the
+// same object, this, so the call re-enters the monitor the thread already holds. Without reentrancy it would wait
+// for itself forever.
+public final class AuditedAccount extends Account {
+
+    private final List<String> audit = new ArrayList<>();
+
+    @Override
+    public synchronized void deposit(long amount) {
+        audit.add("deposit " + amount);
+        super.deposit(amount); // same monitor, entered a second time
+    }
+
+    public synchronized List<String> audit() {
+        return List.copyOf(audit);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/AuditedAccount.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/AuditedAccount.java)</sub>
+
+In the lab, `Thread.holdsLock(account)` reads `false`, `true`, `true`, `false` before, inside, after the nested `deposit` and after the outer block; the failed `withdraw` leaves the balance at 50 and the monitor free; and four threads making 5,000 transfers each always leave 980,000 and 20,000, in 20 of 20 repetitions [Lab: ReentrancyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/ReentrancyTest.java).
+
+The `synchronized` keyword on `deposit` does not appear in its bytecode as an instruction, only as a flag. `javap -v` prints, for `Account.deposit`:
+
+```text
+  public synchronized void deposit(long);
+    descriptor: (J)V
+    flags: (0x0021) ACC_PUBLIC, ACC_SYNCHRONIZED
+    Code:
+      stack=5, locals=3, args_size=2
+         0: aload_0
+         1: dup
+         2: getfield      #7                  // Field balance:J
+         5: lload_1
+         6: ladd
+         7: putfield      #7                  // Field balance:J
+        10: return
+```
+
+The third example is a `synchronized` statement on a private lock object, the form to prefer when a class guards its own state. The approach: a `private final Object` used only for locking, and blocks around the map accesses only.
+
+1. `lock` is `private`, so no other code can take it, and `final`, so every thread locks the same object.
+2. `put` and `price` each hold the lock for one map call. The `Optional` is built inside the block from the value read there; nothing slow runs while the lock is held.
+
+```java
+package dev.interview.concurrency.m11.s06;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+
+// A synchronized statement on a private lock object (M11 §6). No code outside this class can reach the lock, so no
+// caller can hold it by accident, and the critical sections are only the map accesses.
+public final class PriceBook {
+
+    private final Object lock = new Object();
+    private final Map<String, Long> centsBySku = new HashMap<>();
+
+    public void put(String sku, long cents) {
+        synchronized (lock) {
+            centsBySku.put(sku, cents);
+        }
+    }
+
+    public Optional<Long> price(String sku) {
+        synchronized (lock) {
+            return Optional.ofNullable(centsBySku.get(sku));
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/PriceBook.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/PriceBook.java)</sub>
+
+Its `put` method compiles to an explicit enter, two exits and a handler. `javap -c -v` prints:
+
+```text
+  public void put(java.lang.String, long);
+    descriptor: (Ljava/lang/String;J)V
+    flags: (0x0001) ACC_PUBLIC
+    Code:
+      stack=4, locals=6, args_size=3
+         0: aload_0
+         1: getfield      #7                  // Field lock:Ljava/lang/Object;
+         4: dup
+         5: astore        4
+         7: monitorenter
+         8: aload_0
+         9: getfield      #16                 // Field centsBySku:Ljava/util/Map;
+        12: aload_1
+        13: lload_2
+        14: invokestatic  #20                 // Method java/lang/Long.valueOf:(J)Ljava/lang/Long;
+        17: invokeinterface #26,  3           // InterfaceMethod java/util/Map.put:(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;
+        22: pop
+        23: aload         4
+        25: monitorexit
+        26: goto          37
+        29: astore        5
+        31: aload         4
+        33: monitorexit
+        34: aload         5
+        36: athrow
+        37: return
+      Exception table:
+         from    to  target type
+             8    26    29   any
+            29    34    29   any
+```
+
+Read it in three parts. Offsets 0 to 7 read the `lock` field once, keep a copy in local slot 4 and enter its monitor. Offsets 23 to 26 are the normal exit: `monitorexit` on the saved copy, then jump to the end. Offsets 29 to 36 are the handler the exception table installs for `any` throwable between 8 and 26: it saves the exception, exits the same monitor and rethrows; the second table row covers the handler itself, so the exit is retried if something is thrown while it runs. In the lab, the test asserts one `monitorenter`, two `monitorexit`s and an `any` handler for the block, and the `ACC_SYNCHRONIZED` flag with no monitor instructions for the method [Lab: SynchronizedBytecodeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/SynchronizedBytecodeTest.java). [08 §6](08-jvm-memory-and-class-loading.md#6-bytecode-basics-javap-the-constant-pool-and-the-invoke-instructions) teaches reading `javap` output in general.
+
+The last example is the incident from the opening: a lock held across a remote call, and the fix. The approach: two caches over the same slow `RateSource`, one that holds its lock for the whole lookup and one that holds it only around the map.
+
+1. `LockedRateCache.rate` is `synchronized`, so a miss calls the source while holding the cache's monitor; every other caller waits, whatever pair it wants.
+2. `RateCache.rate` looks the pair up under the lock, releases it, calls the source with no lock held, then takes the lock again to store the result.
+3. The fix has a cost the comment names: two threads that miss the same pair at the same moment both call the source. For an idempotent read like a rate that is acceptable; when the call must run once per key, `ConcurrentHashMap.computeIfAbsent` does that per key ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write), [12](12-concurrency-locks-atomics-collections.md)).
+
+```java
+package dev.interview.concurrency.m11.s06;
+
+// The slow dependency behind the rate caches of M11 §6: a remote call that can take seconds under load.
+@FunctionalInterface
+public interface RateSource {
+
+    long fetchMicros(String currencyPair);
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/RateSource.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/RateSource.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s06;
+
+import java.util.HashMap;
+import java.util.Map;
+
+// The anti-pattern of the §6 Production scenario: the whole method is synchronized, so the lock is held during the
+// remote call. While one thread waits for the source, every other caller, for any currency pair, even one already
+// cached, is BLOCKED on this object's monitor.
+public final class LockedRateCache {
+
+    private final Map<String, Long> microsByPair = new HashMap<>();
+    private final RateSource source;
+
+    public LockedRateCache(RateSource source) {
+        this.source = source;
+    }
+
+    public synchronized long rate(String pair) {
+        Long cached = microsByPair.get(pair);
+        if (cached != null) {
+            return cached;
+        }
+        long fetched = source.fetchMicros(pair); // remote call while holding the lock
+        microsByPair.put(pair, fetched);
+        return fetched;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/LockedRateCache.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/LockedRateCache.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s06;
+
+import java.util.HashMap;
+import java.util.Map;
+
+// The fix (M11 §6): the lock guards only the map, and the remote call runs with no lock held. Two threads that miss
+// the same pair at once may both fetch it (the last write wins, harmless for a rate that both fetched), which is
+// the price of never making a cached read wait for a remote call. Fetching once per key is computeIfAbsent's job
+// (§5, 12).
+public final class RateCache {
+
+    private final Object lock = new Object();
+    private final Map<String, Long> microsByPair = new HashMap<>();
+    private final RateSource source;
+
+    public RateCache(RateSource source) {
+        this.source = source;
+    }
+
+    public long rate(String pair) {
+        synchronized (lock) {
+            Long cached = microsByPair.get(pair);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        long fetched = source.fetchMicros(pair); // no lock held here
+        synchronized (lock) {
+            microsByPair.put(pair, fetched);
+        }
+        return fetched;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/RateCache.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s06/RateCache.java)</sub>
+
+In the lab, the source blocks a fetch of GBP/USD until the test releases it. Meanwhile, a caller asking `LockedRateCache` for the already cached EUR/USD is `BLOCKED`; the same caller against `RateCache` gets its cached rate while the fetch is still in progress [Lab: LockScopeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/LockScopeTest.java).
+
 ### Failure modes and operations
+
+- **A lock held across I/O.** Every thread that needs the monitor waits as long as the slowest call made inside it: a remote call, a database query, a file write, a log appender that blocks. Under load, the queue in front of the monitor grows with the arrival rate, request threads pile up `BLOCKED`, and the thread pool or the connection pool upstream saturates, while CPU stays low because nobody is computing [Lab: LockScopeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/LockScopeTest.java). Nothing times out on the lock itself: monitor entry has no timeout and ignores interruption [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java), so the only bound is the timeout of the call made inside the lock. Observe it in a thread dump (many threads `BLOCKED` on one monitor, one owner in a socket read, [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) and in JDK Flight Recorder's `jdk.JavaMonitorEnter` events, which record waits to enter a monitor with the monitor's class and the previous owner ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)).
+- **One global lock as the serial part.** A single monitor that every request takes (a `synchronized` static method, a lock on a shared singleton) turns that part of the work into a queue of one. Adding threads stops adding throughput, which is [§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)'s Amdahl limit applied to a lock; [Q11.29](#q11-29) works through the incident. Shrink the critical section, split the lock by key, or replace it with an atomic operation or a concurrent class ([12](12-concurrency-locks-atomics-collections.md)).
+- **Locking a publicly reachable object.** A class that locks `this` shares its lock with every caller. A caller that writes `synchronized (cache) { … }` around its own slow work, to "make two calls atomic", blocks every other user of the cache for that long, and the class cannot prevent it. A `private final` lock object makes that impossible.
+- **The wrong monitor.** A `static` field guarded by instance methods, a lock field that is reassigned, `getClass()` used from a subclass, or a lock on a string literal shared with another class: each compiles and runs, and either fails to exclude (two monitors for one piece of state) or excludes too much (one monitor shared by unrelated code). [Q11.16](#q11-16) hunts these bugs.
+- **Nested monitors and deadlock.** Taking a second monitor while holding a first (as `Account.transferTo` does) is safe only when every thread takes them in the same order; otherwise two threads can each hold one and wait forever. A thread dump reports a Java-level deadlock ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)); prevention by lock ordering and timed `tryLock` is [12](12-concurrency-locks-atomics-collections.md)'s.
+
+> [!IMPORTANT]
+> **Production scenario: one `synchronized` method around a remote call.** *As the interviewer frames it:* "A currency service answers in 5 ms at the 99th percentile. One morning a downstream rate provider slows from 20 ms to 3 s. Within minutes, the service's own p99 is above 10 s for *every* endpoint, including the ones that only read cached rates. CPU is at 8%, the Tomcat thread pool is exhausted, and the provider's dashboard shows only a handful of calls per second from you. Restarting helps for a minute. What is going on, and what do you change?"
+> **Reasoning.** Low CPU with a full thread pool means threads are waiting, not working, so take a thread dump instead of a CPU profile. It shows dozens of request threads `BLOCKED` on the same monitor, owned by one thread that is `RUNNABLE` in a socket read inside the rate client ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) reads those lines; JFR's `jdk.JavaMonitorEnter` events show the same monitor, [10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)). The cache method is `synchronized` and calls the provider on a miss, so the service runs one provider call at a time and every cached read queues behind it: that is why you see few calls per second at the provider and a full pool at home. In the lab, a cached read against `LockedRateCache` is `BLOCKED` while a fetch is in progress, and the same read against `RateCache` returns at once [Lab: LockScopeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/LockScopeTest.java). Fix: hold the lock only around the map and make the remote call with no lock held (`RateCache`), or load each key once with `ConcurrentHashMap.computeIfAbsent` if duplicate calls must be avoided, keeping in mind that its function also runs while that key's bin is locked ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write), [12](12-concurrency-locks-atomics-collections.md)); and give the client a timeout, because neither the monitor nor its waiters will ever give up on their own [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). Prevention: a review rule that nothing does I/O or calls code it does not own while holding a lock, and an alert on monitor-wait time from JFR or a thread-dump sampler.
+
+> [!NOTE]
+> **Framework vs language (JLS vs HotSpot).** *The JLS and JVMS* define the monitor: which object each form of `synchronized` locks, mutual exclusion, reentrancy, unlock on abrupt completion, and the happens-before edge from an unlock to the next lock of the same monitor [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1) [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5); they leave the monitor's representation to the implementation [Doc: JVMS 25 §6.5 monitorenter](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.monitorenter). *HotSpot* decides how: lightweight locking in the mark word, a per-thread lock stack, inflation into an `ObjectMonitor` under contention or `wait`, and the order in which blocked threads get the monitor, which the JLS does not specify and code must not depend on [Src: HotSpot jdk-25-ga, lightweightSynchronizer.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/lightweightSynchronizer.cpp) ([08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers) for the header bits). *Spring* adds no locking of its own here: a singleton bean is one object shared by every request thread, so its `synchronized` methods all contend for that one monitor ([15](15-spring-ioc-and-bean-lifecycle.md)).
+
+> [!NOTE]
+> **Version notes.** Java 8 to 14: HotSpot enabled *biased locking* by default, which let a monitor stay "owned" by the first thread that locked it so that its later locks skipped the atomic instruction. Java 15: biased locking disabled by default and its options deprecated, because "the performance gains seen in the past are far less evident today" [Doc: JEP 374](https://openjdk.org/jeps/374). Java 18: `-XX:+UseBiasedLocking` obsolete (accepted with a warning and ignored); Java 19: expired, so the JVM refuses to start with it [Src: HotSpot jdk-18-ga, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-18-ga/src/hotspot/share/runtime/arguments.cpp) ([08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers) shows the Java 25 error). Java 21: lightweight locking available as `-XX:LockingMode=2`, an experimental option, with the older *stack locking* (`LM_LEGACY`, a pointer to a lock record on the owner's stack in the mark word) the default [Src: HotSpot jdk-25-ga, markWord.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp) [Src: HotSpot jdk-21-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-21-ga/src/hotspot/share/runtime/globals.hpp). Java 23: lightweight locking is the default [Src: HotSpot jdk-23-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-23-ga/src/hotspot/share/runtime/globals.hpp). Java 24: `LockingMode` itself [Deprecated since Java 24 — use the default lightweight locking], listed in Java 25's table to become obsolete in JDK 26 [Src: HotSpot jdk-25-ga, arguments.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp); and virtual threads no longer pin their carrier when they block in `synchronized` [Changed in Java 24: JEP 491] [Doc: JEP 491](https://openjdk.org/jeps/491). Java 25 (default): lightweight locking, no biased locking, no pinning in `synchronized`. None of this changed what `synchronized` *means*; only its cost profile changed.
+
 ### Best practices and anti-patterns
+
+- **Guard each piece of shared mutable state with exactly one lock, and take that lock for every read and every write of it**, because the lock excludes only code that asks for the same monitor, and the reader needs the unlock-to-lock happens-before edge to see the writer's values [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Write down which lock guards which field (a comment such as "guarded by `lock`"), because nothing in the language records it.
+- **Prefer a `private final Object lock` to `this` for classes other code can reach**, because no caller can then hold your lock, and `final` guarantees every thread locks the same object.
+- **Keep critical sections short: compute outside, lock only around the shared reads and writes**, because every nanosecond inside the lock is serial time that caps throughput ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)).
+- **Never do I/O or call code you do not own (listeners, callbacks, overridable methods, remote clients) while holding a lock**, because their duration and the locks they take are outside your control, which is how one slow dependency stalls a whole service and how lock-order deadlocks appear [Lab: LockScopeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/LockScopeTest.java).
+- **Lock `static` state with a `static` lock (a `static synchronized` method, the class literal or a `private static final` lock object)**, because instance monitors are per object and do not exclude each other ([Q11.16](#q11-16)).
+- **Validate before you mutate inside a lock**, because the monitor is released on an exception but the half-done update is not undone, and the next owner sees it.
+- **Use `ReentrantLock` when you need a timeout, interruptible waiting, fairness or several conditions, and `synchronized` otherwise**, because `synchronized` has none of those four but is shorter and cannot be left locked by a forgotten `unlock()` ([12](12-concurrency-locks-atomics-collections.md)).
+- **Security:** never lock an object that untrusted or third-party code can reach (`this` of a public, shared object, an interned string, a boxed value, a `Class` object of a public class), because any code that can name the object can hold its monitor indefinitely and stall every thread that needs it, a denial of service that needs no bug in your class; use a private lock object.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-06 -->
+
+- **"A `synchronized` method locks the method."** Correction: it locks an object, `this` for an instance method and the `Class` object for a `static` one [Doc: JLS 25 §8.4.3.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.3.6). Two different `synchronized` methods of one object exclude each other, and one method on two objects does not [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). Why it exists: the keyword is written on the method, and with one shared object per service the behavior looks the same.
+- **"Locking an object protects its fields."** Correction: "acquiring the lock associated with an object does not in itself prevent other threads from accessing fields of the object or invoking un-synchronized methods on the object" [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19); protection exists only where every access takes the same lock. Why it exists: in other environments (database row locks, file locks) a lock does stop other access, so the monitor is imagined to work the same way.
+- **"`synchronized` only matters for writes."** Correction: an unsynchronized read of a field another thread writes under a lock is a data race; the reader may see a stale value because nothing orders it after the writer's unlock [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)). Why it exists: mutual exclusion is the half of `synchronized` everyone learns first, and a single read cannot be "interrupted halfway", so it seems to need no protection.
+- **"`static synchronized` and `synchronized` methods exclude each other."** Correction: they lock different monitors, the `Class` object's and the instance's, and run together [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). Why it exists: "the class is locked" sounds as if it should cover the class's instances.
+- **"A thread calling another `synchronized` method of the same object deadlocks with itself."** Correction: monitors are reentrant; the JVM counts the entries and releases the monitor when the count returns to zero [Doc: JVMS 25 §6.5 monitorenter](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.monitorenter) [Lab: ReentrancyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/ReentrancyTest.java). Why it exists: the word "lock" suggests a door that stays shut to everyone, the holder included, and the reentry happens silently, so nobody sees it in the code.
+- **"`synchronized` is slow; always use `ReentrantLock`."** Correction: in HotSpot 25 an uncontended `synchronized` is one compare-and-swap on the object header [Src: HotSpot jdk-25-ga, lightweightSynchronizer.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/lightweightSynchronizer.cpp), and a contended `ReentrantLock` queues and parks threads just as a contended monitor makes them wait [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java); what is slow is contention, whichever lock is used. Choose `ReentrantLock` for its features (timeout, interruptibility, fairness, conditions, [12](12-concurrency-locks-atomics-collections.md)), not for speed. Why it exists: contention is slow, and the cost gets blamed on the keyword; and `ReentrantLock`'s extra features make it look like the advanced, faster choice.
+- **"Interrupting a thread that is stuck on a lock frees it."** Correction: a thread `BLOCKED` on a monitor keeps waiting after `interrupt()`; it enters when the monitor is free, with its interrupt flag set [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). Only `lockInterruptibly` or a timed `tryLock` on an explicit lock can be abandoned ([12](12-concurrency-locks-atomics-collections.md)). Why it exists: interruption does wake threads in `sleep`, `wait` and `join` ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)), and `BLOCKED` sounds like the same kind of waiting.
+
+Drilled in [Q11.14](#q11-14), [Q11.15](#q11-15), [Q11.16](#q11-16) and [Q11.29](#q11-29).
 
 ## 7. `wait`, `notify` and `notifyAll`: guarded blocks and spurious wake-ups
 <!-- TASK: SEC-M11-07 -->
