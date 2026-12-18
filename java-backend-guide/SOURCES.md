@@ -1703,6 +1703,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/doc-files/threadPrimitiveDeprecation.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html
 - https://docs.oracle.com/javase/8/docs/api/java/lang/Thread.html
@@ -1724,10 +1725,13 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.8
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10.5
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1.4
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.3.6
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.11.10
 - https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5
@@ -1740,6 +1744,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-21-ga/src/hotspot/share/runtime/globals.hpp
 - https://github.com/openjdk/jdk/blob/jdk-23-ga/src/hotspot/share/runtime/globals.hpp
 - https://github.com/openjdk/jdk/blob/jdk-24-ga/src/hotspot/share/jfr/metadata/metadata.xml
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/assembler_x86.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/templateTable_x86.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_aarch64/orderAccess_linux_aarch64.hpp
@@ -1764,6 +1770,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/Socket.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/channels/InterruptibleChannel.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/channels/spi/AbstractInterruptibleChannel.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HashMap.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Callable.java

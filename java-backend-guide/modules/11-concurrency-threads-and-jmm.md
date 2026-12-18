@@ -2314,15 +2314,263 @@ In the lab, the started thread summed 100,000 elements written before `start()` 
 Drilled in [Q11.13](#q11-13), [Q11.19](#q11-19), [Q11.20](#q11-20), [Q11.21](#q11-21) and [Q11.23](#q11-23), and in [Exercise 11.3](#ex11-3) and [Exercise 11.4](#ex11-4).
 
 ## 9. `volatile`: visibility and ordering without atomicity
-<!-- TASK: SEC-M11-09 -->
+<!-- ledger: honeywell-optum-md-01-24 -->
 ### The problem it solves
+
+The pricing service from [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) has two more bugs, both written by people who knew the word `volatile` but not what it promises. The first team replaced the `loaded` flag with a plain field `rules` that a reload job overwrites with a freshly built rules object every five minutes. Request threads read `rules` and price with whatever they find. After a deploy, some pods keep pricing with the rules from their first minute for the rest of the day, while others pick up every reload. Restarting a pod "fixes" it until the next deploy. The second team read that `volatile` makes a field "thread-safe", so they put it on the request counter that feeds the rate limiter: `private volatile int requests;` and `requests++` on every call. Under peak load the limiter lets more traffic through than its limit, and the dashboard's request count is lower than the load balancer's.
+
+The first bug is a missing guarantee of *visibility*: nothing obliges a request thread to ever read the new reference. The second is a missing guarantee of *atomicity*: [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)'s lost update, which `volatile` does not prevent. `volatile` fixes the first and not the second. It is the cheapest tool in the JDK for publishing a value from one thread to others, and the one most often used for a job it cannot do. Interviewers ask about it to hear both halves: what it guarantees (visibility and ordering, through one happens-before rule), and what it does not (atomicity of anything bigger than one read or one write).
+
 ### Mental model
+
+In [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)'s office, every employee works from a private notebook and a hand-off is the only reliable way to pass figures. A `volatile` field is a hand-off built into one figure: it lives on a **public noticeboard** instead of in anyone's notebook. Everyone who looks at the board sees the latest note posted, and the notes on it change in one order that everybody agrees on. Posting has a rule: before you pin a note, you finish and file everything on your desk, so whoever reads your note and then opens the files finds your work in them. That is the *release* and *acquire* pair of [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before), with the noticeboard as the shared object.
+
+The board does not do one thing: it does not stop two people from reading "41 requests", each walking back to their desk, adding one, and each pinning "42". Both notes were posted correctly and seen by everyone, and one request is lost. A `volatile` field makes each single read and each single write visible and ordered; it gives no one exclusive use of the field between a read and a write.
+
+```mermaid
+sequenceDiagram
+    participant A as request thread A
+    participant F as volatile int requests
+    participant B as request thread B
+    A->>F: volatile read: 41
+    B->>F: volatile read: 41
+    A->>F: volatile write: 42
+    B->>F: volatile write: 42
+    Note over F: two increments, one effect: the count ends at 42, not 43
+```
+
+What to notice: every arrow is a single volatile access, and each one sees the latest write before it, exactly as the JMM promises. The update is still lost, because the read and the write of each increment are two separate actions and the other thread's write lands between them. Making the update atomic needs a lock ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)) or an atomic read-modify-write ([12](12-concurrency-locks-atomics-collections.md)).
+
 ### How it actually works
+
+**The declaration and its one rule.** The JLS introduces `volatile` fields as "a second mechanism … that is more convenient than locking for some purposes": "A field may be declared `volatile`, in which case the Java Memory Model ensures that all threads see a consistent value for the variable (§17.4)", and "It is a compile-time error if a `final` variable is also declared `volatile`" [Doc: JLS 25 §8.3.1.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1.4); in the lab, javac rejects `private final volatile boolean enabled` with "illegal combination of modifiers: final and volatile" [Lab: VolatileCounterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/VolatileCounterTest.java). A `final` field never changes after construction and has its own visibility rule ([§10](#10-safe-publication-final-fields-and-double-checked-locking)), so the two modifiers would contradict each other. `volatile` is a field modifier, and fields are what threads share: local variables and parameters "are never shared between threads and are unaffected by the memory model" [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1). Everything `volatile` does comes from chapter 17. Reads and writes of a `volatile` variable are *synchronization actions* [Doc: JLS 25 §17.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.2), so they take part in the single total *synchronization order*, and "A write to a volatile variable *v* … synchronizes-with all subsequent reads of *v* by any thread (where 'subsequent' is defined according to the synchronization order)" [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4). From that rule follow the three guarantees below.
+
+**Guarantee 1: each read sees the latest write.** A legal execution must obey *synchronization-order consistency*: for every volatile read *r*, the write it sees is not ordered after *r*, and no other write to the same variable comes between them in the synchronization order [Doc: JLS 25 §17.4.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.7). So a volatile read returns the last write to that field before it in the one order all threads agree on. A compiler may therefore not read the field once and reuse the value for the rest of a loop, which is exactly what it may do with a plain field ("the compiler is free to read the field `this.done` just once" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3)): every volatile read is its own synchronization action. Once the stop request is ordered before one of the worker's reads, that read and every later one return `true`. This is the guarantee the stop flag and the reload reference need.
+
+**Guarantee 2: a volatile write publishes everything written before it.** Because the synchronizes-with edge is also a happens-before edge, "A write to a volatile field (§8.3.1.4) happens-before every subsequent read of that field" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5), and by program order and transitivity every write the writer made *before* the volatile write happens-before everything the reader does *after* the volatile read that sees it. One volatile flag can therefore publish any number of plain fields: `VolatileHandoff` below is §8's racy handoff with only the `ready` flag made `volatile`. The guarantee runs in one direction only. Plain writes placed *after* the volatile write in the writer, and plain reads placed *before* the volatile read in the reader, are outside the chain; swapping two lines (`ready = true; data = value;`) brings the data race back. The JLS's own example shows how far ordering goes and where it stops: with `static volatile int i = 0, j = 0;`, one thread calling `one() { i++; j++; }` and another printing `i` and then `j`, "the shared value for `j` is never greater than that for `i`", because the accesses "occur exactly as many times, and in exactly the same order, as they appear to occur during execution of the program text by each thread"; yet the printer "might observe a value for `j` that is much greater than the value observed for `i`", because `one` may run many times between its two reads [Doc: JLS 25 §8.3.1.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1.4). Each access is ordered; two of them together are not a snapshot.
+
+**Guarantee 3: 64-bit values are written whole.** A plain `long` or `double` write may be split into two 32-bit halves; "Writes and reads of volatile `long` and `double` values are always atomic" [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7) ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before), [Q11.23](#q11-23)).
+
+**What `volatile` does not do.** Each item below is a question interviewers ask in disguise:
+- *No atomicity of compound actions.* `count++` on a `volatile int` compiles to the same `getfield`, `iconst_1`, `iadd`, `putfield` as on a plain one; the only difference in the class file is the field's `ACC_VOLATILE` flag [Lab: VolatileCounterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/VolatileCounterTest.java). The read and the write are two synchronization actions, and another thread's write can fall between them in the synchronization order, as in the diagram above. The same holds for check-then-act on a volatile (`if (!started) { started = true; start(); }`). The JLS says it in general: freedom from data races "still allows errors arising from groups of operations that need to be perceived atomically and are not" [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3).
+- *No mutual exclusion.* Nothing about a `volatile` field makes another thread wait. Code that must run alone needs a lock ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)).
+- *Nothing about the object behind a `volatile` reference after it is published.* The edge covers the writes made before the reference was written. A later `map.put` on the published object, by any thread, is a plain write in a data race with every reader, and a `HashMap` changed while others read it can be seen half-updated. That is why the reload example publishes a new immutable object for every change instead of editing the current one.
+- *Nothing about array elements.* `volatile int[] slots` makes the reference `volatile`; `slots[3] = 1` is a plain write. The `java.util.concurrent.atomic` package says its `AtomicIntegerArray`, `AtomicLongArray` and `AtomicReferenceArray` classes "are also notable in providing volatile access semantics for their array elements" [Doc: java.util.concurrent.atomic package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html); they, `VarHandle` array views and the atomics for single fields are [12](12-concurrency-locks-atomics-collections.md)'s.
+
+**What it costs, in HotSpot.** The JMM states only the guarantee; each JVM chooses the instructions. In HotSpot's x86 template interpreter, a store to a `volatile` field is followed by a `StoreLoad | StoreStore` barrier, while the matching barrier after a `volatile` load is commented out as "not needed currently" [Src: HotSpot jdk-25-ga, templateTable_x86.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/templateTable_x86.cpp); the x86 assembler implements `StoreLoad` with a locked `add` to a stack slot, because "All usable chips support 'locked' instructions which suffice as barriers" [Src: HotSpot jdk-25-ga, assembler_x86.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/assembler_x86.cpp). That matches [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)'s store-buffer picture: x86 reorders only a store with a later load, so only the write side needs a fence. Qualitatively, then: on x86 a volatile read costs mostly the optimizations the compilers may no longer apply to it (no reuse of the value, no moving accesses across it), a volatile write costs a fence, and processors that reorder more need barriers on both sides, as HotSpot's AArch64 acquire and release barriers show [Src: HotSpot jdk-25-ga, orderAccess_linux_aarch64.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_aarch64/orderAccess_linux_aarch64.hpp). No lock is taken and no thread ever waits on a `volatile` field. Whether that cost matters is a question for a profiler ([10](10-jvm-performance-and-troubleshooting.md)), not for intuition.
+
+**Where `volatile` is the right tool.** Each case has a single writer at a time, or writes that do not depend on the current value:
+- a status or stop flag that one thread sets and others read (with interruption as the usual alternative for stopping a thread, [§4](#4-interruption-cooperative-cancellation-and-interruptedexception));
+- a reference to an immutable snapshot that a single writer replaces whole (copy-on-write), as in `RulesRegistry` below;
+- the field of double-checked locking, where the lock handles the writers and the `volatile` handles the readers that skip the lock ([§10](#10-safe-publication-final-fields-and-double-checked-locking), [Q11.25](#q11-25));
+- a read-mostly value, such as a configuration number or a "last heartbeat" timestamp, written by one thread.
+
+It is the wrong tool for counters, sums, "set if not yet set" and any other read-modify-write: those need a lock or an atomic class ([12](12-concurrency-locks-atomics-collections.md)), and `LongAdder` exists for counters that many threads update, being "usually preferable to `AtomicLong` when multiple threads update a common sum that is used for purposes such as collecting statistics" [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java).
+
 ### Code
+
+The first example is the stop flag, the case `volatile` was made for. The approach: one field written by a requesting thread and read on every iteration of a worker's loop, with nothing else shared while the worker runs.
+
+1. `SpinningWorker.run` loops while `stopRequested` is `false`, counting rounds in a plain field that only the worker writes.
+2. `requestStop` is called from another thread and performs one volatile write.
+3. Other threads read `rounds()` only after `join()`, whose edge ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)) makes the plain count visible.
+
+```java
+package dev.interview.concurrency.m11.s09;
+
+// A background worker that spins until another thread asks it to stop (M11 §9). The stop flag is volatile: the
+// requester's write happens-before every later read of the flag (JLS §17.4.5), and a compiler may not read a volatile
+// field once and reuse the value, so the loop sees the request. Without volatile the loop is allowed to run forever
+// (JLS §17.3).
+public final class SpinningWorker implements Runnable {
+
+    private volatile boolean stopRequested;
+    private long rounds; // written only by the worker thread; other threads read it only after join()
+
+    @Override
+    public void run() {
+        while (!stopRequested) {
+            rounds++;
+        }
+    }
+
+    // Called by any other thread. One volatile write, no lock: a single writer and a flag nobody reads-and-modifies.
+    public void requestStop() {
+        stopRequested = true;
+    }
+
+    public long rounds() {
+        return rounds;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/SpinningWorker.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/SpinningWorker.java)</sub>
+
+In the lab, the worker was left to spin on its own for 100 ms and was still running at that point (it has no other way to stop), and ended within 5 s of `requestStop()` in 20 of 20 repetitions [Lab: StopFlagTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/StopFlagTest.java). The lab has no plain-flag version, because a test of it could hang and could never assert anything the JMM requires: with a plain field the loop "would never terminate" is an allowed outcome [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3), and so is stopping. As an observation, not a guarantee: in three manual runs on 2026-12-18 (JDK 25.0.5.1, a 4-CPU Linux container) of a throwaway program with the same loop over a plain `static boolean`, a 1 s head start and a 3 s `join` bound, the worker was still `RUNNABLE` after the bound in 3 of 3 runs; with the JIT compiler disabled (`-Xint`) it stopped in 3 of 3, and with the field `volatile` it stopped in 3 of 3. The bug lives in the compiled code, which is why it shows up after warm-up and vanishes under a debugger.
+
+The second example is the counter from the problem. The approach: take [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)'s `RacyCounter`, add `volatile`, and look at both the bytecode and the result.
+
+1. Declare `count` as `volatile int` and keep `increment()` as `count++`.
+2. Let two threads, released by one latch, call `increment()` 10,000 times each.
+3. Assert only the permitted range, and read the class file with `javap`.
+
+```java
+package dev.interview.concurrency.m11.s09;
+
+// BROKEN on purpose (M11 §9): the §5 hit counter with its field declared volatile. Every read and write of count is
+// now ordered and visible, but count++ is still a read, an add and a write, and nothing stops two threads from
+// interleaving them, so increments are still lost. volatile gives visibility and ordering, not atomicity.
+public final class VolatileCounter {
+
+    private volatile int count;
+
+    public void increment() {
+        count++; // a volatile read, an add, a volatile write: another thread can write between the read and the write
+    }
+
+    public int get() {
+        return count;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/VolatileCounter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/VolatileCounter.java)</sub>
+
+What may it end at? Every write stores one more than a value some volatile read returned, and the reads return 0 or a value written by an earlier increment, so the total is at least 1 and at most 20,000; nothing in the JMM makes it exactly 20,000. In the lab, the test asserts that range over 20 repetitions, and `javap -v` shows the field as `private volatile int count;` with `flags: (0x0042) ACC_PRIVATE, ACC_VOLATILE` and the same four-instruction increment as the plain counter [Lab: VolatileCounterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/VolatileCounterTest.java). As an observation, not a guarantee: in three manual runs of the same scenario on 2026-12-18 (JDK 25.0.5.1, 4 CPUs, 20 rounds each), 18, 15 and 0 of the 20 rounds ended below 20,000, the lowest total being 13,724; one run with `-Xint` lost updates in 20 of 20 rounds (lowest 11,768). The third run is the dangerous one: a test that happened to run like it would have "proved" the counter correct.
+
+The third example closes [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)'s handoff. The approach: keep `data` plain and make only `ready` volatile, so the volatile write is the release and the volatile read is the acquire.
+
+1. `publish` writes `data`, then `ready`; the order of those two lines is the whole point.
+2. `poll` reads `ready` first and reads `data` only after seeing `true`.
+
+```java
+package dev.interview.concurrency.m11.s09;
+
+import dev.interview.concurrency.m11.s08.Handoff;
+import java.util.OptionalInt;
+
+// The volatile fix for §8's RacyHandoff (M11 §9): data stays a plain field and only the ready flag is volatile. The
+// writer writes data, then the flag (a release); a reader that reads the flag as true (an acquire) sees data too,
+// because the volatile write happens-before that read and program order links each side (JLS §17.4.5).
+public final class VolatileHandoff implements Handoff {
+
+    private int data; // plain: published by the volatile write that follows it
+    private volatile boolean ready;
+
+    @Override
+    public void publish(int value) {
+        data = Handoff.requireNonDefault(value);
+        ready = true; // volatile write: everything this thread wrote before it travels with it
+    }
+
+    @Override
+    public OptionalInt poll() {
+        if (!ready) { // volatile read: the acquire end of the edge; it must come before the read of data
+            return OptionalInt.empty();
+        }
+        return OptionalInt.of(data);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/VolatileHandoff.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/VolatileHandoff.java)</sub>
+
+The proof, with [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)'s three steps: `data = 42` comes before `ready = true` in the writer's program order; the volatile write synchronizes-with every later read of `ready` [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4); in the reader, the read of `ready` comes before the read of `data`; the only other write to `data` is the default write. A reader that sees `ready == true` must therefore see `42`, and `0` is impossible. In the lab, a writer and a reader released by one barrier ran 50 times, and the reader that saw the flag saw `42` every time [Lab: VolatileHandoffTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/VolatileHandoffTest.java). Compared with §8's `LockedHandoff`, readers here take no lock and never wait for one another; the price is that only one writer may publish, once.
+
+The fourth example fixes the reload bug: copy-on-write publication of an immutable snapshot. The approach: never change the published object; build a complete new one and swap one volatile reference.
+
+1. `PriceRules` is a record whose map is copied with `Map.copyOf` in the compact constructor, so nobody can change a snapshot after it is built.
+2. `RulesRegistry.replace` is called by the single reload job and writes the volatile field once.
+3. A request thread calls `current()` once per request and keeps the returned snapshot, so one request never mixes two reloads.
+
+```java
+package dev.interview.concurrency.m11.s09;
+
+import java.util.Map;
+
+// One complete, immutable set of discount rules (M11 §9): the result of one reload. A reload builds a new PriceRules
+// and swaps it in; nobody ever changes one after it is built, so a reader holding one can use it without a lock.
+public record PriceRules(long version, Map<String, Integer> discountPercentByCategory) {
+
+    public PriceRules {
+        discountPercentByCategory = Map.copyOf(discountPercentByCategory);
+    }
+
+    public int discountPercent(String category) {
+        return discountPercentByCategory.getOrDefault(category, 0);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/PriceRules.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/PriceRules.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s09;
+
+import java.util.Objects;
+
+// Copy-on-write publication of an immutable snapshot through one volatile reference (M11 §9). The single reload thread
+// builds a complete PriceRules and assigns it; request threads read the reference once and use that snapshot for the
+// whole request. The volatile write happens-before every later read of the field (JLS §17.4.5), so a reader sees
+// each new snapshot, and the versions it sees never go backwards.
+public final class RulesRegistry {
+
+    private volatile PriceRules current;
+
+    public RulesRegistry(PriceRules initial) {
+        current = Objects.requireNonNull(initial);
+    }
+
+    // Read once per request and keep the result: two calls may return two different snapshots.
+    public PriceRules current() {
+        return current;
+    }
+
+    // Called by one reload thread only. Two writers that each read current, derive a new snapshot and write it back
+    // would be a read-modify-write and could lose a reload; that case needs AtomicReference (module 12).
+    public void replace(PriceRules next) {
+        current = Objects.requireNonNull(next);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/RulesRegistry.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s09/RulesRegistry.java)</sub>
+
+Two mechanisms protect a reader here, and it is worth naming each. The record's fields are `final`, so a thread that obtains a reference to a fully constructed `PriceRules` sees its fields as the constructor set them even without an edge ([§10](#10-safe-publication-final-fields-and-double-checked-locking) teaches that rule). The `volatile` reference supplies what `final` cannot: that readers see each *new* snapshot at all, in the order the reload job wrote them (guarantee 1), and that anything the reload job built before the swap, `final` or not, is visible with it (guarantee 2). In the lab, one reload thread swapped in 500 snapshots while three request threads read the registry in a loop; every snapshot a reader got had all five categories at one reload's percentage, the versions each reader saw never went backwards, and every reader saw the 500th reload, in 20 of 20 repetitions [Lab: SnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/SnapshotTest.java). The design has one writer by construction. With two reload jobs, "read the current rules, derive new ones, write them back" is a read-modify-write and one reload can overwrite the other; that case needs a compare-and-set on an `AtomicReference` ([12](12-concurrency-locks-atomics-collections.md)).
+
 ### Failure modes and operations
+
+- **Counters and sums under load.** A `volatile` counter loses updates whenever increments overlap, and how many is luck: under identical conditions, the observation above lost none in one run and up to 6,276 of 20,000 increments in a single round of another. In production the symptom is a metric that undercounts against an independent source (the load balancer, the database), or a limit (rate limiter, quota, inventory) that lets through more than it should at peak and behaves in staging. The fix is an atomic update; for a hot statistics counter, `LongAdder`, whose Javadoc states that under high contention its "expected throughput … is significantly higher, at the expense of higher space consumption" than `AtomicLong` [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java) ([12](12-concurrency-locks-atomics-collections.md)).
+- **Read-check-write on a volatile.** `if (!initialized) { initialize(); initialized = true; }` with a `volatile` flag lets two threads both see `false` and both initialize: each read is fresh, and that is exactly why both pass the check ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)'s check-then-act, untouched by visibility) [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3). Use a lock, a compare-and-set, or a holder that the JVM initializes once ([Q08.12](08-jvm-memory-and-class-loading.md#q08-12)).
+- **A `volatile` reference to an object that is then changed.** Editing the published object in place (`rules.clear(); rules.putAll(fresh);` behind a `volatile` field) puts every reader in a data race with the editor: the edge covered only writes made before the reference was stored [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Readers can see an empty or half-filled map, and the `HashMap` Javadoc is blunt about the map itself: "If multiple threads access a hash map concurrently, and at least one of the threads modifies the map structurally, it *must* be synchronized externally" [Src: JDK 25, java.util.HashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HashMap.java) ([04](04-java-collections-internals.md)). Publish a new immutable object for every change, as `RulesRegistry` does.
+- **Order of the writes.** Writing the flag before the data (`ready = true; data = value;`) or reading the data before the flag leaves those accesses outside the happens-before chain, and the program compiles and passes tests on x86 just the same. Code review is the control: the volatile write is the last thing the writer does, the volatile read the first thing the reader does.
+- **What to observe.** A flag that is never seen shows up in a thread dump as a worker still `RUNNABLE` at the same line of a loop it should have left, with a CPU core busy ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)); a stale published reference shows up as some instances serving old configuration, visible if the service exposes the version of the rules it is using (log or metric the snapshot's `version` on every reload *and* in each instance's health output). Lost updates show up only in comparisons against an independent count.
+- **Configuration and deployment.** No JVM flag makes a racy field safe, and none is needed for a correct one: `volatile` behaves the same in every JVM that implements the JLS. What changes with a deployment is how a missing `volatile` shows: a JIT that compiles the loop sooner, an inlining change in a neighbouring method, or a move to a processor that reorders more ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)) can turn a latent bug into an outage.
+
+> [!IMPORTANT]
+> **Production scenario: the flag that only works in the debugger.** *As the interviewer frames it:* "A scheduler service runs a background polling loop `while (running) { pollQueue(); }`, and the shutdown hook calls `shutdown()`, which sets `running = false` and then joins the poller so the current batch can finish. In development it stops instantly. In production, after the service has been up for a while, a rolling deploy hangs: the old pods never finish shutting down and are killed by the orchestrator after the grace period, dropping in-flight work. Attaching a debugger or adding a log line inside the loop makes the problem disappear."
+> **Reasoning.** Evidence first: a thread dump of a stuck pod ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) shows the poller `RUNNABLE` inside the loop and the shutdown hook `WAITING` in `join`, and the process keeps a core busy. The field is a plain `boolean`, so its write by the hook has no happens-before edge to the poller's reads, and once the loop is compiled the read may be done once and never again; the JLS describes exactly this loop as allowed to "never terminate" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). The debugger and the log line change the compiled code and the timing, which is why the bug hides from them (the manual observation above: stuck when compiled, stopped under `-Xint`). The immediate fix is `private volatile boolean running`, which makes each iteration's read see the latest write [Doc: JLS 25 §17.4.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.7) [Lab: StopFlagTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/StopFlagTest.java). The better fix, if `pollQueue()` can block, is interruption: a volatile flag is only read between polls, while `interrupt()` also wakes a thread blocked in `sleep`, `wait` or an interruptible queue ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)), and the `ExecutorService.shutdownNow()` Javadoc warns that "typical implementations will cancel via `Thread.interrupt`, so any task that fails to respond to interrupts may never terminate" [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java) ([13](13-concurrency-executors-and-completablefuture.md)). Prevention: never stop a loop with a plain field; give every background loop a stop mechanism that is either `volatile` or interruption, plus a shutdown test that asserts the worker ends within a bound.
+
+> [!NOTE]
+> **Version notes.** Java 1.4 and earlier: `volatile` was specified by the original chapter 17 of the JLS, which JSR 133 found "hard to understand", with "subtle, often unintended, implications" [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133). Java 5: JSR 133 revised the memory model; "Volatile variables" were the first of its "proposed areas of specification revision or clarification", and it warned that "Some of the proposed revisions, particularly to the semantics of volatile and final variables, may require that JVM implementations be changed" [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133). The guarantees in this section (a volatile write happens-before every later read, and so publishes the writes before it) are the JLS chapter 17 of today [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5); articles from before Java 5 that reason about `volatile` describe the old rules. Java 9: `VarHandle` added access modes weaker than volatile (opaque, acquire/release) for instance fields, static fields and array elements, so an array element can be read and written with volatile semantics without an atomic class [Final since Java 9, JEP 193] [Doc: JEP 193](https://openjdk.org/jeps/193) ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before), [12](12-concurrency-locks-atomics-collections.md)).
+
 ### Best practices and anti-patterns
+
+- **Use `volatile` for a value with one writer at a time, or whose new value does not depend on the old one** (a stop flag, a published snapshot reference, a configuration number), because each read then sees the latest write [Doc: JLS 25 §17.4.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.7) and no update can be lost.
+- **Never use `volatile` for counters, sums or check-then-act**, because `count++` stays three steps that another thread can interleave [Lab: VolatileCounterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/VolatileCounterTest.java); use an atomic class or `LongAdder` ([12](12-concurrency-locks-atomics-collections.md)), or a lock.
+- **Publish immutable snapshots through a `volatile` reference and replace them whole (copy-on-write)**, because readers then need no lock and can never see a half-applied change, while the reference's edge makes each new snapshot visible [Lab: SnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/SnapshotTest.java).
+- **Read a `volatile` reference once into a local variable and use the local**, because two reads may return two different snapshots, and a request that mixes them prices half with old rules and half with new.
+- **Make the volatile write the last action of the writer and the volatile read the first action of the reader**, because only writes before the volatile write and reads after the volatile read are ordered by its edge [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+- **Prefer interruption to a `volatile` flag for stopping a thread that can block**, because a flag is only checked between blocking calls, while `interrupt()` also wakes `sleep`, `wait` and interruptible I/O ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)).
+- **Do not make every field `volatile` "to be safe"**, because it hides which fields actually cross threads, costs a fence on every write in HotSpot on x86 [Src: HotSpot jdk-25-ga, templateTable_x86.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/templateTable_x86.cpp), and still fixes no compound action; decide per field which edge protects it ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
+- **Security:** reload security-relevant state (a revoked-token list, an IP block list, a "maintenance mode" kill switch) through a `volatile` reference to an immutable snapshot, never a plain field or an object edited in place, because a plain field allows some threads to keep enforcing the old state indefinitely [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3), and an in-place edit lets a request see a list with entries removed but not yet re-added.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-09 -->
+
+- **"`volatile` makes `++` atomic."** Correction: `volatile` changes the field's flag, not the three-instruction increment, and the read and the write remain separate actions that another thread's write can fall between [Lab: VolatileCounterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/VolatileCounterTest.java) [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4). Why it exists: "reads and writes of volatile `long` and `double` are atomic" is true [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7), and "atomic" in that sentence is heard as "atomic updates".
+- **"`volatile` means the value is read from and written to main memory, bypassing the CPU cache."** Correction: the JLS defines `volatile` only through synchronization order and happens-before [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4) and never mentions caches; HotSpot on x86 implements it with an ordinary load and an ordinary store followed by a locked instruction that orders the store buffer [Src: HotSpot jdk-25-ga, templateTable_x86.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/templateTable_x86.cpp) [Src: HotSpot jdk-25-ga, assembler_x86.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/assembler_x86.cpp), and the caches themselves stay coherent. Why it exists: many explanations describe threads as working on private copies of a shared value (the JLS §8.3.1.4 example still speaks of "the shared value"), and "flush to main memory" is the easiest picture of a release.
+- **"`volatile` and `transient` are similar modifiers."** Correction: `transient` only excludes a field from default serialization ([06 §9](06-java-exceptions-strings-io.md#9-java-serialization-and-its-risks)) and has no effect on threads; `volatile` is a memory-model modifier with no effect on serialization [Doc: JLS 25 §8.3.1.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1.4). Why it exists: both are rarely used field modifiers that appear side by side in the JLS's list of field modifiers (`static final transient volatile`) [Doc: JLS 25 §8.3.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1) and in interview lists of "Java keywords".
+- **"With `volatile` I never need locks."** Correction: `volatile` replaces a lock only when the shared state is one variable and no update depends on its old value; invariants across two fields, read-modify-write and check-then-act still need a lock or an atomic class, as the JLS's own `i`/`j` example shows [Doc: JLS 25 §8.3.1.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1.4). Why it exists: the JLS presents `volatile` as "more convenient than locking for some purposes", and the "some" gets lost.
+- **"A `volatile` reference makes the object it points to thread-safe."** Correction: only the reference is `volatile`; writes to the object's fields after publication are plain writes in a data race with every reader [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Why it exists: publication through a `volatile` *does* make the object's state written before the publication visible, and that true half is generalized to all later changes.
+- **"A `volatile` array has volatile elements."** Correction: the elements are ordinary array elements; volatile access to elements needs `AtomicIntegerArray` and its siblings, which the atomic package describes as "providing volatile access semantics for their array elements", or a `VarHandle` [Doc: java.util.concurrent.atomic package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html). Why it exists: the declaration `volatile int[] a` reads as "a volatile array of ints".
+
+Drilled in [Q11.21](#q11-21), [Q11.22](#q11-22) and [Q11.23](#q11-23), and used again by double-checked locking in [§10](#10-safe-publication-final-fields-and-double-checked-locking) and [Q11.25](#q11-25).
 
 ## 10. Safe publication, `final` fields and double-checked locking
 <!-- TASK: SEC-M11-10 -->
