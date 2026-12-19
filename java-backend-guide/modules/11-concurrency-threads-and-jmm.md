@@ -3535,27 +3535,410 @@ Drilled in [Q11.30](#q11-30) and [Q11.29](#q11-29), and practised in [Exercise 1
 <!-- TASK: QB-M11-01 -->
 <a id="q11-01"></a>
 ### Q11.01 · Concept · Processes vs threads: what threads share, what each one owns, and what a context switch costs
+<!-- ledger: core-java-240-04-01, core-java-240-04-02, core-java-240-04-03, core-java-240-04-04, core-java-240-04-05, core-java-240-04-07, honeywell-optum-md-01-23, core-java-pdf-02-69 -->
+
+An interviewer asks: "What is the difference between a process and a thread? When your Spring Boot service runs 200 request threads, what do those threads share, what does each one have to itself, and why do people say switching between threads is cheaper than switching between processes?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A **process** is a running program with its own address space and its own operating-system resources (a process id, open files and sockets); a **thread** is one sequence of execution inside a process, and every process has at least one. A process contains threads, not the other way round. The threads of one process share its memory and resources: in a JVM, the heap (every object and array) and the loaded classes. Each thread owns its program counter and its stack of frames (its local variables), plus a few operating-system attributes such as its thread id. The thread, not the process, is what the operating system schedules onto a CPU. Switching between two threads of the same process keeps the memory mapping, because they share it; switching to a thread of another process also changes it. So a thread switch is cheaper, but not free.
+
+**Full explanation.** The JLS describes Java's threads in exactly these terms: the threads of a JVM "independently execute code that operates on values and objects residing in a shared main memory" [Doc: JLS 25 ch. 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html). At the operating-system level, the Linux `pthreads(7)` page gives the same split: "A single process can contain multiple threads, all of which are executing the same program. These threads share the same global memory (data and heap segments), but each thread has its own stack". It lists what the threads of a process share (among others the process id, open file descriptors, signal dispositions, the current directory and resource limits) and what is distinct per thread (among others the thread id, the signal mask and `errno`) [Doc: Linux man-pages, pthreads(7)](https://github.com/mkerrisk/man-pages/blob/master/man7/pthreads.7). That is the answer to the classic table that reads "one or more threads is called a process": a process *contains* one or more threads.
+
+Inside the JVM, the specification draws the line between per-thread and shared run-time data areas: each thread has its own program counter and its own JVM stack, while the heap and the method area (class metadata, Metaspace in HotSpot) are shared [Doc: JVMS 25 §2.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5); [Q08.01](08-jvm-memory-and-class-loading.md#q08-01) walks through each area. A Java platform thread is an operating-system thread of the JVM process: the `Thread` Javadoc says platform threads "are typically mapped 1:1 to kernel threads scheduled by the operating system" [Doc: `Thread` Javadoc 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html), and HotSpot on Linux creates each one with `pthread_create` [Src: HotSpot jdk-25-ga, os_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp). The practical consequence for the 200 request threads: a local variable in one request's stack frame is invisible to the others, but every object reachable from two threads, a singleton service's fields, a cache, a static collection, is shared state, and everything from [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) onwards is about it. In the lab, four workers that each count in a local variable and write to their own slot of one shared array always produce exactly their own counts [Lab: ThreadMemoryTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s01/ThreadMemoryTest.java).
+
+The thread is the unit of scheduling. On Linux, the scheduler "maintains a list of runnable threads" and picks threads, not processes, to run, and even the nice value that weights a thread's share of CPU is "a per-thread attribute" there [Doc: Linux man-pages, sched(7)](https://github.com/mkerrisk/man-pages/blob/master/man7/sched.7). So the source answer that "a process is the smallest unit" of execution has it backwards. The same split gives the two kinds of multitasking older interview lists ask about: **process-based** multitasking runs several programs at once, each isolated in its own address space and talking to the others only through the operating system (sockets, pipes, files); **thread-based** multitasking runs several tasks inside one program, which share memory directly. The trade is isolation against cheap sharing: one process cannot corrupt another's heap, but anything that ends a process, such as `System.exit` [Doc: JLS 25 §12.8](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8), ends all of its threads at once, while an exception that escapes one thread's `run` ends only that thread [Lab: JvmExitTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s02/JvmExitTest.java).
+
+**What a context switch costs.** When a core moves from one thread to another, the kernel stops running the first thread's code and resumes the second at the point where it last stopped, on its own stack, since each thread has its own place in the code and its own stack [Doc: JVMS 25 §2.5](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.5). If both threads belong to the same process, the memory they see is the same, because "memory writes performed by the calling process or by the child process are also visible in the other process" when a thread is created with `CLONE_VM`; a thread of another process "runs in a separate copy of the memory space" [Doc: Linux man-pages, clone(2)](https://github.com/mkerrisk/man-pages/blob/master/man2/clone.2), so switching to it also means switching the address space. That is the whole content of "a thread switch is cheaper": cheaper, never free, since during every switch no request makes progress. This guide gives no number for it, because none is general: it depends on the CPU, the kernel and what the threads were doing. What matters for design is the shape of the cost: it is paid once per switch, so it grows with the number of runnable threads competing for each core ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law), "Oversubscription").
+
+**One CPU, many threads.** On a single core the threads take turns: the JLS allows threads "by time-slicing a single hardware processor" [Doc: JLS 25 ch. 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html). The program is then concurrent but not parallel, which is [Q11.02](#q11-02)'s distinction.
+
+**Follow-ups an interviewer will ask.**
+- *How many threads does a "hello world" JVM run?* More than one. In the lab, a child JVM whose `main` only lists its threads sees `main` plus daemon threads such as `Reference Handler`, `Finalizer` and `Signal Dispatcher` [Lab: ThreadMemoryTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s01/ThreadMemoryTest.java); the operating system sees still more (HotSpot's `VM Thread`, garbage-collector and compiler threads), which appear under `/proc/<pid>/task` on Linux but not in `ThreadMXBean` [Lab: HotThreadsTest](../labs/jvm/src/test/java/dev/interview/jvm/m10/s11/HotThreadsTest.java).
+- *Can two JVMs share an object?* Not directly: each JVM is its own process with its own heap, so they exchange data through the operating system or the network (sockets, files, a database, a message broker), which means serializing it. That is the cost side of process isolation, and why scaling out to more instances ([41](41-microservices-architecture.md)) moves shared state into a shared store.
+- *Is a virtual thread a lighter process, or an OS thread?* Neither: virtual threads are "typically user-mode threads scheduled by the Java runtime rather than the operating system", many of them taking turns on a few platform threads [Doc: `Thread` Javadoc 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html); they share the heap like any thread, and [14](14-concurrency-virtual-threads.md) teaches them.
+- *What does a platform thread cost besides switches?* Memory for its stack (1024 KB reserved by default on Linux/x64, [08 §1](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)) and kernel resources, which is why the `Thread` Javadoc warns that platform threads "may be a limited resource" [Doc: `Thread` Javadoc 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html).
+
+**Trap to avoid.** Saying that threads "have their own memory" or that a thread switch "costs nothing". Only the program counter and the stack are per thread; every object is in the shared heap, which is where every concurrency bug in this module lives, and a switch is cheaper than a process switch, not free.
+
+</details>
 
 <a id="q11-02"></a>
 ### Q11.02 · Difference · Concurrency vs parallelism, and what Amdahl's Law and Gustafson's Law say about adding threads
+<!-- ledger: data-storage-md-01-18, core-java-240-04-06 -->
+
+An interviewer asks: "What is the difference between concurrency and parallelism? An endpoint takes 200 ms, 150 ms of which are four downstream calls of 37.5 ms each, made one after the other. The team wants to make the four calls in parallel on four threads. What does Amdahl's Law predict, what would 100 threads give, and where does Gustafson's Law fit in? And in general, what does multithreading buy and what does it cost?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** **Concurrency** means several tasks are in progress at once, possibly taking turns on one core; **parallelism** means several tasks execute at the same instant, which needs several cores. Concurrency is about structure, parallelism about execution. **Amdahl's Law** bounds the speed-up of a *fixed* job whose parallel fraction is *p*: S(*n*) = 1 / ((1 − *p*) + *p* / *n*), never more than 1 / (1 − *p*). Here *p* = 150 / 200 = 0.75 and *n* = 4, so S = 2.29 and the endpoint drops to 87.5 ms; no number of threads gets it under 50 ms, the serial part, because the ceiling is 4. **Gustafson's Law** answers the other question, how much *more work* *n* processors do in the same time: S(*n*) = (1 − *p*) + *p* · *n*, which grows linearly. Threads buy overlap of waiting and parallel computation; they cost memory, context switches and correctness.
+
+**Full explanation.** The JLS states both possibilities in one sentence: threads may run "by having many hardware processors, by time-slicing a single hardware processor, or by time-slicing many hardware processors" [Doc: JLS 25 ch. 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html). On one core, two runnable threads are concurrent but never parallel. How many threads can run in parallel is bounded by the processors the JVM may use, which `Runtime.availableProcessors()` reports and which, in a container, follows the CPU limit ([Q10.28](10-jvm-performance-and-troubleshooting.md#q10-28)). Concurrency is what lets a server on one core serve many clients, because each request spends most of its time waiting for I/O; parallelism is what makes one CPU-heavy job finish sooner ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)).
+
+Amdahl's Law follows from splitting the run time. On one processor the job takes 1: the serial part 1 − *p*, the parallel part *p*. On *n* processors the serial part still takes 1 − *p* and the parallel part at best *p* / *n*. For the endpoint, 1 / (0.25 + 0.75 / 4) = 2.2857, and 200 ms / 2.2857 = 87.5 ms, which is just the 50 ms of serial work plus one 37.5 ms call; the ceiling 1 / 0.25 = 4 means even infinitely many threads leave 50 ms [Lab: Q11OutputsTest.q11_02](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). That is why 100 threads give nothing over 4 here: there are only four calls to overlap. Two assumptions hide in the formula. It assumes the parallel part divides evenly: if one of the four calls takes 90 ms, the parallel part takes 90 ms however the others behave, because the request waits for the slowest. And it assumes coordination is free; real contention grows with *n*, so measured gains stop earlier than the curve, or reverse ([Q11.29](#q11-29)). The table in [§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law) gives the curve for other values of *p* [Lab: SpeedupTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s01/SpeedupTest.java).
+
+Gustafson's Law fixes the time instead of the work. Let *p* be the fraction of the *n*-processor run spent in the parallel part; the same work on one processor would take (1 − *p*) + *p* · *n*, so with *p* = 0.9, 32 processors do 28.9 times the work of one in the same time [Lab: SpeedupTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s01/SpeedupTest.java). The two laws do not contradict each other. The latency of one request is an Amdahl question; the throughput of a server that handles many independent requests is closer to a Gustafson question, until the requests meet a shared serial resource (a global lock, one hot database row, a connection pool smaller than the thread pool), which turns it back into Amdahl.
+
+What multithreading buys, and what it costs, belong in the same answer. It buys **responsiveness** (a slow task does not freeze everything else), **overlap** (while one request waits for the database, another uses the CPU) and **parallel computation** on several cores. It costs **memory** (each platform thread reserves a stack, [08 §1](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory)), **scheduling** (more runnable threads than cores means switches, [Q11.01](#q11-01)) and **correctness**: races ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)), visibility bugs ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)) and deadlocks ([12](12-concurrency-locks-atomics-collections.md)), all of which are harder to test than sequential bugs because they depend on timing.
+
+**Follow-ups an interviewer will ask.**
+- *Does concurrency help on a single core?* For I/O-bound work, yes: one thread computes while the others wait. For CPU-bound work, no: the threads only take turns, and every switch is time spent on no one's work.
+- *How do you find the serial fraction of a real service?* Measure where requests wait rather than guess: thread dumps with many threads `BLOCKED` on one monitor or waiting for one pool ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), JDK Flight Recorder's monitor-contention events ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)), and the time spent waiting for a pooled connection ([22](22-jdbc-and-connection-pooling.md)). [Q11.29](#q11-29) works through an incident.
+- *Is Amdahl's Law pessimistic?* For a fixed job it is optimistic: it assumes perfect division and free coordination. It looks pessimistic only when quoted for a workload that grows with the machine, which is Gustafson's case.
+- *Which tool gives you parallelism without writing threads?* Parallel streams on the common `ForkJoinPool` ([05 §8](05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool), [Q05.24](05-java-lambdas-streams-optional.md#q05-24)) and executors ([13](13-concurrency-executors-and-completablefuture.md)); for many concurrent waits, virtual threads ([14](14-concurrency-virtual-threads.md)).
+
+**Trap to avoid.** Using "concurrent" and "parallel" as synonyms, or predicting a linear speed-up from adding threads. The serial part caps a fixed job, and past that point extra threads only add switching and contention.
+
+</details>
 
 <a id="q11-03"></a>
 ### Q11.03 · Output · `start()` vs `run()`: which thread runs the task, and what happens when you call `start()` twice
+<!-- ledger: core-java-pdf-02-07, core-java-pdf-02-20, core-java-240-04-16, core-java-240-04-18, core-java-pdf-03-44, core-java-240-04-19, core-java-240-04-20 -->
+
+This `main` method runs in a fresh JVM. The task prints the name of the thread that executes it. What does the program print, line by line?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_03.java
+    public static void main(String[] args) throws InterruptedException {
+        Thread worker = new Thread(
+                () -> System.out.println(
+                        "task runs on " + Thread.currentThread().getName()),
+                "worker");
+
+        worker.run();
+        System.out.println("after run(): " + worker.getState());
+
+        worker.start();
+        worker.join();
+        System.out.println("after start() and join(): " + worker.getState());
+
+        try {
+            worker.start();
+        } catch (IllegalThreadStateException e) {
+            System.out.println("second start(): " + e);
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It prints these five lines, and the JVM exits with status 0:
+
+```text
+task runs on main
+after run(): NEW
+task runs on worker
+after start() and join(): TERMINATED
+second start(): java.lang.IllegalThreadStateException
+```
+
+`run()` is an ordinary method call, so the task runs on the caller, `main`, and no thread is created; `start()` creates the thread named `worker`, which then calls `run()`. A thread can be started at most once, so the second `start()` throws.
+
+**Full explanation.** The lab runs this exact `main` in a child JVM and asserts the five lines and the exit status [Lab: Q11OutputsTest.q11_03](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Line by line:
+
+1. `worker.run()` executes `Thread.run()`, whose body runs "the `Runnable` task that the `Thread` was created with" on the current thread [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Nothing asked the JVM for a thread, so `Thread.currentThread()` is `main`.
+2. For the same reason the `Thread` object is still `NEW`: it has never been started ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield) defines the states). `run()` can be called any number of times; it is just a method.
+3. `start()` checks that the thread is `NEW` and calls the native `start0()`, which creates the operating-system thread; that new thread calls `run()` [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java) ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). `Thread.currentThread()` is now `worker`. The `join()` that follows is what makes the order of lines 3 and 4 certain: `main` waits until `worker` has terminated before it prints.
+4. After `join()` returns, the thread has ended, so its state is `TERMINATED`.
+5. "A thread can be started at most once. In particular, a thread can not be restarted after it has terminated" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). `start()` finds a non-zero thread status and throws `IllegalThreadStateException`, created without a message, so its `toString()` is only the class name. The exception is unchecked (it extends `IllegalArgumentException`) [Src: JDK 25, java.lang.IllegalThreadStateException](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/IllegalThreadStateException.java), so nothing forced the code to catch it. A second `start()` while the thread is still running throws the same exception [Lab: StartAndRunTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s02/StartAndRunTest.java).
+
+The production version of line 1 is the export of [§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)'s opening story: `new Thread(exportTask).run()` "moves" the work off the request thread and the request still takes four minutes, because the request thread is the one running it.
+
+**Follow-ups an interviewer will ask.**
+- *If a thread cannot be restarted, how does a thread pool reuse its threads?* It never restarts them. Each pool thread runs one long loop, `while (task != null || (task = getTask()) != null)`, that takes the next task from the queue and calls its `run()` as an ordinary method [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java), which is exactly the `run()`-on-the-current-thread behavior of line 1, used on purpose ([13](13-concurrency-executors-and-completablefuture.md)).
+- *What happens with `new Thread()` and no task, then `start()`?* The default `run()` does nothing when there is no task, so the thread starts and terminates at once [Lab: StartAndRunTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s02/StartAndRunTest.java).
+- *A subclass declares `public void run(String file)`. Does `start()` call it?* No. `start()` always leads to the no-argument `run()`; `run(String)` is an overload, an ordinary method nobody calls ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). And a subclass that overrides `run()` without calling `super.run()` never runs a `Runnable` passed to its constructor, because the default `run()` is the only code that calls it [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java).
+- *Why does `main` not need to catch `IllegalThreadStateException`?* It is a `RuntimeException`. Left uncaught, it ends `main`: the stack trace is printed, the launcher still waits for the other user threads, and its exit status is non-zero ([06 §5](06-java-exceptions-strings-io.md#5-exceptions-at-boundaries-and-uncaught-exceptions)).
+
+**Trap to avoid.** Answering "both run the task on a new thread" or "the second `start()` runs the task again". `run()` creates no thread, and `start()` works exactly once per `Thread` object.
+
+</details>
 
 <a id="q11-04"></a>
 ### Q11.04 · Difference · Subclassing `Thread` vs passing a `Runnable` vs submitting a `Callable`: what each can return or throw, and which to use
+<!-- ledger: core-java-240-04-08, core-java-240-04-10, core-java-240-04-11, core-java-240-04-12, core-java-240-04-13, core-java-pdf-03-66, core-java-pdf-03-70 -->
+
+An interviewer asks: "There are three ways to get code running on another thread: extend `Thread` and override `run()`, pass a `Runnable` to a `Thread`, or submit a `Callable` to an executor. How do they differ in what the task can return and throw, how do you get the result or the failure back, and which would you use today?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** All three put code in a `run()` or `call()` method; the difference is how the task is tied to the thread and what comes back. A `Thread` subclass welds the task to one dedicated thread and uses up the class's only superclass. A `Runnable` is a task with `void run()`: no result, no checked exceptions, and it can run on any thread or pool. A `Callable<V>` has `V call() throws Exception`: it returns a value and may throw any exception, and the caller receives both through a `Future`, whose `get()` returns the value or throws `ExecutionException` wrapping the failure. Today: write the task as a `Runnable` or `Callable`, submit it to an executor (or a virtual thread), and do not extend `Thread`.
+
+**Full explanation.** `Runnable` "represents an operation that does not return a result", with the single method `void run()` [Src: JDK 25, java.lang.Runnable](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runnable.java). `Callable<V>` is "a task that returns a result and may throw an exception"; its Javadoc states the difference itself: "A `Runnable`, however, does not return a result and cannot throw a checked exception" [Src: JDK 25, java.util.concurrent.Callable](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Callable.java). The checked-exception rule is enforced by the compiler: in the lab, a `Runnable` lambda that calls a method declaring `throws IOException` fails with `unreported exception java.io.IOException; must be caught or declared to be thrown`, and the same lambda typed as `Callable<String>` compiles [Lab: Q11OutputsTest.q11_04_checkedExceptions](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java).
+
+| | `Thread` subclass | `Runnable` | `Callable<V>` |
+|---|---|---|---|
+| Method | `void run()`, overridden | `void run()` | `V call() throws Exception` |
+| Returns a value | no | no | yes |
+| Throws checked exceptions | no | no | yes |
+| What runs it | only the subclass's own thread, created for it | a `Thread`, an executor (`execute`, `submit`), a virtual thread, or the caller | an executor (`submit`), or a `Thread` through a `FutureTask` |
+| How the caller sees the result or failure | shared fields plus `join` | shared fields plus `join`, or the `Future` from `submit`, whose `get()` returns `null` | `Future.get()`: the value, or `ExecutionException` with the failure as its cause |
+| Basis | [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java) | [Lab: Q11OutputsTest.q11_04_submit](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java) | [Lab: StartAndRunTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s02/StartAndRunTest.java), [Lab: Q11OutputsTest.q11_04_submit](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java) |
+
+Whichever form is used, only `start()` creates a thread ([Q11.03](#q11-03)); `Runnable` and `Callable` are just tasks, and "a task says nothing about which thread runs it" ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). A `Thread` accepts only a `Runnable`, so a `Callable` reaches a raw thread through `FutureTask`, which "can be used to wrap a `Callable` or `Runnable` object" and is both a `Runnable` (for the thread) and a `Future` (for the caller) [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java); `ExecutorService.submit` builds that adapter for you. In the lab, a `Runnable` submitted to a one-thread pool runs on `pool-N-thread-1` and its `Future.get()` returns `null`, as the `submit` Javadoc promises ("return `null` upon *successful* completion"), and a `Callable` that throws `IOException("rate service down")` makes `get()` throw `ExecutionException` with that `IOException` as its cause [Lab: Q11OutputsTest.q11_04_submit](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java) [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java).
+
+Why not extend `Thread`: the `Thread` Javadoc says it "may be extended for customization and other advanced reasons although most applications should have little need to do this" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). A subclass mixes *what to do* with *how it runs*: the work cannot be handed to a pool, run on a virtual thread or called in a unit test without its own thread, and the class can extend nothing else ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities), Legacy). The modern defaults are executors for bounded pools and lifecycle ([13](13-concurrency-executors-and-completablefuture.md)), `CompletableFuture` for composing results without blocking ([13](13-concurrency-executors-and-completablefuture.md)), and virtual threads for many blocking tasks ([14](14-concurrency-virtual-threads.md)); all three take `Runnable` or `Callable` tasks.
+
+**Follow-ups an interviewer will ask.**
+- *How do you run a `Runnable` where a `Callable` is required?* `Executors.callable(task, result)` "returns a `Callable` object that, when called, runs the given task and returns the given result" [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java); `submit(Runnable)` does the same with `null`.
+- *What happens to an exception thrown by a task given to `execute` rather than `submit`?* With `execute` it escapes the worker's `run` and reaches the uncaught-exception handler; with `submit` it is stored in the `Future` and stays invisible until someone calls `get()`. [Q06.13](06-java-exceptions-strings-io.md#q06-13) is the incident this causes.
+- *`Thread` implements `Runnable`. Can you pass a `Thread` to another `Thread` or to an executor?* It compiles, because `Thread` is declared `public class Thread implements Runnable` [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), and the receiving thread then calls its `run()` as an ordinary method, so the passed `Thread` object itself is never started. It is a sign the task should have been a plain `Runnable`.
+- *Can `Runnable.run()` signal failure at all?* Only with an unchecked exception or through shared state. Wrapping a checked exception in an unchecked one works, but if the caller needs the outcome, `Callable` is the honest type.
+
+**Trap to avoid.** Saying that `Callable` "runs in a new thread" or that `Runnable` "is a thread". Both are tasks; what runs them, and whether a thread is created, is decided by whoever receives them.
+
+</details>
 
 <a id="q11-05"></a>
 ### Q11.05 · Output · Daemon and user threads: when does the JVM exit, can `main` be a daemon, and when must `setDaemon` be called?
+<!-- ledger: core-java-240-05-09, core-java-240-05-10, core-java-240-05-11, core-java-240-04-09 -->
+
+This class runs in a fresh JVM. `heartbeat` waits on a latch nobody ever counts down; `report` waits for `main` to return, then prints. What does the program print, does `heartbeat finally` ever appear, and does the JVM exit?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_05.java
+    public static void main(String[] args) {
+        Thread mainThread = Thread.currentThread();
+        System.out.println("main is daemon: " + mainThread.isDaemon());
+        try {
+            mainThread.setDaemon(true);
+        } catch (IllegalThreadStateException e) {
+            System.out.println("main.setDaemon(true): " + e.getClass().getSimpleName());
+        }
+
+        Thread heartbeat = new Thread(Q11_05::beatForever, "heartbeat");
+        System.out.println("heartbeat inherits daemon: " + heartbeat.isDaemon());
+        heartbeat.setDaemon(true); // allowed: not started yet
+        heartbeat.start();
+
+        Thread report = new Thread(() -> writeReportAfter(mainThread), "report");
+        report.start(); // a user thread, like its creator
+
+        System.out.println("main returns");
+    }
+
+    private static void beatForever() {
+        try {
+            new CountDownLatch(1).await(); // nobody counts down: waits until the JVM ends
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            System.out.println("heartbeat finally");
+        }
+    }
+
+    private static void writeReportAfter(Thread mainThread) {
+        try {
+            mainThread.join(); // returns once main has returned
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        System.out.println("report written, main alive: " + mainThread.isAlive());
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It prints these five lines, never `heartbeat finally`, and the JVM exits with status 0:
+
+```text
+main is daemon: false
+main.setDaemon(true): IllegalThreadStateException
+heartbeat inherits daemon: false
+main returns
+report written, main alive: false
+```
+
+`main` is an already started user (non-daemon) thread, so it cannot become a daemon; `heartbeat` inherits `false` from its creator and is made a daemon before `start()`, which is the only time `setDaemon` is allowed. The JVM keeps running after `main` returns because `report` is a user thread; when `report` ends only the daemon `heartbeat` is left, so the JVM shuts down and stops it without running its `finally`.
+
+**Full explanation.** The lab runs this class in a child JVM and asserts exactly these lines and the exit status [Lab: Q11OutputsTest.q11_05](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Each line has one rule behind it:
+
+- **`main` is a user thread, and already started.** The launcher runs `main` on a non-daemon thread, so line 1 is `false`. `setDaemon` "must be invoked before the thread is started"; on a live thread it throws `IllegalThreadStateException` [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), so `main` can never be a daemon (line 2). The same exception comes from `setDaemon` on any thread after `start()` [Lab: DaemonAndPriorityTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s02/DaemonAndPriorityTest.java).
+- **Daemon status is inherited from the creator.** A new thread "inherits the daemon status and thread priority from the parent thread at the time that the child `Thread` is created" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), so `heartbeat` starts as a user thread (line 3) until `setDaemon(true)` changes it before `start()`. `report` is never changed, so it is a user thread like `main`.
+- **The JVM waits for user threads, never for daemons.** "The shutdown sequence begins when all started non-daemon threads have terminated" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); the JLS lists the other ways a program exits: `System.exit`, `Runtime.halt`, or an external request such as a signal [Doc: JLS 25 §12.8](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8). After `main returns` (line 4), `report` is still alive, so the JVM keeps running; `report`'s `join()` returns because `main` has terminated, which is why line 5 says `main alive: false` and why line 5 always comes after line 4. `main` is not special: it is one user thread among several.
+- **A daemon is stopped, not finished.** When `report` ends, only `heartbeat` is left, a daemon, so the shutdown sequence begins. When the JVM terminates, "threads' current methods do not complete normally or abruptly" [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java), so `heartbeat`'s `await` never returns and its `finally` never runs ([Q06.04](06-java-exceptions-strings-io.md#q06-04)).
+
+Swap the roles and the program changes character: if `heartbeat` stayed a user thread, the JVM would never exit after `main` returns, which is how a forgotten thread pool keeps a batch job alive ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities), Production scenario). The lab checks that case too: a child whose `main` returns while a user thread still has work exits only after that thread prints [Lab: JvmExitTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s02/JvmExitTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *How do you make a pool's threads daemons?* Give the pool a `ThreadFactory` that does it, for example `Thread.ofPlatform().name("audit-", 0).daemon(true).factory()` [Lab: DaemonAndPriorityTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s02/DaemonAndPriorityTest.java); the default factory of `Executors` sets every thread to non-daemon whatever thread created the pool [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java).
+- *When is a daemon thread the wrong choice?* For work that must complete (writing a file, flushing a batch, committing an offset): it can be cut off mid-way at exit. Use a user thread that the application ends explicitly, or a shutdown hook with a time limit.
+- *Does a running user thread stop `SIGTERM` from shutting a service down?* No. A signal starts the shutdown sequence whatever threads are alive [Doc: JLS 25 §12.8](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8); the "never exits" symptom belongs to programs that end by returning from `main`.
+- *What are virtual threads?* Always daemons: `setDaemon(false)` on one throws `IllegalArgumentException` [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java) [Lab: DaemonAndPriorityTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s02/DaemonAndPriorityTest.java), so work on virtual threads must be awaited explicitly ([14](14-concurrency-virtual-threads.md)).
+
+**Trap to avoid.** Saying "the program ends when `main` ends" or "`finally` always runs". The JVM waits for every started user thread, and it abandons daemon threads in the middle of whatever they are doing.
+
+</details>
 
 <a id="q11-06"></a>
 ### Q11.06 · Concept · Thread priorities and the scheduler: what a priority guarantees, and preemption vs time slicing
+<!-- ledger: core-java-240-04-14, core-java-240-04-32, core-java-240-04-33, core-java-240-04-34, core-java-240-04-35, core-java-pdf-01-57, core-java-pdf-01-48 -->
+
+An interviewer asks: "What is the thread scheduler in Java? If I give one thread `MAX_PRIORITY` and another `MIN_PRIORITY`, what is guaranteed? And what is the difference between preemptive scheduling and time slicing?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** For platform threads there is no Java scheduler: the operating system schedules them, because each one is a kernel thread. A priority is a number from 1 (`MIN_PRIORITY`) through 5 (`NORM_PRIORITY`) to 10 (`MAX_PRIORITY`), and it guarantees nothing about order or CPU share: the JLS specifies no scheduling policy, the `Thread` Javadoc says nothing about what the value does, and HotSpot on Linux ignores priorities by default. **Preemption** means the scheduler can take the CPU away from a running thread at any point to run another; **time slicing** is how one CPU is shared among runnable threads, each running for a while in turn. Both mean the same thing for your code: a thread can be paused between any two instructions, so correctness must never depend on priorities or timing.
+
+**Full explanation.** *Who schedules.* A platform thread is "typically mapped 1:1 to kernel threads scheduled by the operating system" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), and HotSpot on Linux creates it with `pthread_create` [Src: HotSpot jdk-25-ga, os_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp). The JLS chapter on threads defines what threads may see of each other's memory and never mentions priorities or an order among runnable threads [Doc: JLS 25 ch. 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html). "The thread scheduler" in old interview answers is therefore the operating system's scheduler, plus, since Java 21, the JDK's own scheduler for virtual threads, which runs them on a few carrier platform threads ([14](14-concurrency-virtual-threads.md)).
+
+*What the Java API defines.* The value is an `int` from 1 to 10; `setPriority` throws `IllegalArgumentException` outside that range and, for platform threads, sets "the smaller of the specified `newPriority` and the maximum permitted priority of the thread's thread group"; a virtual thread's priority "is always `NORM_PRIORITY`" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). In the lab, a thread in a group whose maximum is 4 asks for 10 and gets 4, and 0 and 11 are rejected [Lab: Q11OutputsTest.q11_06](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). A new thread inherits its creator's priority ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). What the number does to scheduling is not in the JDK 25 Javadoc at all; the Java 8 Javadoc still said "threads with higher priority are executed in preference to threads with lower priority" [Doc: Java 8 API, Thread](https://docs.oracle.com/javase/8/docs/api/java/lang/Thread.html), which is where the textbook answer comes from.
+
+*What HotSpot on Linux does with it.* The flag `ThreadPriorityPolicy` decides. Its default, 0, is documented as "On Linux thread priorities are ignored because the OS does not support static priority in SCHED_OTHER scheduling class which is the only choice for non-root, non-realtime applications"; 1 maps Java priorities to native ones and "on Linux/BSD/macOS … requires root privilege or an extended capability" [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). With policy 1 the Linux code sets a nice value from a table (Java 1 → nice 4, 5 → 0, 10 → −5) [Src: HotSpot jdk-25-ga, os_linux.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/linux/os_linux.cpp). The lab reads each thread's nice value from `/proc` in a child JVM: by default the `MIN_PRIORITY` and `MAX_PRIORITY` threads have the same nice value as the process, and with `-XX:ThreadPriorityPolicy=1` the `MIN_PRIORITY` thread has nice 4 [Lab: PriorityPolicyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/PriorityPolicyTest.java). Even then a nice value only weights CPU share among runnable threads, "a factor of 1.25" per unit of difference in the current Linux implementation [Doc: Linux man-pages, sched(7)](https://github.com/mkerrisk/man-pages/blob/master/man7/sched.7); it orders nothing. Other operating systems map priorities their own way, so the portable statement is the same everywhere: a priority is a hint.
+
+*Preemption and time slicing.* Linux states the first plainly: "All scheduling is preemptive: if a thread with a higher static priority becomes ready to run, the currently running thread will be preempted"; ordinary threads all share static priority 0 under `SCHED_OTHER`, "the standard Linux time-sharing scheduler", where the next thread is chosen by a dynamic priority that "is increased for each time quantum the thread is ready to run, but denied to run by the scheduler", to ensure "fair progress" [Doc: Linux man-pages, sched(7)](https://github.com/mkerrisk/man-pages/blob/master/man7/sched.7). The kernel's CFS design document describes the slicing itself: the scheduler "runs a task a bit", accounts for the CPU time it used, and once another task is owed more, "the new leftmost task is picked and the current task is preempted" [Doc: Linux kernel docs, CFS scheduler](https://github.com/torvalds/linux/blob/master/Documentation/scheduler/sched-design-CFS.rst). So the two words describe one mechanism from two sides: time slicing is the policy that shares a core among runnable threads, preemption is the act of stopping the running thread without its cooperation. The JLS allows Java threads to run "by time-slicing a single hardware processor" [Doc: JLS 25 ch. 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html), which is why `count++` on a shared field can be interrupted halfway ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+
+**Follow-ups an interviewer will ask.**
+- *Can a low-priority thread starve?* Under a scheduler that honors priorities, a thread with a much lower weight gets little CPU while higher-weight threads stay runnable. Under HotSpot's Linux default it cannot happen through Java priorities, because they are not passed on; the starvation you meet in Java comes from locks and pools instead (a thread that never wins an unfair lock, a queue that one kind of task fills, [12](12-concurrency-locks-atomics-collections.md), [13](13-concurrency-executors-and-completablefuture.md)).
+- *What do you use instead of priorities to make important work go first?* Separate, bounded pools per kind of work so that one kind cannot take every thread, a `PriorityBlockingQueue` in front of a pool when order matters ([12](12-concurrency-locks-atomics-collections.md)), and explicit coordination (`join`, latches) when one task must happen before another.
+- *Does `yield` let a lower-priority thread run?* It is only "a hint to the scheduler that the current thread is willing to yield its current use of a processor", which "the scheduler is free to ignore" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); in HotSpot on Linux it is a `sched_yield()` call ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield), [Q11.08](#q11-08)).
+- *Should you ever turn priorities on?* Rarely, and as an operations decision rather than a coding one: `-XX:ThreadPriorityPolicy=1` changes how CPU is shared between the JVM's threads, needs privileges on Linux to raise any thread above the process, and still guarantees no order [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp).
+
+**Trap to avoid.** Answering "the JVM's scheduler runs higher-priority threads first". The JVM does not schedule platform threads, Java 25 documents no effect for a priority, and HotSpot on Linux drops priorities by default.
+
+</details>
 
 <a id="q11-07"></a>
 ### Q11.07 · Output · Which `Thread.State` does a thread report while sleeping, waiting for a monitor, in `wait()`, blocked in socket I/O, and after it ends?
+<!-- ledger: core-java-pdf-01-30, core-java-240-04-15, core-java-pdf-02-01, core-java-pdf-02-27, core-java-pdf-03-23, core-java-pdf-01-23, core-java-pdf-01-53, core-java-pdf-03-48, core-java-240-04-17, core-java-pdf-02-43 -->
+
+This program runs in a fresh JVM. It starts five daemon threads, each placed in one situation: `sleeper` sleeps for a minute, `waiter` calls `lock.wait()`, `contender` tries to enter `synchronized (lock)` while `main` holds it, `reader` reads from a loopback socket whose other end never writes, and `finished` has an empty task and has been joined. Once a thread has settled (no longer `NEW` or `RUNNABLE`; for `reader`, its top stack frame is a native method, since its state cannot show it), `main` prints its state. What are the five lines?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_07.java
+    public static void main(String[] args) throws Exception {
+        Object lock = new Object();
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                Socket client = new Socket(server.getInetAddress(), server.getLocalPort());
+                Socket accepted = server.accept()) {
+
+            Thread sleeper = start("sleeper", () -> Thread.sleep(60_000));
+            print(sleeper, untilParked(sleeper));
+
+            Thread waiter = start("waiter", () -> {
+                synchronized (lock) {
+                    while (true) {
+                        lock.wait(); // releases lock while it waits
+                    }
+                }
+            });
+            print(waiter, untilParked(waiter));
+
+            synchronized (lock) { // free again: waiter released it in wait()
+                Thread contender = start("contender", () -> {
+                    synchronized (lock) {
+                    }
+                });
+                print(contender, untilParked(contender));
+            }
+
+            Thread reader = start("reader", () -> accepted.getInputStream().read()); // client never writes
+            print(reader, untilInNativeCode(reader));
+
+            Thread finished = start("finished", () -> {});
+            finished.join();
+            print(finished, finished.getState());
+        }
+    }
+
+    private static Thread start(String name, Body body) {
+        return Thread.ofPlatform().name(name).daemon(true).start(() -> {
+            try {
+                body.run();
+            } catch (Exception e) {
+                // interrupted or socket closed: the scene is over
+            }
+        });
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It prints these lines, and the JVM exits with status 0:
+
+```text
+sleeper: TIMED_WAITING
+waiter: WAITING
+contender: BLOCKED
+reader: RUNNABLE
+finished: TERMINATED
+```
+
+A sleep has a time limit, so `TIMED_WAITING`; `wait()` without a timeout is `WAITING`; waiting to *enter* a monitor is the one and only meaning of `BLOCKED`; a thread blocked in the operating system on a socket is still `RUNNABLE`, because Java's states describe what the thread does in Java, not in the kernel; and a thread whose `run` has returned is `TERMINATED`.
+
+**Full explanation.** The lab runs the class in a child JVM and asserts the five lines and the exit status [Lab: Q11OutputsTest.q11_07](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Its helpers poll `getState()` every millisecond for at most 5 s and throw if a thread does not get there, so a printed state is a state the thread actually reached, not a guess. The waiting is needed because `getState()` is a snapshot, "designed for use in monitoring of the system state, not for synchronization control" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java): read too early, every thread here would still be `RUNNABLE`.
+
+The states come straight from the `Thread.State` Javadoc, which also warns that "these states are virtual machine states which do not reflect any operating system thread states" [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html):
+
+- **`sleeper`, `TIMED_WAITING`.** The state for waiting "for up to a specified waiting time": `Thread.sleep`, `wait(long)`, `join(long)`, `parkNanos`. What decides between `WAITING` and `TIMED_WAITING` is only whether a time limit was given.
+- **`waiter`, `WAITING`.** `Object.wait()`, `join()` and `LockSupport.park()` without a timeout. The waiter does not hold `lock` while it waits, which is why `main` can enter `synchronized (lock)` next ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)).
+- **`contender`, `BLOCKED`.** "Blocked waiting for a monitor lock … to enter a synchronized block/method or reenter a synchronized block/method after calling `Object.wait`." Nothing else is `BLOCKED`: a thread waiting for a `ReentrantLock` or a `Future` is parked, so `WAITING` or `TIMED_WAITING` [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java).
+- **`reader`, `RUNNABLE`.** "Executing in the Java virtual machine but it may be waiting for other resources from the operating system". The thread is inside a native socket read, using no CPU; in [§3](#3-thread-states-and-scheduling-sleep-join-and-yield)'s lab the same situation showed `SocketDispatcher.read0` on top of the stack, and a thread in `accept()` used under 100 ms of CPU in a 300 ms window [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java).
+- **`finished`, `TERMINATED`.** "The thread has completed execution." After `join()` returns, the state can no longer change.
+
+The answer fixes the usual source errors: there is no `RUNNING`, `READY`, `SLEEPING` or `DEAD` state; a thread that cannot get a monitor is `BLOCKED`, not "waiting"; a thread in blocking I/O is not `BLOCKED`. Each thread enters its state through its *own* call (`sleep`, `wait`, entering `synchronized`, `read`); other threads only cause it, by holding the monitor or by not writing to the socket. The JVM exits at the end even though `sleeper` and `waiter` never finish, because every scene thread is a daemon ([Q11.05](#q11-05)). [Q10.16](10-jvm-performance-and-troubleshooting.md#q10-16) shows how the same states read in a thread dump, with the lock lines that say *which* monitor or condition a thread waits for.
+
+**Follow-ups an interviewer will ask.**
+- *A thread in `wait()` is notified. Which state does it report before it runs again?* `BLOCKED`: it has left the wait set but must re-acquire the monitor, and it cannot until the notifier leaves its `synchronized` block. In the lab, a notified waiter showed `BLOCKED` while the test thread still held the monitor [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java).
+- *What does a thread in `join(1_000)` or `LockSupport.park()` report?* `TIMED_WAITING` and `WAITING` [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java).
+- *Why does this matter in production?* A monitoring dashboard that counts `RUNNABLE` threads as "busy" mixes computing threads with threads stuck on a slow dependency; [§3](#3-thread-states-and-scheduling-sleep-join-and-yield)'s Production scenario and [Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18) diagnose that case from per-thread CPU and top frames.
+- *Can you use `getState()` to decide when to signal a thread?* No: the value can be stale before you act on it, a check-then-act race ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)); coordinate with `join`, latches or queues.
+
+**Trap to avoid.** Saying that a thread waiting for I/O, or for any lock, is `BLOCKED`. `BLOCKED` is reserved for `synchronized` monitors, and I/O in the operating system is `RUNNABLE`.
+
+</details>
 
 <a id="q11-08"></a>
 ### Q11.08 · Difference · `sleep` vs `wait` vs `join` vs `yield`: who waits for what, which releases the monitor, and which respond to interruption
+<!-- ledger: honeywell-optum-md-01-28, core-java-240-04-36, core-java-pdf-01-41, core-java-240-04-37, core-java-240-04-38, core-java-240-04-39, core-java-240-04-40, core-java-240-04-41, core-java-240-04-42, core-java-240-05-05, core-java-240-05-06 -->
+
+An interviewer asks: "Compare `Thread.sleep`, `Object.wait`, `Thread.join` and `Thread.yield`. Which thread pauses, until when, which of them release the lock the thread holds, which state does the thread report, and which throw `InterruptedException`? And does `notify` release the lock?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** All four affect only the *calling* thread. `sleep` pauses it for a given time and keeps every monitor it holds. `wait` must be called while holding that object's monitor; it releases *that* monitor (and only that one) until another thread notifies, the timeout passes or the thread is interrupted, then re-acquires it. `join` waits until another thread terminates, and makes that thread's writes visible. `yield` is a hint that may do nothing; the thread stays `RUNNABLE`. `sleep`, `wait` and `join` throw `InterruptedException` and clear the interrupt flag; `yield` does not. `notify` and `notifyAll` do not release anything: the notifier keeps the monitor until it leaves its `synchronized` block.
+
+**Full explanation.** Each row of the table is established in [§3](#3-thread-states-and-scheduling-sleep-join-and-yield) and [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups); this answer puts them side by side.
+
+| | `Thread.sleep(…)` | `obj.wait(…)` | `t.join(…)` | `Thread.yield()` |
+|---|---|---|---|---|
+| Declared on | `Thread`, static | `Object`, instance | `Thread`, instance | `Thread`, static |
+| The caller waits for | the time to pass | a `notify`/`notifyAll` on `obj`, the timeout, an interrupt, or a spurious wake-up | thread `t` to terminate (or the timeout) | nothing: it may continue at once |
+| Must hold a monitor | no | yes, `obj`'s, else `IllegalMonitorStateException` | no | no |
+| Monitors released | none | only `obj`'s, every re-entry, re-acquired before returning | none of the caller's (internally it waits on `t`'s own monitor) | none |
+| State while paused | `TIMED_WAITING` | `WAITING`, or `TIMED_WAITING` with a timeout | `WAITING`, or `TIMED_WAITING` with a timeout | `RUNNABLE` |
+| `InterruptedException` | yes, flag cleared | yes, flag cleared | yes, flag cleared | no, flag kept |
+| Memory guarantee | none | through the monitor `obj` ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)) | everything `t` did is visible after it returns | none |
+| Basis | [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java) | [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java) | [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java) | [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java) |
+
+The rows that interviews probe:
+
+- **Only `wait` releases a monitor.** `sleep` "does not lose ownership of any monitors" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); in the lab, a thread sleeping inside `synchronized (lock)` keeps a second thread `BLOCKED` for the whole sleep, and the same holds for a thread yielding in a loop [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java). `wait` "performs *n* unlock actions" on its object, every reentrant entry, and re-locks it before returning [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1); it releases *only* that object's monitor, so a waiter that also holds another lock keeps it, and the lab shows a second thread `BLOCKED` on that other lock for as long as the waiter waits [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java).
+- **`notify` keeps the monitor.** The woken thread's "lock actions upon resumption cannot succeed until some time after" the notifier "fully unlocks the monitor" [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2); in the lab the notified waiter is `BLOCKED` until the notifier leaves its block [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java). The source table that lists `notify` as releasing the lock is wrong.
+- **`sleep` and `yield` are static and act on the caller.** `worker.sleep(1000)` compiles and puts the *calling* thread to sleep, not `worker`. Neither has "any synchronization semantics" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3), so a polling loop with a sleep does not make a non-`volatile` field's change visible.
+- **`join` is the one with a memory guarantee of its own.** "The final action in a thread T1 synchronizes-with any action in another thread T2 that detects that T1 has terminated", for example by `T1.join()` [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4). `join(0)` and `join()` wait forever [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); for platform threads `join` is implemented as "a loop of `this.wait` calls conditioned on `this.isAlive`", which is why its states are `WAITING`/`TIMED_WAITING` [Lab: ThreadStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/ThreadStatesTest.java).
+- **Interruption.** `sleep`, `wait` and `join` throw `InterruptedException` and clear the flag; `yield` neither throws nor clears it [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java). What to do with the exception is [§4](#4-interruption-cooperative-cancellation-and-interruptedexception) and [Q11.09](#q11-09).
+
+The fifth way to pause, `LockSupport.park`, sits under every lock and queue in `java.util.concurrent`; it reports `WAITING` or `TIMED_WAITING` like `wait`, needs no monitor, and is [12](12-concurrency-locks-atomics-collections.md)'s subject.
+
+**Follow-ups an interviewer will ask.**
+- *Why is `wait` on `Object` and `sleep` on `Thread`?* `wait` acts on an object's monitor and wait set, the same per-object monitor `synchronized` locks, so it belongs to the object that guards the condition; `sleep` involves no shared object, only the current thread ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)).
+- *Why must `wait` sit in a `while` loop?* Being woken does not mean the condition holds: `notifyAll` wakes threads whose condition is still false, another thread can get in first, and spurious wake-ups are permitted [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1) ([Q11.17](#q11-17), [Q11.18](#q11-18)).
+- *Which one do you use to wait for a worker's result?* None of them directly in modern code: `Future.get` with a timeout, or a `CountDownLatch` ([12](12-concurrency-locks-atomics-collections.md), [13](13-concurrency-executors-and-completablefuture.md)); `join` if you own a raw thread, preferably `join(Duration)`, which returns `false` on timeout instead of hanging [Lab: SleepJoinYieldTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s03/SleepJoinYieldTest.java).
+- *Is `sleep(1000)` exactly one second?* No. The thread sleeps "for the specified number of milliseconds, subject to the precision and accuracy of system timers and schedulers" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); when the thread actually runs again depends on "scheduling and the availability of processors" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3).
+
+**Trap to avoid.** Saying "`sleep` releases the lock" or "`notify` hands the lock to the waiting thread". Only `wait` releases a monitor, only the one it is called on, and the notifier keeps its monitor until its `synchronized` block ends.
+
+</details>
 
 <!-- /TASK: QB-M11-01 -->
 
