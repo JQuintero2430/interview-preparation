@@ -1706,8 +1706,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-Xlint
 - https://docs.oracle.com/javase/8/docs/api/java/lang/Thread.html
 - https://docs.oracle.com/javase/8/docs/technotes/guides/concurrency/threadPrimitiveDeprecation.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.14.2
@@ -1727,6 +1729,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.8
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5.1
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5.2
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5.3
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10.5
@@ -1752,6 +1758,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_x86/orderAccess_linux_x86.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/jfr/metadata/metadata.xml
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/oops/markWord.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/c2_globals.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/parse1.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/prims/jvm.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/arguments.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp
@@ -1780,6 +1788,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicReference.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/Condition.java
@@ -1796,6 +1805,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/425
 - https://openjdk.org/jeps/444
 - https://openjdk.org/jeps/491
+- https://openjdk.org/jeps/502
 - https://openjdk.org/jeps/505
 - https://openjdk.org/projects/code-tools/jcstress/
 - https://www.oracle.com/java/technologies/javase/18-relnote-issues.html

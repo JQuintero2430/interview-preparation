@@ -2573,15 +2573,383 @@ Two mechanisms protect a reader here, and it is worth naming each. The record's 
 Drilled in [Q11.21](#q11-21), [Q11.22](#q11-22) and [Q11.23](#q11-23), and used again by double-checked locking in [§10](#10-safe-publication-final-fields-and-double-checked-locking) and [Q11.25](#q11-25).
 
 ## 10. Safe publication, `final` fields and double-checked locking
-<!-- TASK: SEC-M11-10 -->
 ### The problem it solves
+
+The pricing service from [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) and [§9](#9-volatile-visibility-and-ordering-without-atomicity) has a third generation of rules code. A reload job builds a `PricingRules` object in two steps, `new PricingRules()` and then `load(version, discounts)`, and stores it in a plain `static` field that request threads read. It ran for a year on x86 servers. After the fleet moved to ARM instances, a handful of requests a day fail with a `NullPointerException` inside `discountPercent`, on an object whose `load` the reload log shows as finished; a heap dump taken a minute later shows that very object fully loaded. A second team, worried that every pod built the rules at startup whether it needed them or not, made the field lazy with the "double-checked locking" idiom from an old blog post: check the field without a lock, lock, check again, create. Code review found nothing, and a test with eight threads showed the rules created exactly once.
+
+Both teams assumed that an object is complete for everybody once its constructor (or its `load`) has returned. That is true only for the thread that built it. Another thread sees the writes that built the object only if something orders them before its reads: a happens-before edge ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)), or the special rule the Java Memory Model (JMM, the rules of JLS chapter 17 that say which writes a read may see) has for `final` fields. Making a reference reachable by another thread is *publication*; doing it so that the other thread is guaranteed to see the object as it was built is *safe publication*. This section is the list of safe ways to publish, the one rule that works without any edge (`final` fields), the way a constructor breaks that rule by letting `this` escape, and double-checked locking, the idiom interviewers use to test all of it in one question.
+
 ### Mental model
+
+Think of publishing an object as shipping a packed box: the reference is the label, the fields are the contents. In [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)'s office, sticking the label on the shared shelf (a plain field) does not mean the contents went with it: a colleague can pick up the label and open a box that still looks empty. *Safe publication* means the label only travels through a channel that guarantees the box went first: a courier hand-off (a `BlockingQueue`, a task submitted to a pool), the noticeboard of [§9](#9-volatile-visibility-and-ordering-without-atomicity) (a `volatile` field), a locked cabinet both sides use (a lock), or the building's reception desk, which hands out each class's static state only after it is set up (class initialization). `final` fields are the exception that needs no channel: they are written on the box in ink the JVM guarantees dry before the box leaves the packing room, so whoever gets the label after the constructor finished reads them correctly, however the label reached them. The one condition is that the box never leaves the packing room half-packed: the constructor must not hand out `this`.
+
+Double-checked locking is the one idiom where both halves meet, and its paths are easiest to see as a flow:
+
+```mermaid
+flowchart TD
+    G["get(): read the volatile field into a local"] --> N{"non-null?"}
+    N -- yes --> F["return it, no lock taken"]
+    N -- no --> L["take the lock"]
+    L --> R{"re-read the field: non-null?"}
+    R -- yes --> U1["release the lock, return it"]
+    R -- no --> C["run the factory: build the object"]
+    C --> W["volatile write of the field"]
+    W --> U2["release the lock, return it"]
+    W -. "happens-before every later read" .-> G
+```
+
+What to notice: a thread that finds the field already set takes the fast path on the left and never touches the lock, so the dotted edge, from the `volatile` write to its later `volatile` read, is the only thing that orders the factory's writes before that thread's use of the object. Drop `volatile` and the fast path has no edge at all; the lock on the right protects only the threads that take it.
+
 ### How it actually works
+
+**What unsafe publication allows.** Publishing means storing a reference where another thread can read it: a `static` field, a field of a shared object, a collection, a list of callbacks. If the store and the load of that reference are plain accesses with no happens-before edge between them, they form a data race ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)), and so does every later read of the object's plain fields: the reader's reads of `version` and `discountPercentByCategory` are not ordered after the writes in `load`. The JMM then lets each of those reads see any write that does not happen-after it, and "the default initialization of any object happens-before any other actions (other than default-writes) of a program", so `version` may read `0` and the map may read `null` even though the reference itself is not `null` [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Each racy read is judged on its own, so one read may see the loaded map and a later read in the same thread the default; that is why the heap dump in the problem looked perfect. The JLS shows the outcome with its own example: a class with `final int x` and plain `int y`, both set in the constructor, written to a static field `f` by one thread and read by another; for the reader, `int i = f.x; // guaranteed to see 3` but `int j = f.y; // could see 0` [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). Where the outcome comes from is [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)'s story: compilers may move the store of the reference ahead of the stores into the object, and processors that reorder stores with stores make the same thing visible from outside; x86's store order hides the hardware half, which is why such code can run clean for a year and fail after a move to a processor that reorders more.
+
+**The safe-publication idioms.** Each one works because it puts a happens-before edge between the writes that built the object and every read of it by another thread:
+
+| Idiom | Example | The edge that makes it safe |
+|---|---|---|
+| Static initializer | `static final PricingRules RULES = loadRules();` | Class initialization runs under a per-class initialization lock that every thread using the class goes through; once initialized, the JVM may skip the lock only "provided that, in terms of the memory model, all happens-before orderings that would exist if the lock were acquired, still exist" [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2) ([08 §4](08-jvm-memory-and-class-loading.md#4-class-loading-linking-and-initialization)) |
+| `volatile` field or `AtomicReference` | `private volatile PricingRules current;` | A volatile write happens-before every subsequent read of that field [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([§9](#9-volatile-visibility-and-ordering-without-atomicity)); `AtomicReference.get` and `set` have "memory effects as specified by" `VarHandle.getVolatile` and `setVolatile` [Src: JDK 25, java.util.concurrent.atomic.AtomicReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicReference.java) |
+| `final` field of a properly constructed object | `this.rules = Map.copyOf(discounts);` in a constructor | No edge needed: the `final` field semantics below [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5) |
+| Field guarded by a lock | write and read both inside `synchronized (lock)` | An unlock happens-before every subsequent lock of the same monitor [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)) |
+| Thread-safe collection, `BlockingQueue`, executor, `Future` | `queue.put(rules)`, `pool.submit(task)` | Placing into a concurrent collection happens-before the access or removal in another thread; submitting a task happens-before its execution; the task's work happens-before `Future.get` returns [Doc: java.util.concurrent, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility) |
+| Before `Thread.start` | build, then `new Thread(task).start()` | "A call to `start()` on a thread happens-before any actions in the started thread" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)) |
+
+What the idiom covers depends on what the object does after it is published. An *effectively immutable* object, like `PricingRules` once loaded, is never changed after publication, so one safe publication is all it ever needs. A mutable object needs safe publication *and* synchronization of every later change, because the edge covers only the writes made before the publication ([§9](#9-volatile-visibility-and-ordering-without-atomicity), [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)). An immutable object with `final` fields needs neither.
+
+**`final` field semantics.** The JLS states the rule and its condition in two sentences: "An object is considered to be completely initialized when its constructor finishes. A thread that can only see a reference to an object after that object has been completely initialized is guaranteed to see the correctly initialized values for that object's `final` fields." The usage model is "Set the `final` fields for an object in that object's constructor; and do not write a reference to the object being constructed in a place where another thread can see it before the object's constructor is finished." The guarantee reaches past the field itself: the reader "will also see versions of any object or array referenced by those `final` fields that are at least as up-to-date as the `final` fields are", and it holds "even if a data race is used to pass references to the immutable object between threads" [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). Formally, a *freeze* action on each `final` field "takes place when [the constructor] exits, either normally or abruptly" (at the end of the constructor that sets it, when one constructor calls another), and a read through the frozen field gets a happens-before from the writes before the freeze that, unusually, "does not transitively close with other happens-before orderings" [Doc: JLS 25 §17.5.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5.1). Three consequences interviewers probe:
+- *Only `final` fields and what is reachable through them are covered.* In `FinalFieldExample`, `y` is set in the same constructor as `x` and is still not guaranteed. In `FrozenPricingRules` below, the map built by `Map.copyOf` inside the constructor is reachable only through the `final` field, so its contents are covered too.
+- *The guarantee is a snapshot at the freeze.* A change made to a reachable object *after* the constructor (a `put` into a mutable map held in a `final` field) is an ordinary write with no guarantee, which is why the immutable versions copy their inputs and never change them. `final` freezes the field, not the object behind it ([02 §5](02-java-equality-immutability-records.md#5-immutability)).
+- *It is why `String` is safe to share.* The JLS's second example: if `String`'s fields were not `final`, a thread handed `"/tmp/usr".substring(4)` through a data race could "initially see the default value of 0 for the offset of the string object, allowing it to compare as equal to `"/tmp"`", and see `"/usr"` later; "Many security features of the Java programming language depend upon `String` objects being perceived as truly immutable, even if malicious code is using data races to pass `String` references between threads" [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). Records get the same protection, because their component fields are `final`.
+
+The JLS also lets compilers treat `final` fields as constants: they may "keep the value of a `final` field cached in a register and not reload it" [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5), and changes made later by reflection or deserialization have "reasonable semantics" only if nobody reads the object until the changes are complete; a `final` field initialized with a constant expression may never show such a change at all [Doc: JLS 25 §17.5.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5.3).
+
+**How HotSpot keeps the promise.** In HotSpot's C2 compiler, a constructor that wrote a `final` (or JDK-internal `@Stable`) field gets a memory barrier at its exit, so that "All these initializations must be ordered before any code after the constructor publishes the reference"; by default it is a `StoreStore` barrier (the diagnostic flag `UseStoreStoreForCtor`, default `true`, "Use StoreStore barrier instead of Release barrier at the end of constructors"). The same comment states the limit: "'All bets are off' unless the first publication occurs after a normal return from the constructor. We do not attempt to detect such unusual early publications" [Src: HotSpot jdk-25-ga, parse1.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/parse1.cpp) [Src: HotSpot jdk-25-ga, c2_globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/c2_globals.hpp). A constructor that writes only plain fields gets no such barrier unless the experimental flag `AlwaysSafeConstructors` ("Force safe construction, as if all fields are final", default `false`) is set [Experimental in Java 25: -XX:+UnlockExperimentalVMOptions] [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). The JMM states only the guarantee; this is one JVM's way of meeting it.
+
+**`this` escaping the constructor.** The `final` field guarantee has one condition, and code breaks it more often than it breaks anything else in this section. *`this` escapes* when the constructor makes the object reachable by other code before it returns: registering `this` as a listener, starting a thread whose task refers to `this`, storing `this` in a static registry, or calling a method that a subclass overrides. Two cases differ:
+- *The escape is used on the constructing thread.* The JLS rule for that thread is ordinary program order: "If the read occurs after the field is set in the constructor, it sees the value the `final` field is assigned, otherwise it sees the default value" [Doc: JLS 25 §17.5.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5.2). `LeakyPriceAlert` below subscribes itself to a feed that replays the latest price synchronously, so its `onPrice` runs before the `final` threshold is assigned and reads `0`, every time: no race, a deterministic bug.
+- *The escape reaches another thread.* Then the reader saw a reference before the constructor finished, the condition of §17.5 fails, and that thread has no guarantee about any field, `final` or not. A thread started in the constructor is a special case: `Thread.start` happens-before the new thread's actions, so it sees the writes made before `start()`, but nothing written after `start()` in the rest of the constructor [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+
+javac can warn about part of this. Its `this-escape` lint [Changed in Java 21: javac adds the `-Xlint:this-escape` warning] was added in JDK 21 "to warn about calls to overridable methods in the constructor body which might result in access to a partially constructed object from subclasses" [Doc: JDK 21 Release Notes](https://www.oracle.com/java/technologies/javase/21-relnote-issues.html). The javac manual describes its scope: "A 'this' escape warning is generated when a constructor does something that might result in a subclass method being invoked before the constructor returns", and "Warnings are only generated if a subclass could exist that is outside of the current module (or package, if no module) being compiled. So, for example, constructors in final and non-public classes do not generate warnings" [Doc: javac, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-Xlint). In the lab, a public non-`final` class whose constructor calls `feed.subscribe(this)` before assigning its `final` field gets `warning: [this-escape] possible 'this' escape before subclass is fully initialized` (diagnostic code `compiler.warn.possible.this.escape`) on that line with `-Xlint:this-escape`, none without the option, and none for the same constructor in a `final` class [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java). It is a lint for subclass safety: it is silent on `LeakyPriceAlert`, which is `final`, and it says nothing about threads.
+
+**Double-checked locking.** The idiom tries to make lazy initialization cost no lock once the value exists: test the field without the lock, and only if it is `null` lock, test again, and create. The broken form uses a plain field, as `BrokenLazyValue` below does. The lock half works: the factory runs once, because every thread that creates or re-checks does so under the lock, and the unlock of the creating thread happens-before the lock of every later one ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)); a test that counts creations passes [Lab: DoubleCheckedLockingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/DoubleCheckedLockingTest.java). The unlocked first check is the bug. A thread that finds the field non-null never takes the lock, so nothing orders the factory's writes before its reads: it may see a non-null reference to an object whose plain fields still read as their defaults, the unsafe publication described above. The old form has a second defect: it reads the field again in `return value;`, and two racy reads are judged separately, so the second may see `null` even after the first saw the object [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). JSR 133, which wrote today's memory model, named the idiom as an example of "common but dubious coding idioms … that are proposed to allow threads to communicate without synchronization", which "are invalid under the existing semantics, and are expected to remain invalid under the proposed semantics" [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133).
+
+The fix is one modifier and one local variable, as in `LazyValue` below. With the field `volatile`, the factory's writes come before the `volatile` write in the creating thread's program order; that write happens-before every later read of the field ([§9](#9-volatile-visibility-and-ordering-without-atomicity)); and in a fast-path thread the `volatile` read comes before every use of the object. By transitivity, a thread that sees the reference sees the object as the factory built it [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Reading the field once into a local makes the fast path one `volatile` read instead of two and returns exactly the reference that was checked. If every field of the created object is `final`, §17.5 alone protects its contents even without `volatile`, but then the code must read the field exactly once into a local, and nothing the factory wrote outside those `final` fields is covered; the `volatile` version is the one a reviewer can check at a glance.
+
+The alternatives are usually simpler. The holder idiom (a nested class with a `static final` field) and an `enum` get one initialization and the waiting for free from class initialization, and a plain `static final` field is right when laziness is not needed; [Q08.12](08-jvm-memory-and-class-loading.md#q08-12) compares the three. A `synchronized` getter is correct and is the easiest to review; double-checked locking is for an instance-level lazy value read on a hot path, where a holder class cannot be used. Java 25 also has a preview API for exactly this, stable values, "objects that hold immutable data" that are "initialized at most once, even in multi-threaded programs" [Preview in Java 25, JEP 502] [Doc: JEP 502](https://openjdk.org/jeps/502); preview features are not taught in this guide (SYLLABUS §9 decision 22).
+
 ### Code
+
+The first example is the problem's rules object in its two shapes. The approach: keep the two-step `PricingRules` as an object that is only *effectively* immutable and therefore must be published safely, and write a second version whose fields are all `final`, which needs no edge.
+
+1. `PricingRules` has plain fields that `load` fills after construction; until then the map is `null`, the default any racing reader may see.
+2. `FrozenPricingRules` sets both fields in its constructor and copies the caller's map with `Map.copyOf`, so the map reachable through the `final` field is fixed at the freeze and can never change.
+3. Neither class lets `this` escape.
+
+```java
+package dev.interview.concurrency.m11.s10;
+
+import java.util.HashMap;
+import java.util.Map;
+
+// Discount rules built in two steps, the way much real code builds them (M11 §10): construct, then load. Its fields
+// are plain, so it is effectively immutable at best: nobody changes it after load, but nothing in the class makes a
+// loaded instance visible to other threads. Publish it safely (a BlockingQueue, an executor, a volatile field, a lock)
+// or another thread may see it at its defaults: version 0 and a null map (JLS §17.4.5).
+public final class PricingRules {
+
+    private long version;
+    private Map<String, Integer> discountPercentByCategory; // null until load: the default every thread may see
+
+    public PricingRules load(long version, Map<String, Integer> discounts) {
+        this.version = version;
+        this.discountPercentByCategory = new HashMap<>(discounts);
+        return this;
+    }
+
+    public long version() {
+        return version;
+    }
+
+    // Throws NullPointerException on an instance seen in its default state, the symptom of unsafe publication.
+    public int discountPercent(String category) {
+        return discountPercentByCategory.getOrDefault(category, 0);
+    }
+
+    public int categoryCount() {
+        return discountPercentByCategory.size();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/PricingRules.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/PricingRules.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s10;
+
+import java.util.Map;
+
+// The same rules with every field final and set in the constructor (M11 §10). JLS §17.5: a thread that sees a
+// reference to this object only after its constructor finished sees version and the map as the constructor set
+// them, and the map's contents at least as up to date, even if the reference reached it through a data race. The
+// condition is that the constructor never lets this escape, and that nobody changes the map afterwards: Map.copyOf
+// makes an unmodifiable copy, so the caller's map can change later without touching this object.
+public final class FrozenPricingRules {
+
+    private final long version;
+    private final Map<String, Integer> discountPercentByCategory;
+
+    public FrozenPricingRules(long version, Map<String, Integer> discounts) {
+        this.version = version;
+        this.discountPercentByCategory = Map.copyOf(discounts);
+    }
+
+    public long version() {
+        return version;
+    }
+
+    public int discountPercent(String category) {
+        return discountPercentByCategory.getOrDefault(category, 0);
+    }
+
+    public int categoryCount() {
+        return discountPercentByCategory.size();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/FrozenPricingRules.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/FrozenPricingRules.java)</sub>
+
+In the lab, `PricingRules` in its default state has version `0` and its `discountPercent` throws `NullPointerException`, the symptom from the problem, while every field of `FrozenPricingRules` is `final`, its map is unmodifiable, and changing the caller's map after construction does not reach it [Lab: FinalFieldsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/FinalFieldsTest.java). No test shows a racing reader seeing the defaults: that outcome is allowed by the JLS, not required, and STYLE-GUIDE §7.5 forbids asserting a race. What the lab asserts are the guarantees of the safe idioms: a loaded `PricingRules` handed from a producer thread to a consumer thread through an `ArrayBlockingQueue`, and one submitted to a single-thread executor whose worker was started before the object was built, were read on the receiving thread with version `42` and all five categories, in 50 of 50 repetitions each [Lab: HandoffPublicationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/HandoffPublicationTest.java). The executor test starts its worker first on purpose, so that the edge under test is the submission, not `Thread.start`.
+
+The second example is a constructor that lets `this` escape. The approach: a feed that, like many event buses, replays its latest price to each new subscriber inside `subscribe`, and two alerts, one that subscribes itself from its constructor and one created by a factory.
+
+1. `PriceFeed.subscribe` adds the listener and calls `onPrice` with the latest price, on the caller's thread, before returning.
+2. `LeakyPriceAlert`'s constructor calls `feed.subscribe(this)` and only then assigns `thresholdInCents`, so the replay compares the price with `0`.
+3. `PriceAlert` has a private constructor that only assigns fields, and a static factory that constructs the alert first and subscribes the finished object.
+
+```java
+package dev.interview.concurrency.m11.s10;
+
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+// A price feed that, like many event buses, replays the latest price to a new subscriber at once, on the caller's
+// thread, inside subscribe (M11 §10). That replay is what turns a constructor that subscribes "this" into a call on an
+// object whose constructor has not finished.
+public final class PriceFeed {
+
+    private final List<PriceListener> listeners = new CopyOnWriteArrayList<>();
+    private volatile long latestPriceInCents;
+
+    public PriceFeed(long initialPriceInCents) {
+        latestPriceInCents = initialPriceInCents;
+    }
+
+    public void subscribe(PriceListener listener) {
+        listeners.add(listener);
+        listener.onPrice(latestPriceInCents); // synchronous replay, before subscribe returns
+    }
+
+    // Called by one feed thread.
+    public void publish(long priceInCents) {
+        latestPriceInCents = priceInCents;
+        listeners.forEach(listener -> listener.onPrice(priceInCents));
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/PriceFeed.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/PriceFeed.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s10;
+
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+// BROKEN on purpose (M11 §10): the constructor lets "this" escape before the final field is assigned. The feed calls
+// onPrice during subscribe, so onPrice reads thresholdInCents before the constructor writes it and sees the default 0
+// (JLS §17.5.2), and the alert fires for a price that is below the real threshold. The final field guarantee of
+// JLS §17.5 does not apply, because another party saw the object before its constructor finished.
+public final class LeakyPriceAlert implements PriceListener {
+
+    private final List<Long> triggeredPrices = new CopyOnWriteArrayList<>(); // field initializers run first
+    private final long thresholdInCents;
+
+    public LeakyPriceAlert(PriceFeed feed, long thresholdInCents) {
+        feed.subscribe(this); // "this" escapes here, and the feed calls onPrice at once
+        this.thresholdInCents = thresholdInCents;
+    }
+
+    @Override
+    public void onPrice(long priceInCents) {
+        if (priceInCents > thresholdInCents) {
+            triggeredPrices.add(priceInCents);
+        }
+    }
+
+    public long thresholdInCents() {
+        return thresholdInCents;
+    }
+
+    public List<Long> triggeredPrices() {
+        return List.copyOf(triggeredPrices);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/LeakyPriceAlert.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/LeakyPriceAlert.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s10;
+
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+// The fix for LeakyPriceAlert (M11 §10): the constructor only assigns fields, and a static factory subscribes the
+// finished object. Nobody can see the alert before its constructor ends, so onPrice always reads the real threshold.
+public final class PriceAlert implements PriceListener {
+
+    private final List<Long> triggeredPrices = new CopyOnWriteArrayList<>();
+    private final long thresholdInCents;
+
+    private PriceAlert(long thresholdInCents) {
+        this.thresholdInCents = thresholdInCents;
+    }
+
+    public static PriceAlert subscribe(PriceFeed feed, long thresholdInCents) {
+        PriceAlert alert = new PriceAlert(thresholdInCents); // constructor finished: the object is complete
+        feed.subscribe(alert); // only now does anyone else get a reference
+        return alert;
+    }
+
+    @Override
+    public void onPrice(long priceInCents) {
+        if (priceInCents > thresholdInCents) {
+            triggeredPrices.add(priceInCents);
+        }
+    }
+
+    public List<Long> triggeredPrices() {
+        return List.copyOf(triggeredPrices);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/PriceAlert.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/PriceAlert.java)</sub>
+
+In the lab, a `LeakyPriceAlert` with a threshold of 11,000 cents on a feed at 10,500 records 10,500 as triggered during its own construction, and afterwards reports its threshold as 11,000; a `PriceAlert` with the same threshold triggers only on a later price of 11,200 [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java). The leak needs no second thread, which is what makes it dangerous: if the feed delivered prices on its own thread instead, the same constructor would hand a half-built object to that thread, and §17.5 would promise nothing about any of its fields. `-Xlint:this-escape` does not flag `LeakyPriceAlert`, because the class is `final` (the lint's scope above); the static factory is the fix that works whatever the lint says. [Q11.26](#q11-26) drills this case.
+
+The third example is double-checked locking, broken and correct. The approach: the same lazy holder twice, differing in one modifier and in how many times the fast path reads the field.
+
+1. `BrokenLazyValue.get` reads the plain field, and if it is `null` locks, re-checks and creates; it then reads the field a second time to return it.
+2. `LazyValue.get` reads the `volatile` field once into a local and returns the local if it is non-null; otherwise `initialize` locks a private lock object, re-reads, creates if still `null`, and writes the field once.
+3. Both use a private lock object, not `this`, so outside code cannot hold the lock ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)).
+
+```java
+package dev.interview.concurrency.m11.s10;
+
+import java.util.Objects;
+import java.util.function.Supplier;
+
+// BROKEN on purpose (M11 §10): double-checked locking as old articles wrote it, with a plain field. The lock still
+// makes the factory run once, so a test that counts creations passes. The bug is on the fast path: the unsynchronized
+// read has no happens-before edge to the writes inside the factory, so a thread can see a non-null reference to an
+// object whose plain fields still read as their defaults; and the second read of the field in the return statement
+// may even see null after the first saw the object (JLS §17.4.5). No test can show either reliably.
+public final class BrokenLazyValue<T> {
+
+    private final Object lock = new Object();
+    private final Supplier<? extends T> factory;
+    private T value; // missing volatile
+
+    public BrokenLazyValue(Supplier<? extends T> factory) {
+        this.factory = Objects.requireNonNull(factory);
+    }
+
+    public T get() {
+        if (value == null) { // racy read 1
+            synchronized (lock) {
+                if (value == null) {
+                    value = Objects.requireNonNull(factory.get(), "factory returned null");
+                }
+            }
+        }
+        return value; // racy read 2: a separate read that may see a different write than read 1
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/BrokenLazyValue.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/BrokenLazyValue.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s10;
+
+import java.util.Objects;
+import java.util.function.Supplier;
+
+// Double-checked locking done right (M11 §10). The fast path is one volatile read into a local: a thread that reads a
+// non-null reference sees the object fully built, because the volatile write that stored it happens-before that read
+// (JLS §17.4.5). The slow path re-checks under the lock, so the factory runs once. The local variable means the field
+// is read once on the fast path and the method returns what it checked.
+public final class LazyValue<T> {
+
+    private final Object lock = new Object();
+    private final Supplier<? extends T> factory;
+    private volatile T value;
+
+    public LazyValue(Supplier<? extends T> factory) {
+        this.factory = Objects.requireNonNull(factory);
+    }
+
+    public T get() {
+        T result = value; // the one volatile read of the fast path
+        return result != null ? result : initialize();
+    }
+
+    private T initialize() {
+        synchronized (lock) {
+            T result = value; // re-check: another thread may have created it while this one waited for the lock
+            if (result == null) {
+                result = Objects.requireNonNull(factory.get(), "factory returned null");
+                value = result; // volatile write: publishes everything the factory wrote
+            }
+            return result;
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/LazyValue.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s10/LazyValue.java)</sub>
+
+In the lab, eight threads released at once by a `CyclicBarrier` called `get()` on a fresh holder; the factory ran once and all eight got the same object in 20 of 20 repetitions, for `LazyValue` *and* for `BrokenLazyValue`, whose `value` fields differ only in the `volatile` modifier [Lab: DoubleCheckedLockingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/DoubleCheckedLockingTest.java). That second result is the point of the example, not a defect of the test: the lock half of the broken idiom is correct, and what is wrong (a fast-path thread that may see a non-null reference to an object at its defaults) is an outcome the JLS permits but no test can force. This is how the second team's code passed review and testing. The proof that `LazyValue` is correct is the edge argument above, not the test.
+
 ### Failure modes and operations
+
+- **Half-built objects that appear only under load, on many cores, or on new hardware.** Unsafe publication fails rarely and never on demand: it needs a reader to reach the object in the short window before the writes that built it become visible, which grows more likely with more cores, more request threads and more compiled code, and with a move from x86 to a processor that reorders stores ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)). The symptoms are values that "cannot happen": a `NullPointerException` on a field the constructor or `load` always sets, a version or count of `0`, an empty collection that was filled before publication [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). A heap dump or a debugger taken afterwards shows a correct object, so the evidence is the stack trace and the code path, not the object. The fix is to find the publication point (the field, collection or callback through which the reference left its thread) and put one of the idioms of the table above there.
+- **Double-checked locking without `volatile`, or with a second read.** Copied from articles written for the old memory model, it passes every test that counts creations [Lab: DoubleCheckedLockingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/DoubleCheckedLockingTest.java) and fails, if ever, as a half-built object on the fast path. Search the code base for the shape (`if (x == null) { synchronized`) and check each field for `volatile` and each fast path for a single read; most can become a holder class or a `static final` field ([Q08.12](08-jvm-memory-and-class-loading.md#q08-12)).
+- **Constructors that publish `this`.** Registering a listener, subscribing to a bus that replays events, starting a thread or scheduling a task, and putting `this` into a static registry all hand out an unfinished object. On the same thread the bug is deterministic, as `LeakyPriceAlert` shows [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java); on another thread it is a race with no guarantee even for `final` fields [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). Subclasses make it worse: a superclass constructor that publishes `this` publishes an object whose subclass fields have not been assigned yet.
+- **Mutable objects in `static` caches.** A `static` `HashMap` filled lazily by whichever request thread misses first is both unsafely published and changed after publication: every reader is in a data race with every writer, and the `HashMap` Javadoc requires external synchronization when one thread changes the map structurally ([§9](#9-volatile-visibility-and-ordering-without-atomicity), [04](04-java-collections-internals.md)). Use a concurrent map or a `static final` immutable map built at initialization ([12](12-concurrency-locks-atomics-collections.md)).
+- **Configuration.** No JVM flag fixes an unsafe publication in a supported way. HotSpot's `-XX:+AlwaysSafeConstructors` [Experimental in Java 25: -XX:+UnlockExperimentalVMOptions] makes C2 treat every constructor as if its fields were `final` [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp), but it is experimental, specific to one JVM, does nothing for objects filled after construction (`load`) and nothing for `this` escapes [Src: HotSpot jdk-25-ga, parse1.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/opto/parse1.cpp). What a build can configure is `-Xlint:this-escape` (off unless enabled), with `-Werror` if warnings should fail the build; it covers only extensible classes [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java).
+- **What to observe and what changes at deployment.** Count and alert on exceptions that "cannot happen" by type and location; a `NullPointerException` from a field of a shared configuration object, appearing after a hardware change, a JDK upgrade or a traffic increase, points to publication. A JDK upgrade can change inlining and so the order in which compiled code performs the stores, and a migration from x86 to ARM removes the hardware's store ordering; neither is a JVM bug, because a racy program never had the guarantee [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+
+> [!NOTE]
+> **Version notes.** Java 1.4 and earlier ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) has the rest of this history): JSR 133 found that the original model did not discuss "the interaction between synchronization and `final` fields", let a thread "observe a unsynchronized immutable object change", and made double-checked locking and similar idioms "invalid under the existing semantics" [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133). Java 5: JSR 133, delivered with the J2SE "Tiger" release, revised the model, proposing "changing the semantics to allow for efficient immutable objects, even in the presence of data races" [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133); the result is today's `final` field semantics and the `volatile` happens-before rule that makes the `volatile` form of double-checked locking correct [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5) [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Articles that call double-checked locking broken in any form describe the pre-Java 5 rules. Java 21: javac's `-Xlint:this-escape` warning [Changed in Java 21: javac adds the `-Xlint:this-escape` warning] [Doc: JDK 21 Release Notes](https://www.oracle.com/java/technologies/javase/21-relnote-issues.html). Java 25: stable values, an API for values initialized at most once, are a preview [Preview in Java 25, JEP 502] [Doc: JEP 502](https://openjdk.org/jeps/502).
+
 ### Best practices and anti-patterns
+
+- **Make shared value objects immutable: every field `final`, set in the constructor, mutable inputs copied (`Map.copyOf`, `List.copyOf`)**, because such an object is seen correctly by every thread however its reference travels [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5), and records give you the `final` fields for free ([02 §5](02-java-equality-immutability-records.md#5-immutability)).
+- **Publish every object that is not immutable through one of the idioms, and name the edge in a comment at the publication point** ("handed off through the queue", "volatile: written once by the reload job"), because the edge is invisible in the code and the next person to edit it will not know it was load-bearing.
+- **Never let `this` escape a constructor: no listener registration, no thread start, no static registry, no overridable calls**; construct first, then register in a static factory or a `start()` method, because an object seen before its constructor ends has no `final` field guarantee [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5) [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java).
+- **Turn on `-Xlint:this-escape` in the build, and do not read its silence as safety**, because it reports escapes that a subclass could observe in extensible classes and stays silent for `final` classes and for threads [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java).
+- **For a lazy singleton, prefer a holder class, an `enum` or a `static final` field; use double-checked locking only for an instance-level lazy value on a hot path, and then only with a `volatile` field read once into a local**, because class initialization gives the guarantee without code to get wrong [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2), and the `volatile` field is what makes the fast path correct [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+- **Treat an effectively immutable object as "publish once, never change"**, because its safe publication covers only the writes made before it; a later change needs a lock or a new object ([§9](#9-volatile-visibility-and-ordering-without-atomicity)'s copy-on-write).
+- **Do not "fix" a publication bug with `Thread.sleep`, a retry, or a null check on the field**, because the reader can see any mix of old and new field values, and a check on one field says nothing about the others [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+- **Security:** give security-relevant value objects (a validated permission set, a principal, a parsed and checked request) only `final` fields and no escaping constructor, because `final` fields are what the JLS designed "to provide safety guarantees against misuse of an immutable class by incorrect or malicious code" [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5); with plain fields, a thread that receives the object through a race can see it at its defaults, an empty or default permission state that a later read sees replaced, so a check and the use that follows can disagree.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-10 -->
+
+- **"An object is fully built before anyone can see it."** Correction: only the constructing thread is guaranteed to see the constructor's writes; another thread that gets the reference through a data race may see plain fields at their defaults, as in the JLS's `FinalFieldExample` (`f.y` "could see 0") [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). Why it exists: in one thread, program order makes `new` look atomic, and x86's store order makes the cross-thread failure rare on the machines most developers test on ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)).
+- **"`final` makes the object immutable."** Correction: `final` makes the *field* unassignable after construction and gives the visibility guarantee of §17.5; the object a `final` field refers to can still change, and changes after the freeze have no guarantee [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). An immutable class needs `final` fields *plus* immutable or copied contents and no escaping `this` ([02 §5](02-java-equality-immutability-records.md#5-immutability)). Why it exists: for primitives and `String` fields, a `final` field and an unchanging value are the same thing, and `final` is the keyword every immutability checklist starts with.
+- **"Double-checked locking is broken in Java."** Correction: the form with a plain field is broken; with a `volatile` field it is correct under the Java 5 memory model, because the `volatile` write happens-before the fast path's read [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) [Lab: DoubleCheckedLockingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/DoubleCheckedLockingTest.java). Once true: until Java 1.4, under the original memory model, which JSR 133 found made such idioms "invalid under the existing semantics". Now: the `volatile` form is correct [Changed in Java 5: the JSR 133 memory model, delivered with J2SE "Tiger"] [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133). Why it exists: the famous warnings were written for the old model and are still the first search results.
+- **"Safe publication means `volatile`."** Correction: `volatile` is one of six idioms; a static initializer, a `final` field, a lock, a concurrent collection or executor hand-off, and `Thread.start` each give the edge too, and the hand-offs need no `volatile` on the object's fields at all [Doc: java.util.concurrent, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility) [Lab: HandoffPublicationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/HandoffPublicationTest.java). Why it exists: `volatile` is the only idiom with its own keyword, and double-checked locking, the most-asked example, uses it.
+- **"The lock in double-checked locking makes the value visible to every caller."** Correction: an unlock happens-before only the *subsequent locks* of the same monitor [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5); fast-path callers never lock, so the lock gives them nothing. Why it exists: `synchronized` is described as "flushing memory", which sounds global, while the JLS edge is between two threads that use the same lock.
+- **"`-Xlint:this-escape` catches `this` escapes."** Correction: it catches escapes that a subclass outside the package or module could observe; it is silent for `final` and non-public classes and knows nothing about threads [Doc: javac, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-Xlint) [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java). Why it exists: the lint's name describes the bug in general, and its scope is only in the manual.
+
+Drilled in [Q11.24](#q11-24), [Q11.25](#q11-25) and [Q11.26](#q11-26), and practised in [Exercise 11.3](#ex11-3); [Q08.12](08-jvm-memory-and-class-loading.md#q08-12) compares the class-initialization alternatives.
 
 ## 11. `ThreadLocal`: per-thread state, leaks in pools and `InheritableThreadLocal`
 <!-- TASK: SEC-M11-11 -->
