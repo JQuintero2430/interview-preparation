@@ -1699,10 +1699,14 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 
 ## 11 concurrency-threads-and-jmm
 
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/InheritableThreadLocal.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#availableProcessors()
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.Builder.html#inheritInheritableThreadLocals(boolean)
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ThreadLocal.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/doc-files/threadPrimitiveDeprecation.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html
@@ -1710,6 +1714,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/8/docs/api/java/lang/Thread.html
 - https://docs.oracle.com/javase/8/docs/technotes/guides/concurrency/threadPrimitiveDeprecation.html
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.14.2
@@ -1769,15 +1774,18 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/objectMonitor.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/orderAccess.hpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/synchronizer.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/InheritableThreadLocal.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runnable.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadGroup.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/Socket.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/channels/InterruptibleChannel.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/nio/channels/spi/AbstractInterruptibleChannel.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/text/SimpleDateFormat.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HashMap.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java
@@ -1796,6 +1804,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/native/libjava/Thread.c
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskDecorator.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-tx/src/main/java/org/springframework/transaction/support/TransactionSynchronizationManager.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/web/context/request/RequestContextHolder.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/web/filter/RequestContextFilter.java
 - https://jcp.org/en/jsr/detail?id=133
 - https://jcp.org/en/jsr/detail?id=176
 - https://openjdk.org/jeps/193
@@ -1804,9 +1816,11 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/374
 - https://openjdk.org/jeps/425
 - https://openjdk.org/jeps/444
+- https://openjdk.org/jeps/446
 - https://openjdk.org/jeps/491
 - https://openjdk.org/jeps/502
 - https://openjdk.org/jeps/505
+- https://openjdk.org/jeps/506
 - https://openjdk.org/projects/code-tools/jcstress/
 - https://www.oracle.com/java/technologies/javase/18-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/19-relnote-issues.html

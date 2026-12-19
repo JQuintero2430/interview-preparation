@@ -2952,15 +2952,290 @@ In the lab, eight threads released at once by a `CyclicBarrier` called `get()` o
 Drilled in [Q11.24](#q11-24), [Q11.25](#q11-25) and [Q11.26](#q11-26), and practised in [Exercise 11.3](#ex11-3); [Q08.12](08-jvm-memory-and-class-loading.md#q08-12) compares the class-initialization alternatives.
 
 ## 11. `ThreadLocal`: per-thread state, leaks in pools and `InheritableThreadLocal`
-<!-- TASK: SEC-M11-11 -->
 ### The problem it solves
+
+A multi-tenant reporting service keeps the current tenant in a `ThreadLocal`, so that repositories deep in the call stack can add `WHERE tenant_id = ?` without every method taking a tenant parameter. A servlet filter sets it at the start of each request. After a release that added a nightly export job on the same executor as the web requests, a customer opens a support ticket: the export they received contains another company's invoices. Nobody can reproduce it, and the export code never touches the tenant. The filter set the value and never removed it; the job ran on a pooled thread that had served a request for another tenant a minute earlier, and read that tenant's id from the thread.
+
+A second team on the same platform cached a `byte[]` per thread for serializing responses, grown to fit the largest response seen. Heap usage after each full GC climbed for days and settled at a level proportional to the number of request threads, not to the traffic.
+
+Both bugs come from one fact: a `ThreadLocal` value belongs to a thread, and the thread decides how long it lives. In a thread pool ([13](13-concurrency-executors-and-completablefuture.md)) threads live as long as the application, so a value that was meant to last one request lasts for every request after it. This section shows what `ThreadLocal` is for, how the JDK stores the values, the two leak shapes and the one fix, why `InheritableThreadLocal` does not carry context into a pool, and what virtual threads and scoped values change.
+
 ### Mental model
+
+A `ThreadLocal` is a name for a slot, and every thread carries its own set of slots. Think of a hotel where each guest room (a thread) has a safe, and a `ThreadLocal` is a label such as "tenant id" that every room's safe has a compartment for. Code that runs in a room and asks for "tenant id" opens *that room's* compartment; nobody can open another room's safe, so no locking is needed. The catch is the housekeeping: in a hotel whose guests are requests and whose rooms are pooled threads, nobody empties the safe between guests unless the code that filled it does. The next guest opens the compartment and finds the previous guest's papers.
+
+The ownership is easiest to see as the objects involved:
+
+```mermaid
+flowchart LR
+    T["Thread (a pooled worker)"] -- "threadLocals field" --> M["ThreadLocalMap (one per thread)"]
+    M -- "table[i]" --> E["Entry"]
+    E -. "weak: the key" .-> K["ThreadLocal object (TENANT)"]
+    E -- "strong: the value" --> V["value (tenant id, buffer, context)"]
+    S["static final field in TenantContext"] -- strong --> K
+```
+
+What to notice: the arrow into the value starts at the thread, not at the `ThreadLocal`. The `ThreadLocal` object is only the key used to find the entry, and the map holds even that weakly; the value is held strongly by the entry, the entry by the map, and the map by the thread. So a value lives as long as its thread unless someone removes it, and a thread that lives forever keeps it forever.
+
 ### How it actually works
+
+**What it is for.** A `ThreadLocal<T>` gives each thread "its own, independently initialized copy of the variable", and the class Javadoc names the usual shape: instances "are typically private static fields in classes that wish to associate state with a thread (e.g., a user ID or Transaction ID)" [Doc: ThreadLocal, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ThreadLocal.html). The uses fall into two groups. *Context*: data that the code of one unit of work needs everywhere, set once at the boundary and read deep in the stack: the tenant, the authenticated user, the current transaction, the logging context ([44](44-observability-logging-metrics-slos.md)'s MDC). *Per-thread instances of non-thread-safe helpers*: an object that is costly to create and unsafe to share, given one per thread instead of one per call or one shared behind a lock. `SimpleDateFormat` is the textbook case ("Date formats are not synchronized. It is recommended to create separate format instances for each thread" [Src: JDK 25, java.text.SimpleDateFormat](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/text/SimpleDateFormat.java)); the modern fix for that one is the immutable `DateTimeFormatter` of `java.time`, which needs no `ThreadLocal` ([07 §9](07-java-modern-language-features.md#9-date-and-time-from-date-and-calendar-to-javatime)). A `MessageDigest`, which holds the state of the hash being computed between `update` and `digest`, is a case that remains, and is the example below. A `ThreadLocal` is not shared state with a lock: no thread ever sees another thread's value, so it avoids the questions of [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) to [§10](#10-safe-publication-final-fields-and-double-checked-locking) by not sharing at all, a form of *thread confinement* that [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization) places among the thread-safety strategies.
+
+**Where the values live.** The values are not stored in the `ThreadLocal`. Each `Thread` has a field `threadLocals` of type `ThreadLocal.ThreadLocalMap`, created on the thread's first `set` or first `get` (which stores the initial value), and a second field, `inheritableThreadLocals`, for `InheritableThreadLocal` values [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). `get` and `set` look up the current thread's map with the `ThreadLocal` object as the key. The map is a small open-addressing hash table written for this purpose alone: the table starts at 16 slots, is resized at a 2/3 load factor, and resolves collisions by linear probing; each `ThreadLocal` gets its hash code at construction from a shared counter that grows by `0x61c88647`, which "turns implicit sequential thread-local IDs into near-optimally spread multiplicative hash values for power-of-two-sized tables" [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). Because only the owning thread ever touches its map, none of this needs synchronization.
+
+**Weak keys, strong values, and stale entries.** Each table entry is an `Entry extends WeakReference<ThreadLocal<?>>`: the key is the referent of a weak reference (one that does not keep its referent alive, [09 §7](09-jvm-garbage-collection.md#7-reference-types-cleaner-and-the-end-of-finalization)), and the value is an ordinary field, `Object value`. When nothing else references a `ThreadLocal` object, the collector clears the key and the entry becomes what the source calls a *stale entry*: a `null` key whose value is still strongly held. The map does not use a reference queue, so it learns about stale entries only when it happens to look at them: "since reference queues are not used, stale entries are guaranteed to be removed only when the table starts running out of space" [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). Concretely, in JDK 25:
+- `get` on a direct hit does no cleaning; on a miss, `getEntryAfterMiss` probes onwards and calls `expungeStaleEntry` on every stale slot it passes.
+- `set` replaces a stale slot it meets while probing (`replaceStaleEntry`); after adding a new entry it calls `cleanSomeSlots`, which scans a logarithmic number of cells, "a balance between no scanning (fast but retains garbage) and a number of scans proportional to number of elements"; and when the size reaches the threshold, `rehash` first runs `expungeStaleEntries` over the whole table and doubles it only if that did not free enough.
+- `remove` clears the entry's key and expunges that slot at once.
+- When a thread terminates, `Thread.exit` calls `clearReferences`, which sets `threadLocals` and `inheritableThreadLocals` to `null`, so every value of a dead thread becomes collectable [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java).
+
+In the lab, on a fresh thread, a 1 KB value was set in a `ThreadLocal` that was then dropped; after the collector cleared the `ThreadLocal`, twenty more collection requests left the value reachable, and it was freed only after the same thread set 32 other `ThreadLocal`s, which forced the cleaning above, in 3 of 3 runs [Lab: StaleEntryTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/StaleEntryTest.java). The weak key was designed for one case: a `ThreadLocal` that is itself garbage, such as one held in an instance field of a discarded object. It does not help the common case, a `private static final` field, whose `ThreadLocal` is reachable as long as its class is loaded and so never becomes a stale key at all. For that case the class Javadoc states the lifetime plainly: "Each thread holds an implicit reference to its copy of a thread-local variable as long as the thread is alive and the `ThreadLocal` instance is accessible" [Doc: ThreadLocal, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ThreadLocal.html).
+
+**Initial values and `remove`.** `ThreadLocal.withInitial(supplier)` (since Java 8) creates a `ThreadLocal` whose `initialValue` calls the supplier, and `get` calls it the first time a thread reads without having set; "it may be invoked again in case of subsequent invocations of `remove` followed by `get`" [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java), which the lab confirms: the supplier ran once for two `get`s, and again after a `remove` [Lab: ThreadLocalBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/ThreadLocalBasicsTest.java). `remove` deletes the entry; `set(null)` keeps an entry whose value is `null`, so `remove` is the call that ends a value's life.
+
+**The two leak shapes.**
+- *A value left on a pooled thread.* A `ThreadPoolExecutor` keeps its core threads alive between tasks; only threads beyond the core size end after an idle keep-alive time, unless `allowCoreThreadTimeOut` is set [Doc: ThreadPoolExecutor, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html) ([13](13-concurrency-executors-and-completablefuture.md)), and a servlet container's request pool reuses its threads the same way. Whatever one task leaves in a `ThreadLocal` is there for the next task that runs on the same thread. That is a *correctness* bug when the value is context (the next task trusts the tenant or the user it finds, and acts for the wrong one) and a *memory* bug when the value is large (it stays for the life of the pool, once per thread). JEP 506 names both: "if a thread pool is used, the value of a thread-local variable set in one task could, if not properly cleared, accidentally leak into an unrelated task, potentially leading to dangerous security vulnerabilities" [Doc: JEP 506](https://openjdk.org/jeps/506). In the lab, on a one-thread pool, a task that did not set the tenant read the tenant left by the previous task through `LeakyTenantFilter` [Lab: PooledThreadLeakTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/PooledThreadLeakTest.java).
+- *A value that pins a class loader.* If the value's class was loaded by a web application's class loader and the thread belongs to the container, which outlives redeploys, the value keeps its class alive, the class keeps its loader alive, and the loader keeps every class of the old deployment, so Metaspace grows with each redeploy. [08 §5](08-jvm-memory-and-class-loading.md#5-class-loaders-delegation-identity-custom-loaders-and-leaks) asserts the mechanism and [Q08.18](08-jvm-memory-and-class-loading.md#q08-18) drills the incident.
+
+**The fix is a boundary, not a cleanup job.** The code that sets the value removes it, in a `finally` block, at the same boundary: the filter, interceptor or task decorator that starts the unit of work ends it, as `TenantFilter` below does. The value then lives exactly as long as the request, whether the handler returns or throws; in the lab the next task on the same thread saw no tenant in both cases [Lab: PooledThreadLeakTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/PooledThreadLeakTest.java). Scattering `remove()` calls through business code, or clearing "just in case" at the start of the next request, leaves every path that forgets as a leak.
+
+**`InheritableThreadLocal`.** This subclass copies values from a parent thread to the threads it creates: "when a child thread is created, the child receives initial values for all inheritable thread-local variables for which the parent has values", and `childValue` can transform the copy; it "is called from within the parent thread before the child is started" [Doc: InheritableThreadLocal, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/InheritableThreadLocal.html). The copy happens once, in the `Thread` constructor, which builds the child's `inheritableThreadLocals` map from the parent's with `ThreadLocal.createInheritedMap` [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Three consequences:
+- *Copied at creation, never at submission.* A pool thread is created by whichever thread happened to submit the task that made the pool grow: "By default, even core threads are initially created and started only when new tasks arrive" [Doc: ThreadPoolExecutor, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). It inherits that thread's values at that moment and keeps them for every later task, whoever submits it. In the lab, a one-thread pool created while the submitter's tenant was `acme` still saw `acme` after the submitter switched to `globex` [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java). So `InheritableThreadLocal` turns a per-request value into a per-thread one that is wrong for every request but the first.
+- *Two independent copies.* After creation, a `set` in the parent is not seen by the child, nor the reverse [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java). If the value is a mutable object, both threads hold the same object, and changes through it are shared without any synchronization: the default `childValue` returns its argument [Src: JDK 25, java.lang.InheritableThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/InheritableThreadLocal.java).
+- *Opting out.* A thread can be created without the copy: `Thread.Builder.inheritInheritableThreadLocals(false)` (the default is to inherit) [Doc: Thread.Builder, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.Builder.html#inheritInheritableThreadLocals(boolean)), or the five-argument `Thread` constructor with `inheritInheritableThreadLocals` set to `false` (since 9) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); in the lab such a child started with no value [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java). The thread's context class loader is inherited the same way, as "a special inheritable thread local" [Doc: Thread, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html).
+
+Carrying a request's context onto a pool thread correctly means capturing it at *submission* and installing it around the task, with `remove` in `finally`: a task decorator. Executors and `CompletableFuture` are [13](13-concurrency-executors-and-completablefuture.md)'s topic and trace-context propagation is [45](45-opentelemetry.md)'s; [Exercise 11.4](#ex11-4) builds the decorator.
+
+**Virtual threads and scoped values.** Virtual threads ([14](14-concurrency-virtual-threads.md)) support `ThreadLocal` and `InheritableThreadLocal` "just like platform threads", but "because virtual threads can be very numerous, use thread locals only after careful consideration. In particular, do not use thread locals to pool costly resources among multiple tasks sharing the same thread in a thread pool"; a virtual thread is one task, since virtual threads "should never be pooled since each is intended to run only a single task over its lifetime", a per-thread cache caches nothing, and a million threads each holding a copy add up [Doc: JEP 444](https://openjdk.org/jeps/444). The system property `jdk.traceVirtualThreadLocals` prints a stack trace whenever a virtual thread sets a thread-local value, to find them while migrating [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java) [Doc: JEP 444](https://openjdk.org/jeps/444). Scoped values [Final since Java 25, JEP 506] are the replacement designed for one-way context: a value bound for the duration of a call, immutable while bound, and gone when the call returns, with no `remove` to forget [Doc: JEP 506](https://openjdk.org/jeps/506); [14](14-concurrency-virtual-threads.md) teaches them.
+
 ### Code
+
+The first example is the problem's tenant context. The approach: keep the `ThreadLocal` private inside a small holder class, so the only way to change it is through methods that name the rule, and put the set and the remove in one decorator at the request boundary.
+
+1. `TenantContext` owns a `private static final ThreadLocal<String>` and exposes `set`, `current` and `clear`; `clear` calls `remove`, not `set(null)`.
+2. `RequestHandler` is one step of request handling; filters wrap the next step, the Decorator pattern a servlet filter also uses.
+3. `TenantFilter` sets the tenant, calls the next handler inside `try`, and clears in `finally`.
+4. `LeakyTenantFilter`, the bug, is the same without the `try`/`finally`.
+
+```java
+package dev.interview.concurrency.m11.s11;
+
+import java.util.Objects;
+import java.util.Optional;
+
+// The current request's tenant, kept per thread so that code deep in the call stack can read it without a parameter
+// (M11 §11). The ThreadLocal is a private static final field, the usual shape: one ThreadLocal object for the whole
+// application, one value per thread. Whoever calls set must call clear on the same thread when the unit of work ends,
+// or the value stays on that thread for the next piece of work it runs.
+public final class TenantContext {
+
+    private static final ThreadLocal<String> TENANT = new ThreadLocal<>();
+
+    private TenantContext() {}
+
+    public static void set(String tenantId) {
+        TENANT.set(Objects.requireNonNull(tenantId, "tenantId"));
+    }
+
+    public static Optional<String> current() {
+        return Optional.ofNullable(TENANT.get());
+    }
+
+    // remove(), not set(null): it deletes this thread's entry from its ThreadLocalMap instead of keeping an entry whose
+    // value is null.
+    public static void clear() {
+        TENANT.remove();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s11/TenantContext.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s11/TenantContext.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s11;
+
+import java.util.Objects;
+
+// The fix (M11 §11): the code that sets the ThreadLocal removes it, in a finally block, at the same boundary. The value
+// lives exactly as long as the request, whether the handler returns or throws, and the thread goes back to its pool
+// with no tenant on it.
+public final class TenantFilter implements RequestHandler {
+
+    private final RequestHandler next;
+
+    public TenantFilter(RequestHandler next) {
+        this.next = Objects.requireNonNull(next, "next");
+    }
+
+    @Override
+    public String handle(Request request) {
+        TenantContext.set(request.tenantId());
+        try {
+            return next.handle(request);
+        } finally {
+            TenantContext.clear();
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s11/TenantFilter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s11/TenantFilter.java)</sub>
+
+The test that reproduces the problem uses a one-thread pool, so both tasks run on the same worker in a fixed order and nothing depends on scheduling. The first task goes through the leaky filter for tenant `acme`; the second is a task that does not pass through the filter, as the nightly export did, and reads the tenant from the thread:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/PooledThreadLeakTest.java
+    @Test
+    @DisplayName("M11 §11 · a value left on a single pooled thread is seen by the next task")
+    void leakyFilter_nextTaskOnTheSameThreadSeesThePreviousTenant() throws Exception {
+        RequestHandler chain = new LeakyTenantFilter(REPORTS);
+        try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+            String first = run(pool, () -> chain.handle(new Request("acme", "/invoices")));
+            // A task that does not go through the filter (a scheduled export, a health check) on the same thread:
+            String second = run(pool, () -> REPORTS.handle(new Request("globex", "/export")));
+
+            assertThat(first).isEqualTo("report /invoices for acme");
+            assertThat(second).isEqualTo("report /export for acme"); // another tenant's id, left by the first task
+        }
+    }
+```
+
+With `TenantFilter` in place of `LeakyTenantFilter`, the second task reports `<no tenant>`, and so it does when the handler throws [Lab: PooledThreadLeakTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/PooledThreadLeakTest.java). A missing tenant is a failure the code can detect and reject; a wrong tenant is not.
+
+The second example is the other legitimate use, a per-thread instance of a stateful helper. The approach: `withInitial` gives each thread its own `MessageDigest`, created on that thread's first `get`, and each call resets it before use because the instance outlives the call.
+
+```java
+package dev.interview.concurrency.m11.s11;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+
+// A per-thread instance of a stateful helper (M11 §11). A MessageDigest holds the hash being computed between update
+// and digest, so two threads must not share one; creating one per call costs a provider lookup. withInitial gives
+// each thread its own instance, created on that thread's first get. Every Java implementation must support SHA-256
+// (MessageDigest Javadoc), so the lookup cannot fail on a conforming JDK.
+public final class PerThreadDigest {
+
+    private static final ThreadLocal<MessageDigest> SHA_256 = ThreadLocal.withInitial(PerThreadDigest::newSha256);
+
+    private PerThreadDigest() {}
+
+    public static MessageDigest current() {
+        return SHA_256.get();
+    }
+
+    public static String sha256Hex(String text) {
+        MessageDigest digest = SHA_256.get();
+        digest.reset(); // the instance outlives this call, so start from a clean state every time
+        return HexFormat.of().formatHex(digest.digest(text.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private static MessageDigest newSha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is required on every Java platform", e);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s11/PerThreadDigest.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s11/PerThreadDigest.java)</sub>
+
+In the lab, two `get`s on one thread returned the same instance and another thread got a different one [Lab: ThreadLocalBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/ThreadLocalBasicsTest.java). This pattern is right for a bounded pool of long-lived platform threads; on virtual threads it creates one digest per task, which is what JEP 444 warns about.
+
+The third example shows why `InheritableThreadLocal` does not carry a request's context into a pool. The approach: set a value, let the pool create its worker on the first submit, change the value, and read it from a second task.
+
+1. `InheritedTenant` is `TenantContext` with an `InheritableThreadLocal`.
+2. The first `submit` makes the pool create its only worker on the test thread, so the worker copies `acme`.
+3. The test thread switches to `globex` and submits again; the worker still has its copy.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java
+    @Test
+    @DisplayName("M11 §11 · InheritableThreadLocal copies at thread creation, not at task submission")
+    void pooledThread_keepsTheValueItInheritedWhenItWasCreated() throws Exception {
+        InheritedTenant.set("acme");
+        try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+            // The pool creates its only worker on the first submit, on this thread, so the worker inherits "acme".
+            Optional<String> firstTask = pool.submit(InheritedTenant::current).get(BOUND.toSeconds(), TimeUnit.SECONDS);
+            InheritedTenant.set("globex"); // a later request on the submitting thread
+            Optional<String> secondTask =
+                    pool.submit(InheritedTenant::current).get(BOUND.toSeconds(), TimeUnit.SECONDS);
+
+            assertThat(firstTask).contains("acme");
+            assertThat(secondTask).contains("acme"); // not "globex": nothing is copied at submission
+        }
+    }
+```
+
+The last example makes the weak-key mechanism visible. The approach: on a fresh thread, set a value in a `ThreadLocal` created in a helper method, so nothing but the thread's map refers to either; watch both through `WeakReference`s while requesting collections a bounded number of times; then force the map to clean itself by setting enough other `ThreadLocal`s to reach its resize threshold.
+
+1. `setAValueAndDropTheThreadLocal` sets a 1 KB value and returns only weak references to the `ThreadLocal` and the value.
+2. The key is collected: the map holds it weakly and nothing else refers to it.
+3. The value is not: the thread's map holds it strongly through the stale entry.
+4. After 32 more `set`s on the same thread, `cleanSomeSlots` or `rehash` has expunged the stale entry, and the value is collected.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/StaleEntryTest.java
+    private static Observed observe() {
+        References refs = setAValueAndDropTheThreadLocal();
+        boolean keyCollected = awaitCleared(refs.key());
+        boolean valueStillReachable = !awaitCleared(refs.value()); // the thread's map still holds it strongly
+
+        List<ThreadLocal<String>> others = new ArrayList<>();
+        for (int i = 0; i < OTHER_LOCALS; i++) { // set() runs cleanSomeSlots, and rehash() expunges every stale entry
+            ThreadLocal<String> other = new ThreadLocal<>();
+            other.set("other-" + i);
+            others.add(other);
+        }
+        boolean valueFreedAfterExpunge = awaitCleared(refs.value());
+        others.forEach(ThreadLocal::remove);
+        return new Observed(keyCollected, valueStillReachable, valueFreedAfterExpunge);
+    }
+```
+
+The test asserts all three observations as `true` [Lab: StaleEntryTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/StaleEntryTest.java). Step 3 is the part to remember: dropping the `ThreadLocal` did not free the value, and with a `static final` `ThreadLocal` there is not even a stale key to find.
+
 ### Failure modes and operations
+
+- **Data from one request in another.** A value set at the start of a request and not removed is read by the next work on that thread: another user's id, another tenant's filter, a security context with another principal. It appears only when a code path reads the context without setting it (a scheduled job, an async callback, an error path that skipped the filter, a second filter order), so it is intermittent and proportional to how often threads are reused, which is to say always under load [Lab: PooledThreadLeakTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/PooledThreadLeakTest.java) [Doc: JEP 506](https://openjdk.org/jeps/506). Evidence: log the thread name next to the context value, and compare the context with the authenticated request; a mismatch on a reused thread name is the signature. [Q11.28](#q11-28) works through such an incident.
+- **Heap that grows with the thread count.** A per-thread cache is multiplied by the number of threads that ever ran the code: a 2 MB buffer on a pool of 400 threads is 800 MB that no GC can reclaim while the threads live, because a live thread is a GC root ([09 §1](09-jvm-garbage-collection.md#1-reachability-gc-roots-and-what-a-collector-guarantees)) and the path from it to the value is all strong references [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). The footprint is set by how many threads the pool created at its busiest and by the largest value each of them ever held, and it stays there; raising the pool's maximum size raises it again. In a heap dump the retained size sits under `java.lang.Thread` objects, through the `threadLocals` field and `ThreadLocal$ThreadLocalMap$Entry` objects ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size) reads dominator trees).
+- **Metaspace that grows on every redeploy.** A value whose class belongs to the redeployed application, left on a container thread, keeps the whole old deployment's class loader alive ([08 §5](08-jvm-memory-and-class-loading.md#5-class-loaders-delegation-identity-custom-loaders-and-leaks)). A class can be unloaded only when its defining loader can be reclaimed [Doc: JLS 25 §12.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7), so one value is enough. Restarting the process instead of redeploying in place, the usual container deployment, hides it; it reappears in application servers and in test suites that reload contexts.
+- **Context missing on another thread.** The reverse failure: work moved to an executor, a `CompletableFuture` stage, a parallel stream or a reactive scheduler runs on a thread that never had the value, so the tenant is absent, the security context is anonymous, or the transaction is not there, because Spring binds it to the thread [Src: spring-tx 7.0.10, TransactionSynchronizationManager](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-tx/src/main/java/org/springframework/transaction/support/TransactionSynchronizationManager.java) ([17 §3](17-spring-transactions.md#3-transactional-through-the-proxy)). Fixing it with `InheritableThreadLocal` moves the bug to the wrong-value case above; the fix is capture at submission and restore around the task ([13](13-concurrency-executors-and-completablefuture.md), [Exercise 11.4](#ex11-4)).
+- **Virtual threads.** A per-thread cache that was bounded by the pool size becomes one instance per task, and context in `ThreadLocal`s is copied into each child created with inheritance. Run with `-Djdk.traceVirtualThreadLocals` during migration to find each `set` on a virtual thread [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java) [Doc: JEP 444](https://openjdk.org/jeps/444); [14](14-concurrency-virtual-threads.md) covers the migration.
+- **Configuration and deployment.** The JDK has no setting that bounds or clears `ThreadLocal` values; the controls are in the application (the boundary that removes) and in the pool (its maximum size, and whether idle threads are retired, which frees their maps [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java)). Spring Security's context strategy is set JVM-wide with the system property `spring.security.strategy`, default `MODE_THREADLOCAL` [Src: spring-security-core 7.1.2, SecurityContextHolder]; switching it to `MODE_INHERITABLETHREADLOCAL` has the pool problem described above.
+
+> [!IMPORTANT]
+> **Production scenario: heap grows on a busy server, one `byte[]` per worker thread.** *As the interviewer frames it:* "Our JSON gateway keeps a reusable output buffer per thread in a `ThreadLocal<byte[]>`, grown whenever a response does not fit. It runs with 400 request threads. Old-generation occupancy after each full GC has climbed from 600 MB to 3 GB over a week and is now close to the limit. Traffic is flat. There is no unbounded map in the code. What is going on and how do you fix it?"
+> **Reasoning.** Live-set growth with flat traffic means something long-lived is accumulating; with no unbounded collection, look at the long-lived *holders*, and threads are the longest-lived objects in a server. A heap dump's dominator tree ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)) shows the retained size under `java.lang.Thread` instances, each through `threadLocals` → `ThreadLocalMap` → `Entry.value` → one large `byte[]`: each thread's buffer was grown to the largest response *that thread* ever wrote, and as rare large responses reached more of the 400 threads, more buffers reached the maximum. Nothing frees them, because each value is strongly reachable from a live thread, and the `ThreadLocal` is a `static final` field, so weak keys never come into play [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). Fix: bound the per-thread buffer (keep it only below a size cap and allocate large ones per request), or replace the per-thread cache with a bounded pool shared by all threads; if the buffer is per request anyway, allocate it per request and let the young generation reclaim it. Prevention: no per-thread cache without a size cap, and a review rule that multiplies every per-thread structure by the maximum thread count, including virtual threads, where there is no maximum.
+
+> [!NOTE]
+> **Framework vs language.** Java provides `ThreadLocal` and `InheritableThreadLocal`, with no notion of a request or a transaction. Spring builds its request-scoped state on them: `RequestContextHolder` keeps the current request's attributes in a `NamedThreadLocal` (or a `NamedInheritableThreadLocal` when asked to) [Src: spring-web 7.0.10, RequestContextHolder](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/web/context/request/RequestContextHolder.java), and its `RequestContextFilter` sets it and resets it in `finally`, defaulting to non-inheritable "to avoid side effects on spawned background threads", with a warning not to enable inheritance with "a JDK `ThreadPoolExecutor`" [Src: spring-web 7.0.10, RequestContextFilter](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-web/src/main/java/org/springframework/web/filter/RequestContextFilter.java). `TransactionSynchronizationManager` keeps the bound connections and the transaction's name, read-only flag, isolation level and active flag in `static final` `NamedThreadLocal`s [Src: spring-tx 7.0.10, TransactionSynchronizationManager](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-tx/src/main/java/org/springframework/transaction/support/TransactionSynchronizationManager.java), and Spring Security's default `ThreadLocalSecurityContextHolderStrategy` keeps the security context in a `ThreadLocal` [Src: spring-security-core 7.1.2, ThreadLocalSecurityContextHolderStrategy]. That is why a `@Transactional` method's transaction and the authenticated user do not follow work onto another thread ([17 §3](17-spring-transactions.md#3-transactional-through-the-proxy) for transactions, [13](13-concurrency-executors-and-completablefuture.md) for propagation), and why Spring offers `TaskDecorator`, whose "primary use case is to set some execution context around the task's invocation" [Src: spring-core 7.0.10, TaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskDecorator.java). The clean-up guarantee is Spring's filter code, not a property of `ThreadLocal`: context your own code sets is yours to remove.
+
+> [!NOTE]
+> **Version notes.** Java 1.2: `ThreadLocal` and `InheritableThreadLocal` [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). Java 5: `remove()` added (`@since 1.5`); before it, the only way to end a value's life on a pooled thread was `set(null)`, which keeps the entry [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). Java 8: `withInitial` (`@since 1.8`) replaces the anonymous subclass overriding `initialValue`. Java 9: the five-argument `Thread` constructor can opt out of inheritance [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Java 21: `Thread.Builder` with `inheritInheritableThreadLocals`, and virtual threads, which always support thread-local variables (the previews allowed threads without them) [Doc: JEP 444](https://openjdk.org/jeps/444); scoped values in preview [Doc: JEP 446](https://openjdk.org/jeps/446). Java 25: scoped values final [Final since Java 25, JEP 506] [Doc: JEP 506](https://openjdk.org/jeps/506).
+
 ### Best practices and anti-patterns
+
+- **Keep each `ThreadLocal` `private static final` inside one small holder class with intention-revealing methods**, because the field is then one key for the whole application (no stale keys, no accidental second instance) and every `set` and `remove` goes through code you can search [Doc: ThreadLocal, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ThreadLocal.html).
+- **Set and remove at the same boundary, with `remove()` in `finally`**: a filter, an interceptor, a task decorator, because the value then lives exactly as long as the unit of work on every path, including exceptions [Lab: PooledThreadLeakTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/PooledThreadLeakTest.java).
+- **Use `remove()`, not `set(null)`**, because `set(null)` keeps the entry in the thread's map and leaves the "was it ever set?" question unanswerable, while `remove()` deletes the entry and expunges its slot [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java).
+- **Pass data as parameters when the call chain is yours**, and reserve `ThreadLocal` for context that crosses code you do not control (framework callbacks, logging), because a parameter is visible, typed, and cannot leak to the next request.
+- **Do not use `InheritableThreadLocal` for request context in code that uses pools**; capture the context at submission and install it around the task instead, because inheritance copies at thread creation, which in a pool is an arbitrary earlier moment [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java) [Doc: ThreadPoolExecutor, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html).
+- **Cap per-thread caches, and do not cache per thread on virtual threads**, because their total size is the per-thread size times every thread that ran the code, and JEP 444 advises against pooling costly resources in thread locals [Doc: JEP 444](https://openjdk.org/jeps/444).
+- **Store immutable values (records, `String`s)** in context `ThreadLocal`s, because a copy that reaches another thread (by inheritance or a decorator) then shares nothing mutable ([§10](#10-safe-publication-final-fields-and-double-checked-locking), [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
+- **Prefer scoped values for one-way context in new Java 25 code**, because the binding ends when the call returns and cannot be rebound by callees, so there is nothing to forget [Doc: JEP 506](https://openjdk.org/jeps/506) ([14](14-concurrency-virtual-threads.md)).
+- **Security:** treat a context value found on a thread as untrusted unless the code that set it is in the same request's call path, and make security-relevant reads fail closed when the value is absent, because a leaked tenant or principal from a previous request is exactly the "dangerous security vulnerability" JEP 506 describes, and an absent value is detectable while a wrong one is not [Doc: JEP 506](https://openjdk.org/jeps/506).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-11 -->
+
+- **"Weak keys mean a `ThreadLocal` cannot leak."** Correction: only the key is weak; the value is strongly held by the thread's map until the entry is removed or expunged, and expunging happens only when a later `get` miss, `set` or `remove` on the same thread passes the stale slot or the table fills [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java) [Lab: StaleEntryTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/StaleEntryTest.java). And a `static final` `ThreadLocal` never becomes a stale key in the first place. Why it exists: "`ThreadLocalMap` uses weak references" is the one internal fact most people remember, and it sounds like the leak protection it is not.
+- **"`InheritableThreadLocal` passes context to the tasks I submit to a pool."** Correction: it copies values once, when a thread is created; a pool thread keeps what it copied from whichever thread caused its creation, and nothing is copied at submission [Doc: InheritableThreadLocal, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/InheritableThreadLocal.html) [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java). Why it exists: it works in a quick test, where the pool's first thread is created by the first request and the test sends only one.
+- **"`ThreadLocal` is thread-safe storage for shared data."** Correction: it shares nothing; each thread has its own value, so a value one thread sets is invisible to the others, and it cannot be used to publish or coordinate anything [Lab: ThreadLocalBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/ThreadLocalBasicsTest.java). What it gives is confinement ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)). The exception is an object reachable from two threads' values (an inherited mutable object), which is shared and needs synchronization like any other. Why it exists: it appears in lists of "thread-safety tools" next to locks and atomics, and its name suggests a variable that threads use safely together.
+- **"The value goes away when the request ends."** Correction: it goes away when the thread ends or when code removes it; in a pool the thread does not end [Doc: ThreadLocal, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ThreadLocal.html) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Why it exists: frameworks clear their own context in filters, so in a framework-only code base the value does disappear at the end of the request, and developers generalize from that.
+- **"Virtual threads make `ThreadLocal` free."** Correction: virtual threads support thread-locals fully, but each of possibly millions of threads holds its own copies, a per-thread cache becomes a per-task allocation, and inheritance copies every inheritable value into each child [Doc: JEP 444](https://openjdk.org/jeps/444) [Doc: JEP 506](https://openjdk.org/jeps/506). Why it exists: virtual threads are cheap to create, which is read as "everything about a thread is cheap".
+
+Drilled in [Q11.27](#q11-27) and [Q11.28](#q11-28), and practised in [Exercise 11.4](#ex11-4).
 
 ## 12. Thread-safety strategies: confinement, immutability and synchronization
 <!-- TASK: SEC-M11-12 -->
