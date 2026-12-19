@@ -1827,6 +1827,16 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://www.oracle.com/java/technologies/javase/20-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/21-relnote-issues.html
 - https://www.oracle.com/java/technologies/javase/23-relnote-issues.html
+- https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/StringBuilder.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/text/DateFormat.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/format/DateTimeFormatter.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ArrayList.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Map.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java
+- https://openjdk.org/jeps/395
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/LinkedBlockingQueue.java
 
 ## 17 spring-transactions
 

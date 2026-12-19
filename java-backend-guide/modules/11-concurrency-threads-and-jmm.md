@@ -3238,15 +3238,293 @@ The test asserts all three observations as `true` [Lab: StaleEntryTest](../labs/
 Drilled in [Q11.27](#q11-27) and [Q11.28](#q11-28), and practised in [Exercise 11.4](#ex11-4).
 
 ## 12. Thread-safety strategies: confinement, immutability and synchronization
-<!-- TASK: SEC-M11-12 -->
 ### The problem it solves
+
+A shop's checkout service is a Spring singleton bean. To avoid passing the order through five private methods, a developer stores it in a field, `currentOrder`, at the start of `checkout` and reads it in the helper methods. Every unit test passes, and so does the integration suite, which sends one request at a time. In production, a few customers a day receive a receipt for someone else's order, always during the lunch peak, never reproducibly. A month later the same team ships a report job that keeps a `static final SimpleDateFormat` to parse dates; once the job is moved onto an eight-thread pool, it starts failing with an occasional `NumberFormatException` on dates that are clearly valid, and a few reports carry dates that nobody typed.
+
+Nothing in either class is a misuse of a lock, a `volatile` or a `ThreadLocal`: neither class uses any. Both bugs were decided earlier, when someone put mutable state where several threads could reach it and chose no strategy for it. The previous sections gave the mechanisms: atomicity ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)), monitors ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)), happens-before ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)), `volatile` ([§9](#9-volatile-visibility-and-ordering-without-atomicity)), safe publication ([§10](#10-safe-publication-final-fields-and-double-checked-locking)) and per-thread values ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)). This section is about choosing among them, per piece of state, *before* writing the code, and about the strategy most backend code should start from: state that is not shared or not mutable needs no mechanism at all.
+
 ### Mental model
+
+Picture an office where several clerks work on the same files. There are four ways to stop them from spoiling each other's work, and they are listed in the order an office manager would try them:
+1. **Give each clerk their own copy.** What only one clerk ever touches cannot be spoiled by another (confinement).
+2. **Hand out printed documents nobody may edit.** Everyone may read them at once; a change is a new print run (immutability).
+3. **Send the work to a counter that serves one request at a time.** The clerks do not coordinate; the counter does it for them (delegation to a thread-safe class).
+4. **Put the shared ledger in a room with one key**, and require every clerk, even one who only wants to read, to take the key (synchronization).
+
+The first two remove the problem; the last two manage it, and the fourth is the one where every forgotten rule is a bug. Choosing a strategy is a walk down this tree, one piece of state at a time:
+
+```mermaid
+flowchart TD
+    S["A piece of state"] --> Q1{"Can more than one thread reach it?"}
+    Q1 -- "no" --> C["Confine it: a local, one owner thread, a per-request object, a ThreadLocal"]
+    Q1 -- "yes" --> Q2{"Does it change after it is published?"}
+    Q2 -- "no" --> I["Make it immutable and publish it safely (§10)"]
+    Q2 -- "yes" --> Q3{"Does one thread-safe class cover every action on it, as one call each?"}
+    Q3 -- "yes" --> D["Delegate: ConcurrentHashMap, atomics, BlockingQueue (12)"]
+    Q3 -- "no" --> L["Synchronize: one lock per invariant, held for every read and write"]
+```
+
+What to notice: locking is the last box, not the first. Each "no" higher in the tree removes a whole class of bugs, while a lock only works if every access, in every class that touches the state, remembers to take it.
+
 ### How it actually works
+
+**What "thread-safe" means.** A class is thread-safe when it keeps its invariants (the conditions on its state that must hold whenever no operation is in progress, such as "spent never exceeds the limit") and does what its documentation says however the calls of several threads interleave, without the callers adding any synchronization of their own. Two properties have to be present for a class to need any strategy at all: the state is *shared* (two threads can reach it) and it is *mutable* (someone writes it after it is published). The JLS draws the first line for you: "all instance fields, static fields, and array elements are stored in heap memory" and can be shared, while "local variables …, formal method parameters …, and exception handler parameters … are never shared between threads and are unaffected by the memory model" [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1). A data race needs two conflicting accesses to the same shared variable, at least one of them a write, not ordered by happens-before [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5), so removing either property removes the race. That is why the first two strategies come first.
+
+**Strategy 1: do not share (confinement).** An object that only one thread can reach is safe whatever it is, even a `HashMap` or a `StringBuilder`. There are four common forms:
+- *Stack confinement.* Locals and parameters belong to one thread. The catch, and a frequent interview follow-up: a local *reference* to a heap object confines the reference, not the object. `List<Order> batch = repository.cache();` gives you a private pointer to a list that any other holder of the same reference can change, so it is not confined ([08](08-jvm-memory-and-class-loading.md) makes the same point about frames and the heap). An object created inside a method stays confined only while it does not *escape*: it is not stored in a field, not passed to code that keeps it or hands it to another thread, and not returned to a caller that shares it [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1).
+- *Thread confinement.* One thread owns the object and every operation on it runs on that thread; other threads send it work instead of touching it. A single-thread executor is the simplest owner: "Tasks are guaranteed to execute sequentially, and no more than one task will be active at any given time" [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java), and "actions in a thread prior to the submission of a `Runnable` to an `Executor` *happen-before* its execution begins" [Doc: java.util.concurrent, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility), so the data a caller hands over is visible to the owner, and the owner's own tasks are ordered by program order on its thread. `ConfinedTally` below keeps a plain `HashMap` this way. A per-thread value ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)) is thread confinement with the JDK doing the bookkeeping.
+- *Per-request objects.* An object created for one request and dropped when it ends is reached only by the thread that handles the request, as long as the request stays on one thread. Spring's request scope is this idea as a container feature: a new instance per HTTP request, whose internal state "other instances created from the same … bean definition do not see" [Doc: Spring Framework 7.0 reference, Bean Scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html) ([15](15-spring-ioc-and-bean-lifecycle.md) teaches scopes).
+- *Hand-off (serial confinement).* An object can move from one owner to the next if the handing thread stops touching it after the hand-off and the hand-off itself is a happens-before edge: "actions in a thread prior to placing an object into any concurrent collection *happen-before* actions subsequent to the access or removal of that element from the collection in another thread" [Doc: java.util.concurrent, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility). A producer that fills a buffer and puts it on a `BlockingQueue` ([12](12-concurrency-locks-atomics-collections.md)) gives it away.
+
+**Strategy 2: do not mutate (immutability).** An object whose state cannot change after construction can be read by any number of threads at once with no lock, because there is no write for a read to race with. Records with immutable components, `String`, `LocalDate` and unmodifiable copies such as `Map.copyOf` are the everyday tools; how to build such a class, and why `final` fields are necessary but not sufficient (a `final` reference to a mutable `List` is still mutable state), is [02 §5](02-java-equality-immutability-records.md#5-immutability)'s topic. The memory model adds the part that makes immutability a concurrency strategy: a thread that sees a reference to an object after its constructor finished is guaranteed to see the correct values of its `final` fields, even if the reference reached it through a data race [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5) ([§10](#10-safe-publication-final-fields-and-double-checked-locking)). An object that is only *effectively* immutable (never changed after publication, but without `final` fields) still needs a safe publication. State that must change is then modelled as a sequence of immutable values: build a new `PriceList` and publish it through a `volatile` field ([§9](#9-volatile-visibility-and-ordering-without-atomicity)) or an `AtomicReference` ([12](12-concurrency-locks-atomics-collections.md)), so that each reader sees one complete version, never a mix ([Exercise 11.3](#ex11-3) builds this).
+
+**Strategy 3: delegate to a thread-safe class.** If all of a class's shared state lives in one thread-safe object and every operation is a single call on it, the class is thread-safe without any locking of its own; `ViewCounts` keeps its counts in a `ConcurrentHashMap` and updates them with `merge`, which the map performs atomically [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java). Delegation stops working in two situations, and both are the usual review findings:
+- *A compound action over several calls*: `containsKey` then `put`, `get` then `put`, which [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) showed racing on a `ConcurrentHashMap`. The fix is an atomic operation of the class (`computeIfAbsent`, `merge`) or a lock around the sequence.
+- *An invariant that spans two thread-safe objects*: a map of views per page and a separate `AtomicLong` total are each thread-safe, but "the total equals the sum of the map" is not protected by either, and a reader can see one updated without the other. Two thread-safe parts do not make a thread-safe whole.
+
+The legacy synchronized collections show the same limit from the other side. `Vector`, `Hashtable` and the `Collections.synchronizedList`-style wrappers lock each method ([Q04.08](04-java-collections-internals.md#q04-08), [Q04.12](04-java-collections-internals.md#q04-12)), yet the wrapper's own Javadoc requires the caller to lock around iteration: "It is imperative that the user manually synchronize on the returned collection when traversing it" [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java). How `Hashtable`, a synchronized wrapper and `ConcurrentHashMap` differ inside is [12](12-concurrency-locks-atomics-collections.md)'s question.
+
+**Strategy 4: synchronize.** When state is shared, mutable, and its invariants span more than one call or more than one variable, guard it with a lock. The rules are few and strict:
+- *One lock per invariant.* All the variables that take part in one invariant are guarded by the same lock, so the invariant is checked and restored inside one critical section. `SpendingLimit` below keeps `0 ≤ spent ≤ limit` with one lock around the check and the update.
+- *Every access takes it, reads included.* A read outside the lock is a data race; besides seeing a half-done update, it may see a stale value, because only the unlock-to-lock edge orders it after the writer [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). A getter, a `toString` used in a log line, or a metrics callback that reads the field without the lock breaks the strategy for the whole class.
+- *Write down which lock guards which field.* The JDK ships no annotation for this; a comment next to the field (`// guarded by lock`) is the portable form, and it is what makes a later unlocked read visible in review.
+- *Keep the lock private and the critical section short*: a private lock object so that no outside code can hold it ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)), and no I/O or remote call inside, because every waiting thread waits for the slowest holder ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)'s Production scenario). Taking two locks in different orders in different code paths leads to deadlock, which [12](12-concurrency-locks-atomics-collections.md) covers.
+A lock also turns its critical section into serial work: the more threads compete for it, the larger the share of time that cannot run in parallel, which is what Amdahl's Law bounds ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)).
+
+**Stateless services: the backend default.** In a Spring application most beans are singletons: "Only one shared instance of a singleton bean is managed", and every request for it returns that one instance [Doc: Spring Framework 7.0 reference, Bean Scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html), so every request thread calls the same object concurrently. The design that makes this safe without a single lock is the *stateless service*: per-request data travels in parameters, locals and return values (stack confinement), and the fields are `final` references to collaborators that are themselves safe to share (repositories, HTTP clients, immutable configuration). The Spring reference states the same rule in its own terms: "As a rule, you should use the prototype scope for all stateful beans and the singleton scope for stateless beans" [Doc: Spring Framework 7.0 reference, Bean Scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html). A stateless service still has to think about threads in two places: the collaborators it shares (a cache it fills, a client it configures) and anything it hands to another thread.
+
+**Documenting thread safety.** The JDK states its choice class by class, and that is the habit to copy: `HashMap` and `ArrayList` say "Note that this implementation is not synchronized" [Src: JDK 25, java.util.HashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HashMap.java) [Src: JDK 25, java.util.ArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/ArrayList.java); `StringBuilder` says its instances "are not safe for use by multiple threads" [Src: JDK 25, java.lang.StringBuilder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/StringBuilder.java); `SimpleDateFormat` says "Date formats are not synchronized. It is recommended to create separate format instances for each thread. If multiple threads access a format concurrently, it must be synchronized externally", and points to `DateTimeFormatter` "as an immutable and thread-safe alternative" [Src: JDK 25, java.text.SimpleDateFormat](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/text/SimpleDateFormat.java), whose own specification reads "This class is immutable and thread-safe" [Src: JDK 25, java.time.format.DateTimeFormatter](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/format/DateTimeFormatter.java). The `SimpleDateFormat` failure of the problem paragraph follows from its design: parsing and formatting work through a `Calendar` stored in a field of the format, which "is used for both formatting and parsing" [Src: JDK 25, java.text.DateFormat](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/text/DateFormat.java), so two threads in `parse` at once overwrite each other's intermediate state. A class comment that says which of four cases applies (immutable; thread-safe; thread-safe only if callers lock around compound actions, like the synchronized wrappers; not thread-safe, so confine it) spares every caller from reading the code to find out.
+
 ### Code
+
+The first example is the problem's checkout service. The approach: keep the same dependency, a `Pricing` collaborator, and change only where the order lives, so the difference between the two classes is exactly one field.
+1. `StatefulCheckoutService` writes the order into the field `currentOrder`, prices it, and reads the field again to build the receipt.
+2. `StatelessCheckoutService` keeps the order in its parameter; its only field is the `final` reference to `Pricing`.
+3. Both are meant to be one shared instance, as a singleton bean is.
+
+```java
+package dev.interview.concurrency.m11.s12;
+
+import java.util.Objects;
+
+// The bug (M11 §12): one instance serves every request thread, and it keeps "the current order" in a field. The
+// field is shared mutable state with no protection, so a request that is slow in pricing can finish with the order
+// id that another request wrote in the meantime. In a single-threaded test it is always right.
+public final class StatefulCheckoutService implements CheckoutService {
+
+    private final Pricing pricing;
+    private Order currentOrder; // shared by every thread that calls checkout
+
+    public StatefulCheckoutService(Pricing pricing) {
+        this.pricing = Objects.requireNonNull(pricing, "pricing");
+    }
+
+    @Override
+    public Receipt checkout(Order order) {
+        currentOrder = order;
+        long total = pricing.totalOf(currentOrder);
+        return new Receipt(currentOrder.id(), total); // reads the field again: whose order is it now?
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s12/StatefulCheckoutService.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s12/StatefulCheckoutService.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.s12;
+
+import java.util.Objects;
+
+// The fix (M11 §12): the per-request data stays in parameters and locals, which each thread has on its own stack.
+// The only field is a final reference to a collaborator that is itself safe to share, so the service has no shared
+// mutable state of its own and needs no lock.
+public final class StatelessCheckoutService implements CheckoutService {
+
+    private final Pricing pricing;
+
+    public StatelessCheckoutService(Pricing pricing) {
+        this.pricing = Objects.requireNonNull(pricing, "pricing");
+    }
+
+    @Override
+    public Receipt checkout(Order order) {
+        long total = pricing.totalOf(order);
+        return new Receipt(order.id(), total);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s12/StatelessCheckoutService.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s12/StatelessCheckoutService.java)</sub>
+
+The `PriceList` both services receive is the immutable strategy at work: a record whose only component is a `Map.copyOf` copy, read by every thread with no lock [Lab: SharedServiceStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java).
+
+To show the bug without depending on luck, the test forces the overlap instead of hoping for it. The approach: hold Alice's checkout inside pricing, run Bob's checkout to the end on another thread, then let Alice's finish.
+1. `SlowFirstPricing` (a test double) blocks the first `totalOf` call on a latch, after computing Alice's total.
+2. Once Alice's checkout is held inside pricing, Bob's checkout runs on the pool's second thread and returns.
+3. The test releases the latch, and Alice's checkout reads `currentOrder` to build its receipt.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java
+    @Test
+    @DisplayName("M11 §12 · a mutable field in a shared service mixes requests only through shared state:"
+            + " the stateful service, overlapped, returns Bob's order id with Alice's total")
+    void statefulService_overlappedCheckout_returnsAnotherRequestsOrderId() throws Exception {
+        SlowFirstPricing pricing = new SlowFirstPricing(PRICES);
+        Receipt alice = checkoutOverlapped(new StatefulCheckoutService(pricing), pricing);
+
+        assertThat(alice).isEqualTo(new Receipt("order-bob", 3_000L));
+    }
+
+    private static Receipt checkoutOverlapped(CheckoutService service, SlowFirstPricing pricing) throws Exception {
+        try (ExecutorService requests = Executors.newFixedThreadPool(2)) {
+            try {
+                Future<Receipt> alice = requests.submit(() -> service.checkout(ALICE));
+                pricing.awaitFirstCallInside(); // Alice's checkout is now held inside pricing
+                Receipt bob = requests.submit(() -> service.checkout(BOB)).get(BOUND_SECONDS, TimeUnit.SECONDS);
+                assertThat(bob).isEqualTo(new Receipt("order-bob", 200L));
+                pricing.releaseFirstCall();
+                return alice.get(BOUND_SECONDS, TimeUnit.SECONDS);
+            } finally {
+                pricing.releaseFirstCall(); // never leave a pool thread held, or closing the pool would wait
+            }
+        }
+    }
+```
+
+The result is determined, not raced. Every access to `currentOrder` is ordered by happens-before edges: Alice's write comes before her `countDown` on the latch the test waits for, the test's `submit` comes before Bob's write [Doc: java.util.concurrent, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility), Bob's whole checkout comes before the test's `Future.get` returns [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java), and the test's release comes before Alice's `await` returns [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java). Bob's write is therefore the last write before Alice's read in happens-before order, and with no write racing with it, that is the only value Alice's read may see [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Alice is charged her own total, 3,000 cents, on a receipt that names Bob's order. The stateless service, overlapped the same way, returns Alice's own receipt [Lab: SharedServiceStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java). Without the forced overlap, the same test class runs eight threads of 500 checkouts each: the stateless service is asserted correct on every receipt in 20 repetitions, and the stateful one only against its permitted set (every receipt names some submitted order and carries some submitted total), because whether it mixes on a given run is up to the scheduler [Lab: SharedServiceStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java).
+
+The second example is thread confinement. The approach: keep a plain `HashMap`, which is not thread-safe, and make sure only one thread ever touches it, by turning every public method into a task for a single-thread executor.
+1. `record` submits a `merge` to the owner executor and returns at once.
+2. `snapshot` submits a copy of the map and waits for it with a bound. The executor's queue is a `LinkedBlockingQueue` [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java), which "orders elements FIFO" [Src: JDK 25, java.util.concurrent.LinkedBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/LinkedBlockingQueue.java), so the snapshot runs after every `record` call that returned before it.
+3. `close` shuts the owner down (`ExecutorService` is `AutoCloseable` since Java 19).
+
+```java
+package dev.interview.concurrency.m11.s12;
+
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+// "Don't share" by thread confinement (M11 §12): a plain HashMap, which is not thread-safe, owned by one thread. Any
+// thread may call record or snapshot; both only submit a task to a single-thread executor, and only those tasks touch
+// the map. The executor runs its tasks one at a time, and submitting a task happens-before the task runs, so the map
+// needs no lock. No task here can throw, so the owner thread is never replaced.
+public final class ConfinedTally implements AutoCloseable {
+
+    private final ExecutorService owner = Executors.newSingleThreadExecutor(
+            Thread.ofPlatform().name("tally-owner").daemon(true).factory());
+    private final Map<String, Long> counts = new HashMap<>(); // touched only by tasks running on owner
+
+    public void record(String key) {
+        owner.execute(() -> counts.merge(key, 1L, Long::sum));
+    }
+
+    // Runs after every record call that returned before this call, because the executor runs tasks in order.
+    public Map<String, Long> snapshot(Duration timeout)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        return owner.submit(() -> Map.copyOf(counts)).get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public void close() {
+        owner.close();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s12/ConfinedTally.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s12/ConfinedTally.java)</sub>
+
+In the lab, eight threads recording 1,000 keys each always left exactly 4,000 `even` and 4,000 `odd` in 20 repetitions [Lab: ConfinementTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/ConfinementTest.java). The cost of this design is a queue: every call is a task, and the owner's speed caps the throughput.
+
+The third example is the last box of the tree: shared, mutable state with an invariant. The approach: one private lock guards the only mutable field, the check and the update of `tryCharge` run inside one critical section, and the read takes the same lock.
+1. Validate the argument outside the lock (it touches no shared state).
+2. Inside the lock, refuse the charge if it would break `spent ≤ limit`, otherwise apply it.
+3. `remainingCents` reads under the same lock, for visibility.
+
+```java
+package dev.interview.concurrency.m11.s12;
+
+// "Synchronize" (M11 §12): shared mutable state with an invariant, 0 <= spentCents <= limitCents, guarded by one
+// private lock on every read and every write. The check and the update of tryCharge run under the same lock, so two
+// threads can never both pass the check for the last cent.
+public final class SpendingLimit {
+
+    private final Object lock = new Object();
+    private final long limitCents;
+    private long spentCents; // guarded by lock
+
+    public SpendingLimit(long limitCents) {
+        if (limitCents < 0) {
+            throw new IllegalArgumentException("limitCents must not be negative: " + limitCents);
+        }
+        this.limitCents = limitCents;
+    }
+
+    public boolean tryCharge(long cents) {
+        if (cents <= 0) {
+            throw new IllegalArgumentException("cents must be positive: " + cents);
+        }
+        synchronized (lock) {
+            if (spentCents + cents > limitCents) {
+                return false;
+            }
+            spentCents += cents;
+            return true;
+        }
+    }
+
+    public long remainingCents() {
+        synchronized (lock) { // a read needs the lock too, for visibility (M11 §6)
+            return limitCents - spentCents;
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/s12/SpendingLimit.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/s12/SpendingLimit.java)</sub>
+
+In the lab, 8,000 one-cent charges from eight threads against a 5,000-cent limit approved exactly 5,000 and left 0 in 20 repetitions; `ViewCounts`, the delegation example, counted all 8,000 views recorded through `merge` [Lab: GuardedAndDelegatedStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/GuardedAndDelegatedStateTest.java). The date parsers of the problem paragraph are in the same lab: `DayParser` (one shared `DateTimeFormatter`) and one `SimpleDateFormat` per thread parsed all 365 days of 2026 correctly on eight threads in every repetition, while `LegacyDayParser` (one shared `SimpleDateFormat`) is asserted only against its permitted set: the right day, a wrong day or an exception [Lab: SharedFormatterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedFormatterTest.java).
+
 ### Failure modes and operations
+
+- **Stateful singletons.** A field in a shared bean that holds request data mixes requests only when two requests overlap inside the window between the write and the last read, so the failure rate rises with load and is zero in single-threaded tests. In three manual runs of the lab classes on 2026-12-19 (JDK 25.0.5.1, 4 CPUs), eight threads of 500 checkouts through `StatefulCheckoutService` produced 1,663, 1,051 and 1,010 receipts out of 4,000 that did not match their order; the test suite asserts only the permitted set [Lab: SharedServiceStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java). Evidence in production: log a request id with the business identifiers the response carries, and alert on mismatches; a list of the fields of every singleton bean that are not `final`, or whose type is mutable, is the review check.
+- **A shared non-thread-safe helper.** `SimpleDateFormat`, `StringBuilder`, `MessageDigest` or a `HashMap` cache stored in a `static` or singleton field fails under concurrency with exceptions that look like bad input or with silently wrong data. In the same three manual runs, eight threads parsing the 365 days of 2026 through one shared `SimpleDateFormat` returned 1,271, 1,166 and 442 wrong days and threw 407, 325 and 90 exceptions out of 2,920 parses (mostly `NumberFormatException`, a few `ArrayIndexOutOfBoundsException`); the tests assert only the permitted set [Lab: SharedFormatterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedFormatterTest.java). The wrong days are the worse half: they raise no error.
+- **Delegation that does not cover the whole action.** Compound actions over a thread-safe collection ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)), an invariant split across two thread-safe objects, or iteration over a synchronized wrapper without holding its lock [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java). Each part is safe and the result is still wrong, which is why "we use `ConcurrentHashMap`" is not a review answer.
+- **Inconsistent locking.** Most paths take the lock and one does not: a getter, a `toString` or `equals` used by logging, a JMX or metrics callback that runs on the monitoring thread. Those paths race with the writers [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) and may read stale or half-updated state, typically only in production, where the monitoring thread exists.
+- **Confinement broken by escape.** A confined object passed to a callback, a `CompletableFuture` stage, a parallel stream or an asynchronous logger now has a second thread; a getter that returns an internal mutable collection hands it to every caller. A single-thread executor confines state to its tasks, not to one `Thread` object: if a task throws and kills the worker, "a new one will take its place" [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java), so per-thread values set by the old worker are gone.
+- **Behavior under load.** Each strategy has its own saturation shape. A lock serializes its critical section, so throughput stops rising once the lock is busy, and waiting threads appear as `BLOCKED` in thread dumps ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) and as `jdk.JavaMonitorEnter` events in JFR ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)); [Q11.29](#q11-29) works through that ceiling. Thread confinement turns contention into queueing: `newSingleThreadExecutor` works "off an unbounded queue" [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java), so when callers submit faster than the owner runs, the queue, and the heap, grows; a bounded queue and a rejection policy are [13](13-concurrency-executors-and-completablefuture.md)'s. Immutability trades locks for allocation: every change builds a new object, which is cheap for small values and costly for a large structure that changes often. Stateless code scales with threads until a shared collaborator (a connection pool, a cache) becomes the bottleneck.
+- **Configuration and deployment.** The JDK has no switch that makes a class thread-safe; the choices are in the code and, in Spring, in the bean scope (`@RequestScope`, prototype) [Doc: Spring Framework 7.0 reference, Bean Scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html). Every strategy here works inside one JVM: with two instances of the service behind a load balancer, state shared across instances lives in a database or cache and needs that system's guarantees ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) for the database case, [27](27-redis.md) for distributed locks).
+
+> [!NOTE]
+> **Framework vs language.** Java defines what may be shared (fields and array elements, never locals) and what makes a write visible (happens-before, `final` field semantics) [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1) [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5); it makes no class thread-safe on its own. Spring decides *how many instances* exist: a singleton bean is one instance shared by every caller, a request-scoped bean one per HTTP request, a prototype one per injection or lookup [Doc: Spring Framework 7.0 reference, Bean Scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html). Spring adds no synchronization to a bean's methods and no copying of its fields, so a singleton with a mutable field is exactly as unsafe as any shared object in plain Java. Scopes and the bean lifecycle are [15](15-spring-ioc-and-bean-lifecycle.md)'s; the state Spring itself keeps per thread (request attributes, transactions, the security context) is [§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)'s Framework vs language callout.
+
+> [!NOTE]
+> **Version notes.** Java 1.1: `SimpleDateFormat` (`@since 1.1`), the non-thread-safe formatter still found in older code bases [Src: JDK 25, java.text.SimpleDateFormat](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/text/SimpleDateFormat.java). Java 8: `java.time` with `DateTimeFormatter`, "immutable and thread-safe" (`@since 1.8`) [Src: JDK 25, java.time.format.DateTimeFormatter](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/format/DateTimeFormatter.java) ([07 §9](07-java-modern-language-features.md#9-date-and-time-from-date-and-calendar-to-javatime)). Java 10: `List.copyOf`, `Set.copyOf`, `Map.copyOf` make unmodifiable copies in one call (`@since 10`) [Src: JDK 25, java.util.Map](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Map.java). Java 16: records final [Doc: JEP 395](https://openjdk.org/jeps/395) ([02 §6](02-java-equality-immutability-records.md#6-records)), the shortest way to write an immutable value. Java 19: `ExecutorService` extends `AutoCloseable` (`close()`, `@since 19`), so an owner executor can live in try-with-resources [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java).
+
 ### Best practices and anti-patterns
+
+- **Walk the tree for each piece of state before choosing a mechanism**: can another thread reach it, does it change, does one thread-safe class cover the whole action, because each earlier answer removes a class of bugs that a lock only manages.
+- **Make services stateless: per-request data in parameters and locals, fields `final` and pointing at collaborators that are safe to share**, because a singleton bean is one instance called by every request thread and Spring adds no synchronization [Doc: Spring Framework 7.0 reference, Bean Scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html) [Lab: SharedServiceStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java).
+- **Prefer immutable values (records with immutable components, `List.copyOf`, `java.time` types) for anything that crosses threads**, because they need no lock and, with `final` fields, survive even an unsafe publication [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5).
+- **Replace a shared `SimpleDateFormat` with a shared `DateTimeFormatter`**, not with a lock or a `ThreadLocal`, because the immutable formatter is correct with no coordination at all [Src: JDK 25, java.time.format.DateTimeFormatter](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/time/format/DateTimeFormatter.java) [Lab: SharedFormatterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedFormatterTest.java).
+- **Delegate only when each operation is one call on one thread-safe object**, and use its atomic operations (`merge`, `computeIfAbsent`) instead of a get-then-put, because thread-safe parts do not compose into a thread-safe sequence ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+- **When you lock, use one private lock per invariant, take it on every read and write, and write `// guarded by <lock>` next to each field**, because one unlocked path is enough to break visibility and the invariant, and the comment is what lets a reviewer find that path.
+- **Never let a confined object escape**: do not store it in a field, return it, or pass it to code that may run on another thread, because confinement is a property of every reference to the object, not of the variable you declared.
+- **State the thread-safety of every class you write in its class comment** (immutable, thread-safe, thread-safe only with external locking, or not thread-safe), as the JDK does, because callers cannot infer it from the signature [Src: JDK 25, java.text.SimpleDateFormat](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/text/SimpleDateFormat.java).
+- **Security:** keep user- and tenant-specific data out of the fields of shared beans and shared helpers, and make the code that builds a response take its identifiers from the request, because a mixed field returns one customer's data to another, which is a data-disclosure incident rather than a functional bug, and it appears only under production load [Lab: SharedServiceStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M11-12 -->
+
+- **"If I only use thread-safe classes, my class is thread-safe."** Correction: thread safety does not compose. A check and an act on a `ConcurrentHashMap`, two thread-safe objects that must agree, or iteration over a synchronized wrapper all need an atomic operation or a lock around the whole action [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java) [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java). Why it exists: the advice "use the concurrent collections" is correct as far as it goes, and code reviews check which types are used more easily than how they are combined.
+- **"Immutable means every field is `final`."** Correction: `final` stops a field from being reassigned, not the object it points to from changing; a `final List` that the class exposes or that a caller still holds is mutable state, and immutability needs defensive copies and immutable component types ([02 §5](02-java-equality-immutability-records.md#5-immutability)). `final` does matter for publication: it is what lets other threads see the constructed state without synchronization [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). Why it exists: records and many style guides pair the two words, and for fields of primitive or immutable types they coincide.
+- **"Stateless services do not need to think about threads."** Correction: the service has no state of its own, but it shares its collaborators: a cache it fills, a non-thread-safe client it keeps in a field, a `static` helper, or an object it passes to another thread. Each of those needs a strategy of its own [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1). Why it exists: "stateless" is often checked by looking for non-`final` fields, which misses state behind `final` references.
+- **"Spring makes beans thread-safe."** Correction: Spring decides how many instances exist and wires them; it does not synchronize their methods or copy their state, and a singleton is shared by every request thread [Doc: Spring Framework 7.0 reference, Bean Scopes](https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html). Why it exists: Spring does manage per-thread state for its own infrastructure (the current transaction, the security context, [§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)), and that is easily read as a guarantee about application code.
+- **"A local variable is always thread-safe."** Correction: the variable is; the object it refers to is not, if any other thread holds a reference to it [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1). Why it exists: the rule "locals are not shared" is true and is usually quoted without the word "variables".
+- **"When in doubt, add `synchronized`."** Correction: a lock helps only if every access to the state takes the same lock, and an unneeded lock costs throughput under contention ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law), [Q11.29](#q11-29)); confinement or immutability usually removes the need. Why it exists: `synchronized` is the first concurrency tool most people learn, and adding it to one method visibly "fixes" a race in a quick test.
+
+Drilled in [Q11.30](#q11-30) and [Q11.29](#q11-29), and practised in [Exercise 11.4](#ex11-4), which keeps a request context in an immutable record so that handing it to a pooled task needs no lock.
 
 ## Summary
 <!-- TASK: CLOSE-M11 -->
