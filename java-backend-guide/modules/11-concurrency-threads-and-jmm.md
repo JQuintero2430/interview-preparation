@@ -4443,27 +4443,466 @@ For a plain counter, an `AtomicInteger` (static for the shared sequence) needs n
 <!-- TASK: QB-M11-03 -->
 <a id="q11-17"></a>
 ### Q11.17 · Concept · `wait`, `notify` and `notifyAll`: the guarded-block pattern, why `wait` sits in a loop, and `IllegalMonitorStateException`
+<!-- ledger: core-java-240-05-01, core-java-240-05-03, core-java-240-05-04, core-java-pdf-02-24, core-java-240-05-02 -->
+
+An interviewer asks: "How do two Java threads communicate without a `BlockingQueue`? Show me the pattern with `wait` and `notify`, tell me why `wait` has to sit in a loop, why these methods are on `Object` and not on `Thread`, and when `IllegalMonitorStateException` is thrown."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Threads communicate through shared state guarded by one object's monitor. The waiting thread takes the lock, tests a condition on that state in a `while` loop, and calls `lock.wait()` while the condition is false. `wait` releases the monitor and parks the thread in the object's *wait set* (the set of threads waiting on that object). The thread that changes the state does so under the same lock and calls `notifyAll()` (or `notify()`) on the same object. `wait` sits in a loop because a wake-up is only a hint: `notifyAll` wakes threads whose condition is still false, another thread can take what was produced before the woken thread gets the lock back, and the JLS allows spurious wake-ups. The methods are on `Object` because they act on an object's monitor and wait set, and any object can be the lock. `IllegalMonitorStateException` is thrown when the calling thread does not own the monitor of *that* object, even if it holds some other lock.
+
+**Full explanation.** Each part of the pattern answers one way the code can go wrong ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups) has the mechanism step by step):
+
+| Rule | What breaks without it | Basis |
+|---|---|---|
+| Hold the monitor of the object you call `wait`, `notify` or `notifyAll` on | the call throws `IllegalMonitorStateException`; HotSpot's message is `current thread is not owner` | [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1), [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java) |
+| Wait for a condition on shared state, never for "a notification" | a notification sent when nobody waits is discarded, so a thread that starts waiting afterwards waits forever (a *lost wake-up*) | [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2) |
+| Test the condition in a `while` loop around `wait` | the thread acts on a condition it checked before it slept: a consumer takes from an empty buffer ([Q11.18](#q11-18)) | [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1), [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java) |
+| Change the state and notify under the same lock | the waiter can test the condition, be preempted, and miss the change and its notification | [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2) |
+| Prefer `notifyAll` unless every waiter waits for the same condition and one notification lets at most one proceed | `notify` can wake a thread of the wrong kind, and every thread can end up waiting with nobody left to notify | [Src: HotSpot jdk-25-ga, objectMonitor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/objectMonitor.cpp) |
+
+*What each method does.* `wait()` adds the current thread to the object's wait set and releases that monitor completely, every reentrant entry included; when the thread is removed from the wait set (by `notify`, `notifyAll`, an interrupt, a timeout or a spurious wake-up), it competes for the monitor again and returns only once it has it, with its entry count restored [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1). `notify()` removes one thread from the wait set, and "there is no guarantee about which thread in the wait set is selected"; `notifyAll()` removes all of them, and they re-acquire the monitor one at a time [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2). Neither releases the monitor: the woken thread stays `BLOCKED` until the notifier leaves its `synchronized` block. In the lab, with three waiters, `notify()` moved exactly one to `BLOCKED` and left two `WAITING`; `notifyAll()` moved all three [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java).
+
+*Why the loop, concretely.* In the lab, three threads waited for a token; one token and one `notifyAll()` woke all three, exactly one took the token, and the other two found none and went back to `WAITING` [Lab: NotifyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/NotifyTest.java). That happens on every JVM, with no spurious wake-up involved. Spurious wake-ups are the third reason, permitted by the JLS: "Implementations are permitted, although not encouraged, to perform 'spurious wake-ups'", and it concludes that this "necessitates the Java coding practice of using `wait` only within loops that terminate only when some logical condition that the thread is waiting for holds" [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1).
+
+*Why `Object`, not `Thread`.* "Every object, in addition to having an associated monitor, has an associated wait set" [Doc: JLS 25 §17.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2). A thread does not wait "on itself"; it waits for a condition guarded by some shared object, and the methods have to reach that object's monitor and wait set. `wait` always affects the calling thread, and `notify` an unnamed member of the wait set, so naming a `Thread` would add nothing.
+
+*`IllegalMonitorStateException`, precisely.* The rule is per object: in the lab, `lock.wait()` inside `synchronized (other)` throws, and so do `wait`, `notify` and `notifyAll` with no lock at all [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java). The compiler cannot check it, because any expression can be the receiver, so it is a run-time exception. The three ways to own an object's monitor are a `synchronized` instance method of that object, a `synchronized` statement on it, and, for a `Class` object, a `static synchronized` method of that class [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java).
+
+**Code.** The guarded block in its smallest form: a one-shot gate. The approach: one `boolean` guarded by a private lock; the waiters loop on it, and the opener sets it and wakes everybody, because every waiter is waiting for the same event and all of them may pass.
+
+1. `await()` takes the lock and calls `wait()` for as long as the gate is closed; each return from `wait()` tests the flag again.
+2. `open()` takes the same lock, sets the flag and calls `notifyAll()` on the same object.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/s07/Gate.java
+    private final Object lock = new Object();
+    private boolean open; // guarded by lock
+
+    public void open() {
+        synchronized (lock) {
+            open = true;
+            lock.notifyAll(); // wakes every waiter; each re-checks open after it gets the lock back
+        }
+    }
+
+    public void await() throws InterruptedException {
+        synchronized (lock) {
+            while (!open) { // a loop, not an if: a wake-up is a hint to re-check, not a promise
+                lock.wait();
+            }
+        }
+    }
+```
+
+In the lab, three threads waiting at a closed gate are all `WAITING`, and one `open()` lets all three through [Lab: GateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/GateTest.java). In new code, `CountDownLatch`, `BlockingQueue` and `Condition` replace hand-written guarded blocks ([12](12-concurrency-locks-atomics-collections.md)).
+
+**Follow-ups an interviewer will ask.**
+- *Does `notify` wake the thread that waited longest, or the one with the highest priority?* Neither is promised: the JLS gives "no guarantee about which thread in the wait set is selected" [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2), and priority is not mentioned. HotSpot 25 happens to dequeue the first waiter [Src: HotSpot jdk-25-ga, objectMonitor.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/objectMonitor.cpp), which is an implementation detail, not something to rely on.
+- *Which of the three throw `InterruptedException`?* Only `wait`. `notify` and `notifyAll` never block, so there is nothing to interrupt; their Javadoc lists only `IllegalMonitorStateException` [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). An interrupted `wait` re-acquires the monitor before it throws ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)).
+- *Does `wait` release every lock the thread holds?* Only the monitor of the object it is called on; a thread waiting inside `synchronized (other) { synchronized (lock) { lock.wait(); } }` keeps `other`, and a notifier that needs `other` never arrives [Lab: WaitNotifyRulesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/WaitNotifyRulesTest.java).
+- *How does `wait` differ from `sleep`?* `sleep` is a static `Thread` method that pauses the caller and keeps every monitor; `wait` needs the monitor, releases it, and ends on a notification as well as a timeout ([Q11.08](#q11-08)).
+- *Does a wait or a notify create a happens-before edge?* Not by itself: the edges come from the unlock and lock actions around it. The notifier's unlock happens-before the waiter's re-lock of the same monitor, which is why state changed before `notifyAll` is visible after `wait` returns [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([Q11.20](#q11-20)).
+
+**Trap to avoid.** Saying "`notify` wakes the waiting thread, which then runs". It wakes an arbitrary one of possibly many, that thread cannot run until the notifier releases the monitor, and when it does run, the condition may already be false again: hence the loop.
+
+</details>
 
 <a id="q11-18"></a>
 ### Q11.18 · Bug hunt · A hand-written bounded buffer uses `if` instead of `while` around `wait`: find the consumer that takes from an empty buffer
 
+A team replaced a `BlockingQueue` with this hand-written buffer "to avoid the dependency on `java.util.concurrent`". It passes its unit tests, which use one producer and one consumer. In production, with four consumer threads, the service logs an occasional `NoSuchElementException` from `take()`, and once a capacity alarm fired on a buffer of capacity 100 that held 101 items. Find the bug, describe the exact interleaving that produces each symptom, and fix it.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_18.java
+        public void put(T item) throws InterruptedException {
+            Objects.requireNonNull(item, "item");
+            synchronized (lock) {
+                if (items.size() == capacity) { // BUG: checked once, before waiting
+                    lock.wait();
+                }
+                items.addLast(item);
+                lock.notifyAll();
+            }
+        }
+
+        public T take() throws InterruptedException {
+            synchronized (lock) {
+                if (items.isEmpty()) { // BUG: checked once, before waiting
+                    lock.wait();
+                }
+                T item = items.removeFirst(); // NoSuchElementException when another consumer got there first
+                lock.notifyAll();
+                return item;
+            }
+        }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Both guards use `if`, so a thread that returns from `wait()` does not test its condition again. When two consumers wait on an empty buffer and one `put` calls `notifyAll()`, both wake; the first to get the monitor takes the item, and the second, which tested `isEmpty()` before it slept, calls `removeFirst()` on an empty deque and gets `NoSuchElementException`. The producer side is symmetric: two producers waiting on a full buffer are both woken by one `take`, both add, and the buffer exceeds its capacity. The fix is `while` instead of `if`, in both methods.
+
+**Full explanation.** The `if` assumes that being woken means the condition is now true. With `notifyAll` it means only "something changed; look again" ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)).
+
+*The consumer interleaving, step by step.*
+1. Consumers A and B call `take()` on an empty buffer. Each enters the monitor, finds `items.isEmpty()` true, and calls `wait()`, which releases the monitor. Both are `WAITING`.
+2. A producer calls `put("order-1")`: it adds the item and calls `notifyAll()`, which moves both A and B out of the wait set [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2). Neither can run until the producer leaves its block.
+3. The monitor goes to one of them, say A. Its `wait()` returns, it skips straight to `removeFirst()` (an `if` has no second test), takes `order-1`, and leaves.
+4. B gets the monitor. Its `wait()` returns, and it also goes straight to `removeFirst()`, on an empty deque, which throws `NoSuchElementException` "if this deque is empty" [Src: JDK 25, java.util.Deque](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Deque.java).
+
+The lab makes this deterministic, not lucky: the test waits until both consumers are `WAITING`, puts one item, and asserts that one consumer took `order-1` and the other threw `NoSuchElementException` [Lab: Q11OutputsTest.q11_18_ifConsumers](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Which consumer fails is not fixed, because the order in which woken threads get the monitor is not specified, so the test checks the pair of outcomes in any order. A spurious wake-up does not change the result: a consumer woken early with the `if` fails at that moment, and the other one later receives the item.
+
+*The producer interleaving* is the mirror image: capacity 1, one item inside, two producers `WAITING` because the buffer is full. One `take()` removes the item and calls `notifyAll()`; both producers wake, neither tests `size() == capacity` again, and both add. In the lab the buffer of capacity 1 ends up holding 2 items [Lab: Q11OutputsTest.q11_18_ifProducers](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Nothing throws; the bounded buffer has stopped being bounded, which is the capacity alarm from the prompt, and under sustained load the backpressure it was built for is gone.
+
+*Why the unit tests passed.* With one producer and one consumer, the only thread a `notifyAll` can wake is the one whose condition just became true, and no other thread can take the item first. The bug needs two waiters of the same kind, or a thread that arrives and takes the item between the notification and the woken thread's re-acquire of the monitor ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups) shows that third path). Four consumer threads in production supply exactly that.
+
+*Why `notify` instead of `notifyAll` is not the fix.* With `notify`, only one consumer wakes per `put`, so the consumer case looks fixed, but the buffer now has producers and consumers waiting on one monitor for two different conditions: a `notify` from a `take` can wake another consumer instead of a waiting producer, and the threads can strand each other with nobody left to notify ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups), "When `notify` is enough"). And a spurious wake-up would still reach `removeFirst()` on an empty deque. The loop is needed whichever notification method is used.
+
+The fix: change both `if` statements to `while`, which is exactly [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)'s `GuardedBuffer`.
+
+**Code.** The approach: after every return from `wait()`, test the condition again, and wait again if it is still false. Nothing else changes.
+
+1. `put` loops while the deque holds `capacity` items.
+2. `take` loops while the deque is empty.
+3. Both keep `notifyAll`, because producers and consumers share one wait set.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/s07/GuardedBuffer.java
+    public void put(T item) throws InterruptedException {
+        Objects.requireNonNull(item, "item");
+        synchronized (lock) {
+            while (items.size() == capacity) { // full: wait for a take
+                lock.wait();
+            }
+            items.addLast(item);
+            lock.notifyAll(); // the buffer is no longer empty
+        }
+    }
+
+    public T take() throws InterruptedException {
+        synchronized (lock) {
+            while (items.isEmpty()) { // empty: wait for a put
+                lock.wait();
+            }
+            T item = items.removeFirst();
+            lock.notifyAll(); // the buffer is no longer full
+            return item;
+        }
+    }
+```
+
+With the same two waiting consumers and one `put`, one takes `order-1`, and the other finds the buffer empty, goes back to `WAITING`, and leaves only when the test interrupts it [Lab: Q11OutputsTest.q11_18_whileConsumers](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Under load, with three producers and three consumers moving 6,000 items through a buffer of capacity 4, nothing is lost or duplicated in 20 of 20 repetitions [Lab: GuardedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s07/GuardedBufferTest.java). The better fix for this team is to go back to `ArrayBlockingQueue`, which keeps separate `notEmpty` and `notFull` conditions [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java) and has shipped with the JDK since Java 5 (`@since 1.5`) ([12](12-concurrency-locks-atomics-collections.md)).
+
+**Follow-ups an interviewer will ask.**
+- *Would a test with two consumers have caught it?* Only if it puts both consumers into `wait()` before the `put`; a test that starts threads and sleeps usually does not. The lab's test polls the thread state until both are `WAITING` (`ThreadStates`), which turns a race into a fixed sequence. Writing that test is [Exercise 11.2](#ex11-2)'s job.
+- *Can a `while` loop ever spin and burn CPU?* No: each pass that finds the condition false calls `wait()` again, which parks the thread. It costs one extra monitor acquisition per wake-up, not a busy loop.
+- *What if `take` used `pollFirst()` instead of `removeFirst()`?* Then the second consumer would return `null` instead of throwing (`pollFirst` returns "`null` if this deque is empty" [Src: JDK 25, java.util.Deque](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Deque.java)), and the bug would travel further before anyone noticed: a `null` order in a worker that never expected one. A silent wrong value is worse than an exception.
+- *How do you recognize this hang or crash in production?* The consumer case shows up as `NoSuchElementException` (or `null`) from code that "cannot" see an empty buffer; the overfill case only as a size metric above capacity. A thread dump of a stranded `notify` variant shows every thread `WAITING (on object monitor)` on the same object and none `RUNNABLE` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+
+**Trap to avoid.** Arguing "spurious wake-ups are so rare that `if` is fine". The failure in this question involves no spurious wake-up at all: it comes from `notifyAll` waking two threads for one item, which happens every time two consumers wait.
+
+</details>
+
 <a id="q11-19"></a>
 ### Q11.19 · Concept · Why the Java Memory Model exists: caches, store buffers and compiler reordering, and what a data race allows
 
+An interviewer asks: "One thread writes `x = 1` and then `flag = true`. Another thread sees `flag == true` and then reads `x` as `0`. How is that possible in a language where statements run in order? Why does Java need a memory model at all, and if my program has a data race, how bad can it get?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Statements run in order only as far as their own thread can tell. The JIT compiler, the processor and the memory hierarchy (store buffers, caches) all reorder and delay memory accesses to go faster, and each is allowed to as long as a single thread cannot notice. Another thread *can* notice: it may see `flag` before `x`, or never see `flag` change. The Java Memory Model (JMM, JLS chapter 17) is the contract that keeps those optimizations legal while giving programmers one portable rule: if every conflicting access is ordered by happens-before, the program behaves as if threads took turns. A program with a data race loses that promise: its reads may see stale values and writes out of order, but it still never sees a value out of thin air, never breaks type safety, and never tears an `int` or a reference (only non-`volatile` `long` and `double` may tear).
+
+**Full explanation.** *Three sources of reordering, one word for all of them.* The JLS's opening example has thread 1 run `r2 = A; B = 1;` and thread 2 run `r1 = B; A = 2;`, starting from zero, and shows that `r2 == 2, r1 == 1` is allowed: "compilers are allowed to reorder the instructions in either thread, when this does not affect the execution of that thread in isolation". It then names the culprits: "A Just-In-Time compiler in a Java Virtual Machine implementation may rearrange code, or the processor. In addition, the memory hierarchy of the architecture on which a Java Virtual Machine implementation is run may make it appear as if code is being reordered" [Doc: JLS 25 §17.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4). The `x`/`flag` question is that example in disguise ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) walks through it):
+- *the JIT compiler* may swap two independent stores, or read a plain field once and keep it in a register for a whole loop ([Q11.21](#q11-21));
+- *the processor* may execute independent instructions out of order;
+- *the store buffer* holds a thread's writes before they reach the cache; even x86, whose model HotSpot describes as reordering only "storeload due to the queue asynchronously serializing stores" [Src: HotSpot jdk-25-ga, orderAccess.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/orderAccess.hpp), lets a later load overtake an earlier store, and weaker processors such as AArch64 reorder more.
+
+*Why a specification and not "flush the cache".* Without a contract, Java would have two bad choices: forbid these optimizations everywhere (every store followed by a barrier like the one HotSpot emits after a `volatile` store, [§9](#9-volatile-visibility-and-ordering-without-atomicity)), or let each JVM and processor decide what threads see, so that code correct on an x86 laptop breaks on an ARM server. The JMM avoids both by describing *results*, not hardware: "An implementation is free to produce any code it likes, as long as all resulting executions of a program produce a result that can be predicted by the memory model" [Doc: JLS 25 §17.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4). It never mentions caches; it defines which write a read may see, through happens-before ([Q11.20](#q11-20)).
+
+*The deal for correct programs.* A data race is "two conflicting accesses … that are not ordered by a happens-before relationship"; and "if a program is correctly synchronized, then all executions of the program will appear to be sequentially consistent", which the JLS calls "an extremely strong guarantee for programmers" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). This is the *data-race-free* guarantee: remove every data race and you may reason as if the threads' actions were interleaved one at a time, without thinking about reordering at all.
+
+*What a data race allows, and what it does not.*
+
+| A racy read may … | A racy read may never … |
+|---|---|
+| see the default value or any older write instead of the latest one [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) | see a value no write produced: no "out-of-thin-air" values [Doc: JLS 25 §17.4.8](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.8) |
+| see another thread's writes in a different order than that thread made them: such writes "may, for example, appear to occur out of order to those reads" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) | return a wrong array length, pass a cast it should fail, or call the wrong method: "a data race cannot cause incorrect behavior such as returning the wrong length for an array" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) |
+| keep seeing the old value forever, as in a loop that "would never terminate" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3) | see a byte array element clobbered by a write to its neighbour (no word tearing) [Doc: JLS 25 §17.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6) |
+| combine the halves of two writes to a non-`volatile` `long` or `double` [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7) ([Q11.23](#q11-23)) | tear an `int`, a `boolean` or a reference: those are written whole [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7) |
+
+So a race corrupts your data, never the JVM. In the lab, a racy hand-off returned only results from the left column's permitted set (empty, the default `0`, or the value), and the locked version only the value [Lab: HandoffTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s08/HandoffTest.java); no test asserts that a reordering happens, because the JMM allows it without requiring it.
+
+**Follow-ups an interviewer will ask.**
+- *Caches on x86 are coherent. Can I ignore all this on Intel and AMD servers?* No. The JIT compiler reorders and caches values in registers on every processor, and the x86 store buffer reorders a store with a later load [Src: HotSpot jdk-25-ga, orderAccess.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/orderAccess.hpp). A racy program that "works" on x86 is relying on luck that a move to ARM instances can take away ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before), Failure modes).
+- *How would you test for a data race?* You cannot prove its absence by running the code: an execution that saw the right values says nothing about the executions the JMM also allows. You prove the edges by reading the code ([Q11.20](#q11-20)); library authors who write lock-free code use a stress harness such as OpenJDK's jcstress [Doc: OpenJDK jcstress](https://openjdk.org/projects/code-tools/jcstress/).
+- *When did Java get this model?* The current chapter 17 comes from JSR 133, delivered with Java 5; the original model was found "hard to understand" and let immutable objects such as `String` appear to change [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133) ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before), Version notes).
+- *Is a program without data races correct?* Not necessarily: "Sequential consistency and/or freedom from data races still allows errors arising from groups of operations that need to be perceived atomically and are not" [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3); a check-then-act on a `ConcurrentHashMap` has no data race and still oversells ([Q11.13](#q11-13)).
+
+**Trap to avoid.** Explaining the JMM as "each thread has its own copy of variables in the CPU cache, and `volatile` flushes it to main memory". Caches are only one source of reordering, the compiler is the one that makes loops hang, and the JMM never talks about caches or flushing. Explain it as which writes a read is allowed to see.
+
+</details>
+
 <a id="q11-20"></a>
 ### Q11.20 · Concept · Happens-before: the rules, transitivity, and how to prove that a read sees a write
+<!-- ledger: honeywell-optum-md-01-24 -->
+
+An interviewer shows you this cache. One warm-up thread calls `warm` once at start-up; request threads call `price` and `size` from the first request on. There is no `volatile`, no `synchronized` and no concurrent map. "Is it thread-safe? Prove it, using happens-before. Then tell me which happens-before rules you know."
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_20.java
+    public static final class WarmCache {
+
+        private final CountDownLatch warmed = new CountDownLatch(1);
+        // Written only before countDown(), read only after await().
+        private final Map<String, Integer> prices = new HashMap<>();
+
+        public void warm(Map<String, Integer> source) {
+            prices.putAll(source);
+            warmed.countDown(); // the release: every write above happens-before a reader's return from await()
+        }
+
+        public Integer price(String sku) throws InterruptedException {
+            warmed.await(); // the acquire
+            return prices.get(sku);
+        }
+
+        public int size() throws InterruptedException {
+            warmed.await();
+            return prices.size();
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Yes, as long as `warm` runs once and nothing writes the map afterwards. Happens-before is the JMM's ordering between actions: if a write happens-before a read of the same variable, and no other write comes between them in that order, the read must see the write. Here the chain is: the `putAll` writes come before `countDown()` in the warm-up thread's program order; the `CountDownLatch` Javadoc says actions before `countDown()` happen-before actions after a successful return from `await()` in another thread; and in the request thread, `get` comes after `await()` in program order. By transitivity, every write of the warm-up happens-before every read after the latch. The rules: program order, monitor unlock → later lock, `volatile` write → later read, `Thread.start` → the started thread, a thread's actions → `join`, interrupt → its detection, default values → everything, plus the `java.util.concurrent` edges; all combined by transitivity.
+
+**Full explanation.** *The rules.* The JLS builds happens-before from program order inside each thread, from *synchronizes-with* edges between threads, and from transitivity: "If hb(x, y) and hb(y, z), then hb(x, z)" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). The edges between threads come only from synchronization actions [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4), and the library adds its own [Doc: java.util.concurrent package summary, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility):
+
+| Release (in the writer) | Acquire (in the reader) | Where it comes from |
+|---|---|---|
+| unlock of monitor *m* (end of a `synchronized` block or method, or `wait`) | every later lock of the *same* *m* | JLS §17.4.4, §17.4.5 |
+| write of a `volatile` field | every later read of the *same* field | JLS §17.4.4, §17.4.5 |
+| `t.start()` | the first action of `t` | JLS §17.4.5 |
+| the last action of `t` | return from `t.join()`, or `t.isAlive()` returning `false` | JLS §17.4.4, §17.4.5 |
+| `t.interrupt()` | any point that sees `t` is interrupted | JLS §17.4.4 |
+| default write of every field | every other action | JLS §17.4.4, §17.4.5 |
+| `put` into a concurrent collection, `submit` to an executor, `countDown`, `release`, `unlock` | the matching `take`/`get`, the task's start, `await`, `acquire`, `lock` | `java.util.concurrent` package summary |
+
+The JLS adds one historical edge, from the end of a constructor to the start of that object's finalizer [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5), which matters only to finalization.
+
+*The proof method, applied to `WarmCache`.* [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) gives three steps:
+1. *Name the write and the read.* The writes are the `HashMap` stores inside `putAll` (table, entries, `size`), in the warm-up thread. The reads are `get` and `size()` in a request thread.
+2. *Find the chain.* Write → `countDown()`: program order in the warm-up thread. `countDown()` → return from `await()`: "Until the count reaches zero, actions in a thread prior to calling `countDown()` happen-before actions following a successful return from a corresponding `await()` in another thread" [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java). Return from `await()` → `get`: program order in the request thread. Transitivity closes the chain.
+3. *Check for other writes.* The only other writes to those fields are the `HashMap` constructor's, which come before `putAll` in the same thread, so none can come between the warm-up's writes and the reads. Nothing writes after `countDown()`. So there is no data race, and every read sees the warmed map.
+
+In the lab, four request threads parked in `await()` before the warm-up started; after `warm` with 1,000 entries, all four saw `1000 entries, sku-999 = 999`, in 20 of 20 repetitions [Lab: Q11OutputsTest.q11_20_latchEdge](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). The repetitions show the invariant holding on one machine; the proof is what guarantees it. The same method proves §8's locked hand-off and its `start`, `join` and `Future.get` examples [Lab: HandoffTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s08/HandoffTest.java) [Lab: EdgesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s08/EdgesTest.java).
+
+*Where the proof breaks*, which is what the interviewer is really testing:
+- *A second `warm` call* (a "reload") writes the map after the count already reached zero. Those writes have no edge to readers that already passed `await()`, and they race with every `get`; a `HashMap` changed while others read it can be seen half-updated. A reload needs a new immutable map published through a `volatile` field ([§9](#9-volatile-visibility-and-ordering-without-atomicity)).
+- *A reader that skips `await()`* (a "fast path" for when the cache is "surely warm by now") has no edge at all; wall-clock time is not an edge.
+- *Two different latches, or two different locks.* An edge exists only between a release and an acquire of the *same* object.
+
+**Follow-ups an interviewer will ask.**
+- *Does happens-before mean "earlier in time"?* No. "The presence of a happens-before relationship between two actions does not necessarily imply that they have to take place in that order in an implementation"; it constrains what can be observed [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). And a write that ran a second before a read, with no edge, guarantees nothing.
+- *Does `Thread.sleep` create an edge?* No: "neither `Thread.sleep` nor `Thread.yield` have any synchronization semantics" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). Sleeping until the cache is "probably warm" is a race.
+- *What is "synchronizes-with" compared with happens-before?* Synchronizes-with is the edge between two threads (a release and its acquire); happens-before is the whole partial order built from those edges, program order and transitivity. "The source of a synchronizes-with edge is called a *release*, and the destination is called an *acquire*" [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4).
+- *Is the `final` field rule a happens-before edge?* No, it is a separate guarantee for the fields of a properly constructed object, which holds even without an edge ([Q11.24](#q11-24), JLS §17.5).
+
+**Trap to avoid.** Answering "it is safe because the warm-up finishes before the first request arrives". That is timing, which the JMM ignores. The cache is safe only because of the latch's documented edge; replace the latch with a plain `boolean warmed` and the same timing proves nothing.
+
+</details>
 
 <a id="q11-21"></a>
 ### Q11.21 · Output · A worker spins on a plain `boolean` stop flag that `main` sets: does it stop, and what changes with `volatile`?
 
+This program runs in a fresh JVM. The argument picks which flag the worker spins on. `main` gives the loop a one-second head start, sets the flag, and waits at most three seconds for the worker to end. What does `java Q11_21 plain` print, and what does `java Q11_21 volatile` print?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_21.java
+    static boolean plainStop;
+    static volatile boolean volatileStop;
+
+    public static void main(String[] args) throws InterruptedException {
+        boolean useVolatile = args.length > 0 && args[0].equals("volatile");
+        Thread worker = Thread.ofPlatform()
+                .name("worker")
+                .daemon(true)
+                .start(useVolatile ? Q11_21::spinOnVolatile : Q11_21::spinOnPlain);
+
+        Thread.sleep(1_000); // head start: the loop runs hot long enough to be compiled
+        if (useVolatile) {
+            volatileStop = true;
+        } else {
+            plainStop = true;
+        }
+        boolean stopped = worker.join(Duration.ofSeconds(3));
+
+        String flag = useVolatile ? "volatile" : "plain";
+        System.out.println(flag + " flag: " + (stopped ? "worker stopped" : "worker still running"));
+    }
+
+    static void spinOnPlain() {
+        while (!plainStop) {
+            // spin: nothing in the body creates a happens-before edge
+        }
+    }
+
+    static void spinOnVolatile() {
+        while (!volatileStop) {
+            // spin: each iteration is a fresh volatile read
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** With `volatile`, exactly one line:
+
+```text
+volatile flag: worker stopped
+```
+
+With the plain flag, one line from a permitted set, and the JVM exits either way:
+
+```text
+plain flag: worker stopped          (permitted)
+plain flag: worker still running    (permitted)
+```
+
+The plain write by `main` and the worker's reads are a data race, so the JLS lets the compiler read `plainStop` once and spin on the cached value forever. A `volatile` write happens-before every later read of the field, and a volatile read cannot be cached across iterations, so the worker sees the flag. Because the worker is a daemon, a loop that never ends cannot keep the JVM alive after `main` prints.
+
+**Full explanation.** The lab runs both modes in child JVMs: the `volatile` run must print exactly `volatile flag: worker stopped`, and the plain run must exit with status 0 and print one of the two permitted lines [Lab: Q11OutputsTest.q11_21_volatile](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java) [Lab: Q11OutputsTest.q11_21_plain](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). No test asserts that the plain worker keeps running: the JMM allows it, it does not require it.
+
+- *Why the plain loop may never stop.* `main`'s write `plainStop = true` and the worker's reads of `plainStop` are conflicting accesses with no happens-before between them, a data race ([Q11.19](#q11-19)). Each read may see either the default `false` or the write. The JLS describes this loop almost word for word, with a `sleep` inside: "The compiler is free to read the field `this.done` just once, and reuse the cached value in each execution of the loop. This would mean that the loop would never terminate, even if another thread changed the value of `this.done`" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). The one-second head start makes that likely in HotSpot, because by then the loop has been compiled; it changes the odds, not the rules.
+- *What a real run shows.* As an observation, not a guarantee: three runs of the class on 2026-12-20 (JDK 25.0.5.1, a 4-CPU Linux container) printed `plain flag: worker still running` in 3 of 3, and the `volatile` mode printed `volatile flag: worker stopped` in 3 of 3. [§9](#9-volatile-visibility-and-ordering-without-atomicity) reports the same with a different program, and that the plain worker stopped in 3 of 3 runs with the JIT compiler disabled (`-Xint`): the stale read lives in the compiled code.
+- *Why `volatile` fixes it.* "A write to a volatile field … happens-before every subsequent read of that field" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5), and every volatile read must see the last write before it in the synchronization order, the single order of synchronization actions that all threads agree on [Doc: JLS 25 §17.4.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.7). So each iteration is a real read, and the first one after `main`'s write returns `true`. The three-second bound in the program is the lab's allowance for scheduling, not a number from the JMM.
+- *Why the program always ends.* "The shutdown sequence begins when all started non-daemon threads have terminated" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), and the worker is a daemon ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). Make it a user thread and the plain run can hang the JVM forever, which is [§9](#9-volatile-visibility-and-ordering-without-atomicity)'s production scenario: a rolling deploy whose old pods never shut down.
+
+**Follow-ups an interviewer will ask.**
+- *What if the loop body calls `Thread.sleep(10)` or `Thread.onSpinWait()`?* Neither creates an edge: `sleep` and `yield` "have no synchronization semantics", and "the compiler does not have to … reload values cached in registers after a call to `Thread.sleep` or `Thread.yield`" [Doc: JLS 25 §17.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.3). `onSpinWait` only tells the runtime "that it is busy-waiting", and the example in its own Javadoc spins on a `volatile` field [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). The plain loop is still allowed to run forever.
+- *And if the loop body logs something?* A call to a logger or `println` changes what the compiler can keep in a register and usually takes a lock inside the library, which can make the symptom disappear. `main` never takes that lock before its write, so there is still no edge from the write to the read, and the code is still wrong; it now works by accident ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before), "it works in the debugger").
+- *Is `volatile` the best way to stop a thread?* For a pure spin loop it is enough. For a worker that also blocks in `sleep`, `wait` or a queue, use interruption: an interrupt synchronizes-with the point where the thread detects it [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4), and it also wakes the blocked call ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)), while a `volatile` flag is only read when the loop comes round. An `AtomicBoolean` works as well as `volatile` here; its `get` returns the value "with memory effects as specified by `VarHandle#getVolatile`" [Src: JDK 25, java.util.concurrent.atomic.AtomicBoolean](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicBoolean.java) ([12](12-concurrency-locks-atomics-collections.md)).
+- *Would `synchronized` getter and setter methods for the flag work?* Yes: the setter's unlock happens-before the getter's later lock of the same monitor. It is correct and costs a lock acquisition per iteration; `volatile` gives the same visibility for a single flag without one.
+
+**Trap to avoid.** Answering "the plain version never stops" as a certainty. The correct answer is the permitted set: it may stop or may spin forever, and on HotSpot after warm-up it usually spins. Claiming either outcome as guaranteed is wrong; only the `volatile` version has one answer.
+
+</details>
+
 <a id="q11-22"></a>
 ### Q11.22 · Difference · `volatile` vs `synchronized` vs atomics: visibility, ordering and atomicity, and why `volatile count++` still loses updates
+<!-- ledger: honeywell-optum-md-01-24 -->
+
+An interviewer asks: "What is the difference between `volatile`, `synchronized` and `AtomicInteger`? A colleague made a request counter `volatile` and the numbers are still too low: why? When would you pick each one?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** All three give visibility and ordering through a happens-before edge; they differ in atomicity and in what they can protect. `volatile` makes each single read and write of one field visible and ordered, but gives no atomicity to a read-modify-write such as `count++` and never makes a thread wait. `synchronized` gives mutual exclusion plus visibility for any block of code and any number of fields, at the price of blocking. An atomic class such as `AtomicInteger` makes one read-modify-write on one variable atomic (`incrementAndGet`, `compareAndSet`) with volatile visibility, without a lock. The `volatile` counter loses updates because `count++` is still a read, an add and a write: two threads can read the same value and both write value + 1.
+
+**Full explanation.** Interviewers expect the comparison as three separate questions (visibility, ordering, atomicity), because each tool answers them differently ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before), "Three questions, not one"):
+
+| Property | `volatile` field | `synchronized` (one monitor) | `AtomicInteger` and friends |
+|---|---|---|---|
+| Visibility and ordering | a write happens-before every later read of that field [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) | an unlock happens-before every later lock of that monitor [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) | `get` and `set` have the memory effects of a volatile read and write [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java) |
+| One read or one write is atomic | yes, `long` and `double` included [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7) | yes, for code inside the lock | yes |
+| A read-modify-write is atomic (`count++`, check-then-act) | no ([§9](#9-volatile-visibility-and-ordering-without-atomicity)) | yes, for every thread that takes the same monitor ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)) | yes, for one variable: `incrementAndGet`, `compareAndSet`, `updateAndGet` |
+| An invariant across several fields | no | yes: everything inside the block | no: each atomic is independent |
+| Makes another thread wait | never | yes, `BLOCKED` while another thread holds the monitor | never (a failed `compareAndSet` returns `false`) |
+| Can wait for a condition | no | yes, with `wait`/`notifyAll` ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)) | no |
+
+*Why `volatile count++` loses updates.* `volatile` changes the field's flags in the class file and nothing else: in the lab, `javap -v` shows `flags: (0x0042) ACC_PRIVATE, ACC_VOLATILE` on the field and the same `getfield`, `iconst_1`, `iadd`, `putfield` increment as on a plain field [Lab: VolatileCounterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s09/VolatileCounterTest.java). The read and the write are two separate synchronization actions, and another thread's write can fall between them in the synchronization order. Both reads were "fresh" and both writes were visible to everyone; one increment is still lost. The JLS says this in general: freedom from data races "still allows errors arising from groups of operations that need to be perceived atomically and are not" [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3). So the lab asserts only the permitted range for the `volatile` counter (at most 20,000 for 20,000 increments), and the exact 20,000 only for the fixes: in [Q11.12](#q11-12), the `synchronized` and `AtomicInteger` counters reached 20,000 in every run [Lab: Q11OutputsTest.q11_12](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java).
+
+*How the atomic does it without a lock.* `AtomicInteger.incrementAndGet` "atomically increments the current value, with memory effects as specified by `VarHandle#getAndAdd`", and `compareAndSet` "atomically sets the value to `newValue` if the current value `== expectedValue`, with memory effects as specified by `VarHandle#compareAndSet`" [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java): the read, the add and the write become one indivisible operation on the variable. How that maps to hardware instructions, retry loops and `LongAdder` is [12](12-concurrency-locks-atomics-collections.md)'s subject.
+
+*Choosing.*
+- **`volatile`** for a value with one writer at a time, or whose new value does not depend on the old one: a stop flag ([Q11.21](#q11-21)), a reference to an immutable snapshot replaced whole, a "last heartbeat" timestamp.
+- **An atomic class** for a single counter, sequence or "set once" (`compareAndSet(null, value)`), and `LongAdder` for a statistics counter that many threads update, which its Javadoc calls "usually preferable to `AtomicLong` when multiple threads update a common sum that is used for purposes such as collecting statistics" [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java).
+- **`synchronized`** (or a `Lock`, [12](12-concurrency-locks-atomics-collections.md)) when an invariant spans several fields, when a compound action touches more than one variable, or when threads must wait for a condition.
+
+**Follow-ups an interviewer will ask.**
+- *Two `AtomicInteger` fields `min` and `max` with the rule `min <= max`: is a setter that updates each atomically thread-safe?* No. Each update is atomic, but the pair is not: a thread can set `min` above the current `max` while another thread lowers `max`, and both checks pass. An invariant over two variables needs one lock around both, or one atomic reference to an immutable object holding both.
+- *Can you combine `volatile` and `synchronized`?* Yes, and it is a known pattern: writes under a lock (so read-modify-writes are atomic), reads of a `volatile` field without the lock (so readers never block). Double-checked locking is the best-known case ([Q11.25](#q11-25)); it is correct only because every write goes through the lock.
+- *Is `synchronized` always slower than an atomic?* No number answers that in general: it depends on contention, on how long the lock is held and on the JVM. Measure under realistic load ([10](10-jvm-performance-and-troubleshooting.md)); the choice is first about correctness (what must be atomic together), then about cost.
+- *Does `volatile` on an array make its elements volatile?* No, only the reference; `AtomicIntegerArray` and its siblings are "notable in providing volatile access semantics for their array elements" [Doc: java.util.concurrent.atomic package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html).
+
+**Trap to avoid.** Saying "`volatile` makes a field thread-safe" or "`volatile` is a lightweight `synchronized`". It is neither: it gives visibility and ordering for single reads and writes, and no atomicity for anything that reads and then writes.
+
+</details>
 
 <a id="q11-23"></a>
 ### Q11.23 · Concept · Can a `long` be torn? Non-atomic 64-bit writes, word tearing, and what `volatile` adds
 
+An interviewer asks: "Reads and writes of `int` are atomic in Java. Are reads and writes of `long` and `double`? What is a torn value, what is word tearing, and what does `volatile` change for a 64-bit field?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Not necessarily. The JLS lets a JVM split a write to a non-`volatile` `long` or `double` into two 32-bit writes, so a thread that reads it in a data race can see the high half of one write and the low half of another: a *torn* value that no thread ever wrote. Declaring the field `volatile` makes its reads and writes atomic (and visible and ordered); so does guarding it with a lock or using `AtomicLong`. References, `int` and smaller types are never torn. *Word tearing* is a different, forbidden effect: a write to one field or array element disturbing its neighbour, which no JVM may do.
+
+**Full explanation.** *The rule.* "For the purposes of the Java programming language memory model, a single write to a non-volatile `long` or `double` value is treated as two separate writes: one to each 32-bit half. This can result in a situation where a thread sees the first 32 bits of a 64-bit value from one write, and the second 32 bits from another write." Then: "Writes and reads of volatile `long` and `double` values are always atomic. Writes to and reads of references are always atomic, regardless of whether they are implemented as 32-bit or 64-bit values" [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7).
+
+*What a torn value looks like.* Suppose one thread keeps writing `0L` and another `-1L` (all 64 bits set) to a shared plain `long`. A racy reader may combine halves into `0x00000000_FFFFFFFF` (4,294,967,295) or `0xFFFFFFFF_00000000` (−4,294,967,296), values neither writer produced. For a balance, a timestamp or a sequence number, that is garbage that passes every type check.
+
+*Why the JLS allows it.* "Some implementations may find it convenient to divide a single write action on a 64-bit `long` or `double` value into two write actions on adjacent 32-bit values. For efficiency's sake, this behavior is implementation-specific; an implementation of the Java Virtual Machine is free to perform writes to `long` and `double` values atomically or in two parts" [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7). The rule dates from 32-bit processors, where a 64-bit store could take two instructions. Whether tearing can happen on a given JVM and processor is therefore a property of that platform, not of Java: HotSpot even has an experimental flag, `-XX:+AlwaysAtomicAccesses` [Experimental in Java 25: -XX:+UnlockExperimentalVMOptions], described as "Accesses to all variables should always be atomic" and off by default [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). As an observation, not a guarantee: a throwaway probe of exactly the `0L`/`-1L` example on 2026-12-20 (JDK 25.0.5.1 on a 64-bit x86 Linux container, 4 CPUs) checked between 57 and 82 million racy reads per run and found no torn value in 3 of 3 runs. That says something about one platform; code written to the JLS cannot rely on it, and no lab test asserts tearing or its absence.
+
+*What `volatile` adds, and what it does not.* For a 64-bit field it adds the atomicity above, plus everything `volatile` gives any field: each read sees the latest write in the synchronization order, and the write publishes the writer's earlier writes ([§9](#9-volatile-visibility-and-ordering-without-atomicity)). It does not make `balance += amount` atomic: that is still a read and a write ([Q11.22](#q11-22)). A lock, or `AtomicLong` (`addAndGet`, `compareAndSet`), gives both. The JLS's own advice: "Programmers are encouraged to declare shared 64-bit values as volatile or synchronize their programs correctly to avoid possible complications" [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7).
+
+*Word tearing is the opposite guarantee.* "Every field and array element is considered distinct; updates to one field or element must not interact with reads or updates of any other field or element. In particular, two threads that update adjacent elements of a byte array separately must not interfere or interact and do not need synchronization to ensure sequential consistency." A processor that cannot store a single byte may not emulate it by reading a whole word, changing one byte and writing the word back: "This problem is sometimes known as word tearing" [Doc: JLS 25 §17.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6). So two threads may each own half of a `byte[]` and write their halves without a lock, as long as each reads its results through an edge such as `join` ([Q11.20](#q11-20)). Neighbouring elements can still slow each other down by sharing a cache line (*false sharing*), which is a performance effect, not a correctness one ([12](12-concurrency-locks-atomics-collections.md)).
+
+**Follow-ups an interviewer will ask.**
+- *Is a `long` array element protected by `volatile`?* No. `volatile long[] a` makes the reference volatile; `a[i] = x` is a plain 64-bit write and may tear. `AtomicLongArray` gives volatile semantics per element [Doc: java.util.concurrent.atomic package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html).
+- *Is a 64-bit reference on a 64-bit JVM ever torn?* No, whatever its size: "Writes to and reads of references are always atomic" [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7).
+- *If my `long` is only written by one thread, do I still need `volatile`?* Yes, if other threads read it: without an edge they may see a torn value (on a JVM that splits writes) and, on every JVM, a stale one. One writer removes lost updates, not visibility problems.
+- *Does a torn read break type safety?* No: the result is still a `long`, just a wrong one. A data race "cannot cause incorrect behavior such as returning the wrong length for an array" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([Q11.19](#q11-19)).
+
+**Trap to avoid.** Answering "64-bit JVMs write `long` atomically, so this is history". The JLS still permits the split, and a program that needs the guarantee must ask for it with `volatile`, a lock or an atomic; and even where a platform never tears, the unsynchronized read can still be stale.
+
+</details>
+
 <a id="q11-24"></a>
 ### Q11.24 · Concept · Safe publication: the idioms that make an object's state visible, and what an unsafely published object can show
+
+An interviewer asks: "A reload job builds a configuration object and stores it in a field that request threads read. What does 'safe publication' mean, which ways of publishing are safe, and what can a request thread see if the publication is not safe? Does it matter whether the object is immutable?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Publishing an object means making a reference to it reachable by another thread. It is *safe* when a happens-before edge orders the writes that built the object before every read of it by the other thread, or when the object's state is held in `final` fields of a properly constructed object. The safe idioms: initialize it in a `static` initializer; store it in a `volatile` field or an `AtomicReference`; store it in a field guarded by a lock that readers also take; hand it over through a concurrent collection, a `BlockingQueue`, an executor or a `Future`; build it before `Thread.start`; or make its state `final` fields set in a constructor that does not leak `this`. Published unsafely, a reader may see the reference but not the contents: non-`final` fields at their defaults (`0`, `null`, `false`) or a mix of old and new values, which surfaces as a `NullPointerException` or a zero on a field the code "always" sets. Immutability matters: an object whose fields are all `final` is seen correctly however its reference travels.
+
+**Full explanation.** *Why publication is its own problem.* Storing a reference in a shared field is one write; building the object was many writes. A reader that sees the reference through a data race has no edge to the building writes, so each of its reads of the object's fields may see the field's default or the constructor's value independently ([Q11.19](#q11-19)). The object looks half-built to that thread even though the building thread finished long ago.
+
+*The idioms, each with the edge or rule behind it* ([§10](#10-safe-publication-final-fields-and-double-checked-locking) has the table with every source):
+1. *Static initializer* (`static final Config CONFIG = load();`): class initialization goes through a per-class lock, and a JVM that skips the lock later must keep "all happens-before orderings that would exist if the lock were acquired" [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2).
+2. *`volatile` field or `AtomicReference`*: the write happens-before every later read [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([§9](#9-volatile-visibility-and-ordering-without-atomicity)).
+3. *A lock taken by both sides*: an unlock happens-before every later lock of the same monitor ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)).
+4. *A `java.util.concurrent` hand-off*: placing an object in a concurrent collection happens-before its access or removal in another thread, and submitting a task happens-before it runs [Doc: java.util.concurrent package summary, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility). In the lab, an object handed through a `BlockingQueue`, and one built before an executor `submit`, were always seen fully built [Lab: HandoffPublicationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/HandoffPublicationTest.java).
+5. *Before `Thread.start`, or read after `join`*: the JLS edges for starting and ending threads [Lab: EdgesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s08/EdgesTest.java).
+6. *`final` fields*: not an edge but a separate guarantee. "A thread that can only see a reference to an object after that object has been completely initialized is guaranteed to see the correctly initialized values for that object's `final` fields" [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5), and such a thread "will also see versions of any object or array referenced by those `final` fields that are at least as up-to-date as the `final` fields are" [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5).
+
+*What an unsafely published object can show.* The JLS's `FinalFieldExample` is the shortest proof: a constructor sets `final int x = 3` and plain `int y = 4`, a writer stores the new object in a plain static field, and a reader that finds the field non-null is "guaranteed to see 3" for `x` but `y` "could see 0" [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). For [§10](#10-safe-publication-final-fields-and-double-checked-locking)'s two-step `PricingRules` (`new`, then `load`), the plain fields in their default state mean version `0` and a `null` map, and in the lab such an instance fails with `NullPointerException`, the symptom a racing reader would hit; the `final`-field version `FrozenPricingRules` has every field `final` and an unmodifiable copy of the map, so it needs no edge [Lab: FinalFieldsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/FinalFieldsTest.java). The reader may also see the *reference* itself late, or never: a racy read of the field may return the old configuration or `null` for as long as the JMM allows ([Q11.21](#q11-21)). No test asserts that a racing reader sees the defaults; the JLS allows it without requiring it.
+
+*Does immutability matter?* It decides how much safe publication you need:
+- *Immutable* (all fields `final`, inputs copied, no `this` escape): safe however the reference travels; publication only decides *when* readers see the new object.
+- *Effectively immutable* (plain fields, never changed after publication, like `PricingRules` once loaded): one safe publication is enough, and then it can be read without locks.
+- *Mutable*: safe publication covers only the writes made before it; every later change needs synchronization too ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
+
+That is why the standard reload design builds a new immutable snapshot and swaps one `volatile` reference, as [§9](#9-volatile-visibility-and-ordering-without-atomicity)'s `RulesRegistry` does: `final` fields make each snapshot correct, and the `volatile` field makes each new snapshot visible.
+
+**Follow-ups an interviewer will ask.**
+- *Is double-checked locking a safe-publication idiom?* Only with a `volatile` field (idiom 2); without it, a thread on the lock-free fast path can see the reference before the object's fields. [Q11.25](#q11-25) walks through it, and [Q08.12](08-jvm-memory-and-class-loading.md#q08-12) compares the holder class and the `enum` alternatives.
+- *Can a constructor break the `final` guarantee?* Yes, by letting `this` escape before it returns (registering a listener, starting a thread, storing `this` in a registry): the guarantee holds only for a reference seen after the constructor finished. [Q11.26](#q11-26) shows a listener reading a `final` field's default.
+- *Is a record safe to publish through a data race?* Its fields are `final`, so its own state is, provided the constructor does not leak `this`. A record holding a mutable `ArrayList` is not deeply immutable: changes made to the list after construction are ordinary racy writes. Copy components with `List.copyOf` in the compact constructor ([02 §5](02-java-equality-immutability-records.md#5-immutability)).
+- *Is `Collections.unmodifiableMap(map)` enough to share a map between threads?* Only if nobody ever changes `map` again. The wrapper is a view: "Query operations on the returned map 'read through' to the specified map" [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java), so the owner's later changes reach readers as ordinary racy writes. "Unmodifiable" is about who may call `put`, not about visibility. `Map.copyOf` makes an independent unmodifiable copy; keep it in a `final` field, or publish it through a `volatile` one.
+
+**Trap to avoid.** Saying "the object is fully constructed because the constructor returned before I stored the reference". That is true for the thread that built it. Another thread sees the construction only through an edge or through `final` fields; program order in one thread promises nothing to the others.
+
+</details>
 
 <!-- /TASK: QB-M11-03 -->
 

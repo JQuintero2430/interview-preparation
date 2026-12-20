@@ -5,12 +5,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 import dev.interview.concurrency.m11.s01.Speedup;
+import dev.interview.concurrency.m11.s07.GuardedBuffer;
 import dev.interview.concurrency.m11.support.ThreadStates;
 import dev.interview.concurrency.support.ChildJvm;
 import dev.interview.concurrency.support.InMemoryCompiler;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
@@ -30,7 +32,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 
-// Claims of the M11 question bank (Q11.01 to Q11.16 so far). Output questions run their Q11_mm main in a child JVM,
+// Claims of the M11 question bank (Q11.01 to Q11.24 so far). Output questions run their Q11_mm main in a child JVM,
 // so the thread names and the JVM exit are those of a real program, not of the test runner.
 class Q11OutputsTest {
 
@@ -405,6 +407,128 @@ class Q11OutputsTest {
             assertThat(free.join(BOUND)).as("the private lock is not shared").isTrue();
         }
         assertThat(blocked.join(BOUND)).isTrue();
+    }
+
+    @Test
+    @DisplayName("Q11.18 · two consumers wait on an empty IfBuffer; one put wakes both, one takes the item and the"
+            + " other throws NoSuchElementException")
+    void q11_18_ifConsumers() throws InterruptedException {
+        Q11_18.IfBuffer<String> buffer = new Q11_18.IfBuffer<>(4);
+        List<String> outcomes = new CopyOnWriteArrayList<>();
+        Thread first = recordOutcome(() -> "took " + buffer.take(), outcomes);
+        Thread second = recordOutcome(() -> "took " + buffer.take(), outcomes);
+        ThreadStates.awaitState(first, Thread.State.WAITING);
+        ThreadStates.awaitState(second, Thread.State.WAITING);
+
+        buffer.put("order-1");
+
+        assertThat(first.join(BOUND)).isTrue();
+        assertThat(second.join(BOUND)).isTrue();
+        assertThat(outcomes).containsExactlyInAnyOrder("took order-1", "NoSuchElementException");
+        assertThat(buffer.size()).isZero();
+    }
+
+    @Test
+    @DisplayName("Q11.18 · two producers wait on a full IfBuffer of capacity 1; one take wakes both and the buffer"
+            + " ends up holding 2 items")
+    void q11_18_ifProducers() throws InterruptedException {
+        Q11_18.IfBuffer<String> buffer = new Q11_18.IfBuffer<>(1);
+        buffer.put("order-1");
+        List<String> outcomes = new CopyOnWriteArrayList<>();
+        Thread first = recordOutcome(() -> put(buffer, "order-2"), outcomes);
+        Thread second = recordOutcome(() -> put(buffer, "order-3"), outcomes);
+        ThreadStates.awaitState(first, Thread.State.WAITING);
+        ThreadStates.awaitState(second, Thread.State.WAITING);
+
+        assertThat(buffer.take()).isEqualTo("order-1");
+
+        assertThat(first.join(BOUND)).isTrue();
+        assertThat(second.join(BOUND)).isTrue();
+        assertThat(outcomes).containsExactlyInAnyOrder("put order-2", "put order-3");
+        assertThat(buffer.size()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("Q11.18 · with while (GuardedBuffer) the consumer that finds the buffer empty waits again")
+    void q11_18_whileConsumers() throws InterruptedException {
+        GuardedBuffer<String> buffer = new GuardedBuffer<>(4);
+        List<String> outcomes = new CopyOnWriteArrayList<>();
+        Thread first = recordOutcome(() -> "took " + buffer.take(), outcomes);
+        Thread second = recordOutcome(() -> "took " + buffer.take(), outcomes);
+        ThreadStates.awaitState(first, Thread.State.WAITING);
+        ThreadStates.awaitState(second, Thread.State.WAITING);
+
+        buffer.put("order-1");
+
+        Awaitility.await().atMost(BOUND).until(() -> first.isAlive() != second.isAlive());
+        Thread stillWaiting = first.isAlive() ? first : second;
+        ThreadStates.awaitState(stillWaiting, Thread.State.WAITING);
+        assertThat(outcomes).containsExactly("took order-1");
+
+        stillWaiting.interrupt(); // the only way out for it: nothing else will ever be put
+        assertThat(stillWaiting.join(BOUND)).isTrue();
+        assertThat(outcomes).containsExactly("took order-1", "InterruptedException");
+    }
+
+    @RepeatedTest(20)
+    @DisplayName("Q11.20 · readers that pass the latch's await() see every entry the warm-up thread wrote before"
+            + " countDown()")
+    void q11_20_latchEdge() throws InterruptedException {
+        Q11_20.WarmCache cache = new Q11_20.WarmCache();
+        Map<String, Integer> source = new HashMap<>();
+        for (int i = 0; i < 1_000; i++) {
+            source.put("sku-" + i, i);
+        }
+        List<String> seen = new CopyOnWriteArrayList<>();
+        List<Thread> readers = new ArrayList<>();
+        for (int r = 0; r < 4; r++) {
+            readers.add(recordOutcome(() -> cache.size() + " entries, sku-999 = " + cache.price("sku-999"), seen));
+        }
+        for (Thread reader : readers) {
+            ThreadStates.awaitState(reader, Thread.State.WAITING); // each one is parked in await()
+        }
+
+        Thread warmer = Thread.ofPlatform().daemon(true).start(() -> cache.warm(source));
+
+        assertThat(warmer.join(BOUND)).isTrue();
+        for (Thread reader : readers) {
+            assertThat(reader.join(BOUND)).isTrue();
+        }
+        assertThat(seen).hasSize(4).containsOnly("1000 entries, sku-999 = 999");
+    }
+
+    @Test
+    @DisplayName("Q11.21 · with a volatile flag the program prints: volatile flag: worker stopped")
+    void q11_21_volatile() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(Q11_21.class.getName(), List.of(), List.of("volatile"));
+
+        assertThat(result.exitCode()).isZero();
+        assertThat(result.lines()).containsExactly("volatile flag: worker stopped");
+    }
+
+    @Test
+    @DisplayName("Q11.21 · with a plain flag the program prints one line of the permitted set and the JVM exits")
+    void q11_21_plain() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(Q11_21.class.getName(), List.of(), List.of("plain"));
+
+        assertThat(result.exitCode()).isZero(); // the worker is a daemon, so a loop that never ends cannot hold the JVM
+        assertThat(result.lines()).hasSize(1);
+        assertThat(result.lines().getFirst()).isIn("plain flag: worker stopped", "plain flag: worker still running");
+    }
+
+    private static Thread recordOutcome(Callable<String> action, List<String> outcomes) {
+        return Thread.ofPlatform().daemon(true).start(() -> {
+            try {
+                outcomes.add(action.call());
+            } catch (Exception e) {
+                outcomes.add(e.getClass().getSimpleName());
+            }
+        });
+    }
+
+    private static String put(Q11_18.IfBuffer<String> buffer, String item) throws InterruptedException {
+        buffer.put(item);
+        return "put " + item;
     }
 
     private static <T> void issueFromTwoInstances(Supplier<T> factory, ToIntFunction<T> issue)
