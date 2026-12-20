@@ -5275,6 +5275,304 @@ How the delegation candidates differ inside, `Hashtable` and `Collections.synchr
 <!-- TASK: EX-M11-01 -->
 <a id="ex11-1"></a>
 ### Exercise 11.1 · A cancellable worker
+
+**Problem.** The reporting service builds monthly statements one after another on a background thread. Each statement is a *job*: some wait for the ledger service (simulated here by a `sleep`), some wait for their input on a `BlockingQueue`, and some compute a checksum over millions of rows. Operations need a Cancel button that really stops the run, a crash that never goes unnoticed, and a way to wait for the worker during shutdown without hanging the shutdown itself. Write `ReportWorker`, which runs a `List<Job>` in order on its own thread, with `start()`, `cancel()` and `awaitTermination(Duration)`, and report each job's outcome to a `JobListener`.
+
+The contract the worker programs against is small: a job has an id, a body that may block or compute, and a clean-up step.
+
+```java
+package dev.interview.concurrency.m11.ex1;
+
+// One unit of work for the ReportWorker of Exercise 11.1. execute() may block or compute; when the worker is
+// cancelled it either throws InterruptedException or returns with the interrupt status restored, never both
+// swallowing the exception and carrying on. cleanUp() releases what the job holds; the worker calls it exactly once
+// for every job it started, however execute() ended.
+public interface Job {
+
+    String id();
+
+    void execute() throws Exception;
+
+    default void cleanUp() {}
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/Job.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/Job.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.ex1;
+
+// How one job ended, as the ReportWorker records it. A cancellation is not a failure.
+public enum JobOutcome {
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/JobOutcome.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/JobOutcome.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.ex1;
+
+// What the ReportWorker reports, on its own thread, as it runs the jobs. failed() carries the job id and the
+// exception; finished() follows it with FAILED. An Error is not reported here: it ends the worker and goes to the
+// thread's UncaughtExceptionHandler.
+public interface JobListener {
+
+    default void started(String jobId) {}
+
+    void finished(String jobId, JobOutcome outcome);
+
+    void failed(String jobId, Exception cause);
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/JobListener.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/JobListener.java)</sub>
+
+**Constraints.** Java 25, no executor: the worker owns exactly one platform thread it creates itself ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). It is a user (non-daemon) thread, because a half-written statement must not be abandoned by a JVM that decides to exit ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). Cancellation is by interruption only ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)); no `Thread.stop`, no `volatile` "stop" flag polled instead of the status. Jobs written by other teams are expected to follow one of [§4](#4-interruption-cooperative-cancellation-and-interruptedexception)'s two correct responses to `InterruptedException`; the worker relies on nothing more from them. The tests may not sleep to wait for a thread: they wait for a state or an event with a deadline (`ThreadStates`, Awaitility), and every timing assertion is a bound.
+
+**Acceptance criteria.**
+- [ ] (1) `start()` creates exactly one thread, a non-daemon platform thread named `report-worker-<n>` (each worker its own `n`); a second `start()`, while the worker runs or after it ended, throws `IllegalStateException` with a clear message and creates no thread (not the thread's own `IllegalThreadStateException`).
+- [ ] (2) `cancel()` interrupts the worker, and its thread ends within 2 s whatever the job is doing: sleeping, blocked in `take()`, or computing (the compute loop polls the status).
+- [ ] (3) After cancellation the interrupt status is never swallowed: a job that catches `InterruptedException` restores the flag, and the worker records the job as `CANCELLED`, not `FAILED`, with the status still set, and starts no further job.
+- [ ] (4) The clean-up runs exactly once for every job that started, cancelled or not, and never for a job that did not start.
+- [ ] (5) An exception in one job is reported to the listener with the job id, and the worker continues with the next job; an `Error` ends the worker and reaches the thread's `UncaughtExceptionHandler`.
+- [ ] (6) `awaitTermination(Duration)` returns `true` within its bound after `cancel()`, and `false`, without hanging, while the worker is still busy.
+
+<details><summary>Hint 1</summary>
+
+Draw the worker's loop and mark every way a job can end: it returns, it throws `InterruptedException`, it throws another `Exception`, it throws an `Error`, or it returns (or throws) after restoring the status. For each one, write down the outcome you want and whether the loop should go on. Then ask which single construct runs the clean-up on all five paths, and which of them must *not* be caught. The interrupt status is the only record of a cancel request that survives a job that caught the exception ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)): read it, do not clear it.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+`start()`, `cancel()` and `awaitTermination()` are called from other threads, so the field that holds the worker's thread is shared state, and "if not started yet, start" is a check-then-act ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). For the waiting side, look at what `join(Duration)` returns and what it does on a thread that never started ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)). For the thread's name and numbering, look at what `Thread.ofPlatform().name(prefix, start)` gives you and whether the builder can be shared between callers.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** The worker's loop is the code that owns the thread, so it is the one place that interprets the interrupt status. Each job runs inside one `try`/`catch`/`finally` that maps every way out to an outcome; the outcome decides whether the loop goes on. The public methods only create, interrupt and join the thread.
+
+1. **One thread, created once.** `start()` is `synchronized`: the null check on `thread` and the assignment are one atomic step, so two concurrent calls cannot both create a thread ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). The thread comes from a static `ThreadFactory` built by `Thread.ofPlatform().name("report-worker-", 1).daemon(false).factory()`. A `Thread.Builder` "is not thread safe", but the factory it returns "is safe for use by multiple concurrent threads", and `name(prefix, start)` appends a counter that grows with each thread created [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java); `newThread` "constructs a new unstarted `Thread`" [Src: JDK 25, java.util.concurrent.ThreadFactory](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadFactory.java), so the worker can attach its uncaught-exception handler before `start()`. A second call finds `thread` set and throws the worker's own `IllegalStateException`, which names the thread and says what to do instead; the JDK's `IllegalThreadStateException` would only say that some thread was already started ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)).
+2. **Cancel is one call.** `cancel()` calls `interrupt()` on the worker's thread and returns. It does not wait and does not touch the job: what happens next is the job's and the loop's decision ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)).
+3. **Every job end maps to an outcome.** In `execute(job)`:
+   - a normal return is `COMPLETED`, unless the status is set: the job restored it and returned early, so it is `CANCELLED`;
+   - `InterruptedException` is `CANCELLED`; catching it cleared the status, so the worker restores it *before* reporting anything ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception));
+   - any other `Exception` is `CANCELLED` if the status is set (a job that restored the status and wrapped the exception, or a channel closed by the interrupt), and otherwise `FAILED`, reported with the job id;
+   - an `Error` is not caught.
+4. **Clean-up in `finally`.** `job.cleanUp()` sits in the `finally` of that `try`, so it runs once on each of those paths, the `Error` included, and the `Error` then continues on its way.
+5. **The loop decides whether to go on.** Before each job, and after a `CANCELLED` outcome, the loop returns. It returns with the status still set: nothing after the loop may clear it, so any code that inspects the thread afterwards still sees the request. A `FAILED` job does not stop the loop.
+6. **An `Error` ends the thread through the handler.** It leaves `run()`, and the JVM hands the thread and the throwable to the thread's own handler, which `start()` set ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities); [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java)). The worker does not catch `Error`: an `OutOfMemoryError` or a broken invariant is not one job's problem, and carrying on would run the next statement on a JVM or a data set that is no longer sound.
+7. **Waiting with a bound.** `awaitTermination(timeout)` is `join(timeout)`, which "waits for this thread to terminate for up to the given waiting duration" and returns `true` if it terminated and `false` if not [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Its `InterruptedException` propagates: the shutdown code that waits may itself be cancelled. Before `start()`, both `cancel()` and `awaitTermination()` throw `IllegalStateException`: `join(Duration)` on an unstarted thread would throw `IllegalThreadStateException` ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)), and there is no thread to interrupt.
+
+```java
+package dev.interview.concurrency.m11.ex1;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.ThreadFactory;
+
+// Exercise 11.1's solution: runs a list of jobs, in order, on one named platform thread that the worker owns, and
+// stops them by interruption (M11 §4). The worker's loop is the code that owns the thread, so it is the one place
+// that reads the interrupt status and decides: an InterruptedException, or a job that returns or throws with the
+// status set, is CANCELLED; the status is restored before anything is reported, and no further job starts.
+public final class ReportWorker {
+
+    // A Thread.Builder is not thread safe; the factory it returns is, and it numbers the threads it creates.
+    private static final ThreadFactory THREADS =
+            Thread.ofPlatform().name("report-worker-", 1).daemon(false).factory();
+
+    private final List<Job> jobs;
+    private final JobListener listener;
+    private final Thread.UncaughtExceptionHandler crashHandler;
+    private Thread thread; // guarded by this
+
+    public ReportWorker(List<Job> jobs, JobListener listener, Thread.UncaughtExceptionHandler crashHandler) {
+        this.jobs = List.copyOf(jobs);
+        this.listener = listener;
+        this.crashHandler = crashHandler;
+    }
+
+    public synchronized Thread start() {
+        if (thread != null) {
+            throw new IllegalStateException(thread.getName() + " was already started; create a new ReportWorker");
+        }
+        Thread created = THREADS.newThread(this::runJobs);
+        created.setUncaughtExceptionHandler(crashHandler);
+        created.start();
+        thread = created;
+        return created;
+    }
+
+    // Asks the worker to stop; returns at once. The job in progress ends at its next blocking call or status check.
+    public void cancel() {
+        started().interrupt();
+    }
+
+    // true if the worker's thread has ended within the timeout, false if it is still running when the time is up.
+    public boolean awaitTermination(Duration timeout) throws InterruptedException {
+        return started().join(timeout);
+    }
+
+    private synchronized Thread started() {
+        if (thread == null) {
+            throw new IllegalStateException("the report worker has not been started");
+        }
+        return thread;
+    }
+
+    private void runJobs() {
+        for (Job job : jobs) {
+            if (cancelRequested() || runOne(job) == JobOutcome.CANCELLED) {
+                return; // the status stays set: nothing below this loop may clear it
+            }
+        }
+    }
+
+    private JobOutcome runOne(Job job) {
+        listener.started(job.id());
+        JobOutcome outcome = execute(job);
+        listener.finished(job.id(), outcome);
+        return outcome;
+    }
+
+    // Every way out of execute() passes through the finally block once. An Error is not caught: it leaves after the
+    // clean-up and reaches the thread's UncaughtExceptionHandler.
+    private JobOutcome execute(Job job) {
+        try {
+            job.execute();
+            return cancelRequested() ? JobOutcome.CANCELLED : JobOutcome.COMPLETED;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // catching it cleared the status: put it back first
+            return JobOutcome.CANCELLED;
+        } catch (Exception e) {
+            return cancelRequested() ? JobOutcome.CANCELLED : failed(job, e);
+        } finally {
+            job.cleanUp();
+        }
+    }
+
+    // A job that restored the status (and returned, or wrapped the exception) was cancelled, not completed or failed.
+    private static boolean cancelRequested() {
+        return Thread.currentThread().isInterrupted();
+    }
+
+    private JobOutcome failed(Job job, Exception cause) {
+        listener.failed(job.id(), cause);
+        return JobOutcome.FAILED;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/ReportWorker.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/ReportWorker.java)</sub>
+
+The lab's three kinds of job, one per way of being busy. The I/O job and the queue job let `InterruptedException` from `sleep` and `take` propagate; the compute job polls the status every 1,024 rounds and throws, exactly like `PrimeCounter` in [§4](#4-interruption-cooperative-cancellation-and-interruptedexception):
+
+```java
+package dev.interview.concurrency.m11.ex1;
+
+import java.time.Duration;
+
+// A job that waits on a slow dependency, simulated by sleep. It propagates InterruptedException: sleep wakes at once
+// when the worker is cancelled, with the status cleared, and the worker restores it.
+public record SimulatedIoJob(String id, Duration latency) implements Job {
+
+    @Override
+    public void execute() throws InterruptedException {
+        Thread.sleep(latency);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/SimulatedIoJob.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/SimulatedIoJob.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.ex1;
+
+import java.util.concurrent.BlockingQueue;
+import java.util.function.Consumer;
+
+// A job that waits for its input on a BlockingQueue. take() responds to interruption like sleep: it throws
+// InterruptedException with the status cleared, and this job lets it propagate.
+public record QueueJob(String id, BlockingQueue<String> inbox, Consumer<String> sink) implements Job {
+
+    @Override
+    public void execute() throws InterruptedException {
+        sink.accept(inbox.take());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/QueueJob.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/QueueJob.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.ex1;
+
+import java.util.function.LongConsumer;
+
+// A CPU-bound job. Nothing interrupts code that computes, so the loop asks every 1,024 rounds and, when asked to stop,
+// throws InterruptedException after Thread.interrupted() has cleared the status (the convention of M11 §4).
+public record ChecksumJob(String id, long rounds, LongConsumer result) implements Job {
+
+    private static final long POLL_MASK = 1023;
+
+    @Override
+    public void execute() throws InterruptedException {
+        long checksum = 17;
+        for (long round = 0; round < rounds; round++) {
+            if ((round & POLL_MASK) == 0 && Thread.interrupted()) {
+                throw new InterruptedException(id + " cancelled after " + round + " rounds");
+            }
+            checksum = 31 * checksum + (round ^ (round >>> 7));
+        }
+        result.accept(checksum);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/ChecksumJob.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/ChecksumJob.java)</sub>
+
+The test of criterion 3 runs three kinds of job that each meet the interrupt inside a one-hour `sleep`: the I/O job above, which propagates; one that restores the status and returns (code written against an interface that cannot declare the exception); and one that restores the status and wraps the exception in an `IllegalStateException`, like the adapter in [05 §9](05-java-lambdas-streams-optional.md#9-checked-exceptions-and-resources-in-lambdas-and-streams). The listener records the thread's interrupt status at the moment the worker reports the job finished:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/ReportWorkerTest.java
+    @ParameterizedTest(name = "[{index}] job {0}")
+    @MethodSource("cooperativeJobs")
+    @DisplayName("Ex11.1 · (3) a cancelled job is recorded CANCELLED, never FAILED, with the status still set,"
+            + " whether it propagates, restores and returns, or restores and wraps")
+    void cancellationIsNeverSwallowed(Function<String, Job> cooperativeJob) throws InterruptedException {
+        Thread thread = start(cooperativeJob.apply("job"), TestJobs.quick("next"));
+        ThreadStates.awaitState(thread, Thread.State.TIMED_WAITING);
+
+        worker.cancel();
+
+        assertThat(worker.awaitTermination(BOUND)).isTrue();
+        assertThat(listener.events()).containsExactly("started job", "job CANCELLED");
+        assertThat(listener.failures()).isEmpty();
+        assertThat(listener.interruptedWhenFinished("job")).isTrue();
+    }
+```
+
+**How each criterion is met.**
+- (1) `start()` checks and sets `thread` under the worker's lock and throws its own `IllegalStateException` on the second call. `startCreatesOneNamedThread` takes the set of live `report-worker-` threads before `start()` and asserts that exactly one new thread appears, named `report-worker-<digits>`, not a daemon, not virtual; a second `start()` throws `IllegalStateException` (exactly that class) with the message `report-worker-<n> was already started; create a new ReportWorker` and adds no thread; after the worker ended, `start()` still throws. `eachWorkerGetsItsOwnNumber` asserts that a second worker's number is larger [Lab: ReportWorkerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/ReportWorkerTest.java).
+- (2) `cancelEndsTheWorkerWhateverTheJobDoes` runs once per kind of job (the one-hour `sleep`, `take()` on an empty queue, a checksum over `Long.MAX_VALUE` rounds): it waits until the listener reports the job started, cancels, and asserts that `awaitTermination(2 s)` returns `true`, that less than 2 s passed, and that the events are exactly `started busy`, `busy CANCELLED`. `blockingJobsAreBlockedWhenCancelled` makes sure the interrupt really meets a blocked thread, by waiting for `TIMED_WAITING` (the `sleep`) and `WAITING` (the `take`) before cancelling, and `computeJobFinishesWhenLeftAlone` shows the compute job completes when nobody cancels it [Lab: ReportWorkerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/ReportWorkerTest.java).
+- (3) `cancellationIsNeverSwallowed` (above) asserts, for each of the three kinds of job, the events `started job`, `job CANCELLED`, no failure reported, the status `true` when the worker reported the job, and the next job never started [Lab: ReportWorkerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/ReportWorkerTest.java).
+- (4) `cleanUpRunsOncePerStartedJob` (20 repetitions) runs a job that completes, one that fails, one blocked in `take()` that is cancelled, and one that never starts, each wrapped in `CountingJob`, a Decorator that counts `cleanUp()` calls; it asserts the counts 1, 1, 1, 0 and the exact event sequence. `cleanUpRunsOnceWhenCancelRaces` (20 repetitions) cancels four short compute jobs right after `start()`, so the interrupt lands before, during or between jobs, and asserts the permitted outcomes only: every job the listener saw start was cleaned up once, every other job zero times, and none is `FAILED` [Lab: ReportWorkerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/ReportWorkerTest.java).
+- (5) `failureIsReportedAndTheWorkerContinues` asserts that the `IOException` of job `r-2` reaches `failed("r-2", cause)` (the same instance), that `r-3` runs and completes after it, and that the handler received nothing. `errorEndsTheWorker` asserts that an `AssertionError` thrown by `r-2` reaches the `UncaughtExceptionHandler` with the worker's own thread, that `r-2` was cleaned up once, that `r-3` never started, and that the listener reported no failure [Lab: ReportWorkerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/ReportWorkerTest.java).
+- (6) `awaitTerminationIsBounded` asserts that, with the worker in a one-hour `sleep`, `awaitTermination(200 ms)` returns `false` after at least 200 ms and less than 2 s, and that after `cancel()` `awaitTermination(2 s)` returns `true`. `notStartedWorkerRefusesToWait` asserts that both methods throw `IllegalStateException` before `start()` instead of waiting [Lab: ReportWorkerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/ReportWorkerTest.java).
+
+Every test also stops its worker in an `@AfterEach` (cancel, then a bounded wait that must return `true`), so no test leaves a user thread behind for the next one. The whole class (55 test runs with the repetitions) was green in 3 of 3 runs (2026-12-20, JDK 25.0.5.1).
+
+**Alternative approach:** submit the jobs to `Executors.newSingleThreadExecutor(factory)` with the same named, non-daemon factory, cancel with `shutdownNow()` (which interrupts the running task and returns the list of tasks "that were awaiting execution") and wait with `awaitTermination(timeout, unit)` [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java); a single job can be cancelled with `Future.cancel(true)`, which asks that "the thread executing this task should be interrupted" [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java). The job-level code (the `try`/`catch`/`finally` that maps outcomes) stays the same; it moves into a task wrapper. **Trade-offs:** the executor gives queueing, a list of unstarted work on cancel and reuse of the thread, and it is what production code should use ([13](13-concurrency-executors-and-completablefuture.md)). It also changes two behaviors this exercise is about: an `Error` thrown by a task submitted with `submit()` is caught by `FutureTask.run` (`catch (Throwable ex)` → `setException`) and stored in its `Future`, so it never reaches the thread's handler [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java), and a pool's worker clears a task's leftover interrupt status before it runs the next task unless the pool is stopping [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java), so the "status still set at the end" evidence of criterion 3 belongs to the task, not to the thread ([06 §5](06-java-exceptions-strings-io.md#5-exceptions-at-boundaries-and-uncaught-exceptions) has the `execute` vs `submit` difference). The hand-written worker shows the mechanism the executor hides.
+
+A second design choice is visible in criterion 3: a job that returns normally while the status is set counts as `CANCELLED`. The worker cannot tell "finished, and then the cancel arrived" from "stopped early and restored the status", because both leave a normal return and a set status. Recording `CANCELLED` errs on the safe side: an operator re-runs a statement that may have been complete, rather than trusting one that may be half-written. A job whose partial result is dangerous should say so explicitly, by throwing.
+
+**Interviewer follow-ups.**
+- *"Why not a `volatile boolean cancelled` that the jobs check?"* A flag reaches only code that reads it. A job asleep in `sleep` or parked in `take()` does not read anything until it wakes, so it would wait out its full sleep or block forever on an empty queue; `interrupt()` wakes both at once ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)). The flag is still useful *next to* the interrupt when the worker must pass a reason ("cancelled by operator 42"); the interrupt itself is a happens-before edge, so a reason written to a plain field before `interrupt()` is visible to the worker once it sees the interrupt ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception), [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)).
+- *"Now one job reads from a classic `java.net.Socket`. Does `cancel()` still work?"* Not on a platform thread: an interrupt does not unblock a classic socket read ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)). Give such jobs a way to abort their resource, for example an optional `abort()` method on `Job` that `cancel()` calls after `interrupt()`, which closes the socket the way `SocketLineReader.cancel()` does in [§4](#4-interruption-cooperative-cancellation-and-interruptedexception); the read then fails with an `IOException`, which the worker sees with the status set and records as `CANCELLED`. `abort()` runs on the canceller's thread, so it must be safe to call concurrently with the job. Set a read timeout as well, so a silent peer cannot hold the worker even without a cancel.
+- *"Why is the worker's thread not a daemon? It would never block JVM shutdown."* That is the problem: a JVM whose other user threads end would exit in the middle of a statement, and a daemon thread that is still running when the JVM terminates stops without running its `finally` blocks ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). Making it a user thread puts the decision where it belongs: shutdown code calls `cancel()` and then `awaitTermination` with a bound, and decides what to do if it returns `false`.
+- *"`awaitTermination` returned `false` during shutdown. Now what?"* The worker ignored the interrupt (a job that swallowed it, or a non-interruptible call). Take a thread dump to see where `report-worker-<n>` is stuck ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), log it, and let the process exit if it must; the dump usually shows a `catch` that logs and goes back to sleep ([Q11.10](#q11-10)). Fix the job; do not reach for a forced stop, which Java no longer has ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)).
+
+**Tests:** [ReportWorkerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/ReportWorkerTest.java) (criteria 1 to 6), with the test-side helpers [RecordingListener](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/RecordingListener.java), [CountingJob](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/CountingJob.java), [CapturingHandler](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/CapturingHandler.java) and [TestJobs](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/TestJobs.java).
+
+</details>
+
 <!-- /TASK: EX-M11-01 -->
 
 <!-- TASK: EX-M11-02 -->

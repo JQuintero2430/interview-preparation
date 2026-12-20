@@ -2657,11 +2657,11 @@ Appended by PLAN-M11 (S20261216-1801-claudecode-cloud). Plan: [M11](modules/M11.
 - Done by: S20261220-1201-claudecode-cloud (main session)
 
 ### EX-M11-01 · M · Ex11.1 · A cancellable worker
-- Status: `todo` · Deps: SEC-M11-02, -03, -04 · needs: none
+- Status: `done` · Deps: SEC-M11-02, -03, -04 · needs: none
 - Files touched: `modules/11-concurrency-threads-and-jmm.md` (region `EX-M11-01`), lab `m11/ex1/**` (main: starting code if any, and the solution; test: one test per criterion), `SOURCES.md`
 - Inputs: [M11](modules/M11.md) §6 row Ex11.1; STYLE-GUIDE §7.1, §7.5, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it uses.
 - Acceptance: QUALITY-BAR E1 anatomy; every M11 §6 criterion has a test `@DisplayName("Ex11.1 · …")` and every such test maps to a criterion (E2); concurrency criteria asserted as invariants over repeated runs (green 3 of 3) or bounded waits, never as one interleaving; the solution follows STYLE-GUIDE §7.1 (E4); Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: 
+- Done by: S20261220-1801-claudecode-cloud (main session)
 
 ### EX-M11-02 · M · Ex11.2 · A bounded buffer with `wait` and `notifyAll`
 - Status: `todo` · Deps: SEC-M11-06, -07 · needs: none
