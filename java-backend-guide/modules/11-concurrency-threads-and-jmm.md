@@ -3945,27 +3945,498 @@ The fifth way to pause, `LockSupport.park`, sits under every lock and queue in `
 <!-- TASK: QB-M11-02 -->
 <a id="q11-09"></a>
 ### Q11.09 · Concept · The interruption protocol: what `interrupt()` does to a running, sleeping, waiting and I/O-blocked thread
+<!-- ledger: core-java-240-04-43, core-java-pdf-03-08 -->
+
+An interviewer asks: "What actually happens when one thread calls `interrupt()` on another? Walk me through four cases: the target is computing, sleeping, waiting in `wait()`, or blocked reading a socket. And what should the target do when it notices?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `interrupt()` does not stop anything. It sets the target's *interrupt status* (a boolean flag) and wakes the target if it is in one of the calls built to respond. A thread that is computing keeps computing; the flag waits until the code reads it with `isInterrupted()`. A thread in `sleep`, `join` or `wait` wakes up and throws `InterruptedException` from that call, with the flag cleared; from `wait` it first has to re-acquire the monitor. A platform thread blocked in a read on a classic `java.net.Socket` does not wake at all; closing the socket does. Interruption is a request, and the target decides where to stop: it either propagates `InterruptedException` or restores the flag with `Thread.currentThread().interrupt()` and returns. Swallowing it loses the request.
+
+**Full explanation.** The JLS defines the action in two parts: the target's interruption status is set to true, and if the target is in some object's wait set, it is removed from it so that it can resume [Doc: JLS 25 §17.2.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.3). Everything else follows from which calls watch that flag ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception) has the mechanism, including the three per-thread events HotSpot unparks):
+
+| The target is | What it sees | Flag afterwards | Basis |
+|---|---|---|---|
+| computing (a loop, no blocking call) | nothing, until it calls `isInterrupted()` | set, until read | [Lab: CancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/CancellationTest.java) |
+| in `Thread.sleep` | `InterruptedException` ("sleep interrupted") at once | cleared | [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java) |
+| in `t.join()` | `InterruptedException` at once | cleared | [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java) |
+| in `obj.wait()` | leaves the wait set, re-acquires `obj`'s monitor (`BLOCKED` while another thread holds it), then `InterruptedException` | cleared | [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java) |
+| reading an `InterruptibleChannel` (`SocketChannel`, `FileChannel`, `Pipe`) | the channel is closed; `ClosedByInterruptException` | set | [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java) |
+| reading a classic `Socket`, on a platform thread | nothing; still blocked | set, unread | [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java) |
+| `BLOCKED` entering a `synchronized` block | nothing; it enters when the monitor is free | set, unread | [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java) |
+
+The `Thread.interrupt` Javadoc lists the same cases: for `wait`, `join` and `sleep`, "its interrupt status will be cleared and it will receive an `InterruptedException`"; for an `InterruptibleChannel` the channel is closed and the status set; otherwise the status is simply set [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). Three points answer the source errors around this question:
+
+- **The exception comes from the blocking call, at once.** An interrupted sleeper does not "go to a ready state and get the exception later"; `sleep` itself returns by throwing, and Java has no "ready" state ([Q11.07](#q11-07)). In the lab, the sleeper, the joiner and the queue taker each ended within 2 s of the interrupt with `InterruptedException` and the flag `false` [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). The only delay is `wait`'s re-acquisition of the monitor: "this wait will, after re-locking m's monitor, throw `InterruptedException`" [Doc: JLS 25 §17.2.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.3).
+- **The flag works before the call too.** A thread interrupted *before* it calls `sleep` throws as soon as it does: in the lab `sleep(Duration.ofHours(1))` on an already interrupted thread throws at once [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). So an interrupt is never lost just because it arrived between two blocking calls, as long as nobody clears the flag.
+- **Classic socket I/O is the big exception.** In the lab a platform thread blocked in a loopback socket `read` was still blocked 300 ms after `interrupt()`, and closing the socket from another thread ended the read with an `IOException` within 2 s [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java). Code that talks to a peer over a classic socket needs a read timeout (`Socket.setSoTimeout`) or a cancel that closes the socket [Src: JDK 25, java.net.Socket](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/net/Socket.java); on a virtual thread the same read is interruptible ([14](14-concurrency-virtual-threads.md)).
+
+What the target does next is the protocol. By the time a `catch (InterruptedException e)` runs, the flag is already cleared, so the exception is the only evidence left [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). The two correct responses are: declare `throws InterruptedException` and let it propagate, so every caller knows the method can be cancelled; or, where the signature cannot declare it (`Runnable.run`, a callback), call `Thread.currentThread().interrupt()` to restore the flag and return. In the lab, a `Runnable` that restores the flag leaves `isInterrupted()` true for the code that owns the thread, and one that swallows the exception leaves it false [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). The calling thread also gets a memory guarantee: the interrupt "synchronizes-with any point where any other thread (including T2) determines that T2 has been interrupted" [Doc: JLS 25 §17.4.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.4), so a reason written to a plain field before `interrupt()` is visible to the target once it sees the interrupt ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)).
+
+**Follow-ups an interviewer will ask.**
+- *`isInterrupted()` or `Thread.interrupted()`?* `isInterrupted()` reads any thread's flag and leaves it alone; the static `Thread.interrupted()` reads the current thread's flag and clears it, so a second call returns `false` [Lab: InterruptStatusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/InterruptStatusTest.java). Use `Thread.interrupted()` only right before you throw `InterruptedException` yourself, as `AbstractQueuedSynchronizer.acquireInterruptibly` does ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)).
+- *How often should a computing loop check?* Often enough for the cancel latency you need. [§4](#4-interruption-cooperative-cancellation-and-interruptedexception)'s `PrimeCounter` checks every 1,024 candidates and stops within 2 s of the interrupt; a loop that never checks ran a million more iterations after it [Lab: CancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/CancellationTest.java).
+- *What does `Future.cancel(true)` or `shutdownNow()` do to a running task?* They interrupt the thread running it, nothing more: `cancel(true)` means "the thread executing this task should be interrupted" [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java). A task that ignores the flag runs on, which is [Q11.10](#q11-10)'s incident; pools are [13](13-concurrency-executors-and-completablefuture.md)'s subject.
+- *Can you interrupt a thread that is `BLOCKED` on a `synchronized` block?* You can set its flag, but it keeps waiting for the monitor and enters later with the flag set [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). `ReentrantLock.lockInterruptibly()` is the lock you can abandon ([12](12-concurrency-locks-atomics-collections.md)).
+
+**Trap to avoid.** Saying "`interrupt()` stops the thread" or "the interrupted thread gets the exception when it next runs". The method sets a flag and wakes a few kinds of blocking call; a computing thread or a thread in classic socket I/O carries on until its own code reacts.
+
+</details>
 
 <a id="q11-10"></a>
 ### Q11.10 · Production scenario · Bug hunt · The Cancel button does nothing: a worker catches `InterruptedException`, logs it and keeps going
 
+An interviewer frames it: "Our reporting service runs CSV exports on a pool of four threads. The Cancel button calls `future.cancel(true)` on the export's `Future`, gets `true`, and the UI says 'cancelled'. But the database team says cancelled exports keep running their queries to the end, the export pool is often full, and new exports wait minutes in the queue. The logs are full of `export interrupted at page …, continuing`. Here is the export loop. What is wrong, how do you prove it, and how do you fix it?"
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_10.java
+    public static final class SwallowingExport implements Runnable {
+
+        private final IntConsumer writePage;
+        private final int pages;
+        private final Duration throttle;
+        private final Consumer<String> log;
+
+        @Override
+        public void run() {
+            for (int page = 1; page <= pages; page++) {
+                writePage.accept(page);
+                try {
+                    Thread.sleep(throttle);
+                } catch (InterruptedException e) {
+                    log.accept("export interrupted at page " + page + ", continuing");
+                }
+            }
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `cancel(true)` only interrupts the thread running the export. The interrupt arrives while the loop sleeps between pages, `sleep` throws `InterruptedException` and clears the interrupt flag, and the `catch` logs it and starts the next page. The request is gone: the `Future` reports cancelled, but the thread writes every remaining page. Confirm it with a thread dump (export threads still alive, between `sleep` and the JDBC read) and the log line. Fix: let `InterruptedException` end the loop and restore the flag at the `Runnable` boundary; give the query a timeout, because a blocked database read does not respond to interrupts; and alert on cancelled jobs that are still running.
+
+**Full explanation.** Work through it as an incident.
+
+1. **What the symptoms say.** `cancel(true)` returned `true`, so the `Future` changed state; the work did not stop, so the thread running it ignored the request. `cancel(true)` asks for nothing more than an interrupt: "the thread executing this task should be interrupted" [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java). The "continuing" log line names the place the request was lost.
+2. **Hypotheses, most likely first.** (a) The export catches `InterruptedException` and carries on. (b) The thread is stuck in a call that ignores interrupts, such as a database read over a classic socket, and would stop only after it returns. (c) `cancel` is called on a different `Future` from the one running (a wrapper, or a retry that resubmitted the job). The log line already points at (a); (b) often hides behind it.
+3. **Evidence.** A thread dump of a pod with cancelled exports ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)): the export threads are alive, alternating between `TIMED_WAITING (sleeping)` in `SwallowingExport.run` and `RUNNABLE` in the driver's socket read. Two dumps a few seconds apart show the same export threads still busy, and the export's progress log keeps advancing for a job the UI cancelled. The log shows one "interrupted, continuing" line per cancel, followed by more pages. In the lab, the export kept writing pages after `cancel(true)` returned `true` and `isCancelled()` reported `true`, and logged exactly that line [Lab: Q11OutputsTest.q11_10_swallowing](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java).
+4. **Why the catch defeats it.** `sleep` throws `InterruptedException` and clears the interrupt status before the `catch` runs [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java), so after the log line nothing records that a stop was asked for. The next `sleep` blocks normally, and the pool's own `shutdownNow()` at deploy time is swallowed the same way ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception) has the protocol).
+5. **Fix.** Make the pause propagate `InterruptedException` out of the page loop, and at `run()`, which cannot declare it, restore the flag and stop (Code below). Do not report the cancellation as a failure. In the lab, the fixed export stopped within 2 s of `cancel(true)`, at most one page after it, and logged `export cancelled: sleep interrupted` [Lab: Q11OutputsTest.q11_10_cancellable](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Then close hypothesis (b): the database read does not respond to an interrupt on a platform thread ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)), so set a query timeout, which makes the driver give up and throw `SQLTimeoutException` when "the limit is exceeded", or call `Statement.cancel()`, which "can be used by one thread to cancel a statement that is being executed by another thread", if the driver supports it [Src: JDK 25, java.sql.Statement](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.sql/share/classes/java/sql/Statement.java).
+6. **Prevention and monitoring.** A review rule (and a static-analysis check) against `catch (InterruptedException e)` blocks that neither rethrow nor call `interrupt()`; a metric for "cancelled jobs still running N seconds after cancel" next to the pool's active-thread and queue-size metrics; and a test like the lab's for every long-running task: cancel it, and assert it ends within a bound.
+
+**Code.** The fixed export. The approach: the loop's method declares `InterruptedException`, so the pause can end it, and only the `Runnable` boundary catches it.
+
+1. `writeAll()` writes a page and pauses; it has no `catch`, so an interrupt during the pause, or one already pending when the pause starts, ends the loop.
+2. `run()` catches `InterruptedException`, restores the flag for the pool, and logs a cancellation, not an error.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_10.java
+    public static final class CancellableExport implements Runnable {
+
+        private final IntConsumer writePage;
+        private final int pages;
+        private final Duration throttle;
+        private final Consumer<String> log;
+
+        @Override
+        public void run() {
+            try {
+                writeAll();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt(); // run() cannot rethrow: keep the request visible to the pool
+                log.accept("export cancelled: " + e.getMessage());
+            }
+        }
+
+        private void writeAll() throws InterruptedException {
+            for (int page = 1; page <= pages; page++) {
+                writePage.accept(page);
+                Thread.sleep(throttle); // throws at once if the status is already set
+            }
+        }
+    }
+```
+
+If a page took long to write, the loop would also check `Thread.currentThread().isInterrupted()` inside the page, as [§4](#4-interruption-cooperative-cancellation-and-interruptedexception)'s `PrimeCounter` does. [Exercise 11.1](#ex11-1) builds a worker that combines both.
+
+**Follow-ups an interviewer will ask.**
+- *`cancel(true)` returned `true`. Doesn't that prove the job stopped?* No. The return value only says the `Future` moved to the cancelled state; the Javadoc warns that it "does not necessarily indicate whether the task is now cancelled" and that an in-progress task is only "interrupted in an attempt to stop the task" [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java). The lab's swallowing export shows `isCancelled()` true while it keeps writing [Lab: Q11OutputsTest.q11_10_swallowing](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java).
+- *Why not catch `InterruptedException` and just `return`?* It stops this task, but the flag stays cleared, so the pool thread, or a caller further up that also blocks, never learns of the request. Restoring the flag costs one line and keeps the request visible ([Q11.09](#q11-09)).
+- *The service layer wraps everything in `catch (Exception e)` and retries. What happens?* The same bug in a wider net: `InterruptedException` is an `Exception`, so a cancel is retried as a transient failure. Catch the specific exceptions you can handle; [Q06.14](06-java-exceptions-strings-io.md#q06-14) covers the service-layer version.
+- *How would you make cancel instant for the export's database read?* Cancel the statement (`Statement.cancel()`) from the cancelling thread, or run the read with a query timeout; an interrupt alone does not reach a platform thread blocked in a classic socket read [Lab: BlockingCallsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s04/BlockingCallsTest.java).
+
+**Trap to avoid.** Logging `InterruptedException` and carrying on, or "fixing" it with `catch (InterruptedException ignored) {}`. Either one throws away the cancellation, and the bug only shows at the worst times: on cancel, on shutdown and during deploys.
+
+</details>
+
 <a id="q11-11"></a>
 ### Q11.11 · Concept · `stop`, `suspend`, `resume` and `ThreadGroup`: why they were unsafe, what they do in Java 25, and what replaced them
+<!-- ledger: core-java-pdf-01-27, core-java-240-05-07 -->
+
+An interviewer asks: "Old code calls `Thread.stop()` to kill a stuck worker and `suspend()`/`resume()` to pause one, and some of it does that to a whole `ThreadGroup`. Why were these deprecated, what happens if you call them on Java 25, and what do you use instead?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `stop()` made the target throw `ThreadDeath` wherever it happened to be, and the exception released every monitor the thread held, so objects it was halfway through changing became visible to other threads in a broken state. `suspend()` froze a thread with its locks held, so any thread that needed one of those locks, including the one meant to call `resume()`, could deadlock. `ThreadGroup` offered the same operations for whole groups. In Java 25, `Thread.stop()` compiles with a removal warning and always throws `UnsupportedOperationException`; `suspend()`, `resume()` and `ThreadGroup.stop()`/`suspend()`/`resume()` no longer exist. The replacements are interruption (plus a flag the target checks), closing the resource a thread is blocked on, waiting on a condition instead of suspending, and an `ExecutorService` to own and shut down a set of threads.
+
+**Full explanation.** Both methods failed for the same reason: one thread acted on another at an arbitrary point, without the target's cooperation.
+
+- **`stop`.** "Stopping a thread caused it to unlock all the monitors that it had locked (as a natural consequence of the `ThreadDeath` exception propagating up the stack). If any of the objects previously protected by these monitors were in an inconsistent state, the damaged objects became visible to other threads, potentially resulting in arbitrary behavior" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). A transfer stopped between the debit and the credit leaves the money gone, and nothing reports it. Catching `ThreadDeath` to repair the damage did not work, because it could be thrown anywhere, including inside the repair ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception) quotes the deprecation page).
+- **`suspend` and `resume`.** A suspended thread kept its monitors; "if the thread that would resume the target thread attempts to lock this monitor prior to calling resume, deadlock results" [Doc: Java Thread Primitive Deprecation, Java SE 8](https://docs.oracle.com/javase/8/docs/technotes/guides/concurrency/threadPrimitiveDeprecation.html).
+- **`ThreadGroup`.** It "provided a way in early Java releases to group threads and provide a form of *job control* for threads" [Src: JDK 25, java.lang.ThreadGroup](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadGroup.java). The job control was `stop`, `suspend` and `resume` applied to every thread in the group, so it inherited both flaws, and its access checks relied on the Security Manager, which is gone ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)).
+
+What each does on Java 25:
+
+| API | Java 25 | Basis |
+|---|---|---|
+| `Thread.stop()` | [Deprecated for removal since Java 18 — use interrupt()]; compiles with a removal warning, always throws `UnsupportedOperationException`, and the target is untouched | [Lab: Q11OutputsTest.q11_11_stop](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java), [Doc: JDK 20 release notes](https://www.oracle.com/java/technologies/javase/20-relnote-issues.html) |
+| `Thread.suspend()`, `resume()` | [Removed in Java 23]; source code fails with "cannot find symbol"; old bytecode throws `NoSuchMethodError` when the call runs | [Lab: Q11OutputsTest.q11_11_removed](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java), [Doc: JDK 23 release notes](https://www.oracle.com/java/technologies/javase/23-relnote-issues.html) |
+| `ThreadGroup.stop()`, `suspend()`, `resume()` | [Removed in Java 23]; "cannot find symbol" | [Lab: Q11OutputsTest.q11_11_removed](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java), [Doc: JDK 23 release notes](https://www.oracle.com/java/technologies/javase/23-relnote-issues.html) |
+| `ThreadGroup.destroy()`, `setDaemon()` | deprecated for removal since 16; `destroy()` "does nothing", and the group's daemon status "is not used for anything" | [Src: JDK 25, java.lang.ThreadGroup](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadGroup.java) |
+| `ThreadGroup.interrupt()` | still works: interrupts every live platform thread in the group and its subgroups | [Lab: Q11OutputsTest.q11_11_groupInterrupt](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java) |
+
+The last row is telling: the one group operation that survived is the cooperative one. The Javadoc of `stop()` still describes the replacement: "code that simply modifies some variable to indicate that the target thread should stop running. The target thread should check this variable regularly … If the target thread waits for long periods (on a condition variable, for example), the `interrupt` method should be used to interrupt the wait" [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). In practice:
+
+- *Instead of `stop`*: `interrupt()`, handled by the target at a point where its data is consistent ([Q11.09](#q11-09)), plus a `volatile` flag if the target must also learn why ([§9](#9-volatile-visibility-and-ordering-without-atomicity)); for a thread blocked in classic socket I/O, close the socket ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)).
+- *Instead of `suspend`/`resume`*: a state the target checks and waits on while holding no other lock, with `wait`/`notifyAll` ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)) or a lock and condition ([12](12-concurrency-locks-atomics-collections.md)).
+- *Instead of `ThreadGroup` job control*: an `ExecutorService` that owns its threads, with `shutdown`, `shutdownNow` and `awaitTermination` ([13](13-concurrency-executors-and-completablefuture.md)); structured concurrency [Preview in Java 25, JEP 505] will group the subtasks of one operation, and this guide teaches it once it is final ([14](14-concurrency-virtual-threads.md)) [Doc: JEP 505](https://openjdk.org/jeps/505).
+
+The release-by-release timeline is in [07 §10](07-java-modern-language-features.md#10-migration-paths-from-java-8-to-25), with a lab that runs an old `Worker` compiled for Java 21 on Java 25.
+
+**Follow-ups an interviewer will ask.**
+- *A dependency compiled years ago calls `Thread.suspend()`. Does the application start on Java 25?* Yes: the class loads, and the call fails with `NoSuchMethodError` only when that code path runs [Doc: JDK 23 release notes](https://www.oracle.com/java/technologies/javase/23-relnote-issues.html); 07's lab shows it ([07 §10](07-java-modern-language-features.md#10-migration-paths-from-java-8-to-25)). Scan JARs with `jdeprscan --for-removal` before upgrading.
+- *What if a thread is truly stuck in code that never checks for interruption, such as a third-party library loop?* Inside one JVM there is no safe way to stop it. Run that work where it can be killed as a whole: a separate process, or a container the orchestrator restarts, and set timeouts on everything it waits for.
+- *Why is `ThreadDeath` relevant to `catch (Throwable t)`?* Under the old `stop()`, a broad `catch (Throwable t)` could swallow `ThreadDeath` and keep the thread running half-broken. `ThreadDeath` is [Deprecated for removal since Java 20] together with the degrading of `stop()` [Doc: JDK 20 release notes](https://www.oracle.com/java/technologies/javase/20-relnote-issues.html), so new code never sees it.
+- *What is left of `ThreadGroup` that matters?* Every platform thread still belongs to one, and a group caps the priority of its threads ([Q11.06](#q11-06)); an exception that escapes `run()` of a thread with no handler of its own goes to its group's `uncaughtException`, which passes it to the default handler or prints the trace ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). New code should not create groups.
+
+**Trap to avoid.** Answering "`stop()` is deprecated, so it still works but is discouraged". On Java 25 it throws `UnsupportedOperationException` every time, and `suspend()`/`resume()` do not exist at all.
+
+</details>
 
 <a id="q11-12"></a>
 ### Q11.12 · Output · Two threads increment a shared `int` 10,000 times each: what can it print, and why?
+<!-- ledger: honeywell-optum-md-01-25 (secondary: honeywell-optum-md-01-74) -->
+
+This program runs in a fresh JVM. `twoThreads` starts two platform threads, releases them together with one latch, lets each run the given increment 10,000 times, and joins both. The three counters are a plain `int` field, an `int` changed only inside a `synchronized` method, and an `AtomicInteger`. What can the three lines show?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_12.java
+    public static void main(String[] args) throws InterruptedException {
+        Totals totals = countOnce();
+        System.out.println("plain int: " + totals.plain());
+        System.out.println("synchronized: " + totals.locked());
+        System.out.println("AtomicInteger: " + totals.atomic());
+    }
+
+    public static Totals countOnce() throws InterruptedException {
+        Counters counters = new Counters();
+        twoThreads(() -> counters.plain++);
+        twoThreads(counters::incrementLocked);
+        twoThreads(counters.atomic::incrementAndGet);
+        return new Totals(counters.plain, counters.lockedTotal(), counters.atomic.get());
+    }
+
+    public record Totals(int plain, int locked, int atomic) {}
+
+    private static final class Counters {
+        int plain;
+        private int locked;
+        final AtomicInteger atomic = new AtomicInteger();
+
+        synchronized void incrementLocked() {
+            locked++;
+        }
+
+        synchronized int lockedTotal() {
+            return locked;
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The last two lines are always exact; the first is one value from a permitted range:
+
+```text
+plain int: N        (any run: 2 ≤ N ≤ 20000; often well below 20000)
+synchronized: 20000
+AtomicInteger: 20000
+```
+
+`counters.plain++` is a read, an add and a write, and two threads can interleave those steps so that both write the same value: each such collision loses an increment. No interleaving can add more than one per increment, so the total never exceeds 20,000. The `synchronized` method makes each increment run whole under one monitor, and `incrementAndGet` is a single atomic operation, so neither loses anything.
+
+**Full explanation.** The lab runs the class in a child JVM and asserts the exact second and third lines and the range of the first; a repeated in-process test asserts the same over 20 more runs [Lab: Q11OutputsTest.q11_12](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java).
+
+- **Why updates are lost.** The JLS defines `x++` as two steps on the variable: "the value 1 is added to the value of the variable and the sum is stored back into the variable" [Doc: JLS 25 §15.14.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.14.2); in bytecode it is `getfield`, `iadd`, `putfield`, with the value held in the thread's own frame in between [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java). If thread A reads 41 and thread B reads 41 before A writes, both write 42. That is a *lost update*, the read-modify-write shape of [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write).
+- **Why the upper bound is 20,000.** Every write stores one more than a value that a read returned, and there are 20,000 writes in total, each building on at most all the increments before it; no interleaving manufactures an extra increment.
+- **Why the lower bound is 2, not 0 or 1.** `main` reads the field after `join`, so every write of both threads happens-before that read. The JLS lets a read see a write only if there is "no intervening write w' to v (i.e. no write w' to v such that hb(w, w') and hb(w', r))" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Within one thread, program order is happens-before order ("if x and y are actions of the same thread and x comes before y in program order, then hb(x, y)"), so `main` can only see one of the two threads' *last* writes. A thread's last increment reads the field after that same thread's earlier writes, so it cannot read the initial 0 and reads at least 1; its write is at least 2. Values between are timing: a run that is never interrupted mid-increment gives 20,000.
+- **What a real run shows.** As an observation, not a guarantee: five runs of the class on 2026-12-20 (JDK 25.0.5.1, a 4-CPU Linux container) printed `plain int:` values from 10,769 to 15,926, and the other two lines exactly. On another machine, or with the JIT compiler choosing to keep the field in a register for the whole loop, the number can be different, including exactly 20,000. That is why the lab asserts the range and never a loss ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) reports the same pattern: losses in early rounds, none later in the same JVM).
+- **Why the fixes are exact.** `incrementLocked` and `lockedTotal` take the `Counters` object's monitor, so the read-add-write of one thread cannot interleave with the other's, and each unlock happens-before the next lock of the same monitor, so each increment sees the previous one [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). `AtomicInteger.incrementAndGet` "atomically increments the current value, with memory effects as specified by `VarHandle#getAndAdd`" [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java); how it does that without a lock (a compare-and-swap in a loop, or one hardware instruction) is [12](12-concurrency-locks-atomics-collections.md)'s.
+
+Making the field `volatile` would not help: `volatile` orders and publishes each read and write, but `count++` is still two accesses with a gap between them ([§9](#9-volatile-visibility-and-ordering-without-atomicity), [Q11.22](#q11-22)).
+
+**Follow-ups an interviewer will ask.**
+- *Your unit test of this counter passes every time. Is it correct?* A test on one thread never interleaves, and a test on two threads may not overlap on a given machine; passing proves nothing about a race. [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) explains why the lab only asserts permitted sets for racy code, and fixes the design instead of testing for the bug.
+- *The same thing happens with a payment: a retried request charges a customer twice. Is the fix `synchronized`?* No. The two attempts usually run on different instances, so no JVM lock sees both; a duplicate payment is fixed with an idempotency key stored with the payment, and a lost update in the database with row locks or an atomic `UPDATE` ([54](54-architect-production-scenarios.md), [17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks)).
+- *Which fix would you choose for a hot hit counter?* An atomic class: one operation, no monitor. For a statistics counter that many threads update, `LongAdder` keeps "one or more variables that together maintain an initially zero `long` sum", grows that set when updates are contended, and adds them up in `sum()` [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java) ([12](12-concurrency-locks-atomics-collections.md)).
+- *Is this a race condition or a data race?* Both: the result depends on timing, and the two threads' writes to `plain` are conflicting accesses with no happens-before between them. [Q11.13](#q11-13) shows that either can exist without the other.
+
+**Trap to avoid.** Answering "it prints 20,000" or "it prints some number below 20,000". The correct answer is a range: never more than 20,000, often less, sometimes exactly 20,000, and the only safe statement about one run is the range.
+
+</details>
 
 <a id="q11-13"></a>
 ### Q11.13 · Difference · Race condition vs data race: why a program can have either one without the other
+<!-- ledger: honeywell-optum-md-01-25 -->
+
+An interviewer asks: "People use 'race condition' and 'data race' as if they meant the same thing. Do they? Give me an example of a race condition without a data race, and a data race that never produces a wrong result. If my code has no data races, is it thread-safe?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** They are different. A **race condition** is a logic bug: the program's result depends on the timing or interleaving of threads. A **data race** is a term the JLS defines: two accesses to the same variable, at least one a write, that are not ordered by happens-before. A check-then-act over a `ConcurrentHashMap` (`get`, then `put`) has a race condition but no data race, because every map operation is properly synchronized. A plain `boolean` that several threads set to `true` has a data race, even when every outcome looks fine. Being free of data races does not make code thread-safe: compound actions still need to be atomic.
+
+**Full explanation.** The definitions first.
+
+- *Data race.* Two accesses to the same variable are "conflicting if at least one of the accesses is a write" [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1), and "when a program contains two conflicting accesses (§17.4.1) that are not ordered by a happens-before relationship, it is said to contain a data race" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). It is a property of the memory accesses, checkable in principle from the program and the happens-before rules ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)).
+- *Race condition.* The JLS does not define it. It is a property of the program's logic: the outcome is wrong for some interleavings and right for others ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+
+| | Data race | No data race |
+|---|---|---|
+| **Race condition** | `count++` on a plain field ([Q11.12](#q11-12)): conflicting writes with no ordering, and lost updates | check-then-act through a thread-safe map: `RacyInventory` reads stock with `get` and writes with `put`, each properly synchronized, and can still sell the last unit twice |
+| **No race condition** | a plain `boolean warned` that many threads set to `true` after logging a warning once: conflicting writes, but any interleaving gives the same useful result | `SynchronizedCounter`: every access under one monitor, always 20,000 |
+| Basis | [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java) (`count++`); the `boolean` cell is a JLS argument, not a test | [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java) (inventory), [Lab: ReadModifyWriteTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/ReadModifyWriteTest.java) (`SynchronizedCounter`) |
+
+The JLS states the top-right cell itself: "sequential consistency and/or freedom from data races still allows errors arising from groups of operations that need to be perceived atomically and are not" [Doc: JLS 25 §17.4.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.3). In the lab, the check-then-act inventory is only asserted to stay inside its permitted set, while the version that checks and acts under one lock sells the last unit exactly once in every repetition [Lab: CheckThenActTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s05/CheckThenActTest.java). Each map call is atomic; the pair is not, and that pair is what the business rule needs.
+
+The bottom-left cell is the dangerous one, because it looks harmless. It is still a bug in Java, for two reasons. The JLS's strongest guarantee, that "if a program is correctly synchronized, then all executions of the program will appear to be sequentially consistent", applies only to programs with no data races [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5); with one, the reasoning "each thread runs its statements in order and others see them" no longer holds. And the harmlessness lasts only while the racy value carries no meaning: the day the field becomes a stop flag, a reader may never see the write ([Q11.21](#q11-21)), and the day it holds a reference to a newly built object, a reader may see the object before its fields ([Q11.24](#q11-24)). The JLS bounds the damage only in a narrow sense: "a data race cannot cause incorrect behavior such as returning the wrong length for an array" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+
+So the two terms call for two checks in a review: *Is every shared variable accessed under one ordering mechanism* (a lock, `volatile`, a concurrent class)? That removes data races. *Is every compound action on shared state atomic* (one lock or one atomic operation across the whole check-then-act or read-modify-write)? That removes race conditions. [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization) turns both into design strategies.
+
+**Follow-ups an interviewer will ask.**
+- *Can a race condition exist with no shared memory at all?* Yes: two service instances that read a database row and write it back race through the database, and two processes that check a file and then create it race through the file system (TOCTOU). No Java variable is involved, so the JLS's data-race notion does not apply; the database's isolation and locking does ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks)).
+- *Does making the field `volatile` fix `count++`?* No. Each read then sees the latest write and nothing is reordered around it, but the read and the write are still two separate actions, so two threads can still read the same value and both write the next one: the race condition stays ([§9](#9-volatile-visibility-and-ordering-without-atomicity), [Q11.22](#q11-22)).
+- *How do you fix the top-right example?* Make the check and the act one atomic operation: `compute` or `merge` on the map, which the `ConcurrentHashMap` Javadoc says are "performed atomically" [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java), or one lock around both ([12](12-concurrency-locks-atomics-collections.md)).
+- *Can tools find them?* Data races are mechanical and can in principle be detected from the accesses; race conditions depend on what the program is supposed to do, so only reasoning about invariants, or tests of those invariants under load, find them.
+
+**Trap to avoid.** Saying "I use only thread-safe collections, so there are no race conditions". Thread-safe parts remove data races; they do not make a sequence of calls atomic.
+
+</details>
 
 <a id="q11-14"></a>
 ### Q11.14 · Concept · How `synchronized` works: monitors, instance vs class locks, reentrancy, and what other threads can run meanwhile
+<!-- ledger: core-java-pdf-01-10, core-java-240-04-23, core-java-240-04-24, core-java-pdf-03-69, core-java-240-04-22, core-java-240-04-25, core-java-240-04-26, core-java-240-04-27, core-java-240-04-28, core-java-pdf-01-26, core-java-240-04-29, core-java-240-04-30, core-java-pdf-02-33, core-java-240-04-21, core-java-pdf-01-25 -->
+
+An interviewer asks: "Explain `synchronized`. What exactly gets locked by a `synchronized` instance method, a `static synchronized` method and a `synchronized` block? While one thread is inside a `synchronized` method of an object, what can other threads do with that object and with the class? What happens if the thread calls another `synchronized` method of the same object? And why should the reading methods be `synchronized` too?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `synchronized` always locks an object's *monitor*, never a method. An instance method locks `this`; a `static` method locks the class's `Class` object; a block locks whatever object its expression names. Only one thread can own a monitor at a time, and other threads that ask for the *same* monitor wait in `BLOCKED`. Everything else keeps running: unsynchronized methods, `synchronized` methods of other instances, and `static synchronized` methods (a different monitor). Monitors are reentrant, so the owner can call other `synchronized` methods of the same object. The monitor is released when the method or block exits, normally or by an exception. And `synchronized` gives visibility as well as exclusion: an unlock happens-before the next lock of the same monitor, which is why readers need the lock too.
+
+**Full explanation.** One construct underlies all of it: "Each object in Java is associated with a monitor, which a thread can lock or unlock. Only one thread at a time may hold a lock on a monitor" [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1). [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy) builds each point; here they are in the order interviewers ask.
+
+- **What is locked.** "For a class (`static`) method, the monitor associated with the `Class` object for the method's class is used. For an instance method, the monitor associated with `this` … is used" [Doc: JLS 25 §8.4.3.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.3.6). A `synchronized (expr)` block locks the monitor of the object `expr` evaluates to [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19). So "the method is locked" is wrong: two different `synchronized` methods of one object exclude each other, and one method called on two objects does not.
+- **What others can still do.** "Acquiring the lock associated with an object does not in itself prevent other threads from accessing fields of the object or invoking un-synchronized methods on the object" [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19). In the lab, while a helper held an instance's monitor, a second thread calling another `synchronized` method of it was `BLOCKED`, while an unsynchronized method of it, a `synchronized` method of another instance and a `static synchronized` method all completed; holding the `Class` object's monitor blocked only the `static synchronized` method [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). Instance and class locks are independent, and there is one `Class` object, so one class lock, per class per class loader ([08 §5](08-jvm-memory-and-class-loading.md#5-class-loaders-delegation-identity-custom-loaders-and-leaks)).
+- **Reentrancy.** "A thread *t* may lock a particular monitor multiple times; each unlock reverses the effect of one lock operation" [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1); the JVM keeps an entry count per monitor and releases it when the count returns to zero [Doc: JVMS 25 §6.5 monitorenter](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.monitorenter). In the lab a `synchronized` override calling `super.deposit` inside a `synchronized` block entered one monitor three times, and `Thread.holdsLock` was `true` inside and `false` after the outer block [Lab: ReentrancyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/ReentrancyTest.java). Without reentrancy a thread would deadlock on itself.
+- **Release on exceptions.** The lock is released "if execution of the Block completes abruptly for any reason" [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19); a `synchronized` method does it through the `ACC_SYNCHRONIZED` flag, a block through `monitorenter`/`monitorexit` plus an exception handler [Lab: SynchronizedBytecodeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/SynchronizedBytecodeTest.java). The half-done update is not undone, so validate before you mutate.
+- **Visibility.** "An unlock on a monitor *happens-before* every subsequent lock on that monitor" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). A reader that takes the same lock sees everything the last writer did before unlocking; a reader that skips the lock has a data race and may see a stale value, even of a single `int` ([Q11.13](#q11-13), [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)). Synchronization is about visibility as much as about mutual exclusion.
+- **Choosing the lock.** Every object has a monitor, so the choice of object decides who else can take it. A `private final Object lock` is reachable only by the class's own code; `this` is shared with every caller that holds the reference; a string literal or a boxed value may be shared with unrelated code ([Q11.16](#q11-16), [Q02.22](02-java-equality-immutability-records.md#q02-22)).
+
+How HotSpot implements a monitor (lightweight locking with a compare-and-swap on the object header, inflation to an `ObjectMonitor` under contention) is in [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy) and [08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers); it changes the cost, never the meaning.
+
+**Follow-ups an interviewer will ask.**
+- *Is a `synchronized` method the same as `synchronized (this)` around its body?* Yes in behavior: the JLS gives that equivalence for instance methods, and `synchronized (Foo.class)` for `static` ones [Doc: JLS 25 §8.4.3.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.3.6). The bytecode differs (a method flag instead of `monitorenter`/`monitorexit`) [Lab: SynchronizedBytecodeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/SynchronizedBytecodeTest.java), and a block lets you lock less code and a private object.
+- *Can a thread waiting to enter a `synchronized` method be interrupted or time out?* No. It stays `BLOCKED` until the monitor is free, and an interrupt only sets its flag [Lab: MonitorOwnershipTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/MonitorOwnershipTest.java). `ReentrantLock` adds `tryLock` with a timeout, `lockInterruptibly`, fairness and several conditions ([12](12-concurrency-locks-atomics-collections.md)).
+- *Is the order in which `BLOCKED` threads get the monitor first-come, first-served?* The JLS does not promise any order; it is HotSpot's choice and code must not depend on it ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy), Framework vs language). Use a fair `ReentrantLock` if you need an ordering policy.
+- *A Spring `@Service` has a `synchronized` method. How many threads can run it at once?* One in total, because the singleton bean is one object shared by every request thread ([15](15-spring-ioc-and-bean-lifecycle.md)); if it does I/O, that one lock becomes the service's bottleneck ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)'s Production scenario, [Q11.29](#q11-29)).
+
+**Trap to avoid.** Saying "`synchronized` locks the method" or "`static synchronized` also locks every instance". It locks one object's monitor; anything that does not ask for that same monitor runs freely.
+
+</details>
 
 <a id="q11-15"></a>
 ### Q11.15 · Output · Which of these `synchronized` blocks compile, and which one does not protect the counter?
+<!-- ledger: core-java-240-04-31 -->
+
+Three candidates do not compile in the lab's class `Hits`, which has a field `private int hits`: a constructor declared `synchronized Hits() {}`, a method body `synchronized (hits) { hits++; }`, and a method body `synchronized (null) { hits++; }`. Which compiler errors do they give? The two methods below do compile. This program runs in a fresh JVM: two threads each call `recordWithFieldLock` 10,000 times, then two threads each call `recordWithFinalLock` 10,000 times (started together and joined, as in [Q11.12](#q11-12)). What can the two lines show?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_15.java
+    public static void main(String[] args) throws InterruptedException {
+        Visits visits = new Visits();
+        twoThreads(visits::recordWithFieldLock);
+        twoThreads(visits::recordWithFinalLock);
+        System.out.println("locked on the tally field: " + visits.tallyCount());
+        System.out.println("locked on a final object: " + visits.guardedCount());
+    }
+
+    public record Tally(int count) {
+        Tally plusOne() {
+            return new Tally(count + 1);
+        }
+    }
+
+    public static final class Visits {
+        private Tally tally = new Tally(0);
+        private final Object lock = new Object();
+        private int guarded;
+
+        public void recordWithFieldLock() {
+            synchronized (tally) {
+                tally = tally.plusOne();
+            }
+        }
+
+        public void recordWithFinalLock() {
+            synchronized (lock) {
+                guarded++;
+            }
+        }
+
+        public int tallyCount() { // read after the writers were joined
+            return tally.count();
+        }
+
+        public int guardedCount() {
+            synchronized (lock) {
+                return guarded;
+            }
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The three candidates fail with `modifier synchronized not allowed here` (constructor), and `unexpected type, required: reference` with `found: int` and with the null type. The program prints:
+
+```text
+locked on the tally field: N    (any run: 2 ≤ N ≤ 20000)
+locked on a final object: 20000
+```
+
+`recordWithFieldLock` locks whatever object `tally` holds and then replaces it, so the next thread locks the *new* object while the first may still be inside: the two threads do not exclude each other, and increments can be lost. `recordWithFinalLock` locks one object that never changes, so it always ends at 20,000.
+
+**Full explanation.** The lab compiles the three candidates in memory and asserts the error codes and messages, then runs the class in a child JVM and asserts the second line and the range of the first; a repeated test checks both over 20 more runs [Lab: Q11OutputsTest.q11_15_compile](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java) [Lab: Q11OutputsTest.q11_15](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java).
+
+*The compile errors.*
+- `synchronized (hits)` with an `int`: the expression of a `synchronized` statement "must be a reference type, or a compile-time error occurs" [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19). A primitive has no monitor, and Java does not box it here; javac reports `unexpected type`, `required: reference`, `found: int` (`compiler.err.type.found.req`).
+- `synchronized (null)`: the literal `null` has the null type, which is not a reference type either, so javac reports the same error with the null type as "found" (javac prints `<null>`; the in-memory compiler's message renders it `<nulltype>`). A *variable* that holds `null` compiles, and then throws `NullPointerException` when the block runs [Lab: ReentrancyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s06/ReentrancyTest.java).
+- `synchronized Hits()`: "unlike methods, a constructor cannot be abstract, static, final, native, strictfp, or synchronized"; the JLS explains why there is no need: "it would lock the object under construction, which is normally not made available to other threads until all constructors for the object have completed their work" [Doc: JLS 25 §8.8.3](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.8.3). javac: `modifier synchronized not allowed here`.
+
+*The field lock.* `synchronized (tally)` evaluates the field once, locks that object, and the compiled code keeps the reference in a local so that it exits the monitor it entered ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). Inside, `tally = tally.plusOne()` stores a new `Tally`. A second thread that reaches the block now reads the field, gets the new object, finds its monitor free and enters, even though the first thread has not left. From then on, each thread may hold a different monitor while both do the read-modify-write on the same field, which is the lost update of [Q11.12](#q11-12). The bounds are the same as there, for the same reasons: no interleaving adds more than one per call, and each thread's last write builds on a value its own earlier write already made at least 1. As an observation, not a guarantee: five runs on 2026-12-20 (JDK 25.0.5.1, 4 CPUs) printed 16,839 to 19,160 for the first line.
+
+*The final lock.* `lock` is assigned once in the constructor and, being `final`, can never refer to another object, so every call locks the same monitor; `guardedCount()` takes it too, so the final read is ordered after every increment [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Always 20,000.
+
+The rule behind the bug: the lock must be an object that does not change while the state it guards does. Lock a `final` field, and if the guarded state is a replaceable value (an immutable `Tally`, a copied list), keep that value in a separate field guarded by the lock, or replace the field atomically with an `AtomicReference` ([12](12-concurrency-locks-atomics-collections.md)).
+
+**Follow-ups an interviewer will ask.**
+- *Would `private Integer hits` with `synchronized (hits) { hits++; }` work?* It compiles, and it has the same bug: `hits++` on an `Integer` unboxes, adds and boxes a *new* object into the field, so the lock changes on every call; and small boxed values are shared objects (`Integer.valueOf` "will always cache values in the range -128 to 127, inclusive" [Src: JDK 25, java.lang.Integer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Integer.java)), so unrelated code may lock the same one. [Q02.22](02-java-equality-immutability-records.md#q02-22) covers boxed-value locks.
+- *Does the compiler warn about it?* No: the JLS requires only that the expression has a reference type [Doc: JLS 25 §14.19](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19), so locking the object in a non-`final` field is legal and javac has nothing to report. Treat any `synchronized (field)` on a non-`final` field as a bug in review.
+- *Why are the threads started by a latch?* So that their loops overlap as much as the scheduler allows. It makes a collision likely, never certain, which is why the lab asserts only the range for the broken version ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+- *Where else does "the lock is the data" go wrong?* A `synchronized (list)` around `list = new ArrayList<>(list)` (copy-on-write by hand) has exactly this bug; `CopyOnWriteArrayList` does it correctly: every change makes "a fresh copy of the underlying array" while holding one `final` internal lock object [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java) ([12](12-concurrency-locks-atomics-collections.md)).
+
+**Trap to avoid.** Thinking that "the block is `synchronized`, so the counter is protected". A lock protects only while every thread locks the *same* object; a lock field that the critical section reassigns hands each thread its own monitor.
+
+</details>
 
 <a id="q11-16"></a>
 ### Q11.16 · Bug hunt · Locking on the wrong object: a static field guarded by an instance lock, a string literal and a reassigned lock field
+
+A reviewer finds these two classes in a billing service. Request threads create a new `TicketCounter` per request and call `issue()`; `InvoiceNumbers` is a singleton. Both are "thread-safe because they use `synchronized`". Find the bugs, say what goes wrong in production, and fix them.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_16.java
+    public static final class TicketCounter {
+        private static int issued;
+
+        public synchronized int issue() {
+            return ++issued;
+        }
+
+        public static synchronized int issuedSoFar() {
+            return issued;
+        }
+    }
+
+    public static final class InvoiceNumbers {
+        private int next = 1;
+
+        public int take() {
+            synchronized ("LOCK") {
+                return next++;
+            }
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Both lock the wrong object. `TicketCounter.issue()` is an instance method, so it locks `this`, but `issued` is `static` and shared by every instance: two requests with two counters hold two different monitors and update one field at the same time, so tickets get duplicate numbers and the count ends low. `InvoiceNumbers` locks the string literal `"LOCK"`, and every `"LOCK"` literal in the JVM is the same interned object, so any other class that also locks `"LOCK"` (a library, another team's code) shares this lock: unrelated code blocks invoice numbering. Fix: guard static state with one static lock, and lock a private final object.
+
+**Full explanation.** Each bug compiles, runs and passes single-threaded tests.
+
+*Bug 1: a static field under an instance lock.* "For an instance method, the monitor associated with `this` … is used" [Doc: JLS 25 §8.4.3.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.3.6), and a lock excludes only threads that ask for the same monitor ([Q11.14](#q11-14)). The lab shows it without relying on timing: while the test holds the monitor of one `TicketCounter`, a call to `issue()` on a *second* instance completes, and a call on the same instance waits `BLOCKED` [Lab: Q11OutputsTest.q11_16_staticField](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). So two requests can run `++issued` together, which is [Q11.12](#q11-12)'s lost update: two tickets with the same number, and a total below the number of calls. Two threads with their own counters issuing 10,000 tickets each stay within the permitted range of at most 20,000, while the fixed class gives exactly 20,000 in every one of 20 repetitions [Lab: Q11OutputsTest.q11_16_counts](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). `issuedSoFar()` makes it subtler: it is `static synchronized`, so it locks `TicketCounter.class`, a third monitor that `issue()` never takes. The read is "synchronized" but not with the writers.
+
+*Bug 2: a string literal as the lock.* "A string literal always refers to the same instance of class `String`", because literals are interned [Doc: JLS 25 §3.10.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10.5). In the lab, the test class holds `synchronized ("LOCK")` with its own literal, and a call to `InvoiceNumbers.take()` from another thread stays `BLOCKED` until the test releases it; the fixed class is not affected [Lab: Q11OutputsTest.q11_16_stringLiteral](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). In production that shows up as a stall nobody can explain from this class: a thread dump shows invoice threads `BLOCKED` on a `java.lang.String` monitor owned by a thread somewhere else entirely ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), or as a deadlock between two components that never call each other. Also, being a singleton, `InvoiceNumbers` locks a monitor that is global for no reason; the instance's own state needs only an instance lock.
+
+*The third shape, a reassigned lock field,* is [Q11.15](#q11-15): `synchronized (field)` where the block replaces the field, so each thread can lock a different object.
+
+The three bugs break the same rule from [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy): every access to a piece of shared state must take the same lock, and nobody else should be able to take it. A static field needs a lock that is itself static; state that belongs to one object needs a lock only that object's code can reach.
+
+**Code.** The fixes. The approach: give each piece of state exactly one lock with the same scope as the state, and make the lock unreachable from outside.
+
+1. `FixedTicketCounter` guards the static `issued` with a `private static final` lock object, taken by both the writer and the reader (a `static synchronized issue()` would also work, but would expose the lock as `FixedTicketCounter.class`, which any code can lock).
+2. `FixedInvoiceNumbers` guards its own `next` with a `private final` lock object.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_16.java
+    public static final class FixedTicketCounter {
+        private static final Object LOCK = new Object();
+        private static int issued;
+
+        public int issue() {
+            synchronized (LOCK) {
+                return ++issued;
+            }
+        }
+
+        public static int issuedSoFar() {
+            synchronized (LOCK) {
+                return issued;
+            }
+        }
+    }
+
+    public static final class FixedInvoiceNumbers {
+        private final Object lock = new Object();
+        private int next = 1;
+
+        public int take() {
+            synchronized (lock) {
+                return next++;
+            }
+        }
+    }
+```
+
+For a plain counter, an `AtomicInteger` (static for the shared sequence) needs no lock at all ([12](12-concurrency-locks-atomics-collections.md)). Ticket or invoice numbers that must be unique across several service instances need a database sequence or a unique constraint, because no JVM lock spans instances ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+
+**Follow-ups an interviewer will ask.**
+- *Would `synchronized (getClass())` in `issue()` fix bug 1?* Only until someone subclasses the class: each subclass has its own `Class` object, so base and subclass instances would lock different monitors. Name the lock explicitly ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)).
+- *Is `new String("LOCK")` safe as a lock?* It is a distinct object, so it is not shared with other literals, but nothing stops a later change from "simplifying" it to the literal; a `new Object()` says what it is for.
+- *What about locking on `this` in a public class?* Any caller can `synchronized (yourObject)` and hold your lock as long as it likes; a private lock object prevents it. Security-sensitive code should never lock an object that untrusted code can reach ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy), Best practices).
+- *How would you find these in a large codebase?* Search for `synchronized ("` and `synchronized (getClass())`, static fields written from non-static `synchronized` methods, and non-`final` lock fields; in production, a thread dump that shows threads `BLOCKED` on a `java.lang.String` or `java.lang.Integer` monitor points straight at one ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+
+**Trap to avoid.** Concluding "it says `synchronized`, so it is thread-safe". Always ask *which object* is locked, and whether every reader and writer of the state locks that same object.
+
+</details>
 
 <!-- /TASK: QB-M11-02 -->
 

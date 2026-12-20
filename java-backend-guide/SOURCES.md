@@ -1842,6 +1842,11 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/mkerrisk/man-pages/blob/master/man2/clone.2
 - https://github.com/mkerrisk/man-pages/blob/master/man7/sched.7
 - https://github.com/torvalds/linux/blob/master/Documentation/scheduler/sched-design-CFS.rst
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.8.3
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Integer.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.sql/share/classes/java/sql/Statement.java
 
 ## 17 spring-transactions
 
