@@ -4909,21 +4909,364 @@ That is why the standard reload design builds a new immutable snapshot and swaps
 <!-- TASK: QB-M11-04 -->
 <a id="q11-25"></a>
 ### Q11.25 · Bug hunt · Double-checked locking without `volatile`: what a second thread can observe, and the correct versions
+<!-- ledger: (secondary: security-jpa-md-03-02, core-java-pdf-01-11) -->
+
+A code review reaches this lazily created exchange-rate table, which every request thread uses to convert prices. Its author says it is thread-safe "because of the double check", and a load test with eight threads created it exactly once. Is it correct? What can a second thread observe, why did the test pass, and what would you write instead?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_25.java
+    public static final class BrokenRateTable {
+
+        private static BrokenRateTable instance; // BUG: missing volatile
+
+        private Map<String, Long> centsPerUnit; // plain field: a racing reader may see null
+
+        private BrokenRateTable() {
+            centsPerUnit = RATES;
+            CONSTRUCTIONS.incrementAndGet();
+        }
+
+        public static BrokenRateTable getInstance() {
+            if (instance == null) { // racy read 1, outside the lock
+                synchronized (BrokenRateTable.class) {
+                    if (instance == null) {
+                        instance = new BrokenRateTable();
+                    }
+                }
+            }
+            return instance; // racy read 2: may see a different write than read 1
+        }
+
+        public long centsPer(String currency) {
+            return centsPerUnit.get(currency);
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It is not correct. The locked half is fine: the constructor runs once, which is all the load test checked. The bug is the first check, which reads `instance` without the lock. A thread that finds it non-null never takes the lock, so nothing orders the constructor's write of `centsPerUnit` before that thread's read: it may get a non-null table whose `centsPerUnit` is still `null` and fail with a `NullPointerException` in `centsPer`. And because `return instance` reads the field a second time, it may even return `null` after the first read saw the table. The fix is a `volatile` field read once into a local; when the value is static, the holder idiom, an `enum` or a plain `static final` field is simpler still.
+
+**Full explanation.** Follow two threads through the code. Thread A arrives first: it finds `instance` null, takes the lock, runs the constructor (which writes `centsPerUnit`), writes `instance` and releases the lock. Thread B arrives later, reads `instance`, finds it non-null and returns it without ever touching the lock. Two pairs of accesses now matter:
+
+1. *A's write of `centsPerUnit` and B's read of it.* A's unlock happens-before only the *later locks* of the same monitor [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5); B takes none, so there is no happens-before edge from the constructor to B. The two accesses form a data race, and B's read may see either the constructor's value or the field's default, `null` ([Q11.19](#q11-19)). The compiler may store the reference before the field once it has inlined the constructor, and a processor that reorders stores can make the same order visible to B ([§10](#10-safe-publication-final-fields-and-double-checked-locking)). B then calls `centsPer` and throws a `NullPointerException` on an object that, in a heap dump taken a second later, looks perfect.
+2. *B's two reads of `instance`.* Each racy read is judged on its own [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5), so read 1 can see A's write and read 2 the default `null`. B returns `null` from a method that "cannot" return `null`.
+
+*Why the test passed.* It counted constructions, and the lock guarantees one: in the lab, eight threads released together by a `CyclicBarrier` all got the same `BrokenRateTable` and the constructor ran once, exactly as for the two correct versions [Lab: Q11OutputsTest.q11_25_constructOnce](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). The failure is an outcome the JLS permits and no test can force (STYLE-GUIDE §7.5), so the proof of the fix is the happens-before argument, not a green test.
+
+*The correct versions, and when each fits:*
+
+| Version | Why it is correct | Use it when |
+|---|---|---|
+| `volatile` field, read once into a local, re-checked under the lock | the factory's writes come before the `volatile` write, which happens-before every later `volatile` read of the field [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5) | the value is per instance (a lazy field of a service), or a static value read on a hot path |
+| Holder idiom: a nested class with a `static final` field | class initialization runs under the JVM's initialization lock, and a JVM that later skips the lock must keep its happens-before orderings [Doc: JLS 25 §12.4.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2) | the value is static and should be created on first use |
+| `enum` with one constant, or an eager `static final` field | the same class-initialization guarantee, with no laziness to get wrong | laziness is not needed ([Q08.12](08-jvm-memory-and-class-loading.md#q08-12) compares the three) |
+| `synchronized` getter | every caller takes the lock, so every caller gets the unlock-to-lock edge ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)) | the getter is not on a hot path; it is the easiest version to review |
+
+In the lab the holder version had built nothing before the first `getInstance()` call and built its table once for eight concurrent callers [Lab: Q11OutputsTest.q11_25_constructOnce](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). What the Singleton pattern costs in a design (global state, harder tests) and how it compares with a Spring singleton bean, one instance per container, is [51](51-design-principles-and-patterns.md)'s question; this one is only about why the field must be `volatile`.
+
+**Code.** The fixed static version. The approach: keep the double check, make the field `volatile`, and read it exactly once on each path.
+
+1. Read the `volatile` field into a local; if it is non-null, return the local. That one `volatile` read is the whole fast path.
+2. Otherwise lock, read the field again (another thread may have created the table while this one waited), and create it only if it is still `null`.
+3. Write the field once, after the constructor has finished, and return the local.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_25.java
+        private static volatile VolatileRateTable instance;
+
+        public static VolatileRateTable getInstance() {
+            VolatileRateTable result = instance; // one volatile read on the fast path
+            if (result != null) {
+                return result;
+            }
+            synchronized (VolatileRateTable.class) {
+                result = instance; // re-check under the lock
+                if (result == null) {
+                    result = new VolatileRateTable();
+                    instance = result; // volatile write: publishes the constructor's writes
+                }
+                return result;
+            }
+        }
+```
+
+For an instance-level lazy value, [§10](#10-safe-publication-final-fields-and-double-checked-locking)'s generic `LazyValue` is the same code with a `Supplier`.
+
+**Follow-ups an interviewer will ask.**
+- *Is `volatile` alone enough, without the second check?* No. Two threads can both see `null` on the fast path, and without the re-check under the lock both create a table; the `volatile` makes each creation visible, it does not make the check-then-act atomic ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+- *If `centsPerUnit` were `final`, would the plain field be safe?* The table's contents would be: a thread that sees the reference after the constructor finished is guaranteed the `final` field's value even through a data race [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). The second racy read of `instance` would still be able to return `null`, so the method would still need a single read into a local, and everything the constructor wrote outside `final` fields would still be unprotected. The `volatile` version is the one a reviewer can check at a glance ([§10](#10-safe-publication-final-fields-and-double-checked-locking)).
+- *Is the holder idiom really lazy?* Yes: the nested class is initialized on the first access to its field, which happens inside the first `getInstance()` call [Doc: JLS 25 §12.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.1). The lab checks that no table exists before that call [Lab: Q11OutputsTest.q11_25_constructOnce](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java).
+- *Is there a JVM flag that makes the broken version safe?* Not a supported one. HotSpot's experimental `AlwaysSafeConstructors` [Experimental in Java 25: -XX:+UnlockExperimentalVMOptions] treats every constructor as if its fields were `final` [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp), which does nothing for the second read of `instance` and ties correctness to one JVM's switch ([§10](#10-safe-publication-final-fields-and-double-checked-locking)).
+
+**Trap to avoid.** Answering "double-checked locking is broken in Java, never use it". The plain-field form is broken; the `volatile` form has been correct since the Java 5 memory model [Doc: JSR 133](https://jcp.org/en/jsr/detail?id=133). Saying "it's broken" without the reason fails the question as surely as missing the bug.
+
+</details>
 
 <a id="q11-26"></a>
 ### Q11.26 · Output · `this` escapes the constructor: a listener registered before a `final` field is assigned reads it. What does it see?
 
+`Sensor` replays its latest reading to each new listener inside `addListener`, on the caller's thread, as many event buses do. `TemperatureAlarm` registers itself in its constructor before it assigns its two `final` fields. What does this program print?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_26.java
+    public static void main(String[] args) {
+        Sensor sensor = new Sensor(75);
+        TemperatureAlarm alarm = new TemperatureAlarm(sensor, 80, "celsius");
+        System.out.println("after constructor: limit=" + alarm.limit + ", unit=" + alarm.unit);
+        sensor.publish(85);
+    }
+
+    public static final class Sensor {
+
+        private final List<IntConsumer> listeners = new ArrayList<>();
+        private int latest;
+
+        public Sensor(int initialReading) {
+            latest = initialReading;
+        }
+
+        public void addListener(IntConsumer listener) {
+            listeners.add(listener);
+            listener.accept(latest); // replay at once, before addListener returns
+        }
+
+        public void publish(int reading) {
+            latest = reading;
+            listeners.forEach(listener -> listener.accept(reading));
+        }
+    }
+
+    static final class TemperatureAlarm {
+
+        private final int limit;
+        private final String unit;
+
+        TemperatureAlarm(Sensor sensor, int limit, String unit) {
+            sensor.addListener(this::onReading); // "this" escapes: the sensor calls onReading right now
+            this.limit = limit;
+            this.unit = unit;
+        }
+
+        private void onReading(int reading) {
+            System.out.println("onReading(" + reading + "): limit=" + limit + ", unit=" + unit);
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Exactly these three lines, every time:
+
+```text
+onReading(75): limit=0, unit=null
+after constructor: limit=80, unit=celsius
+onReading(85): limit=80, unit=celsius
+```
+
+The method reference `this::onReading` hands the half-built alarm to the sensor, which calls it at once, on the same thread, before the constructor has assigned `limit` and `unit`, so the first call reads their default values `0` and `null`. Everything runs on `main`, so there is no race: the order of the statements decides the output. Once the constructor has finished, the alarm sees its real values.
+
+**Full explanation.** The lab runs the class in a fresh JVM and asserts the three lines [Lab: Q11OutputsTest.q11_26](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Step by step:
+
+1. `new TemperatureAlarm(...)` creates the object with every field at its default: `0` for the `int`, `null` for the `String` [Doc: JLS 25 §12.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.5). The constructor body then starts with `sensor.addListener(this::onReading)`: the method reference is bound to `this`, so it carries a reference to an object whose constructor has not finished. That is the escape.
+2. `addListener` stores the listener and calls it with the latest reading, 75. `onReading` reads `limit` and `unit` before the constructor has assigned them. For the constructing thread the JLS rule is plain program order: "If the read occurs after the field is set in the constructor, it sees the value the `final` field is assigned, otherwise it sees the default value" [Doc: JLS 25 §17.5.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5.2). So it prints `limit=0, unit=null`. In a real alarm, `85 > 0` would have fired for every reading during construction.
+3. The constructor assigns both fields and returns; `main` prints them.
+4. `publish(85)` calls the listener again, now on a finished object: `limit=80, unit=celsius`.
+
+`final` does not stop this, and javac accepts the class (the lab compiles and runs it): `final` promises that a field is assigned once, not that nobody can read it before. The visibility guarantee of `final` fields is conditional too: it covers a thread that "can only see a reference to an object after that object has been completely initialized" [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). An escaped `this` breaks that condition. Here the reader is the constructing thread, so the result is a deterministic wrong value; if the sensor delivered readings on its own thread, that thread could see each field as its default or its value with no rule to say which, the unsafe publication of [Q11.24](#q11-24).
+
+The fix: never hand out `this` before the constructor returns. Assign the fields only, and register the finished object from a static factory or a `start()` method, which is [§10](#10-safe-publication-final-fields-and-double-checked-locking)'s `PriceAlert`; in the lab the factory version never sees its threshold at the default [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Would `-Xlint:this-escape` have warned?* No. The lint looks for escapes a subclass outside the package or module could observe, and "constructors in final and non-public classes do not generate warnings" [Doc: javac, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-Xlint); `TemperatureAlarm` is both. The lab shows the same silence for a `final` class and the warning for a public extensible one [Lab: ThisEscapeTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/ThisEscapeTest.java).
+- *What if the constructor assigned the fields first and registered last?* The replay would print `limit=80, unit=celsius`, but the reference still leaves before the constructor ends. If the sensor's own thread can call the listener, §17.5's condition is not met for that thread, and a subclass's fields are still unassigned when the superclass constructor registers. The factory removes the question instead of narrowing the window.
+- *A superclass constructor calls a method that the subclass overrides, and the override reads a subclass field. What does it see?* The superclass constructor runs before the subclass's field initializers [Doc: JLS 25 §12.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.5), so the field reads as its default; [Q01.13](01-java-oop-fundamentals.md#q01-13) works through that bug and Java 25's fix, assigning the field before `super()`. One twist: a `final String label = "gauge";` field is a *constant variable* ("a `final` variable of primitive type or type `String` that is initialized with a constant expression" [Doc: JLS 25 §4.12.4](https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.12.4)), and a reference to it "must be resolved at compile time to the value" [Doc: JLS 25 §13.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.1), so the override sees `gauge` even then. In the lab the same override read `label=null` for `final String label = String.valueOf("gauge")` and `label=gauge` for the constant [Lab: Q11OutputsTest.q11_26_superclassConstructor](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). A bug that disappears when someone replaces a literal with a method call is this one.
+- *Is starting a thread in a constructor the same mistake?* Yes, with one difference: `Thread.start` happens-before everything the new thread does, so it sees the fields assigned before `start()`, and nothing assigned after it ([§10](#10-safe-publication-final-fields-and-double-checked-locking)). Start threads from a `start()` method called after construction.
+
+**Trap to avoid.** Saying "a `final` field can never be seen with its default value". It can: by code that runs before the constructor assigns it, which an escaped `this` makes possible on the very same thread.
+
+</details>
+
 <a id="q11-27"></a>
 ### Q11.27 · Concept · `ThreadLocal` internals: `ThreadLocalMap`, weak keys and strong values, stale entries, and `InheritableThreadLocal`
+<!-- ledger: core-java-240-05-08, honeywell-optum-md-01-30 -->
+
+An interviewer asks: "What is a thread-local variable, and how does `ThreadLocal` work inside? Where are the values stored, why does it use weak references, what is a stale entry, and do the weak references prevent memory leaks? How is `InheritableThreadLocal` different?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A `ThreadLocal` gives each thread its own value for one variable. The values are not stored in the `ThreadLocal`: every `Thread` has a field holding a small hash map, `ThreadLocalMap`, and the `ThreadLocal` object is only the key that `get` and `set` look up in the *current* thread's map. Each entry holds its key through a weak reference and its value through an ordinary, strong one. If the `ThreadLocal` object becomes unreachable, the collector clears the key and the entry turns *stale*: no key, value still held. The map removes stale entries only when later operations on the same thread happen to reach them, or when the thread dies. So the weak keys do not prevent leaks: a value lives as long as its thread unless code calls `remove()`, and a pooled thread lives as long as the pool. `InheritableThreadLocal` adds a second map that a new thread copies from its parent once, when the `Thread` is created.
+
+**Full explanation.** *What a lookup does.* `get()` takes `Thread.currentThread()`, reads its `threadLocals` field, and looks up the entry whose key is this `ThreadLocal`; if the thread has no map or no entry, it calls `initialValue()` (the supplier of `withInitial`), stores the result and returns it [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). Only the owning thread ever reads or writes its own map, so no lock is needed, and no thread can see another's value [Lab: ThreadLocalBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/ThreadLocalBasicsTest.java). The precise wording matters: each thread has its own *slot*, not necessarily its own *object*. Nothing is copied; `withInitial(() -> shared)` would give every thread the same shared object, because `initialValue()` simply returns what the supplier returns [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). Per-thread instances exist only if the supplier creates a new one each time.
+
+*The map.* `ThreadLocalMap` is "a customized hash map suitable only for maintaining thread local values", with a table of 16 slots to start, a resize threshold of two thirds of the table, and linear probing on collisions. Each `ThreadLocal` gets its hash code when it is constructed, by adding `0x61c88647` to a shared counter, a sequence that spreads consecutive thread-locals evenly over power-of-two tables [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). [§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal) has the diagram of who holds what.
+
+*Weak keys, strong values, stale entries.* Each `Entry` extends `WeakReference<ThreadLocal<?>>` and keeps the value in a plain field `Object value`. The source states the design and its limit together: "To help deal with very large and long-lived usages, the hash table entries use WeakReferences for keys. However, since reference queues are not used, stale entries are guaranteed to be removed only when the table starts running out of space" [Src: JDK 25, java.lang.ThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ThreadLocal.java). In practice a stale entry is expunged when, on the same thread, a `get` that misses probes past it, a `set` meets it or scans a few slots after adding an entry, `remove` is called, or a resize-time `rehash` sweeps the whole table first and doubles it only if that freed too little ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal) lists the methods). When the thread terminates, both of its maps are dropped and every value becomes collectable [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). In the lab, a 1 KB value whose `ThreadLocal` had been collected stayed reachable through twenty collection requests and was freed only after the same thread set 32 other thread-locals [Lab: StaleEntryTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/StaleEntryTest.java).
+
+*Why the weak key does not stop the usual leak.* It helps only when the `ThreadLocal` object itself becomes garbage, for example one held in an instance field of a discarded object. The common declaration is a `private static final` field, which stays reachable as long as its class is loaded, so its key is never cleared and its entry never becomes stale. The Javadoc states the lifetime that applies: each thread holds its copy "as long as the thread is alive and the `ThreadLocal` instance is accessible" [Doc: ThreadLocal, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ThreadLocal.html). A request thread in a pool is alive for the life of the application, so whatever one request leaves there stays: wrong data for the next request on that thread ([Q11.28](#q11-28)), retained memory for a large value, or, if the value's class came from a redeployed web application, the whole old class loader ([Q08.18](08-jvm-memory-and-class-loading.md#q08-18)). The cure is not the garbage collector but `remove()` in a `finally` block at the boundary that called `set` [Lab: PooledThreadLeakTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/PooledThreadLeakTest.java).
+
+*`InheritableThreadLocal`.* It keeps its values in the thread's second map, `inheritableThreadLocals`. The `Thread` constructor copies the parent's map into the child's, calling `childValue(parentValue)` for each entry, which by default returns the parent's value unchanged [Src: JDK 25, java.lang.InheritableThreadLocal](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/InheritableThreadLocal.java) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). The copy happens once: afterwards parent and child have separate slots (sharing the value object if it is mutable), and a pool thread keeps what it copied from whichever thread created it, whoever submits tasks later. In the lab, a one-thread pool created while the tenant was `acme` still saw `acme` after the submitter switched to `globex` [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Why does the JDK store the values in the thread instead of keeping a `Map<Thread, T>` inside each `ThreadLocal`?* A shared map would need synchronization on every `get` and `set`, and its strong `Thread` keys would keep dead threads' values alive. Storing a map in each thread makes every access thread-confined and lets a thread's values die with it [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java).
+- *What is the difference between `set(null)` and `remove()`?* `set(null)` keeps an entry whose value is `null`; `remove()` deletes the entry and expunges its slot, and a later `get` calls `initialValue()` again [Lab: ThreadLocalBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/ThreadLocalBasicsTest.java).
+- *Do virtual threads change this?* The mechanism is the same, but there may be millions of threads, each with its own copies, and a virtual thread runs one task, so a per-thread cache caches nothing; JEP 444 advises not to use thread-locals "to pool costly resources among multiple tasks sharing the same thread in a thread pool" [Doc: JEP 444](https://openjdk.org/jeps/444). Scoped values [Final since Java 25, JEP 506] are the bounded replacement for one-way context [Doc: JEP 506](https://openjdk.org/jeps/506); [14](14-concurrency-virtual-threads.md) teaches both.
+- *How do you find a leaking thread-local in a heap dump?* The retained size sits under `java.lang.Thread` objects, through `threadLocals` and `ThreadLocal$ThreadLocalMap$Entry` objects to the values ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal) has the incident, [10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size) the dominator tree).
+
+**Trap to avoid.** Saying "`ThreadLocalMap` uses weak references, so thread-locals cannot leak". Only the key is weak, the usual `static final` key is never collected, and the value stays strongly reachable from a live thread until someone calls `remove()`.
+
+</details>
 
 <a id="q11-28"></a>
 ### Q11.28 · Production scenario · After a deploy, some users intermittently see another tenant's data: a `ThreadLocal` request context on pooled threads
+<!-- ledger: honeywell-optum-md-01-30 -->
+
+An interviewer frames it: "We run a multi-tenant invoicing service on a servlet container with a pool of 200 request threads. Tuesday's release added shareable report links: anyone with the link can open a report without logging in, so those requests carry no tenant header. Since then support has three tickets: a customer opened a shared link and saw another company's invoices. Staging cannot reproduce it, and the report code has not changed in a year. It reads the tenant from `TenantContext`, a `ThreadLocal` that this filter fills. What happened, how do you prove it, and how do you fix it?"
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_28.java
+    public static final class HeaderTenantFilter implements RequestHandler {
+
+        private final RequestHandler next;
+
+        public HeaderTenantFilter(RequestHandler next) {
+            this.next = Objects.requireNonNull(next, "next");
+        }
+
+        @Override
+        public String handle(Request request) {
+            if (request.tenantId() != null) {
+                TenantContext.set(request.tenantId());
+            }
+            return next.handle(request); // a tenantless request runs with the thread's leftover tenant
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The filter never removes the tenant it sets, so every request thread keeps the tenant of the last authenticated request it served. Before the release every request carried a tenant and overwrote the leftover, so nobody noticed. A shared-link request skips `set`, and the report code reads the leftover tenant of whatever request that pooled thread served before: another company's. Prove it by logging the thread name with the context tenant: the wrong tenant on a shared-link request equals the tenant of the previous request on the same thread. Fix: set and remove at the same boundary, with `remove()` in `finally`; resolve a shared link's tenant from the link itself; and make the report code reject a request that has no tenant instead of trusting what it finds.
+
+**Full explanation.** Work through it as an incident.
+
+1. **What the symptoms say.** The data is *wrong*, not missing: some code supplied a tenant id that the request never carried. It started with the only change that added requests without a tenant, it affects only those requests, and it is intermittent. A value that comes from somewhere other than the request, on a path that does not set it, points at per-thread state left behind.
+2. **Hypotheses, most likely first.** (a) A `ThreadLocal` context left on a pooled thread and read by a path that does not set it: thread pools reuse threads, so "if not properly cleared", a value "could … accidentally leak into an unrelated task, potentially leading to dangerous security vulnerabilities" [Doc: JEP 506](https://openjdk.org/jeps/506). (b) A cache keyed without the tenant, such as rendered reports cached by report id only. (c) Request data in a field of a singleton bean, mixed by concurrent requests ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)). (c) would also hit logged-in users and would need two requests to overlap, so it fits the symptoms worst; (b) would return the same cached report for the same id whoever asks, which the logs can check.
+3. **Evidence.** Add, or read from the access log if it is there, one line per request with the request id, the thread name, the tenant from the request (header, or the shared link's owner), and the tenant `TenantContext` returned. The signature of (a): every bad shared-link request ran on a thread, such as `http-nio-8080-exec-37`, whose previous request was an authenticated one for the tenant that leaked. Staging hides it because testers use one or two test tenants, so the leftover tenant is usually their own and the report looks right. The lab reproduces the mechanism without luck: on a two-thread pool, two authenticated requests for `acme` and `globex` are forced onto different threads, then two shared-link requests are forced onto the same two threads, and they report for `acme` and `globex` [Lab: Q11OutputsTest.q11_28_headerFilterLeaks](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). A barrier inside the handler makes each pair run on both threads at once, so the result does not depend on the scheduler.
+4. **Fix.** Three changes, in order of urgency. The filter removes in `finally` what it set (Code below): with it, the same shared-link requests in the lab see no tenant at all [Lab: Q11OutputsTest.q11_28_scopedFilter](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). The report code fails closed: no tenant means a rejected request, never a default, because a missing tenant can be detected and a wrong one cannot. And the shared-link path resolves its tenant from the link's own record and sets it through the same filter, instead of running without one. Then check every other place that calls `set` on a context `ThreadLocal`, because each one without a matching `remove()` is the same bug waiting for a path that skips it ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)).
+5. **Prevention and monitoring.** A review rule: every `ThreadLocal.set` has its `remove()` in a `finally` at the same boundary, and context holders expose no other way to set a value. A test like the lab's for each filter, including the path that skips `set`. At run time, compare the context tenant with the tenant of the authenticated principal or the link on every data access, and alert on any mismatch: it should never happen, so one event is an incident. Treat it as a data-disclosure incident, not a functional bug: the affected tenants may need to be notified.
+
+**Code.** The fixed filter. The approach: make the code that sets the tenant also the code that removes it, so no thread ever goes back to the pool carrying one.
+
+1. A request without a tenant passes through untouched; because every `set` below is paired with a `remove`, there is no leftover for it to find.
+2. A request with a tenant sets it, calls the next handler inside `try`, and clears it in `finally`, whether the handler returns or throws.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m11/outputs/Q11_28.java
+    public static final class ScopedTenantFilter implements RequestHandler {
+
+        private final RequestHandler next;
+
+        public ScopedTenantFilter(RequestHandler next) {
+            this.next = Objects.requireNonNull(next, "next");
+        }
+
+        @Override
+        public String handle(Request request) {
+            if (request.tenantId() == null) {
+                return next.handle(request); // nothing set here, and no earlier request left anything behind
+            }
+            TenantContext.set(request.tenantId());
+            try {
+                return next.handle(request);
+            } finally {
+                TenantContext.clear();
+            }
+        }
+    }
+```
+
+`TenantContext.clear()` calls `remove()`, not `set(null)` ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)). Code that bypasses the filter entirely, such as a scheduled export, finds no tenant either, which the fail-closed check then rejects.
+
+**Follow-ups an interviewer will ask.**
+- *Why not clear the tenant at the start of every request instead?* It fixes requests that pass through that filter and nothing else: a scheduled job, an async callback or an error path that runs on the same thread still sees the leftover, and the value (and anything large it references) stays on the thread between requests. The boundary that sets is the one that must remove [Lab: PooledThreadLeakTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/PooledThreadLeakTest.java).
+- *Would restarting the pods or a full GC have cleared it?* A restart clears it until the next authenticated request on each thread, so the bug returns within seconds. A GC never does: a live thread is a GC root and the path from it to the value is all strong references ([Q11.27](#q11-27)).
+- *Would an `InheritableThreadLocal` help the parts of the report that run on an executor?* No: it copies values when a thread is created, so a pool thread keeps the tenant of whoever caused its creation, the same bug in another place [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java). Capture the context at submission and install it around the task with `remove()` in `finally`; [Exercise 11.4](#ex11-4) builds that decorator.
+- *Does a virtual thread per request remove the problem?* It removes the reuse: a new virtual thread starts with no thread-local values, and virtual threads "should never be pooled since each is intended to run only a single task over its lifetime" [Doc: JEP 444](https://openjdk.org/jeps/444). The code that reads a tenant it did not set is still wrong, and scoped values, which end with the call that bound them, are the design that makes the mistake impossible ([14](14-concurrency-virtual-threads.md)).
+
+**Trap to avoid.** Concluding "it cannot be our `ThreadLocal`, each request sets its own tenant". The bug is exactly the request that does not: in a pool, a context value is per *thread*, and a thread outlives every request it serves.
+
+</details>
 
 <a id="q11-29"></a>
 ### Q11.29 · Production scenario · Throughput stops rising after 8 threads on a 32-core machine and CPU sits at 30%: one lock and Amdahl's Law
 
+An interviewer frames it: "Our quote API runs on a 32-core machine. Before Black Friday we load-tested it with the request pool at 1, 8, 16, 32 and 64 threads. One thread does 100 requests per second, about 10 ms of CPU each. At 8 threads we get about 800 per second, and then nothing more: 16, 32 and 64 threads all give about 800, while the average latency climbs to 80 ms at 64 threads. CPU never goes above 30%, there are no errors, and GC pauses are short. The team wants a bigger machine. What is going on, how do you prove it, and what do you do?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Throughput that stops at a fixed number while CPUs sit idle means the work queues for something that serves one request at a time, most often one lock that every request takes. If each request holds it for 1.25 ms of its 10 ms, the lock can complete at most 800 requests per second, 8 times one thread, whatever the thread count: that is Amdahl's ceiling 1 / (1 − *p*) with a serial fraction of 12.5%. Eight threads already keep the lock busy; extra threads only wait in front of it, which is the latency growth. 800 requests of 10 ms keep about 8 of 32 cores busy, the 25–30% on the dashboard. Prove it with thread dumps (many threads `BLOCKED` on the same monitor) and JFR `jdk.JavaMonitorEnter` events. Fix the code, not the machine: shrink the critical section or remove the shared state; a bigger machine changes nothing.
+
+**Full explanation.** Work through it as an incident.
+
+1. **What the symptoms say.** A plateau with idle CPU rules out "not enough hardware": if threads were running, adding them would use the idle cores. They are waiting instead, and the latency curve says for what kind of thing: with throughput fixed, every extra thread adds queueing time. If 64 threads keep sending requests and together complete 800 per second, each completes 12.5 per second, 80 ms per request instead of 10 [Lab: Q11OutputsTest.q11_29](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java).
+2. **Hypotheses, most likely first.** (a) One lock on the request path: a `synchronized` method on a shared bean, or a lock around a non-thread-safe helper. (b) A bounded resource of size 8: a connection pool, a semaphore, a client connection pool of 8. (c) The test itself: the load generator or an upstream proxy cannot send more than 800 per second, and the server threads sit idle. (d) The JVM sees fewer processors than the machine has (a container limit); `Runtime.availableProcessors()` in the startup log answers that [Doc: Runtime, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#availableProcessors()).
+3. **Evidence.** Take three thread dumps a few seconds apart under load ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). For (a), most request threads are `BLOCKED (on object monitor)` with `- waiting to lock <0x…>` on the same address and class, and one thread is `RUNNABLE` inside the method that holds it. For (b), threads are `WAITING (parking)` or `TIMED_WAITING (parking)` inside the pool's or semaphore's acquire method. For (c), request threads are idle in the container's queue and the generator's own CPU or connection count is the limit. A JFR recording with the default settings records `jdk.JavaMonitorEnter` for every monitor wait of 20 ms or more, with the monitor's class, the previous owner and the waiting stack ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)): at 64 threads a request waits around 70 ms on average, so most waits pass that threshold, and the events name one monitor class. A CPU profile alone looks unremarkable, because waiting threads are not sampled ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)).
+4. **The arithmetic that ties it together.** The lock is a single server: at most one request is inside it at a time, so if each holds it for 1.25 ms, at most 1,000 / 1.25 = 800 requests per second get through, and it takes 10 / 1.25 = 8 threads to keep it busy. That is Amdahl's ceiling: with *p*, the parallel fraction, equal to 1 − 1.25 / 10 = 0.875, the speed-up can never exceed 1 / (1 − *p*) = 8 [Lab: Q11OutputsTest.q11_29](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java) [Lab: SpeedupTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s01/SpeedupTest.java). ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)'s formula assumes the serial part runs alone; in a server, other threads keep doing their parallel work while one holds the lock, so throughput climbs almost linearly up to the cap instead of bending early. The ceiling is the same.) The CPU check agrees: 800 requests per second × 10 ms is 8 CPU-seconds per second, a quarter of 32 cores. These are the model's numbers, not a measurement; the load test's own figures are what to compare them with.
+5. **Fix.** Find what the lock protects and pick a strategy for that state ([Q11.30](#q11-30)). If the lock guards a non-thread-safe helper, remove the sharing: an immutable replacement (`DateTimeFormatter` for `SimpleDateFormat`), one instance per call, or one per thread ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)). If it guards real shared state, keep only the shared reads and writes inside it and do the computation, formatting and any I/O outside ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)), or delegate to a concurrent class whose operations do not serialize every caller ([12](12-concurrency-locks-atomics-collections.md)). With 0.1 ms inside the lock the ceiling moves to 100 times one thread, so the 32 cores, about 3,200 requests per second at 10 ms each, become the limit [Lab: Q11OutputsTest.q11_29](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java). Then load-test again: the model says where the ceiling moved, only the measurement says where the next one is.
+6. **Prevention and monitoring.** A load test that plots throughput against thread count, run before each peak season, makes a plateau visible at once. In production, keep JFR running with the default settings and alert on `jdk.JavaMonitorEnter` events per minute, or sample thread dumps and count `BLOCKED` threads by monitor class. In review: no I/O, remote calls or heavy computation inside `synchronized`, and every lock on the request path has a comment saying what it guards.
+
+**Follow-ups an interviewer will ask.**
+- *Would replacing `synchronized` with a `ReentrantLock` raise the ceiling?* No. Any lock that admits one thread at a time caps throughput at one critical section per hold time; the implementation changes how waiting threads park, not how many can be inside ([12](12-concurrency-locks-atomics-collections.md)). A read-write lock helps only if most holders only read.
+- *Would virtual threads help?* No: they make waiting cheaper, not the lock wider. A million virtual threads waiting for one monitor still get 800 requests per second through it ([14](14-concurrency-virtual-threads.md)).
+- *So is 8 the right pool size?* For this code, every thread beyond 8 only adds waiting and latency. After the fix the right size is whatever the next bottleneck allows, which the next load test has to find; there is no formula that replaces it ([13](13-concurrency-executors-and-completablefuture.md) sizes pools).
+- *Where does Gustafson's Law fit?* It answers a different question: how much more work fits in the same time when the work grows with the machine. A fixed per-request lock defeats that too, because the serial time grows with every request ([Q11.02](#q11-02)).
+
+**Trap to avoid.** Ordering a bigger machine, or raising the thread count, when CPU is idle. Idle cores with a flat throughput curve mean the threads are waiting; more threads or more cores only make the queue longer.
+
+</details>
+
 <a id="q11-30"></a>
 ### Q11.30 · Trade-off · Confinement vs immutability vs locking vs a thread-safe library class: choosing a thread-safety strategy
+<!-- ledger: (secondary: core-java-240-08-10) -->
+
+An interviewer asks: "A shop service has four kinds of state: the shopping cart of the request being processed, the product catalog reloaded every hour, a view counter per product page, and a customer's monthly spending limit that charges must never exceed. For each one, would you confine it, make it immutable, delegate it to a thread-safe class, or guard it with a lock? What does each strategy cost, and when does each one fail?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Choose per piece of state, in this order: do not share it (confinement), do not change it (immutability), let one thread-safe class do every action as one call (delegation), and only then lock. The cart belongs to one request: keep it in locals and parameters, confined. The catalog is read by everyone and replaced hourly: an immutable snapshot swapped through one `volatile` reference. The view counter is a single map update: a `ConcurrentHashMap` with `merge`. The spending limit is an invariant between a check and an update: one private lock around both. The first two strategies remove the problem and cost almost nothing to get right; delegation fails as soon as an action needs two calls; locking works for anything but every access must remember it, and it serializes the work.
+
+**Full explanation.** A class needs a strategy only for state that is both *shared* and *mutable*; locals and parameters "are never shared between threads" [Doc: JLS 25 §17.4.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.1), and an immutable object has no write for a read to race with ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization) walks the decision tree). The strategies compare like this:
+
+| | Confinement | Immutability | Delegation to a thread-safe class | Locking |
+|---|---|---|---|---|
+| What makes it safe | only one thread can reach the state | no write after publication; `final` fields are seen correctly even through a data race [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5) | the class makes each of its operations atomic | one lock held for every read and write of the invariant's variables |
+| What it costs | data must travel in parameters, or be handed off; a single owner thread becomes a queue | a new object per change (allocation and copying); readers may see the previous version until they re-read | nothing extra while each action is one call | blocking, and a serial section that caps throughput ([Q11.29](#q11-29)) |
+| How it breaks | the object escapes: stored in a field, passed to a callback or another thread | a mutable component (a `final` reference to a mutable list), or an unsafe publication of an object without `final` fields | a compound action over two calls, or an invariant spanning two thread-safe objects | one unlocked path (a getter, `toString`, a metrics callback), a public lock, or two locks taken in different orders |
+| Lab evidence | `ConfinedTally` counted 4,000 + 4,000 from eight threads, 20 of 20 [Lab: ConfinementTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/ConfinementTest.java); the stateless service returned each caller its own receipt [Lab: SharedServiceStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java) | one shared `DateTimeFormatter` parsed every date on eight threads [Lab: SharedFormatterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedFormatterTest.java) | `ViewCounts` counted all 8,000 views through `merge` [Lab: GuardedAndDelegatedStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/GuardedAndDelegatedStateTest.java) | `SpendingLimit` approved exactly 5,000 one-cent charges against a 5,000-cent limit, 20 of 20 [Lab: GuardedAndDelegatedStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/GuardedAndDelegatedStateTest.java) |
+
+*The four pieces of state.*
+- **The cart: confine it.** Only the request that builds it needs it. Keep it in parameters and locals of a stateless singleton service; storing it in a field of the shared bean is the bug in which one customer receives another's receipt [Lab: SharedServiceStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedServiceStateTest.java). A `ThreadLocal` would also confine it, at the price of [Q11.28](#q11-28)'s clean-up rule.
+- **The catalog: immutable snapshots.** Build each hourly version as an object with `final` fields and copied collections, and publish it by replacing one `volatile` reference: readers never lock and each sees one complete version ([§9](#9-volatile-visibility-and-ordering-without-atomicity)'s `RulesRegistry` does this; [Exercise 11.3](#ex11-3) builds it). A lock would make every catalog read wait for the reload; a concurrent map updated entry by entry would let a reader see half of the old catalog and half of the new.
+- **The view counter: delegate.** One update per view, one key per page: `ConcurrentHashMap.merge` performs it atomically [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java). The moment the counter must also keep a separate total equal to the sum of the map, delegation stops covering it: two thread-safe objects do not make an invariant between them ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
+- **The spending limit: lock.** "Never exceed the limit" is a check and an update that must happen as one action; one private lock around both, and around every read, keeps it [Lab: GuardedAndDelegatedStateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/GuardedAndDelegatedStateTest.java). An `AtomicLong` with a compare-and-set loop also works for a single variable, which is [12](12-concurrency-locks-atomics-collections.md)'s topic. If the limit lives in a database and two service instances charge it, no JVM lock helps: the database's own guarantees must ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+
+How the delegation candidates differ inside, `Hashtable` and `Collections.synchronizedMap` (one lock for the whole map, caller locks around iteration) against `ConcurrentHashMap` (atomic per-key operations without a map-wide lock), is [Q04.12](04-java-collections-internals.md#q04-12)'s comparison, and [12](12-concurrency-locks-atomics-collections.md) goes inside `ConcurrentHashMap`.
+
+**Follow-ups an interviewer will ask.**
+- *Why not put `synchronized` on every method and be done?* It is correct only if *every* access to the state goes through those methods, including getters, `toString` and callbacks, and it serializes work that did not need it, which caps throughput ([Q11.29](#q11-29)). Confinement and immutability remove the need instead of managing it.
+- *Is "stateless service" enough?* It removes the service's own state, not the state of what it shares: a cache it fills, a non-thread-safe client in a `final` field, a `static` helper such as a shared `SimpleDateFormat`, which in the lab returned wrong days and threw on eight threads [Lab: SharedFormatterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s12/SharedFormatterTest.java). Each collaborator needs a strategy too.
+- *When does immutability lose?* When the state is large and changes often: copying a big catalog for every single price change costs more than locking one entry. Then split it (immutable per-category snapshots) or delegate to a concurrent map and accept that readers see entries change one at a time.
+- *How do you document the choice?* In the class comment, the way the JDK does: immutable, thread-safe, thread-safe only if callers lock around compound actions, or not thread-safe; and `// guarded by lock` next to each locked field ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
+
+**Trap to avoid.** Answering "use `ConcurrentHashMap` and `AtomicInteger` everywhere". Thread-safe parts do not compose into a thread-safe whole: a check-then-act across two calls, or an invariant across two objects, still needs an atomic operation or a lock around the whole action.
+
+</details>
 
 <!-- /TASK: QB-M11-04 -->
 

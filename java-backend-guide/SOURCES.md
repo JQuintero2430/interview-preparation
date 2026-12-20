@@ -1713,9 +1713,12 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/javac.html#option-Xlint
 - https://docs.oracle.com/javase/8/docs/api/java/lang/Thread.html
 - https://docs.oracle.com/javase/8/docs/technotes/guides/concurrency/threadPrimitiveDeprecation.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.4.2
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.5
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.19
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.14.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html
@@ -1741,6 +1744,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10.5
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.12.4
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.3.1.4
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.3.6

@@ -2650,11 +2650,11 @@ Appended by PLAN-M11 (S20261216-1801-claudecode-cloud). Plan: [M11](modules/M11.
 - Done by: S20261220-0601-claudecode-cloud (main session)
 
 ### QB-M11-04 · M · Q11.25–Q11.30
-- Status: `todo` · Deps: SEC-M11-10, -11, -12 · needs: none
+- Status: `done` · Deps: SEC-M11-10, -11, -12 · needs: none
 - Files touched: `modules/11-concurrency-threads-and-jmm.md` (region `QB-M11-04`), lab `m11/outputs/**` (main `Q11_mm` classes and their tests in `Q11OutputsTest`), `SOURCES.md`
 - Inputs: [M11](modules/M11.md) §5 rows Q11.25–Q11.30 and §3 (ledger rows and their Notes); STYLE-GUIDE §5, §7.3–7.5; [QUALITY-BAR](QUALITY-BAR.md) C, D; the sections each question drills.
 - Acceptance: each question keeps the skeleton's anchor and heading, has a `<!-- ledger: … -->` line where M11 §5 lists rows (primary, secondary and duplicate IDs, and fixes the source errors in those rows' Notes), a prompt between the heading and `<details>`, and all five answer parts (QUALITY-BAR D1); every `Output` answer asserted by a test whose `@DisplayName` starts with its ID (the permitted set for racy code, M11 §1 R4 and R5); Production scenario answers follow D9 and do not repeat a section callout; each answer answers its question and links its section for the mechanism (no re-teaching); every non-trivial snippet preceded by its approach and numbered steps; terms glossed or linked at first use; follow-ups answered; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: 
+- Done by: S20261220-1201-claudecode-cloud (main session)
 
 ### EX-M11-01 · M · Ex11.1 · A cancellable worker
 - Status: `todo` · Deps: SEC-M11-02, -03, -04 · needs: none

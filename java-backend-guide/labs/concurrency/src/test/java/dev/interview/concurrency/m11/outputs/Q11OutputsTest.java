@@ -6,6 +6,9 @@ import static org.assertj.core.api.Assertions.within;
 
 import dev.interview.concurrency.m11.s01.Speedup;
 import dev.interview.concurrency.m11.s07.GuardedBuffer;
+import dev.interview.concurrency.m11.s11.ReportHandler;
+import dev.interview.concurrency.m11.s11.Request;
+import dev.interview.concurrency.m11.s11.RequestHandler;
 import dev.interview.concurrency.m11.support.ThreadStates;
 import dev.interview.concurrency.support.ChildJvm;
 import dev.interview.concurrency.support.InMemoryCompiler;
@@ -18,6 +21,7 @@ import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -25,6 +29,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 import org.awaitility.Awaitility;
@@ -32,7 +37,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 
-// Claims of the M11 question bank (Q11.01 to Q11.24 so far). Output questions run their Q11_mm main in a child JVM,
+// Claims of the M11 question bank (Q11.01 to Q11.30). Output questions run their Q11_mm main in a child JVM,
 // so the thread names and the JVM exit are those of a real program, not of the test runner.
 class Q11OutputsTest {
 
@@ -514,6 +519,130 @@ class Q11OutputsTest {
         assertThat(result.exitCode()).isZero(); // the worker is a daemon, so a loop that never ends cannot hold the JVM
         assertThat(result.lines()).hasSize(1);
         assertThat(result.lines().getFirst()).isIn("plain flag: worker stopped", "plain flag: worker still running");
+    }
+
+    @Test
+    @DisplayName("Q11.25 · broken, volatile and holder versions each construct once for 8 threads that call"
+            + " getInstance() together; the holder constructs nothing before the first call")
+    void q11_25_constructOnce() throws Exception {
+        assertThat(Q11_25.HolderRateTable.CONSTRUCTIONS).hasValue(0); // loading the outer class did not build it
+
+        List<Q11_25.BrokenRateTable> broken = callTogether(8, Q11_25.BrokenRateTable::getInstance);
+        List<Q11_25.VolatileRateTable> fixed = callTogether(8, Q11_25.VolatileRateTable::getInstance);
+        List<Q11_25.HolderRateTable> holder = callTogether(8, Q11_25.HolderRateTable::getInstance);
+
+        assertThat(broken).hasSize(8).allSatisfy(table -> assertThat(table).isSameAs(broken.getFirst()));
+        assertThat(fixed).hasSize(8).allSatisfy(table -> assertThat(table).isSameAs(fixed.getFirst()));
+        assertThat(holder).hasSize(8).allSatisfy(table -> assertThat(table).isSameAs(holder.getFirst()));
+        assertThat(Q11_25.BrokenRateTable.CONSTRUCTIONS).hasValue(1); // the lock half of the broken idiom works
+        assertThat(Q11_25.VolatileRateTable.CONSTRUCTIONS).hasValue(1);
+        assertThat(Q11_25.HolderRateTable.CONSTRUCTIONS).hasValue(1);
+        assertThat(fixed.getFirst().centsPer("EUR")).isEqualTo(108L);
+        assertThat(holder.getFirst().centsPer("GBP")).isEqualTo(127L);
+    }
+
+    @Test
+    @DisplayName("Q11.26 · the replayed reading sees limit=0 and unit=null; after the constructor and for the next"
+            + " reading the alarm sees 80 and celsius")
+    void q11_26() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(Q11_26.class);
+
+        assertThat(result.exitCode()).isZero();
+        assertThat(result.lines())
+                .containsExactly(
+                        "onReading(75): limit=0, unit=null",
+                        "after constructor: limit=80, unit=celsius",
+                        "onReading(85): limit=80, unit=celsius");
+    }
+
+    @Test
+    @DisplayName("Q11.26 · a superclass constructor calling an override reads a computed final field as null and a"
+            + " constant-variable final field as its constant")
+    void q11_26_superclassConstructor() {
+        assertThat(Q11_26.computedLabelDescription()).isEqualTo("label=null");
+        assertThat(Q11_26.constantLabelDescription()).isEqualTo("label=gauge");
+    }
+
+    @Test
+    @DisplayName("Q11.28 · on a two-thread pool, two tenantless requests through HeaderTenantFilter read the tenants"
+            + " that the previous requests left on the two threads")
+    void q11_28_headerFilterLeaks() throws Exception {
+        assertThat(tenantlessAfterTwoTenants(Q11_28.HeaderTenantFilter::new))
+                .containsExactlyInAnyOrder("report /shared/r-17 for acme", "report /shared/r-17 for globex");
+    }
+
+    @Test
+    @DisplayName("Q11.28 · with ScopedTenantFilter the same tenantless requests see no tenant")
+    void q11_28_scopedFilter() throws Exception {
+        assertThat(tenantlessAfterTwoTenants(Q11_28.ScopedTenantFilter::new))
+                .containsExactly("report /shared/r-17 for <no tenant>", "report /shared/r-17 for <no tenant>");
+    }
+
+    @Test
+    @DisplayName(
+            "Q11.29 · 1.25 ms of 10 ms under one lock caps throughput at 800 requests/s (8x one thread),"
+                    + " reached with 8 threads, about 8 of 32 cores busy, 80 ms per request at 64 threads; 0.1 ms raises the cap to 100x")
+    void q11_29() {
+        double requestMillis = 10.0;
+        double lockedMillis = 1.25;
+        double oneThreadPerSecond = 1_000 / requestMillis;
+        double lockCapPerSecond = 1_000 / lockedMillis;
+
+        assertThat(oneThreadPerSecond).isCloseTo(100.0, within(1e-9));
+        assertThat(lockCapPerSecond).isCloseTo(800.0, within(1e-9));
+        assertThat(lockCapPerSecond / oneThreadPerSecond).isCloseTo(8.0, within(1e-9)); // threads that saturate it
+        assertThat(Speedup.amdahlCeiling(1 - lockedMillis / requestMillis)).isCloseTo(8.0, within(1e-9));
+        assertThat(lockCapPerSecond * requestMillis / 1_000 / 32).isCloseTo(0.25, within(1e-9)); // cores busy
+        assertThat(Speedup.amdahlCeiling(1 - 0.1 / requestMillis)).isCloseTo(100.0, within(1e-9));
+        assertThat(32 * oneThreadPerSecond).isCloseTo(3_200.0, within(1e-9)); // then the 32 cores are the limit
+        assertThat(64 / lockCapPerSecond * 1_000).isCloseTo(80.0, within(1e-9)); // ms per request with 64 threads
+    }
+
+    // Two requests with tenants, then two without, on a two-thread pool. Each pair meets at a barrier inside the
+    // handler, so the two requests of a pair must run on the pool's two different threads: every thread serves one
+    // tenant request first and one tenantless request after it, whatever the scheduler does.
+    private static List<String> tenantlessAfterTwoTenants(Function<RequestHandler, RequestHandler> filter)
+            throws Exception {
+        CyclicBarrier pair = new CyclicBarrier(2);
+        RequestHandler reports = new ReportHandler();
+        RequestHandler chain = filter.apply(request -> {
+            try {
+                pair.await(PATIENCE.toSeconds(), TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new IllegalStateException("the two requests of a pair did not meet", e);
+            }
+            return reports.handle(request);
+        });
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            servePair(pool, chain, new Request("acme", "/invoices"), new Request("globex", "/invoices"));
+            return servePair(pool, chain, new Request(null, "/shared/r-17"), new Request(null, "/shared/r-17"));
+        }
+    }
+
+    private static List<String> servePair(ExecutorService pool, RequestHandler chain, Request first, Request second)
+            throws Exception {
+        Future<String> a = pool.submit(() -> chain.handle(first));
+        Future<String> b = pool.submit(() -> chain.handle(second));
+        return List.of(a.get(PATIENCE.toSeconds(), TimeUnit.SECONDS), b.get(PATIENCE.toSeconds(), TimeUnit.SECONDS));
+    }
+
+    // Starts the given number of threads, releases them together at a barrier, and returns what each call returned.
+    private static <T> List<T> callTogether(int threads, Callable<T> call) throws Exception {
+        CyclicBarrier start = new CyclicBarrier(threads);
+        List<Future<T>> futures = new ArrayList<>();
+        try (ExecutorService pool = Executors.newFixedThreadPool(threads)) {
+            for (int t = 0; t < threads; t++) {
+                futures.add(pool.submit(() -> {
+                    start.await(PATIENCE.toSeconds(), TimeUnit.SECONDS);
+                    return call.call();
+                }));
+            }
+            List<T> results = new ArrayList<>();
+            for (Future<T> future : futures) {
+                results.add(future.get(PATIENCE.toSeconds(), TimeUnit.SECONDS));
+            }
+            return results;
+        }
     }
 
     private static Thread recordOutcome(Callable<String> action, List<String> outcomes) {
