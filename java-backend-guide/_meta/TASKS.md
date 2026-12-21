@@ -2685,11 +2685,44 @@ Appended by PLAN-M11 (S20261216-1801-claudecode-cloud). Plan: [M11](modules/M11.
 - Done by: S20261221-1201-claudecode-cloud (main session)
 
 ### CLOSE-M11 · M
-- Status: `todo` · Deps: every SEC, QB and EX task of M11 · needs: none
+- Status: `done` · Deps: every SEC, QB and EX task of M11 · needs: none
 - Files touched: `modules/11-concurrency-threads-and-jmm.md` (the three `CLOSE-M11` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 11), `_meta/sources/*.md` (status `written` for the primary rows listed in M11 §3), `_meta/sources/NEW-TOPICS.md` (the two 11 rows, if that file tracks status), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the whole module; [M11](modules/M11.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
 - Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/11-concurrency-threads-and-jmm.md` prints 0; every ledger row of M11 §3 whose primary target is 11 is `written` with its question or section (secondary rows untouched); every incoming promise listed in M11 §2 lands on a section or question of 11 that answers it, or a HOUSE task is queued to narrow or fix those links (as HOUSE-26 and HOUSE-27 did for 10); the SOURCES.md 11 block holds every URL of the module; Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 11 has no flag.
-- Done by: 
+- Done by: S20261221-1801-claudecode-cloud (main session)
+
+### HOUSE-30 · S · Incoming links to 11 from 01, 02, 04, 05 narrowed to their sections, one wrong promise reworded (found by CLOSE-M11)
+- Status: `done` · Deps: CLOSE-M11 · needs: none
+- Files touched: `modules/01-java-oop-fundamentals.md`, `modules/02-java-equality-immutability-records.md`, `modules/04-java-collections-internals.md`, `modules/05-java-lambdas-streams-optional.md` (link targets and link text only, at the sentences listed below, plus the one rewording in 02 l.1420), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [M11](modules/M11.md) §2 "Incoming promises"; the 11 section headings; the sentences below (line numbers as of 2026-12-21; find each by its quoted words if they moved).
+- Finding: every in-text link into 11 targets the module file without an anchor. CLOSE-M11 checked each promise against the module. Section anchors (module `11-concurrency-threads-and-jmm.md`): §4 `#4-interruption-cooperative-cancellation-and-interruptedexception`, §5 `#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write`, §6 `#6-synchronized-monitors-intrinsic-locks-and-reentrancy`, §7 `#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups`, §8 `#8-the-java-memory-model-visibility-reordering-and-happens-before`, §10 `#10-safe-publication-final-fields-and-double-checked-locking`, §12 `#12-thread-safety-strategies-confinement-immutability-and-synchronization`.
+  - → §4: 05 l.1140 ("thread interruption is [11]'s"); 05 l.2288 ("Interruption itself is [11]'s").
+  - → §5: 01 l.436 ("across threads it becomes a data race"); 05 l.245 ("Why the unsynchronized increment loses updates"); 05 l.1093 ("why unsynchronized writes lose updates").
+  - → §7: 01 l.738 (`wait`, `notify`, `notifyAll`: "the monitor's condition queue").
+  - → §8: 04 l.485 ("A map shared between threads without a lock has a data race"); 04 l.3383 (`modCount` "may not be visible to the iterator"); 05 l.242 ("the memory model is [11]'s subject"); 05 l.2770 ("the JLS memory model's ordering").
+  - → §10: 02 l.699 ("Publication and the happens-before rules behind it"); 02 l.808 ("without safe publication").
+  - → §12: 01 l.1197 ("so tests depend on order and threads contend"); 02 l.2093 ("safe sharing is [11]'s subject").
+  - Wrong promise: 02 l.1420 ("Thread dumps and monitors are in [11]"): 11 teaches monitors (§6) but not thread dumps, which are 10 §7 (`10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention`). Reword to "Monitors are in 11 § 6; thread dumps are in 10 § 7", each a link to its section anchor.
+  - Unchanged (module-level by design): 01 header `Leads to` l.5, 01 Connections l.3061, 02 Connections l.2712, 04 Connections l.3464, 05 Connections l.3281.
+- Acceptance: each listed link targets its section anchor (link text `11 § N`); the rewording adds no new fact; `grep -c '11-concurrency-threads-and-jmm.md)' modules/0[1245]*.md` counts only the unchanged lines; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0.
+- Done by: S20261221-1801-claudecode-cloud (main session)
+
+### HOUSE-31 · S · Incoming links to 11 from 06, 08, 09, 10 narrowed to their sections (found by CLOSE-M11)
+- Status: `done` · Deps: CLOSE-M11 · needs: none
+- Files touched: `modules/06-java-exceptions-strings-io.md`, `modules/08-jvm-memory-and-class-loading.md`, `modules/09-jvm-garbage-collection.md`, `modules/10-jvm-performance-and-troubleshooting.md` (link targets and link text only, at the sentences listed below), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: as HOUSE-30.
+- Finding: as HOUSE-30. Further anchors: §2 `#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities`, §9 `#9-volatile-visibility-and-ordering-without-atomicity`, §11 `#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal`.
+  - → §2: 06 l.229 ("covers daemon threads").
+  - → §4: 06 l.364 ("covers interruption", `close()` and `InterruptedException`); 06 l.612 ("How interruption works, and which blocking calls respond to it"); 06 l.689 ("covers interruption").
+  - → §6: 08 l.211 ("Locking and the monitor are [11]'s subject"); 08 l.1745 ("How monitors behave is [11]'s subject").
+  - → §8: 08 l.1161 (`VarHandle` "memory-ordering modes are [11]'s and [12]'s": §8's "Below `volatile`: `VarHandle` access modes and fences" paragraph).
+  - → §9: 06 l.1160 ("visibility between threads is `volatile`'s job").
+  - → §10: 08 l.666 and l.2153 (double-checked locking and why its field must be `volatile`); 08 l.1915 ("Whether that thread sees the constructor's writes").
+  - → §11: 08 l.824 ("`ThreadLocal` itself is [11]'s"); 09 l.207 and l.1959; 10 l.1879, l.2612, l.3859, l.4071 (`ThreadLocal` values on pooled threads).
+  - → §12: 08 l.1628 ("A local *reference* is still only a pointer").
+  - Unchanged (module-level by design): 06 Connections l.3180, 08 header `Leads to` l.5, 08 Connections l.4010, 09 header `Leads to` l.5, 09 Connections l.4111, 10 header `Leads to` l.5, 10 Connections `Read next` l.5240.
+- Acceptance: each listed link targets its section anchor (link text `11 § N`); `grep -c '11-concurrency-threads-and-jmm.md)' modules/0[689]*.md modules/10-*.md` counts only the unchanged lines; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0.
+- Done by: S20261221-1801-claudecode-cloud (main session)
 
 ### REVIEW-M11 · L
 - Status: `todo` · Deps: CLOSE-M11 · needs: none

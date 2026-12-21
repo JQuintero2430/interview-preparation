@@ -433,7 +433,7 @@ In the lab, filling `new Basket(defaults)` leaves `defaults` unchanged, while fi
 ### Failure modes and operations
 
 - **`NullPointerException`.** In the lab the message names the null expression: `Cannot invoke "dev.interview.javalanguage.m01.s04.Basket.add(String)" because "this.basket" is null` [Lab: ReferenceBehaviourTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s04/ReferenceBehaviourTest.java). Local names appear only with `javac -g`, otherwise `<local1>` [Doc: JEP 358](https://openjdk.org/jeps/358).
-- **Aliased mutable state.** Two holders of one reference see each other's changes, values "nobody set"; across threads it becomes a data race ([11](11-concurrency-threads-and-jmm.md)). Copy once at the boundary or use immutable types ([02](02-java-equality-immutability-records.md)).
+- **Aliased mutable state.** Two holders of one reference see each other's changes, values "nobody set"; across threads it becomes a data race ([11 § 5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). Copy once at the boundary or use immutable types ([02](02-java-equality-immutability-records.md)).
 
 > [!NOTE]
 > **Version notes.** Java 8 to 13: the NPE trace gives only method, file and line [Doc: JEP 358](https://openjdk.org/jeps/358) · Java 14: helpful messages behind `-XX:+ShowCodeDetailsInExceptionMessages` [Final since Java 14, JEP 358](https://openjdk.org/jeps/358) · Java 15: [Changed in Java 15: on by default](https://www.oracle.com/java/technologies/javase/15-relnote-issues.html).
@@ -735,7 +735,7 @@ A field named like an inherited one hides it, not overrides it [Doc: JLS 25 §8.
 - `equals` and `hashCode`: logical equality, one contract (→ [02](02-java-equality-immutability-records.md)).
 - `clone()`: `protected`, a field-for-field shallow copy; it throws `CloneNotSupportedException` unless the class implements `Cloneable`, a marker interface that declares no method [Src: `Object.clone` and `Cloneable` Javadoc, Java 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Cloneable.html). Prefer a copy constructor ([§4](#4-classes-objects-references-and-pass-by-value)).
 - `finalize()` [Deprecated for removal since Java 18 — use try-with-resources or `java.lang.ref.Cleaner`]: it may run late or never [Doc: JEP 421](https://openjdk.org/jeps/421) (→ [09 § 7](09-jvm-garbage-collection.md#7-reference-types-cleaner-and-the-end-of-finalization)).
-- `wait`, `notify`, `notifyAll`: the monitor's condition queue (→ [11](11-concurrency-threads-and-jmm.md)).
+- `wait`, `notify`, `notifyAll`: the monitor's condition queue (→ [11 § 7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)).
 
 ### Code
 
@@ -1194,7 +1194,7 @@ void read_returnsOldValue_whenTheConstantChangedAndTheCallerWasNotRecompiled() t
 
 ### Failure modes and operations
 
-Changing a `static` constant does not stop old binaries running, but they see no new value until recompiled [Doc: JLS 25 §13.4.9](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.9). In the lab, recompiling only the declaring class leaves the caller returning the old value; initialize the field from a method call and the caller returns the new one [Lab: ConstantInliningTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s10/ConstantInliningTest.java). Static mutable state leaks between callers: a second instance shares the first one's `static` count [Lab: StaticFinalRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s10/StaticFinalRulesTest.java), so tests depend on order and threads contend (→ [11](11-concurrency-threads-and-jmm.md)).
+Changing a `static` constant does not stop old binaries running, but they see no new value until recompiled [Doc: JLS 25 §13.4.9](https://docs.oracle.com/javase/specs/jls/se25/html/jls-13.html#jls-13.4.9). In the lab, recompiling only the declaring class leaves the caller returning the old value; initialize the field from a method call and the caller returns the new one [Lab: ConstantInliningTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s10/ConstantInliningTest.java). Static mutable state leaks between callers: a second instance shares the first one's `static` count [Lab: StaticFinalRulesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m01/s10/StaticFinalRulesTest.java), so tests depend on order and threads contend (→ [11 § 12](11-concurrency-threads-and-jmm.md#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
 
 > [!IMPORTANT]
 > **Production scenario: a constant changed in a shared library but one service still behaves the old way.** *As the interviewer frames it:* "We shipped the new library; one service still uses the old limit."

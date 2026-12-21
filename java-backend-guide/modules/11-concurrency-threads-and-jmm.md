@@ -3527,12 +3527,14 @@ In the lab, 8,000 one-cent charges from eight threads against a 5,000-cent limit
 Drilled in [Q11.30](#q11-30) and [Q11.29](#q11-29), and practised in [Exercise 11.4](#ex11-4), which keeps a request context in an immutable record so that handing it to a pooled task needs no lock.
 
 ## Summary
-<!-- TASK: CLOSE-M11 -->
-<!-- /TASK: CLOSE-M11 -->
+A process owns its memory and resources; its threads share the heap and the class metadata, and each thread owns only its program counter and its stack, so any object two threads can reach is shared state. Concurrency means several tasks are in progress, parallelism means several run at the same instant, and parallelism needs more than one processor. For a fixed job, Amdahl's Law caps the speed-up at 1 / (1 − *p*) by the serial fraction; CPU-bound work cannot use more threads than processors, and only a workload that grows with the machine scales the way Gustafson's Law describes. "More threads is always faster" is the trap: past those limits extra threads add only switching and contention ([§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)). Only `start()` creates a thread, which then calls `run()`: calling `run()` yourself runs the task on the caller, and a second `start()` throws `IllegalThreadStateException` whether the thread is running or finished. The JVM exits when the last non-daemon thread ends, not when `main` returns, so a daemon's `finally` may never run, and `setDaemon` works only before `start()`. An exception that escapes `run()` ends only that thread and goes to its uncaught-exception handler; a result or a failure comes back to the caller only through a `Callable` and `Future.get()` ([§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). `Thread.State` has six values and no "running": a thread on a CPU, one waiting for a CPU and one blocked in a classic socket read are all `RUNNABLE`. `BLOCKED` is only for a thread waiting to enter a monitor, while `wait`, `join`, parking and waiting for a `ReentrantLock` give `WAITING` or `TIMED_WAITING`. `sleep` is static, pauses the caller and keeps its monitors; `yield` and priorities are hints the scheduler may ignore, and in HotSpot on Linux priorities do not reach the operating system by default ([§3](#3-thread-states-and-scheduling-sleep-join-and-yield)). Interruption is cooperative: `interrupt()` sets a status and wakes `sleep`, `wait`, `join`, parking and interruptible channels with an `InterruptedException` that clears it, while a computing thread, a classic socket read and a thread `BLOCKED` on a monitor carry on. Code that cannot rethrow the exception restores the status, because catching and logging it loses the request to stop ([§4](#4-interruption-cooperative-cancellation-and-interruptedexception)).
+
+`count++` is a read, an add and a write, so two threads can interleave inside it and lose updates, and a check-then-act on a `ConcurrentHashMap` is still a race condition, because a thread-safe class makes each call safe, not a sequence of calls. A race condition is a wrong result that depends on timing; a data race is the JLS's term for two conflicting accesses that happens-before does not order. A program can have either one without the other, and a thousand green test runs prove neither absent ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). `synchronized` locks an object's monitor, `this` for an instance method and the `Class` object for a `static` one, so the two kinds do not exclude each other. The lock protects state only if every access to it, reads included, takes the same lock. Monitors are reentrant, so a thread that calls another `synchronized` method of the same object does not deadlock with itself. In HotSpot 25 an uncontended `synchronized` is one compare-and-swap on the object header, and what costs is contention, whichever lock is used. A thread `BLOCKED` on a monitor ignores interruption ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). `wait` must be called by the owner of the monitor it waits on, or it throws `IllegalMonitorStateException`, and it releases only that monitor. `notify` wakes an arbitrary waiter and keeps the lock until the notifier leaves its block. The woken thread competes for the monitor again, another thread may take the item first, and the JLS permits spurious wake-ups, so `wait` belongs in a `while` loop on its condition, never under an `if` ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)).
+
+The Java Memory Model exists because the compiler, the JIT and the processor reorder and cache plain accesses, and it promises no "eventually": a read is guaranteed to see a write only through a happens-before chain of program order, an unlock before a later lock of the same monitor, a `volatile` write before a later read of the same field, `start`, `join` and the hand-offs of `java.util.concurrent`. Happens-before is not wall-clock order, x86 does not make data races safe, and a program free of data races can still be wrong ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)). `volatile` gives visibility and ordering to each read and each write of one variable, not atomicity, so `volatile count++` still loses updates. It replaces a lock only for one variable whose updates do not depend on its old value, and neither a `volatile` reference nor a `volatile` array makes what it points to volatile ([§9](#9-volatile-visibility-and-ordering-without-atomicity)). An object published through a data race may show its plain fields at their defaults. Safe publication goes through a static initializer, a `volatile` field, a lock, a concurrent collection or executor hand-off, or `Thread.start`, and `final` fields are seen correctly after construction without any of them, provided `this` does not escape the constructor. Double-checked locking is correct with a `volatile` field under the Java 5 memory model and broken without it, because the callers on the fast path never take the lock ([§10](#10-safe-publication-final-fields-and-double-checked-locking)). A `ThreadLocal` value lives in each thread's own `ThreadLocalMap` under a weak key but as a strong value, so on a pooled thread it outlives the request, keeping memory and the previous request's data, unless `remove()` runs in a `finally`. `InheritableThreadLocal` copies values once, when a thread is created, never when a task is submitted ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)). Thread safety does not compose. Choose per piece of state, in order: confine it to one thread, make it immutable and publish it once, delegate it to a thread-safe class whose single calls cover every action, and only then lock, with one lock per invariant held for every read and write. Spring wires singleton beans; it does not make them thread-safe ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)).
 
 ## Question bank
 
-<!-- TASK: QB-M11-01 -->
 <a id="q11-01"></a>
 ### Q11.01 · Concept · Processes vs threads: what threads share, what each one owns, and what a context switch costs
 <!-- ledger: core-java-240-04-01, core-java-240-04-02, core-java-240-04-03, core-java-240-04-04, core-java-240-04-05, core-java-240-04-07, honeywell-optum-md-01-23, core-java-pdf-02-69 -->
@@ -3940,9 +3942,7 @@ The fifth way to pause, `LockSupport.park`, sits under every lock and queue in `
 
 </details>
 
-<!-- /TASK: QB-M11-01 -->
 
-<!-- TASK: QB-M11-02 -->
 <a id="q11-09"></a>
 ### Q11.09 · Concept · The interruption protocol: what `interrupt()` does to a running, sleeping, waiting and I/O-blocked thread
 <!-- ledger: core-java-240-04-43, core-java-pdf-03-08 -->
@@ -4438,9 +4438,7 @@ For a plain counter, an `AtomicInteger` (static for the shared sequence) needs n
 
 </details>
 
-<!-- /TASK: QB-M11-02 -->
 
-<!-- TASK: QB-M11-03 -->
 <a id="q11-17"></a>
 ### Q11.17 · Concept · `wait`, `notify` and `notifyAll`: the guarded-block pattern, why `wait` sits in a loop, and `IllegalMonitorStateException`
 <!-- ledger: core-java-240-05-01, core-java-240-05-03, core-java-240-05-04, core-java-pdf-02-24, core-java-240-05-02 -->
@@ -4607,6 +4605,7 @@ With the same two waiting consumers and one `put`, one takes `order-1`, and the 
 
 <a id="q11-19"></a>
 ### Q11.19 · Concept · Why the Java Memory Model exists: caches, store buffers and compiler reordering, and what a data race allows
+<!-- ledger: data-storage-md-01-02 -->
 
 An interviewer asks: "One thread writes `x = 1` and then `flag = true`. Another thread sees `flag == true` and then reads `x` as `0`. How is that possible in a language where statements run in order? Why does Java need a memory model at all, and if my program has a data race, how bad can it get?"
 
@@ -4647,7 +4646,7 @@ So a race corrupts your data, never the JVM. In the lab, a racy hand-off returne
 
 <a id="q11-20"></a>
 ### Q11.20 · Concept · Happens-before: the rules, transitivity, and how to prove that a read sees a write
-<!-- ledger: honeywell-optum-md-01-24 -->
+<!-- ledger: honeywell-optum-md-01-24, data-storage-md-01-04 -->
 
 An interviewer shows you this cache. One warm-up thread calls `warm` once at start-up; request threads call `price` and `size` from the first request on. There is no `volatile`, no `synchronized` and no concurrent map. "Is it thread-safe? Prove it, using happens-before. Then tell me which happens-before rules you know."
 
@@ -4796,7 +4795,7 @@ The plain write by `main` and the worker's reads are a data race, so the JLS let
 
 <a id="q11-22"></a>
 ### Q11.22 · Difference · `volatile` vs `synchronized` vs atomics: visibility, ordering and atomicity, and why `volatile count++` still loses updates
-<!-- ledger: honeywell-optum-md-01-24 -->
+<!-- ledger: honeywell-optum-md-01-24, data-storage-md-01-05 -->
 
 An interviewer asks: "What is the difference between `volatile`, `synchronized` and `AtomicInteger`? A colleague made a request counter `volatile` and the numbers are still too low: why? When would you pick each one?"
 
@@ -4867,6 +4866,7 @@ An interviewer asks: "Reads and writes of `int` are atomic in Java. Are reads an
 
 <a id="q11-24"></a>
 ### Q11.24 · Concept · Safe publication: the idioms that make an object's state visible, and what an unsafely published object can show
+<!-- ledger: data-storage-md-01-15 -->
 
 An interviewer asks: "A reload job builds a configuration object and stores it in a field that request threads read. What does 'safe publication' mean, which ways of publishing are safe, and what can a request thread see if the publication is not safe? Does it matter whether the object is immutable?"
 
@@ -4904,9 +4904,7 @@ That is why the standard reload design builds a new immutable snapshot and swaps
 
 </details>
 
-<!-- /TASK: QB-M11-03 -->
 
-<!-- TASK: QB-M11-04 -->
 <a id="q11-25"></a>
 ### Q11.25 · Bug hunt · Double-checked locking without `volatile`: what a second thread can observe, and the correct versions
 <!-- ledger: (secondary: security-jpa-md-03-02, core-java-pdf-01-11) -->
@@ -5268,11 +5266,9 @@ How the delegation candidates differ inside, `Hashtable` and `Collections.synchr
 
 </details>
 
-<!-- /TASK: QB-M11-04 -->
 
 ## Hands-on exercises
 
-<!-- TASK: EX-M11-01 -->
 <a id="ex11-1"></a>
 ### Exercise 11.1 · A cancellable worker
 
@@ -5573,9 +5569,7 @@ A second design choice is visible in criterion 3: a job that returns normally wh
 
 </details>
 
-<!-- /TASK: EX-M11-01 -->
 
-<!-- TASK: EX-M11-02 -->
 <a id="ex11-2"></a>
 ### Exercise 11.2 · A bounded buffer with `wait` and `notifyAll`
 
@@ -5979,9 +5973,7 @@ public final class ConditionBoundedBuffer<T> implements BlockingBuffer<T> {
 
 </details>
 
-<!-- /TASK: EX-M11-02 -->
 
-<!-- TASK: EX-M11-03 -->
 <a id="ex11-3"></a>
 ### Exercise 11.3 · Safe lazy initialization and configuration reload
 
@@ -6293,9 +6285,7 @@ public final class FlagLazy<T> implements Supplier<T> {
 
 </details>
 
-<!-- /TASK: EX-M11-03 -->
 
-<!-- TASK: EX-M11-04 -->
 <a id="ex11-4"></a>
 ### Exercise 11.4 · A request context that does not leak across pooled threads
 
@@ -6584,12 +6574,80 @@ public final class ScopedRequestContext {
 
 </details>
 
-<!-- /TASK: EX-M11-04 -->
 
 ## Check your understanding
-<!-- TASK: CLOSE-M11 -->
-<!-- /TASK: CLOSE-M11 -->
+**Explain it back.**
+1. To a teammate whose CPU-bound batch job got slower when they raised its pool from 8 to 64 threads on an 8-core machine: what threads share and what each owns, concurrency vs parallelism, what Amdahl's serial fraction caps, when Gustafson's view applies instead, and what each extra thread costs.
+2. To a developer whose Cancel button does nothing: what `interrupt()` does to a computing, sleeping, waiting, socket-reading and monitor-blocked thread, why the status is cleared when `InterruptedException` is thrown, what a `catch` block that cannot rethrow must do, and why `Thread.stop` was taken away instead of fixed.
+3. To a code reviewer looking at a class whose `increment` is `synchronized` and whose `get` is not: why `count++` loses updates, the difference between a race condition and a data race, which monitor each kind of `synchronized` method takes, why the reader needs the same lock, and how `wait` and `notifyAll` in a `while` loop turn that lock into a bounded buffer.
+4. To a colleague who says "on x86 visibility bugs cannot happen, and a write from a second ago is always visible": why the memory model exists, the happens-before rules, how to prove that a read sees a write, and what `volatile` adds and still does not give.
+5. To a teammate writing a lazily created, reloadable configuration holder: the idioms that publish an object safely, what `final` fields guarantee and how a `this` escape breaks it, why double-checked locking needs its field to be `volatile`, and when the holder-class idiom of [Q08.12](08-jvm-memory-and-class-loading.md#q08-12) is simpler.
+6. To an on-call engineer after some users saw another tenant's data: how `ThreadLocal` stores its values, why pooled threads keep them, where `remove()` belongs, what `InheritableThreadLocal` copies and when, and how to choose confinement, immutability, delegation or a lock for each piece of request state.
+
+**Flashcards.**
+
+<details><summary>You call <code>worker.run()</code> instead of <code>worker.start()</code>. Which thread runs the task?</summary>
+
+The calling thread: `run()` is an ordinary method and no new thread is created. A second `start()` on one `Thread` throws `IllegalThreadStateException` ([Q11.03](#q11-03)).
+
+</details>
+
+<details><summary><code>main</code> returns while a non-daemon thread is still working. Does the JVM exit?</summary>
+
+No: it exits when the last non-daemon thread ends. Had the worker been a daemon, the JVM would exit without it, and its `finally` might never run ([Q11.05](#q11-05)).
+
+</details>
+
+<details><summary>A thread is waiting to acquire a <code>ReentrantLock</code>. Which state does <code>getState()</code> report?</summary>
+
+`WAITING` (or `TIMED_WAITING` for a timed `tryLock`): the thread is parked. `BLOCKED` is only for a thread waiting to enter a `synchronized` monitor ([Q11.07](#q11-07)).
+
+</details>
+
+<details><summary>You catch <code>InterruptedException</code> in a method that cannot rethrow it. What must the <code>catch</code> block do?</summary>
+
+Call `Thread.currentThread().interrupt()` to restore the status, which was cleared when the exception was thrown; logging alone loses the request to stop ([Q11.10](#q11-10)).
+
+</details>
+
+<details><summary>Does a <code>static synchronized</code> method exclude a <code>synchronized</code> instance method of the same class?</summary>
+
+No: one locks the `Class` object's monitor and the other the instance's, so they run at the same time ([Q11.14](#q11-14)).
+
+</details>
+
+<details><summary>Why does <code>wait()</code> belong in a <code>while</code> loop rather than under an <code>if</code>?</summary>
+
+A woken thread must re-acquire the monitor, another thread may change the condition first, `notifyAll` wakes threads whose condition is still false, and the JLS permits spurious wake-ups ([Q11.18](#q11-18)).
+
+</details>
+
+<details><summary>Two threads run <code>count++</code> on a <code>volatile int</code>. Can updates be lost?</summary>
+
+Yes: `volatile` makes each read and each write visible, but the read and the write stay two actions. Use an atomic class or a lock ([Q11.22](#q11-22)).
+
+</details>
+
+<details><summary>One thread writes a plain field; another reads it ten seconds later. Is the read guaranteed to see the write?</summary>
+
+No: only a happens-before chain guarantees it, and elapsed time is not one. A spin loop on a plain flag may never end ([Q11.20](#q11-20), [Q11.21](#q11-21)).
+
+</details>
+
+<details><summary>In double-checked locking, which field must be <code>volatile</code>, and why?</summary>
+
+The instance field: callers on the fast path read it without ever locking, so only a `volatile` write and read order the constructor's writes before their use ([Q11.25](#q11-25)).
+
+</details>
+
+<details><summary><code>ThreadLocal</code> keys are weak references. Can a <code>ThreadLocal</code> still leak on a pool thread?</summary>
+
+Yes: the value is held strongly by the thread's map, and a pool thread does not end, so the value stays until `remove()` runs; call it in a `finally` ([Q11.27](#q11-27), [Q11.28](#q11-28)).
+
+</details>
 
 ## Connections
-<!-- TASK: CLOSE-M11 -->
-<!-- /TASK: CLOSE-M11 -->
+- **Builds on:** [01. OOP fundamentals § 4. Classes, objects, references and pass-by-value](01-java-oop-fundamentals.md#4-classes-objects-references-and-pass-by-value), the difference between a reference and the object it points at, which is why a local variable is confined but the object behind it may be shared ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)); [08. JVM memory and class loading § 1. Runtime data areas](08-jvm-memory-and-class-loading.md#1-runtime-data-areas-heap-stacks-metaspace-code-cache-and-native-memory), the per-thread stacks and shared heap behind [§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)'s "what threads share"; [§ 2. Object layout](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers), the mark word whose lock states implement [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)'s monitors; [§ 4. Class loading, linking and initialization](08-jvm-memory-and-class-loading.md#4-class-loading-linking-and-initialization) and [Q08.12](08-jvm-memory-and-class-loading.md#q08-12), the initialization lock that makes a static initializer one of [§10](#10-safe-publication-final-fields-and-double-checked-locking)'s publication idioms and the holder class an alternative to double-checked locking; [02. Equality, immutability and records § 5. Immutability](02-java-equality-immutability-records.md#5-immutability), the design rules that [§10](#10-safe-publication-final-fields-and-double-checked-locking) gives memory-model guarantees and [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization) turns into a strategy, and [Q02.22](02-java-equality-immutability-records.md#q02-22), the boxed-value lock that [Q11.16](#q11-16) links instead of repeating; [04. Collections internals, Q04.08](04-java-collections-internals.md#q04-08), `Vector`'s per-method locks, which leave [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)'s compound actions racing; [06. Exceptions, strings and I/O § 5. Uncaught exceptions](06-java-exceptions-strings-io.md#5-exceptions-at-boundaries-and-uncaught-exceptions) and [Q06.04](06-java-exceptions-strings-io.md#q06-04), the handler and the daemon `finally` that [§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities) builds on; [05. Lambdas, streams and `Optional` § 8. Parallel streams](05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool), the JDK's own parallelism that [§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law) bounds with Amdahl's Law; [07. Modern language features § 10. Migration paths](07-java-modern-language-features.md#10-migration-paths-from-java-8-to-25), the timeline of `Thread.stop` and `suspend` whose dangers [§4](#4-interruption-cooperative-cancellation-and-interruptedexception) and [Q11.11](#q11-11) explain; [10. JVM performance and troubleshooting § 7. Thread dumps](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention), where [§3](#3-thread-states-and-scheduling-sleep-join-and-yield)'s states and [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)'s monitors appear as dump lines.
+- **Read next:** [12. Locks, atomics and concurrent collections](12-concurrency-locks-atomics-collections.md), because it supplies the tools this module names and stops short of: `ReentrantLock` and `Condition` for the timeouts, interruptible acquisition and separate wait sets that [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy) and [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups) cannot give, atomics and CAS for the counter that [§9](#9-volatile-visibility-and-ordering-without-atomicity)'s `volatile` cannot make atomic, `ConcurrentHashMap`'s compound operations for [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)'s check-then-act, and deadlock and lock ordering.
+- **Uses these ideas later:** [13. Executors and `CompletableFuture`](13-concurrency-executors-and-completablefuture.md) (pools that reuse [§2](#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)'s threads, `Future` for the `Callable`'s result, `shutdownNow` built on [§4](#4-interruption-cooperative-cancellation-and-interruptedexception)'s interruption, and the pooled threads behind [§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)'s leaks); [14. Virtual threads](14-concurrency-virtual-threads.md) (always-daemon threads at `NORM_PRIORITY`, the cost of [§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)'s thread-locals across millions of threads, scoped values and structured concurrency, the replacement [Q11.11](#q11-11) points to); [15. Spring IoC and bean lifecycle](15-spring-ioc-and-bean-lifecycle.md) (singleton beans shared by every request thread, the case [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)'s strategies are chosen for); [17. Spring transactions § 10. Optimistic and pessimistic locking](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks) (the race condition of [§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) when the shared state is a database row and a JVM lock cannot reach the other instances); [40. Distributed systems fundamentals](40-distributed-systems-fundamentals.md) (horizontal scaling, where the shared database and coordination become [§1](#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)'s serial part); [54. Architect production scenarios](54-architect-production-scenarios.md) (the duplicate payment that [Q11.12](#q11-12)'s follow-up sends to idempotency rather than a lock).
+- **Comparisons:** [React guide, 3.13 Workers and the main thread](../../react-full-stack-interview-guide/03-browser-and-web-platform.md#313-workers-and-the-main-thread), where a Web Worker has its own heap and talks to the main thread only by message passing, so the browser imposes [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)'s confinement by construction; shared memory there is the opt-in `SharedArrayBuffer` with `Atomics`, which brings back exactly the visibility and atomicity questions of [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) and [§9](#9-volatile-visibility-and-ordering-without-atomicity).
