@@ -6298,6 +6298,292 @@ public final class FlagLazy<T> implements Supplier<T> {
 <!-- TASK: EX-M11-04 -->
 <a id="ex11-4"></a>
 ### Exercise 11.4 · A request context that does not leak across pooled threads
+
+**Problem.** The multi-tenant reporting service of [§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal) and [Q11.28](#q11-28) keeps "who is this request for" in a `ThreadLocal`, and it has failed in both directions. Requests whose filter skipped `set` read the previous request's tenant on a reused thread, and work handed to an executor (an export rendered in the background, a notification sent after commit) ran with no tenant at all, because the pool thread never had one. Someone proposed `InheritableThreadLocal` for the second problem; the first day in production it sent one tenant's export to another. The team wants one small, reviewed piece of infrastructure that every service uses:
+- a `RequestContext` with the tenant id and the user id, readable anywhere in the call stack with `RequestContext.current()`;
+- a way for the request boundary (a filter, a message listener) to install a context for exactly the length of one call: `RequestContext.runWith(context, action)`;
+- a `ContextualExecutor` that decorates any `ExecutorService`, so that a task runs with the context of the code that *submitted* it, on whatever pooled thread it lands.
+
+**Constraints.** Java 25. A plain `ThreadLocal` for the solution; no framework (Spring's `TaskDecorator` and Micrometer's context propagation are what this exercise rebuilds by hand). `ContextualExecutor` must work over any `ExecutorService`, including pools created before any request and thread-per-task executors, and must implement the whole `ExecutorService` interface, not only `execute`. No class keeps more than two collaborators. The tests coordinate threads with latches, futures and one-thread pools, never `sleep`.
+
+**Acceptance criteria.**
+- [ ] (1) Code running inside `RequestContext.runWith(ctx, action)` sees `ctx`, and after the call returns, normally or by an exception, the thread has the context it had before: none, at a request boundary. The exception that reaches the caller is the action's own. A nested call sees its own context and gives the outer one back.
+- [ ] (2) A task submitted through `ContextualExecutor` sees the context its submitter had at submission, even when the pool thread was created earlier and last ran another tenant's task (one-thread pool, deterministic order); with 8 submitters and 4 workers, every task sees exactly its submitter's context, in every one of 20 rounds.
+- [ ] (3) A task submitted without a context sees none, never a previous task's: the regression test of [Q11.28](#q11-28)'s bug. A task given straight to the undecorated pool afterwards finds the worker clean.
+- [ ] (4) A contrast test shows `InheritableThreadLocal` failing criterion 2 on a pool: the worker keeps the value it copied when it was created.
+- [ ] (5) The context is an immutable record, so the task and the submitter share one instance without a lock ([§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)); the decorator preserves the task's exception (`Future.get` throws `ExecutionException` with the original cause; an `execute`d `Runnable`'s exception reaches the worker's uncaught-exception handler) and its interruption (`cancel(true)` and `shutdownNow` reach the running task).
+- [ ] (6) The written answer says what changes with virtual threads and scoped values, and its claims are checked by tests.
+
+<details><summary>Hint 1</summary>
+
+The capture has to happen on the submitting thread, so find the one method of the executor that always runs there. `AbstractExecutorService` implements `submit`, `invokeAll` and `invokeAny` by wrapping the task in a `FutureTask` and calling `execute` from the caller's thread; extend it, and `execute` is the only place you need to decorate. Then ask what the decorated task must do on the worker *after* the original task returns or throws.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Criterion 3 is not only about clearing after a task. Ask what the worker looks like to the *next* task if your wrapper only sets the context and never removes it, and what it looks like to a task that someone submits to the undecorated pool. Then look at your public API: if it has a `set` method, every caller can recreate Q11.28's bug. Can you make that bug impossible to write instead of merely possible to avoid?
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Two rules from [§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal) drive the design: the code that installs a value removes it, in `finally`, at the same boundary; and context crosses to a pool by being *captured at submission and installed around the task*, never by inheritance. The design makes both rules structural rather than a matter of discipline.
+
+1. **An immutable value.** `RequestContext` is a record with two `String` components, so its fields are `final` and the instance can be read by any number of threads without a lock ([§10](#10-safe-publication-final-fields-and-double-checked-locking), [§12](#12-thread-safety-strategies-confinement-immutability-and-synchronization)). The compact constructor rejects blank ids, so "no context" is never encoded as an empty tenant.
+2. **A private `ThreadLocal` and no `set`.** The record holds the `ThreadLocal` in a `private static final` field. Its public API is `current()`, `runWith`, `callWith` and `wrap`; none of them leaves a value behind, so the leak of [Q11.28](#q11-28), a `set` without a `remove`, cannot be written by callers at all. This is the [§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal) best practice of "one small holder class with intention-revealing methods" taken one step further.
+3. **Install, run, restore.** `runWith` and `callWith` remember the thread's previous context, install the new one, run the action in `try`, and put the previous one back in `finally`. At a request boundary the previous value is "none", so the thread ends with no entry; inside another binding, the outer context returns. The private `install` uses `remove()` for "none", never `set(null)` ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)). An exception passes through `finally` unchanged.
+4. **Capture at submission.** `wrap(task)` reads the current context *when it is called*, on the submitting thread, and returns a new `Runnable` that installs exactly that context (or removes any, if there was none) around the task on whichever thread runs it, then restores what that thread had. Restoring rather than blindly removing matters when the delegate runs the task on the caller's own thread (a direct executor, or `ThreadPoolExecutor.CallerRunsPolicy`, which "runs the rejected task directly in the calling thread of the `execute` method" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java)): the caller's context survives.
+5. **One decorated method.** `ContextualExecutor` extends `AbstractExecutorService`, whose `submit(Callable)` creates the `FutureTask` with `newTaskFor` and passes it to `execute` [Src: JDK 25, java.util.concurrent.AbstractExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/AbstractExecutorService.java), so `execute`, which runs on the submitting thread, is the single capture point for every submission method. The lifecycle methods (`shutdown`, `shutdownNow`, `awaitTermination` and the two status checks) go straight to the delegate; `close()` is the `ExecutorService` default, which calls them. The class is a Decorator; *how* to capture and install is a Strategy, a `UnaryOperator<Runnable>`, so the same class serves the alternative below. Two collaborators, no lock.
+6. **Exceptions and interruption are the delegate's business.** The wrapper adds only a `try`/`finally`, so it neither catches nor translates anything: a `Callable`'s exception is captured by the `FutureTask` and reported by `get` as the cause of an `ExecutionException`, an `execute`d task's exception propagates to the worker thread, and `cancel(true)` interrupts the thread running the `FutureTask` [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java), which is the worker, inside the wrapper. While the task handles that interrupt, its context is still installed, because the `finally` has not run yet.
+7. **Why the worker sees the captured object fully built.** The task reads the `captured` reference that the submitting thread stored in the lambda. "Actions in a thread prior to the submission of a `Runnable` to an `Executor` happen-before its execution begins" [Doc: java.util.concurrent package summary, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility) ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)), and the record's fields are `final` besides, so no `volatile` and no lock are needed.
+
+```java
+package dev.interview.concurrency.m11.ex4;
+
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.Callable;
+
+// Exercise 11.4's request context: who the current unit of work acts for (M11 §11, §12). The record is immutable, so
+// the same instance can be handed to another thread without a lock. The ThreadLocal is private: code reads the context
+// with current() and can only install one for the length of a call (runWith, callWith), which puts the previous value
+// back in a finally block. There is no public set, so no code path can leave a context on a pooled thread.
+public record RequestContext(String tenantId, String userId) {
+
+    private static final ThreadLocal<RequestContext> CURRENT = new ThreadLocal<>();
+
+    public RequestContext {
+        requireText(tenantId, "tenantId");
+        requireText(userId, "userId");
+    }
+
+    public static Optional<RequestContext> current() {
+        return Optional.ofNullable(CURRENT.get());
+    }
+
+    // Runs the action with this context installed on the calling thread; afterwards, whether the action returned or
+    // threw, the thread has exactly the context it had before (none, at a request boundary).
+    public static void runWith(RequestContext context, Runnable action) {
+        Objects.requireNonNull(action, "action");
+        RequestContext previous = install(Objects.requireNonNull(context, "context"));
+        try {
+            action.run();
+        } finally {
+            install(previous);
+        }
+    }
+
+    public static <T> T callWith(RequestContext context, Callable<T> action) throws Exception {
+        Objects.requireNonNull(action, "action");
+        RequestContext previous = install(Objects.requireNonNull(context, "context"));
+        try {
+            return action.call();
+        } finally {
+            install(previous);
+        }
+    }
+
+    // Captures the calling thread's context now, at submission, and returns a task that runs with exactly that context
+    // (or with none, if there was none) on whichever thread later runs it.
+    public static Runnable wrap(Runnable task) {
+        Objects.requireNonNull(task, "task");
+        RequestContext captured = CURRENT.get();
+        return () -> {
+            RequestContext previous = install(captured);
+            try {
+                task.run();
+            } finally {
+                install(previous);
+            }
+        };
+    }
+
+    // Installs the given context (null means none) and returns the one it replaced. remove(), not set(null), so a
+    // thread with no context has no entry in its ThreadLocalMap.
+    private static RequestContext install(RequestContext context) {
+        RequestContext previous = CURRENT.get();
+        if (context == null) {
+            CURRENT.remove();
+        } else {
+            CURRENT.set(context);
+        }
+        return previous;
+    }
+
+    private static void requireText(String value, String name) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex4/RequestContext.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex4/RequestContext.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.ex4;
+
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
+
+// Exercise 11.4's executor: a Decorator over any ExecutorService that hands each task the context of the thread that
+// submitted it (M11 §11). AbstractExecutorService turns submit, invokeAll and invokeAny into calls to execute on the
+// submitting thread, so execute is the single place where the context is captured. How it is captured and installed is
+// a Strategy (the task decorator): RequestContext::wrap for the ThreadLocal version, ScopedRequestContext::wrap for
+// the scoped-value one. Lifecycle methods go straight to the delegate.
+public final class ContextualExecutor extends AbstractExecutorService {
+
+    private final ExecutorService delegate;
+    private final UnaryOperator<Runnable> taskDecorator;
+
+    public ContextualExecutor(ExecutorService delegate, UnaryOperator<Runnable> taskDecorator) {
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.taskDecorator = Objects.requireNonNull(taskDecorator, "taskDecorator");
+    }
+
+    public static ContextualExecutor propagatingRequestContext(ExecutorService delegate) {
+        return new ContextualExecutor(delegate, RequestContext::wrap);
+    }
+
+    // Runs on the submitting thread: the decorator captures that thread's context here, before the hand-off.
+    @Override
+    public void execute(Runnable command) {
+        delegate.execute(taskDecorator.apply(Objects.requireNonNull(command, "command")));
+    }
+
+    @Override
+    public void shutdown() {
+        delegate.shutdown();
+    }
+
+    // The tasks returned are the decorated wrappers that the delegate was given, not the Futures that submit returned.
+    @Override
+    public List<Runnable> shutdownNow() {
+        return delegate.shutdownNow();
+    }
+
+    @Override
+    public boolean isShutdown() {
+        return delegate.isShutdown();
+    }
+
+    @Override
+    public boolean isTerminated() {
+        return delegate.isTerminated();
+    }
+
+    @Override
+    public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+        return delegate.awaitTermination(timeout, unit);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex4/ContextualExecutor.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex4/ContextualExecutor.java)</sub>
+
+**How each criterion is met.** Every test of criteria 1, 2, 3 and 5 except the reflection check runs against both holders, the `ThreadLocal` solution and the `ScopedValue` alternative below, through the test-side record `Implementation` [Lab: Implementation](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/Implementation.java).
+- (1) `actionSeesTheContextAndTheThreadIsClearAfterwards`: empty before, the very `ACME` instance inside, empty after. `contextIsRemovedWhenTheActionThrows`: an `IllegalStateException` from `runWith` and a checked `IOException` from `callWith` reach the caller as the same objects (`isSameAs`), and the thread is empty after each. `callWithReturnsTheActionsResult` and `nestedCallRestoresTheOuterContext` (inner sees `GLOBEX`, then the outer sees `ACME` again) complete it [Lab: RequestContextTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/RequestContextTest.java).
+- (2) `taskSeesTheContextCapturedAtSubmission`: on a one-thread pool, a task submitted under `ACME` and then one under `GLOBEX` see exactly those instances, and both report the same worker `Thread`. `everyTaskSeesItsSubmittersContext`: 8 submitter threads, each inside its own context and released together by a `CyclicBarrier`, submit 50 tasks each to a 4-thread pool; every task reports the context it found, and the number of tasks that found anything but their submitter's instance is 0 in each of 20 rounds [Lab: ContextualExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/ContextualExecutorTest.java).
+- (3) `taskSubmittedWithoutAContextSeesNone`: after an `ACME` task on a one-thread pool, a task given straight to the *undecorated* pool sees nothing (the wrapper restored the worker), and so does a task submitted through the decorator with no context; all three ran on the same worker [Lab: ContextualExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/ContextualExecutorTest.java).
+- (4) `inheritedContextIsFrozenAtThreadCreation` (below) and `workerCreatedWithoutAContextNeverGetsOne`: a pool warmed up at startup, before any request, has a worker that sees no context even while the submitter has `ACME` [Lab: InheritanceContrastTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/InheritanceContrastTest.java).
+- (5) `contextIsAnImmutableRecord`: `RequestContext` is a record, both instance fields are `final`, its public static methods are exactly `current`, `runWith`, `callWith` and `wrap` (no `set`), and a blank tenant is rejected [Lab: RequestContextTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/RequestContextTest.java). Sharing without a lock is what criterion 2's tests exercise: the task receives the submitter's very instance (`containsSame`). `failureReachesTheCallerUnchanged`: `Future.get` throws `ExecutionException` whose cause is the task's own `IOException`, and the worker is then clean. `executedTaskFailureReachesTheUncaughtHandler`: the `IllegalStateException` of an `execute`d `Runnable` arrives at the pool thread's `UncaughtExceptionHandler` as the same object. `cancellationInterruptsTheRunningTask`: `cancel(true)` interrupts the task blocked in `await`, which still sees `ACME` in its `catch` block, and the worker is clean afterwards. `shutdownNowInterruptsAndReturnsTheQueuedWrappers`: the running task is interrupted, the one queued task comes back, and it is the wrapper `Runnable`, not a `Future` [Lab: ContextualExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/ContextualExecutorTest.java).
+- (6) The answer below; its three premises are `virtualThreadsNeedTheCaptureToo`, `threadPerTaskCopiesInheritableValuesAtSubmission` and `scopedValueIsNotInheritedByAPool` [Lab: VirtualThreadsAndScopedValuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/VirtualThreadsAndScopedValuesTest.java).
+
+In the lab, two broken versions of `wrap` were tried (observed 2026-12-21, one run each, JDK 25.0.5.1; the file was restored after each). A wrapper that installs the captured context and never restores, the shape of most hand-written decorators, failed criterion 3's test and both "worker is clean" checks of criterion 5, for the `ThreadLocal` holder only. A wrapper that reads the context inside the returned lambda, so on the worker instead of at submission, failed six tests across criteria 2 to 6, including the 8-submitter test. The undecorated-pool check in criterion 3 is what catches the first one: a wrapper that removes before every task hides its own leftovers from tasks that go through it.
+
+The contrast test of criterion 4, with the solution as its control:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/InheritanceContrastTest.java
+    @Test
+    @DisplayName("Ex11.4 · (4) InheritableThreadLocal: the pool worker keeps the context it copied when it was created")
+    void inheritedContextIsFrozenAtThreadCreation() throws Exception {
+        try (ExecutorService pool = Executors.newSingleThreadExecutor()) {
+            Callable<Optional<RequestContext>> observe = () -> Optional.ofNullable(INHERITED.get());
+
+            INHERITED.set(ACME); // request 1; its submit makes the pool create its only worker, on this thread
+            Optional<RequestContext> first = pool.submit(observe).get(BOUND, TimeUnit.SECONDS);
+            INHERITED.set(GLOBEX); // request 2 on the same submitting thread
+            Optional<RequestContext> second = pool.submit(observe).get(BOUND, TimeUnit.SECONDS);
+            INHERITED.remove(); // a submission with no request at all
+            Optional<RequestContext> third = pool.submit(observe).get(BOUND, TimeUnit.SECONDS);
+
+            assertThat(first).containsSame(ACME);
+            assertThat(second).as("criterion 2 fails: expected globex").containsSame(ACME);
+            assertThat(third).as("criterion 3 fails: expected none").containsSame(ACME);
+        }
+        assertThat(sameStepsThroughContextualExecutor())
+                .containsExactly(Optional.of(ACME), Optional.of(GLOBEX), Optional.empty());
+    }
+```
+
+The control at the end runs the same three submissions through `ContextualExecutor.propagatingRequestContext` on a fresh one-thread pool and gets `ACME`, `GLOBEX` and nothing. The test needs no timing: the one-thread pool creates its only worker during the first `submit`, on the test thread, so what the worker copies is fixed [Lab: InheritanceContrastTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/InheritanceContrastTest.java).
+
+All four test classes (28 test runs from 17 test methods: 11 of them run once per holder, and the 8-submitter test loops 20 rounds inside each of its two runs) were green in 3 of 3 runs of the lab build (2026-12-21, JDK 25.0.5.1).
+
+**What changes with virtual threads and scoped values (criterion 6).** Virtual threads remove one of the two failures and keep the other. `Executors.newVirtualThreadPerTaskExecutor()` creates a new virtual thread for each task (it is a thread-per-task executor over `Thread.ofVirtual().factory()` [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java)), and virtual threads "should never be pooled" [Doc: JEP 444](https://openjdk.org/jeps/444). A new thread starts with an empty `ThreadLocalMap`, so criterion 3's leftover cannot happen. Criterion 2's missing context still does: in the lab, a task submitted to that executor from inside `runWith(ACME, …)` saw no context, and the same task through `ContextualExecutor` over the same executor saw `ACME`; two tasks ran on two different virtual threads [Lab: VirtualThreadsAndScopedValuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/VirtualThreadsAndScopedValuesTest.java). One thing does change: because a thread-per-task executor creates the thread inside `submit`, on the submitting thread, an `InheritableThreadLocal` is copied at submission after all; in the lab a task submitted under `ACME` saw `ACME` and one submitted after switching to `GLOBEX` saw `GLOBEX`, the opposite of criterion 4's pool [Lab: VirtualThreadsAndScopedValuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/VirtualThreadsAndScopedValuesTest.java). It still is not a design to rely on: it copies the whole inheritable map into every one of possibly millions of threads ("Inheritance is expensive - the map of thread-locals to values must be copied when creating each child thread" [Src: JDK 25, java.lang.ScopedValue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ScopedValue.java)), and the same code breaks again the day someone puts a pool behind it. Scoped values [Final since Java 25, JEP 506] change the holder, not the hand-off. A binding exists only while `run` or `call` executes and the value "reverts to being unbound when the original method completes normally or with an exception", there is no `set` for a callee to misuse, and nothing outlives the call [Src: JDK 25, java.lang.ScopedValue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ScopedValue.java) [Doc: JEP 506](https://openjdk.org/jeps/506): criteria 1 and 3 hold by construction. But a binding crosses threads only in "structured cases where child threads are started and terminate within the bounded period of execution by a parent thread", that is, through `StructuredTaskScope.fork` [Preview in Java 25, JEP 505] [Src: JDK 25, java.lang.ScopedValue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ScopedValue.java) [Doc: JEP 505](https://openjdk.org/jeps/505); in the lab a task submitted to an ordinary pool from inside a binding saw none [Lab: VirtualThreadsAndScopedValuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/VirtualThreadsAndScopedValuesTest.java). So an executor still needs the capture at submission, which is exactly the alternative below. [14](14-concurrency-virtual-threads.md) teaches virtual threads, scoped values and structured concurrency.
+
+**Alternative approach:** the same context held in a `ScopedValue`, `ScopedRequestContext`, plugged into the *same* `ContextualExecutor` with a different strategy: `new ContextualExecutor(pool, ScopedRequestContext::wrap)`. Every test of criteria 1, 2, 3 and 5 passes against it [Lab: ContextualExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/ContextualExecutorTest.java) [Lab: RequestContextTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/RequestContextTest.java). Its `wrap` can return an unbound task unchanged, because a pool thread between tasks is outside every binding: each binding ended when the `run` that made it returned.
+
+```java
+package dev.interview.concurrency.m11.ex4;
+
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.Callable;
+
+// Exercise 11.4's alternative: the same request context held in a ScopedValue (final in Java 25, JEP 506) instead of
+// a ThreadLocal. A binding exists only while run or call executes and is undone when it returns or throws, so there is
+// no remove to forget and nothing to leave on a pooled thread. A binding is not inherited by threads an executor
+// creates or reuses, so crossing to a pool still needs a capture at submission: wrap.
+public final class ScopedRequestContext {
+
+    private static final ScopedValue<RequestContext> CURRENT = ScopedValue.newInstance();
+
+    private ScopedRequestContext() {}
+
+    public static Optional<RequestContext> current() {
+        return CURRENT.isBound() ? Optional.of(CURRENT.get()) : Optional.empty();
+    }
+
+    public static void runWith(RequestContext context, Runnable action) {
+        ScopedValue.where(CURRENT, Objects.requireNonNull(context, "context")).run(action);
+    }
+
+    public static <T> T callWith(RequestContext context, Callable<T> action) throws Exception {
+        return ScopedValue.where(CURRENT, Objects.requireNonNull(context, "context"))
+                .call(action::call);
+    }
+
+    // Captures the submitting thread's binding; a task submitted without one runs as it is, because between tasks a
+    // pool thread is outside every binding (bindings end when the call that made them returns).
+    public static Runnable wrap(Runnable task) {
+        Objects.requireNonNull(task, "task");
+        if (!CURRENT.isBound()) {
+            return task;
+        }
+        RequestContext captured = CURRENT.get();
+        return () -> ScopedValue.where(CURRENT, captured).run(task);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex4/ScopedRequestContext.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex4/ScopedRequestContext.java)</sub>
+
+**Trade-offs:** the `ScopedValue` holder needs less code and cannot leak, even through a bug inside the holder itself, since there is no `remove` to get wrong; it also matches what the `ScopedValue` Javadoc recommends for several values, one binding of a record rather than many scoped values [Src: JDK 25, java.lang.ScopedValue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/ScopedValue.java). Its costs: it is final only from Java 25 (a preview in Java 21 [Doc: JEP 446](https://openjdk.org/jeps/446)), so services on 17 or 21 cannot use it; the binding is call-shaped, so a boundary that has separate "before" and "after" callbacks instead of one call around the work cannot bind across them, while a `ThreadLocal` can be set in one and removed in the other; and libraries that read their own `ThreadLocal`s are unaffected by it. The `ThreadLocal` version works on any Java version and with any callback shape, at the price of the discipline that its private API enforces.
+
+**Interviewer follow-ups.**
+- *"Spring already has this. Where would it plug in?"* `ThreadPoolTaskExecutor.setTaskDecorator` takes a `TaskDecorator` "to be applied to any `Runnable` about to be executed", whose "primary use case is to set some execution context around the task's invocation"; `RequestContext::wrap` has the right shape. Spring's Javadoc adds the same detail as `shutdownNowInterruptsAndReturnsTheQueuedWrappers`: for `submit` the decorated `Runnable` is a `FutureTask`, which "does not propagate any exceptions" [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). Executors and their Spring configuration are [13](13-concurrency-executors-and-completablefuture.md)'s.
+- *"A developer calls `CompletableFuture.supplyAsync(task)` without an executor. Does the tenant arrive?"* No. "All *async* methods without an explicit Executor argument … are performed using the `ForkJoinPool.commonPool()`", which nobody decorated; pass the contextual executor to every `…Async` call. Non-async stages such as `thenApply` "may be performed by the thread that completes the current `CompletableFuture`, or by any other caller of a completion method" [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java), so they see the context of whichever thread that is. [13](13-concurrency-executors-and-completablefuture.md) covers the composition rules.
+- *"Trace ids and the logging MDC must follow the work too."* They are the same problem with other holders: each is per-thread state that must be captured at submission and installed around the task. One decorator can capture several holders, or a context-propagation library does it for all registered ones; [45](45-opentelemetry.md) covers trace context and [44](44-observability-logging-metrics-slos.md) the MDC.
+- *"A nightly job is triggered from inside a user's request, but must not run as that user."* Make it explicit instead of relying on absence: submit it to the undecorated delegate, or install a dedicated system context around it with `runWith`. Code that needs a tenant should fail closed when there is none ([§11](#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)), so a job that forgot to choose fails visibly instead of acting for whoever came before.
+
+**Tests:** [RequestContextTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/RequestContextTest.java) (criteria 1 and 5), [ContextualExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/ContextualExecutorTest.java) (criteria 2, 3 and 5), [InheritanceContrastTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/InheritanceContrastTest.java) (criterion 4), [VirtualThreadsAndScopedValuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/VirtualThreadsAndScopedValuesTest.java) (criterion 6), with the test-side record [Implementation](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/Implementation.java).
+
+</details>
+
 <!-- /TASK: EX-M11-04 -->
 
 ## Check your understanding
