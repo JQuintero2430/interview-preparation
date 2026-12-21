@@ -5984,6 +5984,315 @@ public final class ConditionBoundedBuffer<T> implements BlockingBuffer<T> {
 <!-- TASK: EX-M11-03 -->
 <a id="ex11-3"></a>
 ### Exercise 11.3 · Safe lazy initialization and configuration reload
+
+**Problem.** The pricing service of [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before) to [§10](#10-safe-publication-final-fields-and-double-checked-locking) has two more pieces of shared state, and both have caused incidents.
+- **A tax table built on first use.** Loading it reads a large file, so it is built lazily, the first time a request needs it. The current code is the broken double-checked locking of [§10](#10-safe-publication-final-fields-and-double-checked-locking), copied into four services. The team wants one reusable `Lazy<T>` built from a `Supplier<T>`, with three rules that `LazyValue` in §10 does not meet: when the load fails (the file is missing during a deploy), the caller must see the failure and a later call must try again, not get a cached error or a `null`; the load must never run twice at the same time, because it holds a large buffer; and some suppliers legitimately return `null` ("no tax table for this region"), which must be cached like any other value instead of re-running the load on every call.
+- **A configuration that is reloaded while it is read.** Today the configuration is one mutable object whose fields the reload job sets one by one (pool size, then timeout, then feature flags), while request threads read them. After a reload that raised the pool size and turned on a feature together, a request was seen using the new feature with the old pool size. The team wants each reload to replace the whole configuration at once, so that every request works with one consistent configuration, with no lock on the read path, and a reload that fails to parse must leave the previous configuration in force.
+
+Write `Lazy<T> implements Supplier<T>`, an immutable `Config` record, and `ConfigHolder` with `Config current()` and `Config reload(Map<String, String> properties)`.
+
+**Constraints.** Java 25. Use only what this module teaches: `synchronized`, `volatile`, `final` fields and immutable objects ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy), [§9](#9-volatile-visibility-and-ordering-without-atomicity), [§10](#10-safe-publication-final-fields-and-double-checked-locking)). No type from `java.util.concurrent` or its subpackages in the solution (no `AtomicReference`, `ReentrantLock`, `ConcurrentHashMap.computeIfAbsent`, `FutureTask`); those are module [12](12-concurrency-locks-atomics-collections.md)'s answers to the same problem. `Lazy` must not lock on its fast path once the value exists, and readers of `ConfigHolder` must never lock. No preview API ([§10](#10-safe-publication-final-fields-and-double-checked-locking) mentions stable values, a preview in Java 25). The tests coordinate threads with barriers and latches, never `sleep`.
+
+**Acceptance criteria.**
+- [ ] (1) `Lazy<T>` returns the same instance to every caller and calls the supplier exactly once when 16 threads call `get()` at the same moment (released by a `CyclicBarrier`), in every one of 20 repetitions.
+- [ ] (2) If the supplier throws, the same exception reaches the caller, nothing is cached, and a later `get()` calls the supplier again; still, the supplier never runs in two threads at once: a caller that arrives while it runs waits for it.
+- [ ] (3) A `null` result is cached as a value, not treated as "not initialized": the supplier runs once even when it returns `null`. The solution explains its choice between a sentinel and a flag.
+- [ ] (4) `ConfigHolder` publishes an immutable `Config` record through a `volatile` field; `reload(Map)` swaps it atomically and readers never see a mix of old and new values: each `Config` carries a checksum of its fields that readers verify, as an invariant over repeated runs with a thread reloading while 4 others read. A reload that fails to parse throws and changes nothing, and concurrent reloads lose none.
+- [ ] (5) The solution passes `javac -Xlint:this-escape -Werror`, checked by compiling its sources in memory in a test.
+- [ ] (6) The written answer proves, with a happens-before chain, why a reader that sees the new `Config` reference sees all its fields, and names the facts in the code the proof depends on.
+
+<details><summary>Hint 1</summary>
+
+Start from `LazyValue` in [§10](#10-safe-publication-final-fields-and-double-checked-locking): a `volatile` field read once into a local, and a re-check under a private lock. It uses `null` to mean "not yet", which is exactly what criterion 3 forbids. You need a second way to say "not yet": either a value no supplier can ever return, or a separate field. For criterion 2, ask what the field holds after the supplier throws, and which line would have to run for a failure to be cached.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+For the configuration, never change a published object; build a complete new one and replace one reference, as `RulesRegistry` does in [§9](#9-volatile-visibility-and-ordering-without-atomicity). Then list who writes the reference. A reload reads the current version to number the next one: with two reload sources (a timer and an admin endpoint), that read and the write form a check-then-act ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). Readers need no lock, but do writers?
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Both halves use the same publication idiom of [§10](#10-safe-publication-final-fields-and-double-checked-locking): an object is built completely in one thread, then published by a single `volatile` write, and every other thread reaches it only through a `volatile` read of that field. `Lazy` adds the double-checked locking around it; `ConfigHolder` adds a writers-only lock.
+
+1. **A sentinel instead of `null`.** `Lazy` keeps its value in `volatile Object value`, which starts as `UNSET`, a private `static final Object` that no other code can reach, so no supplier can return it. Any other content, `null` included, is the value. The field's declared type is `Object` because the sentinel is not a `T`; `unwrap` casts back, and the cast cannot fail at run time because `UNSET` is never returned (criterion 3).
+2. **The fast path is one `volatile` read.** `get()` reads `value` once into a local. If it is not `UNSET`, it returns the local; no lock is taken, and the method returns exactly what it checked ([§10](#10-safe-publication-final-fields-and-double-checked-locking) explains why a second read would be a bug).
+3. **The slow path re-checks under the lock.** `initialize()` locks a private object, reads `value` again (another thread may have stored it while this one waited for the lock), and only if it is still `UNSET` calls the supplier, writes the result, and returns it. Every call to the supplier happens while holding the lock, so at most one runs at a time, and the re-check means at most one call ever succeeds (criteria 1 and 2).
+4. **A failure is not cached.** If `supplier.get()` throws, the statement `value = result` never runs: the exception leaves the `synchronized` block, which releases the lock, and reaches the caller unchanged. `value` is still `UNSET`, so the next `get()` takes the slow path and calls the supplier again (criterion 2). Caching the failure instead is a design choice with its own cost; the follow-ups discuss it.
+5. **Drop the supplier after success.** `supplier` is set to `null` once the value is stored, so whatever the lambda captured (a file path, a client, a large buffer) can be garbage collected. The field is read and written only under `lock`, so it needs no `volatile`, and after it is `null` no thread reaches the line that would call it, because `value` is no longer `UNSET`.
+6. **An immutable snapshot that can check itself.** `Config` is a record, so the class is implicitly `final` [Doc: JLS 25 §8.10](https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10) and its five component fields are `private final` [Lab: ConfigHolderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/ConfigHolderTest.java). The compact constructor replaces the feature set with `Set.copyOf(features)`, which returns an unmodifiable set that does not "reflect" later changes to the given collection [Src: JDK 25, java.util.Set](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Set.java), and refuses a `checksum` that does not match the other fields. `isIntact()` recomputes the checksum from the fields as they read now.
+7. **Parse first, then publish.** `ConfigHolder.reload` parses the properties into a new `Config` and only then writes the `volatile` field. A missing or malformed property throws during parsing, before the write, so readers keep the previous snapshot.
+8. **Serialize writers, not readers.** `reload` reads `current.version()` to number the next snapshot; two reloads that interleave could both read version 7 and both publish version 8, losing one. A private `reloadLock` makes the read-parse-write one atomic step among writers. Readers never take it: `current()` is a single `volatile` read. This split, a lock for writers and `volatile` for readers, is enough because readers only read: every write of the field happens inside the lock, so no two writes can interleave, and the `volatile` field gives each reader the latest complete snapshot without excluding the writer.
+
+```java
+package dev.interview.concurrency.m11.ex3;
+
+import java.util.Objects;
+import java.util.function.Supplier;
+
+// Exercise 11.3's solution: a lazily computed value, safe to share between threads (M11 §8, §9, §10). Double-checked
+// locking on a volatile field that holds a private sentinel until the value exists, so null is an ordinary value. The
+// supplier runs under the lock: at most one call at a time, and exactly one successful call. If it throws, the
+// exception reaches the caller, nothing is stored, and the next get() calls the supplier again.
+public final class Lazy<T> implements Supplier<T> {
+
+    private static final Object UNSET = new Object(); // never escapes this class, so no supplier can return it
+
+    private final Object lock = new Object();
+    private Supplier<? extends T> supplier; // guarded by lock; dropped once the value is stored
+    private volatile Object value = UNSET; // UNSET, or the value (possibly null) that the supplier returned
+
+    public Lazy(Supplier<? extends T> supplier) {
+        this.supplier = Objects.requireNonNull(supplier, "supplier");
+    }
+
+    @Override
+    public T get() {
+        Object result = value; // the one volatile read of the fast path
+        return unwrap(result != UNSET ? result : initialize());
+    }
+
+    private Object initialize() {
+        synchronized (lock) {
+            Object result = value; // re-check: another thread may have stored it while this one waited
+            if (result == UNSET) {
+                result = supplier.get(); // may throw: value stays UNSET and a later get() retries
+                value = result; // volatile write: publishes everything the supplier wrote
+                supplier = null; // let whatever the supplier captured be garbage collected
+            }
+            return result;
+        }
+    }
+
+    @SuppressWarnings("unchecked") // value only ever holds UNSET, which get() never returns, or a T from supplier
+    private static <T> T unwrap(Object result) {
+        return (T) result;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex3/Lazy.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex3/Lazy.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.ex3;
+
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+// One immutable configuration snapshot (Exercise 11.3): the result of one reload. Every component is final (a record),
+// the feature set is an unmodifiable copy, and the checksum is computed from the other components when the snapshot
+// is built, so a reader can verify that every field it reads belongs to the same snapshot.
+public record Config(long version, int poolMaxSize, Duration timeout, Set<String> features, long checksum) {
+
+    public static final String POOL_MAX_SIZE = "pool.max-size";
+    public static final String TIMEOUT_MS = "http.timeout-ms";
+    public static final String FEATURES = "features";
+
+    public Config {
+        Objects.requireNonNull(timeout, "timeout");
+        features = Set.copyOf(features);
+        if (poolMaxSize < 1 || timeout.isNegative() || timeout.isZero()) {
+            throw new IllegalArgumentException("pool size and timeout must be positive");
+        }
+        if (checksum != checksumOf(version, poolMaxSize, timeout, features)) {
+            throw new IllegalArgumentException("checksum does not match the fields");
+        }
+    }
+
+    public static Config of(long version, int poolMaxSize, Duration timeout, Set<String> features) {
+        Set<String> copy = Set.copyOf(features);
+        return new Config(version, poolMaxSize, timeout, copy, checksumOf(version, poolMaxSize, timeout, copy));
+    }
+
+    // Parses the properties a reload reads; throws IllegalArgumentException (NumberFormatException included) if one is
+    // missing or malformed, before any snapshot exists.
+    public static Config parse(long version, Map<String, String> properties) {
+        int poolMaxSize = Integer.parseInt(required(properties, POOL_MAX_SIZE));
+        Duration timeout = Duration.ofMillis(Long.parseLong(required(properties, TIMEOUT_MS)));
+        return of(version, poolMaxSize, timeout, featureSet(properties.getOrDefault(FEATURES, "")));
+    }
+
+    // True if the fields read now are the ones the checksum was computed from.
+    public boolean isIntact() {
+        return checksum == checksumOf(version, poolMaxSize, timeout, features);
+    }
+
+    private static long checksumOf(long version, int poolMaxSize, Duration timeout, Set<String> features) {
+        long hash = version;
+        hash = 31 * hash + poolMaxSize;
+        hash = 31 * hash + timeout.toNanos();
+        return 31 * hash + features.hashCode();
+    }
+
+    private static String required(Map<String, String> properties, String key) {
+        String text = properties.get(key);
+        if (text == null) {
+            throw new IllegalArgumentException("missing property " + key);
+        }
+        return text.strip();
+    }
+
+    private static Set<String> featureSet(String text) {
+        return Arrays.stream(text.split(","))
+                .map(String::strip)
+                .filter(name -> !name.isEmpty())
+                .collect(Collectors.toUnmodifiableSet());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex3/Config.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex3/Config.java)</sub>
+
+```java
+package dev.interview.concurrency.m11.ex3;
+
+import java.util.Map;
+
+// Exercise 11.3's configuration reload: copy-on-write publication of an immutable Config through one volatile field
+// (M11 §9, §10). Readers never lock: one volatile read returns a complete snapshot. Reloads are serialized by a private
+// lock, so the read of the current version and the write of the next one cannot interleave with another reload. A
+// reload that fails to parse throws before the field is written, and readers keep the previous snapshot.
+public final class ConfigHolder {
+
+    private final Object reloadLock = new Object();
+    private volatile Config current;
+
+    public ConfigHolder(Map<String, String> initialProperties) {
+        current = Config.parse(1, initialProperties);
+    }
+
+    // Read once per unit of work and keep the result: two calls may return two different snapshots.
+    public Config current() {
+        return current;
+    }
+
+    public Config reload(Map<String, String> properties) {
+        synchronized (reloadLock) {
+            Config next = Config.parse(current.version() + 1, properties); // throws on bad input: nothing changes
+            current = next; // the volatile write that publishes the complete snapshot
+            return next;
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex3/ConfigHolder.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex3/ConfigHolder.java)</sub>
+
+**Why a reader that sees the new reference sees every field (criterion 6).** The proof follows the three steps of [§8](#8-the-java-memory-model-visibility-reordering-and-happens-before): name the write and the read, find the chain, rule out every other write. The actions: In the reload thread: *w<sub>f</sub>*, the writes of `Config`'s fields in its constructor (including the reference to the copied feature set, whose own contents `Set.copyOf` wrote earlier in the same thread); *w<sub>v</sub>*, the `volatile` write `current = next`. In a reader: *r<sub>v</sub>*, the `volatile` read in `current()` that returns that `Config`; *r<sub>f</sub>*, its later reads of the fields (`config.poolMaxSize()`, `config.features().contains(…)`).
+1. *hb(w<sub>f</sub>, w<sub>v</sub>)*: both are actions of the reload thread, and the constructor runs before the assignment. "If x and y are actions of the same thread and x comes before y in program order, then hb(x, y)" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+2. *hb(w<sub>v</sub>, r<sub>v</sub>)*: *r<sub>v</sub>* returned the reference that *w<sub>v</sub>* wrote, so it is a subsequent read of the same `volatile` field, and "a write to a `volatile` field … happens-before every subsequent read of that field" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+3. *hb(r<sub>v</sub>, r<sub>f</sub>)*: program order in the reader, which reads the fields after it read the reference.
+4. By transitivity ("if hb(x, y) and hb(y, z), then hb(x, z)" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5)), *hb(w<sub>f</sub>, r<sub>f</sub>)*. The only other write to each field is its default value, and that write is ordered before *w<sub>f</sub>*. The JLS forbids a read to see a write *w′* when some other write *w* to the same variable lies between them, "hb(W(r), w) and hb(w, r)" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5), so *r<sub>f</sub>* cannot return the default: each read returns what the constructor stored. Nothing writes the fields afterwards, because they are `final` and the object is not shared before *w<sub>v</sub>*. The same chain covers the contents of the feature set, which were written before the constructor ran.
+
+The proof depends on four facts in the code, and each is checked by `fieldsTheProofReliesOn`: `current` is `volatile` (without it, step 2 is gone); nothing writes a `Config`'s fields after construction (`final` record components, and a feature set that throws `UnsupportedOperationException` on `add`), because a write after *w<sub>v</sub>* would be ordered after nothing the reader did; the record copies the caller's set, because the caller could change its own set after *w<sub>v</sub>*; and the reader reads `current` once and uses the local, because two reads may return two snapshots ([§9](#9-volatile-visibility-and-ordering-without-atomicity)). The `final` fields give a second, independent guarantee: "A thread that can only see a reference to an object after that object has been completely initialized is guaranteed to see the correctly initialized values for that object's `final` fields", and objects reached through them "at least as up-to-date as the `final` fields are", even when the reference was passed through a data race [Doc: JLS 25 §17.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.5). That rule would protect the snapshot's contents even if someone removed `volatile`; it would not make a reader see a *new* snapshot at all, which is what `volatile` adds ([§9](#9-volatile-visibility-and-ordering-without-atomicity)). The `Lazy` argument is the same chain with the supplier's writes in place of the constructor's: they precede `value = result` in the initializing thread, and a fast-path reader's `volatile` read of `value` sees that write. A slow-path thread that finds the value under the lock is covered by the monitor rule instead: the initializing thread's unlock "happens-before every subsequent lock on that monitor" [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+
+**Sentinel or flag (criterion 3).** Two ways exist to tell "not yet" from "the value is `null`": a sentinel stored in the value field itself, as `Lazy` does, or a separate `boolean`, as the alternative below does. The sentinel keeps the state in one `volatile` field, so "is it set?" and "what is it?" are answered by the same read, and the order of two writes cannot be got wrong. Its price is an `Object` field and an unchecked cast.
+
+**How each criterion is met.** Criteria 1 to 3 run against both `Lazy` and the alternative `FlagLazy`; the helper `Together` runs one call on 16 platform threads released by a `CyclicBarrier` [Lab: Together](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/Together.java).
+- (1) `everyCallerGetsTheSameInstance`, 20 runs per implementation: a supplier that counts its calls and returns a new `Object`; all 16 results are one instance by identity, a 17th `get()` returns it too, and the count is 1 [Lab: LazyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/LazyTest.java).
+- (2) `failureReachesTheCallerAndIsRetried`: a supplier that throws on its first call; `get()` throws that very exception object (`isSameAs`), the next two calls return the value, and the supplier ran twice. `secondCallerWaitsForTheRunningSupplier` holds the first supplier call inside the lock on a latch, starts a second caller and waits until it reports `BLOCKED`, with the supplier still called once; then lets the first call fail: the first caller gets the exception and the second runs the supplier itself and gets its value. `failingSupplierNeverRunsConcurrently`, 20 runs per implementation: 16 threads call `get()` until it succeeds, on a supplier that fails 3 times; a counter of calls in progress never exceeds 1, the supplier ran exactly 4 times, and all 16 got one instance [Lab: LazyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/LazyTest.java). In the lab, removing `synchronized (lock)` from `Lazy.initialize` made `failingSupplierNeverRunsConcurrently` fail in 18 of its 20 runs and `secondCallerWaitsForTheRunningSupplier` fail, for `Lazy` only (observed 2026-12-21, one run, JDK 25.0.5.1); criterion 1's test still passed for that broken version, which is why criterion 2 has a test that does not depend on timing.
+- (3) `nullIsCachedAsAValue`, 20 runs per implementation: a supplier that returns `null`; all 16 threads get `null`, a later `get()` too, and the supplier ran once. In the lab, treating `null` as "not set" in both checks of `Lazy` made all 20 runs fail for `Lazy`, with a `NullPointerException`: the second call tried to run the supplier that step 5 had already dropped (observed 2026-12-21, one run, JDK 25.0.5.1) [Lab: LazyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/LazyTest.java).
+- (4) `readersNeverSeeAMixedSnapshot`, 20 repetitions: one thread reloads 2,000 times while 4 readers loop on `current()`. Every field of reload *n* is derived from *n* (pool size *n*, timeout *n* ms, features `gen-n` and `common`), so each reader checks, on every snapshot it reads, that `isIntact()` holds, that every field matches the snapshot's version, and that versions never go backwards in its own sequence of reads; the count of violations is 0 and the final version is 2,001. `failedReloadKeepsThePreviousSnapshot`: a missing property, a non-numeric one and a pool size of 0 each throw, and `current()` returns the very same snapshot as before. `concurrentReloadsLoseNothing`, 20 repetitions: 4 threads reload 250 times each; the 1,000 versions returned are distinct and the last is 1,001 [Lab: ConfigHolderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/ConfigHolderTest.java). These are invariants of a correct program; as [§10](#10-safe-publication-final-fields-and-double-checked-locking) explains for double-checked locking, a test cannot show that a version without `volatile` would fail, so the proof above, not the test, is the reason the code is correct.
+- (5) `solutionCompilesWithTheLintAsAnError` reads the four solution sources and compiles them in memory with `-Xlint:this-escape -Werror`: the compilation succeeds with no warning, and every class is `final`. `sameOptionsRejectALeakingConstructor` is the control that shows the options are in effect: a public non-`final` class whose constructor passes `this` to a list fails with `compiler.warn.possible.this.escape` and `compiler.err.warnings.and.werror` [Lab: SafeInitializationLintTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/SafeInitializationLintTest.java). Be honest about what this proves: the lint reports only escapes that a subclass could observe, and is silent for `final` classes ([§10](#10-safe-publication-final-fields-and-double-checked-locking)), so for these classes the check is a guard against a future edit that removes `final`. What actually prevents an escape is that no constructor here hands `this` to anyone: `ConfigHolder`'s constructor stores a fully built `Config` and registers with nothing.
+- (6) The written argument above; `fieldsTheProofReliesOn` checks its premises by reflection and behavior: `ConfigHolder.current` and `Lazy.value` are `volatile`, `Config` is a record whose five instance fields are `final`, a change to the caller's set after `Config.of` does not reach the snapshot, its feature set refuses `add`, and the snapshot is intact [Lab: ConfigHolderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/ConfigHolderTest.java).
+
+The test that a second caller waits while the supplier runs, and retries after it fails:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/LazyTest.java
+    @ParameterizedTest(name = "[{index}] {0}")
+    @MethodSource("implementations")
+    @DisplayName("Ex11.3 · (2) a caller that arrives while the supplier runs waits (BLOCKED), then retries after it"
+            + " fails")
+    void secondCallerWaitsForTheRunningSupplier(Implementation impl) throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        Supplier<Object> lazy = impl.of(() -> {
+            if (calls.incrementAndGet() == 1) {
+                entered.countDown();
+                awaitQuietly(release);
+                throw new IllegalStateException("first call fails");
+            }
+            return "second call's value";
+        });
+
+        CompletableFuture<Object> first = startOn("ex3-first", lazy);
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        CompletableFuture<Object> second = new CompletableFuture<>();
+        Thread secondThread =
+                Thread.ofPlatform().name("ex3-second").daemon(true).start(() -> complete(second, lazy));
+        ThreadStates.awaitState(secondThread, Thread.State.BLOCKED);
+        assertThat(calls).as("the second caller has not called the supplier").hasValue(1);
+
+        release.countDown();
+
+        assertThatThrownBy(() -> first.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(IllegalStateException.class);
+        assertThat(second.get(5, TimeUnit.SECONDS)).isEqualTo("second call's value");
+        assertThat(calls).hasValue(2);
+    }
+```
+
+All three test classes (168 test runs from 11 test methods: the 5 of `LazyTest` once per implementation, 3 of them 20 times each; the 4 of `ConfigHolderTest`, 2 of them repeated 20 times; and the 2 compile checks) were green in 3 of 3 runs of the lab build (2026-12-21, JDK 25.0.5.1).
+
+**Alternative approach:** a `volatile boolean` flag beside a plain value field, `FlagLazy`. The value is written first, then the flag; a reader reads the flag, and only after seeing `true` reads the value. The value field needs no `volatile` of its own because its visibility rides on the flag's edge: the value write comes before the flag write in program order, the flag write happens-before the read that sees `true`, and that read comes before the value read [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). This is sometimes called *piggybacking* on synchronization. The same tests pass against it [Lab: LazyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/LazyTest.java).
+
+```java
+package dev.interview.concurrency.m11.ex3;
+
+import java.util.Objects;
+import java.util.function.Supplier;
+
+// Exercise 11.3's alternative: the same contract as Lazy with a volatile flag instead of a sentinel. The value lives in
+// a plain field and is safe to read only because it is written before the volatile write of the flag and read after a
+// volatile read that saw true (JLS §17.4.5): the value's visibility piggybacks on the flag's edge. Swapping the two
+// writes in initialize() would break it, and no test could show that.
+public final class FlagLazy<T> implements Supplier<T> {
+
+    private final Object lock = new Object();
+    private final Supplier<? extends T> supplier;
+    private T value; // written once, under lock, before initialized; read only after initialized was seen true
+    private volatile boolean initialized;
+
+    public FlagLazy(Supplier<? extends T> supplier) {
+        this.supplier = Objects.requireNonNull(supplier, "supplier");
+    }
+
+    @Override
+    public T get() {
+        if (!initialized) { // volatile read
+            initialize();
+        }
+        return value; // plain read, ordered after the volatile read that saw true, or after this thread's own lock
+    }
+
+    private void initialize() {
+        synchronized (lock) {
+            if (!initialized) {
+                value = supplier.get(); // may throw: the flag stays false and a later get() retries
+                initialized = true; // the volatile write must come after the value is stored
+            }
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex3/FlagLazy.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex3/FlagLazy.java)</sub>
+
+**Trade-offs:** `FlagLazy` keeps the value's static type `T` (no cast), costs two reads on its fast path instead of one, and holds on to its supplier. Its real cost is fragility: correctness depends on the *order* of two writes in `initialize()`. Swap them and a reader can see `initialized == true` and read the value field before the value write reaches it, a race the JLS permits and no test of this exercise would catch, as the class comment warns. `Lazy` has nothing to order: the one `volatile` field carries both "is it set?" and "what is it?". In application code, a holder class or a `static final` field is simpler still when the value is static ([Q08.12](08-jvm-memory-and-class-loading.md#q08-12)), and module [12](12-concurrency-locks-atomics-collections.md) has the `java.util.concurrent` versions (`AtomicReference` for the configuration, `ConcurrentHashMap.computeIfAbsent` or a `FutureTask` for keyed lazy values).
+
+**Interviewer follow-ups.**
+- *"Why not just make `get()` `synchronized`?"* It is correct, it is the easiest version to review, and it handles `null` and failures with the same code. The cost is that every call, forever, takes the monitor, and on a hot path read by many threads they then queue on it. Double-checked locking exists to make the fast path a single `volatile` read once the value exists; if `get()` is not hot, prefer the `synchronized` method ([§10](#10-safe-publication-final-fields-and-double-checked-locking) gives the same advice).
+- *"The tax table takes 30 seconds to load. What do the other callers do meanwhile?"* They wait in `BLOCKED` on the monitor, as `secondCallerWaitsForTheRunningSupplier` shows, without a timeout and without responding to interruption: a thread blocked on entering `synchronized` cannot be interrupted out of it ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). On virtual threads, since Java 24 blocking to acquire a monitor "will unmount a virtual thread and release its carrier" [Changed in Java 24: JEP 491] [Doc: JEP 491](https://openjdk.org/jeps/491), so waiting no longer holds a platform thread. If callers need a timeout, the lock is the wrong tool: a `FutureTask` or `CompletableFuture` that callers wait on with `get(timeout)` (module [12](12-concurrency-locks-atomics-collections.md)) lets them give up.
+- *"Should a failure be cached instead of retried?"* Retrying is right for transient failures, but if the file stays missing, every request pays the full load attempt again, serialized behind the lock: a retry storm. The usual middle ground is to cache the failure with an expiry: store the exception and a "retry after" time in one immutable object published the same way, rethrow it until the time passes, then let one caller retry. A failure that can never succeed (a malformed file) should fail the deployment at startup instead of on the first request: load eagerly in a readiness check.
+- *"Now two sources trigger reloads and readers must be notified of each change."* The writer lock already makes concurrent reloads safe (`concurrentReloadsLoseNothing`). Notify listeners *after* the `volatile` write and *outside* `reloadLock`, with the new snapshot as the argument: calling unknown code while holding a lock invites deadlock, and passing the snapshot means each listener sees exactly the version it was told about. Without a lock, the writer side becomes a compare-and-set loop on an `AtomicReference` (module [12](12-concurrency-locks-atomics-collections.md)).
+
+**Tests:** [LazyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/LazyTest.java) (criteria 1 to 3, against both implementations), [ConfigHolderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/ConfigHolderTest.java) (criteria 4 and 6), [SafeInitializationLintTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/SafeInitializationLintTest.java) (criterion 5), with the test-side helper [Together](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex3/Together.java).
+
+</details>
+
 <!-- /TASK: EX-M11-03 -->
 
 <!-- TASK: EX-M11-04 -->
