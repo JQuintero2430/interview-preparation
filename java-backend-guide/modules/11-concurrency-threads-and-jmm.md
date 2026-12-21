@@ -5578,6 +5578,407 @@ A second design choice is visible in criterion 3: a job that returns normally wh
 <!-- TASK: EX-M11-02 -->
 <a id="ex11-2"></a>
 ### Exercise 11.2 · A bounded buffer with `wait` and `notifyAll`
+
+**Problem.** The payment service of [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups) hands payments from request threads to a few background workers. The hand-off needs a *bounded* buffer: when the workers fall behind, request threads must wait (or give up after a timeout and answer "try again later") instead of filling the heap, and idle workers must sleep until there is work, not spin and not poll with `sleep`. The team also has a shutdown sequence that interrupts every worker, so a thread blocked on the buffer must stop waiting when it is interrupted, without leaving the buffer half-changed. Write `BoundedBuffer<T>`, a fixed-capacity first-in, first-out buffer, against this contract:
+
+```java
+package dev.interview.concurrency.m11.ex2;
+
+import java.time.Duration;
+import java.util.Optional;
+
+// The contract of Exercise 11.2: a fixed-capacity FIFO buffer between producer and consumer threads. put and take
+// wait as long as they must; offer and poll wait at most the timeout. Every waiting method throws
+// InterruptedException, and a call that throws it has not changed the buffer. Null items are refused.
+public interface BlockingBuffer<T> {
+
+    void put(T item) throws InterruptedException;
+
+    // true if the item was added within the timeout, false if the buffer stayed full until the time was up.
+    boolean offer(T item, Duration timeout) throws InterruptedException;
+
+    T take() throws InterruptedException;
+
+    // The head item if one arrived within the timeout, empty if the buffer stayed empty until the time was up.
+    Optional<T> poll(Duration timeout) throws InterruptedException;
+
+    int size();
+
+    boolean isEmpty();
+
+    int capacity();
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex2/BlockingBuffer.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex2/BlockingBuffer.java)</sub>
+
+**Constraints.** Java 25. The class is built on one private lock object's monitor with `synchronized`, `wait` and `notifyAll` only ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy), [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)): no type from `java.util.concurrent` or its subpackages (no `BlockingQueue`, `ReentrantLock`, `Condition`, `TimeUnit`, atomics), no `synchronized` methods (outside code must not be able to lock or notify the buffer's monitor), and no `Thread.sleep` or spinning. Storage from `java.util` (an `ArrayDeque` or an array used as a ring) is fine. The tests may not sleep to wait for a thread: they wait for a state with a deadline (`ThreadStates`), and every timing assertion is a bound.
+
+**Acceptance criteria.**
+- [ ] (1) `put` blocks while the buffer is full and `take` while it is empty: the blocked thread reports `WAITING`, and it completes as soon as a `take` (or a `put`) makes room (or an item).
+- [ ] (2) With 4 producers and 4 consumers moving 10,000 distinct items through a buffer of capacity 4, every item is taken exactly once (the multiset of items taken equals the multiset put), in every one of 20 repetitions.
+- [ ] (3) `offer(item, timeout)` returns `false`, and `poll(timeout)` returns an empty `Optional`, no earlier than the timeout and well within a bound when the buffer stays full (empty); a thread blocked in `put` (`take`) at the same time stays `WAITING` and is served by the next `take` (`put`). Both succeed at once when they can, and as soon as room or an item arrives while they wait.
+- [ ] (4) A `put`, `take`, `offer` or `poll` that is blocked when its thread is interrupted throws `InterruptedException` and leaves the buffer unchanged: the producer's item never enters it, and the item a consumer would have taken stays for the next one. A caller whose interrupt status is already set is refused the same way, even when it would not have to wait.
+- [ ] (5) `size()` and `isEmpty()` are consistent under concurrent use: under 4 producers and 4 consumers, `size()` never reads below 0 or above the capacity; with only producers running, successive reads of `size()` never decrease and `isEmpty()` never goes back to `true`, and with only consumers the reverse.
+- [ ] (6) A waiter woken while its condition is still false (by a spurious wake-up, or by a `notifyAll` meant for other threads) re-tests it and waits again: the buffer is never taken from while empty or filled past its capacity. The class is built on one private monitor and uses `notifyAll`, never `notify` (a source and reflection check), and the written answer explains why `while` and `notifyAll` are required here and when `notify` would be enough.
+
+<details><summary>Hint 1</summary>
+
+Write the two conditions down: producers wait for "not full", consumers for "not empty". Both kinds of thread wait in the *same* wait set, because a monitor has exactly one ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)). Ask what that means for the thread a `notify` would pick, and what a thread must do when it returns from `wait` and finds that its own condition is still false. The section's `GuardedBuffer` is a good start for `put` and `take`; the work of this exercise is in the timed methods, the interrupt guarantees, and the argument.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+`wait` returns `void`, so a timed wait cannot tell you whether it timed out. Compute a deadline once, and on every pass through the loop test the *condition* first and the clock second: room that appears just as the time runs out should still be used. The remaining time must never become `wait(0)`, which waits forever; look at how `wait(long, int)` handles a partial millisecond. For interruption, list every point at which the buffer changes and check that none of them can run in a call that ends with `InterruptedException`.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** One private `Object` guards an `ArrayDeque` and an immutable capacity. Every public method that touches the deque holds that object's monitor for its whole duration, so a check and the change that depends on it form one atomic step ([§5](#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write), [§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). Each blocking method is a guarded block: a `while` loop that tests its own condition and waits while it is false; the change is made only after the loop, and every change wakes every waiter.
+
+1. **Refuse an interrupted caller first.** Inside the `synchronized` block, before anything else, `refuseIfInterrupted()` calls `Thread.interrupted()` and throws `InterruptedException` if the status was set. This is the JDK's own convention: `ArrayBlockingQueue.put` starts with `lock.lockInterruptibly()` [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java), which throws if the thread "has its interrupted status set on entry to this method", clearing the status [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java). Without the check, a `put` on a buffer with room would succeed for a thread that shutdown already asked to stop, and `wait` would notice the interrupt only on calls that happen to block.
+2. **Wait in a loop, change after it.** `put` waits `while (items.size() == capacity)` and `take` `while (items.isEmpty())`. `wait` releases the monitor while the thread waits and takes it back before returning ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)); the loop then re-tests, so the code after the loop runs only when the condition holds *and* the thread owns the monitor.
+3. **Interruption cannot leave a half-change.** The only statements that change the deque, `insert` and `remove`, come after the loop. An `InterruptedException` from `wait` is thrown inside the loop, after the monitor has been re-acquired [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1), so it leaves the method before either runs, and `synchronized` releases the monitor on the way out.
+4. **Timed waits: the condition first, then the clock.** `offer` and `poll` compute `deadline = System.nanoTime() + timeout.toNanos()` once, before taking the lock. In the loop, the condition is tested first, and only if it is still false does `waitUntil(deadline)` look at the clock: it returns `false`, without waiting, once the deadline has passed, and otherwise waits for the time left. A wake-up that finds the condition still false waits again for what is left, never the full timeout. `ArrayBlockingQueue.offer` and `poll` use the same order [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java). A zero or negative timeout means "do not wait", as in `ArrayBlockingQueue`.
+5. **Never `wait(0)`.** The time left is passed as `wait(millis, nanos)`. In JDK 25 that method adds one millisecond when `nanos > 0` before it calls `wait(timeoutMillis)` [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java), so 0.4 ms left becomes a 1 ms wait, not `wait(0)`, which would wait until notified. It also uses only `java.lang` and `java.time`: `TimeUnit` is in `java.util.concurrent`.
+6. **Every change calls `notifyAll`.** `insert` adds at the tail and `remove` takes from the head, and both call `lock.notifyAll()`. Producers and consumers share the monitor's one wait set, so the threads this change enables may not be the ones a `notify` would pick (the argument is below).
+7. **Readers take the lock too.** `size()` and `isEmpty()` read under the same monitor, so each read sees every `put` and `take` that finished before it ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)), and `ArrayDeque`, which is not thread-safe, is never read while another thread is changing it. `capacity` is a `final` field set in the constructor and never changes, so it needs no lock.
+
+```java
+package dev.interview.concurrency.m11.ex2;
+
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Objects;
+import java.util.Optional;
+
+// Exercise 11.2's solution: a bounded FIFO buffer built only on one private object's monitor (M11 §6, §7). Producers
+// wait for "not full" and consumers for "not empty" in the same wait set, so every wait sits in a while loop that
+// re-tests its own condition, and every change of state calls notifyAll: a notify could wake a thread of the wrong
+// kind and strand the one that could proceed. A caller whose interrupt status is set, or who is interrupted while it
+// waits, gets InterruptedException and leaves the buffer as it was.
+public final class BoundedBuffer<T> implements BlockingBuffer<T> {
+
+    private static final long NANOS_PER_MILLI = 1_000_000;
+
+    private final Object lock = new Object();
+    private final ArrayDeque<T> items; // guarded by lock
+    private final int capacity;
+
+    public BoundedBuffer(int capacity) {
+        if (capacity < 1) {
+            throw new IllegalArgumentException("capacity must be at least 1: " + capacity);
+        }
+        this.capacity = capacity;
+        this.items = new ArrayDeque<>(capacity);
+    }
+
+    @Override
+    public void put(T item) throws InterruptedException {
+        Objects.requireNonNull(item, "item");
+        synchronized (lock) {
+            refuseIfInterrupted();
+            while (items.size() == capacity) { // full: wait for a take
+                lock.wait();
+            }
+            insert(item);
+        }
+    }
+
+    @Override
+    public boolean offer(T item, Duration timeout) throws InterruptedException {
+        Objects.requireNonNull(item, "item");
+        long deadline = System.nanoTime() + timeout.toNanos();
+        synchronized (lock) {
+            refuseIfInterrupted();
+            while (items.size() == capacity) { // the condition first: space that arrived just in time is used
+                if (!waitUntil(deadline)) {
+                    return false;
+                }
+            }
+            insert(item);
+            return true;
+        }
+    }
+
+    @Override
+    public T take() throws InterruptedException {
+        synchronized (lock) {
+            refuseIfInterrupted();
+            while (items.isEmpty()) { // empty: wait for a put
+                lock.wait();
+            }
+            return remove();
+        }
+    }
+
+    @Override
+    public Optional<T> poll(Duration timeout) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        synchronized (lock) {
+            refuseIfInterrupted();
+            while (items.isEmpty()) {
+                if (!waitUntil(deadline)) {
+                    return Optional.empty();
+                }
+            }
+            return Optional.of(remove());
+        }
+    }
+
+    @Override
+    public int size() {
+        synchronized (lock) {
+            return items.size();
+        }
+    }
+
+    @Override
+    public boolean isEmpty() {
+        synchronized (lock) {
+            return items.isEmpty();
+        }
+    }
+
+    @Override
+    public int capacity() {
+        return capacity;
+    }
+
+    // Call only while holding lock. Waits until notified, woken for another reason, or the deadline; returns false,
+    // without waiting, once the deadline has passed. The caller's loop re-tests its condition after every return.
+    private boolean waitUntil(long deadline) throws InterruptedException {
+        long leftNanos = deadline - System.nanoTime();
+        if (leftNanos <= 0) {
+            return false;
+        }
+        // wait(millis, nanos) rounds a partial millisecond up, so this never becomes wait(0), which means "forever".
+        lock.wait(leftNanos / NANOS_PER_MILLI, (int) (leftNanos % NANOS_PER_MILLI));
+        return true;
+    }
+
+    // Call only while holding lock.
+    private void insert(T item) {
+        items.addLast(item);
+        lock.notifyAll(); // the buffer is no longer empty: wake every waiter, each re-tests its own condition
+    }
+
+    // Call only while holding lock.
+    private T remove() {
+        T item = items.removeFirst();
+        lock.notifyAll(); // the buffer is no longer full
+        return item;
+    }
+
+    // The convention of the JDK's blocking methods: a caller that is already interrupted is refused before anything
+    // changes, even when it would not have to wait. Thread.interrupted() clears the status the exception now carries.
+    private static void refuseIfInterrupted() throws InterruptedException {
+        if (Thread.interrupted()) {
+            throw new InterruptedException("interrupted before the buffer operation");
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex2/BoundedBuffer.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex2/BoundedBuffer.java)</sub>
+
+**Why `while` and `notifyAll`, and when `notify` would be enough (criterion 6).** The loop is needed for three reasons, and only the rarest is the spurious wake-up:
+- **`notifyAll` wakes the wrong kind of thread.** A `put` wakes every waiter, producers included. A producer that wakes on a buffer that is still full has to wait again; with `if`, it would add its item and over-fill the buffer.
+- **A newcomer can barge in.** Between the `notifyAll` and the moment a woken consumer gets the monitor back, another consumer that was never waiting can enter `take`, find the item and remove it; the woken consumer then finds the buffer empty. A woken thread "enjoys no reliable privilege" in the race for the monitor [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java). With `if`, it would call `removeFirst()` on an empty deque: [Q11.18](#q11-18) is that bug.
+- **Spurious wake-ups are allowed.** The JLS permits a thread to leave a wait set "without explicit instructions to do so", and says this "necessitates the Java coding practice of using `wait` only within loops" [Doc: JLS 25 §17.2.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.1).
+
+`notifyAll` is needed because a `notify` can strand a thread. Take a buffer of capacity 1 with two consumers, C1 and C2, waiting on it while it is empty. A producer P1 puts an item and its `notify` picks C1. Before C1 gets the monitor, a producer P2 calls `put`, finds the buffer full and waits. C1 takes the item, and its `notify` picks one thread from the wait set, which now holds C2 and P2. "There is no guarantee about which thread in the wait set is selected" [Doc: JLS 25 §17.2.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.2.2): if it is C2, C2 finds the buffer empty and waits again, and the notification is spent. C1 loops back to `take` and waits too. Now P2 waits for room in an empty buffer, C1 and C2 wait for an item that only P2 holds, and no thread is running that could notify any of them: a hang with every thread `WAITING`, no deadlock cycle and no CPU in use ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups) has HotSpot's own name for it, a lost wake-up). With `notifyAll`, C1's `take` wakes both C2 and P2, and P2 proceeds.
+
+`notify` would be enough when every thread in the wait set can use the notification, and one notification enables at most one of them ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups) lists the conditions). For this buffer that holds in two cases:
+- **Exactly one producer thread and one consumer thread.** A producer waits only while the buffer is full and a consumer only while it is empty, and with a capacity of at least 1 the buffer cannot be both. Every change happens under the monitor and notifies the only waiter, so at most one thread is ever in the wait set, and it is always the kind the change enables. The argument breaks the day someone adds a second consumer (a retry worker, a monitoring thread that drains the buffer), and nothing in the code shows that it depended on the thread count, which is why the solution does not rely on it.
+- **One wait set per condition.** With separate wait sets for "not full" and "not empty", each holds one kind of thread, so waking exactly one of the right kind is correct, and cheaper than waking everyone. A monitor cannot do that; `Condition` objects can, which is the alternative below.
+
+**How each criterion is met.** Every test except the source check runs against both `BoundedBuffer` and the alternative `ConditionBoundedBuffer`; the helper `Attempt` runs one buffer call on its own daemon thread and keeps its result or exception [Lab: Attempt](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/Attempt.java).
+- (1) `putWaitsWhileFull` fills a buffer of capacity 2, starts a `put` that must report `WAITING` while the size stays 2, then takes one item: the `put` completes and the buffer holds the remaining item and the new one, in order. `takeWaitsWhileEmpty` waits for a `take` on an empty buffer to report `WAITING` and asserts it returns the next item put [Lab: BoundedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java).
+- (2) `everyItemIsTakenExactlyOnce` runs 20 times per implementation: 4 producers put 2,500 distinct strings each through a buffer of capacity 4, released together by a `CountDownLatch`, and 4 consumers take 2,500 each. The test asserts that the items taken equal the items put as a multiset (`containsExactlyInAnyOrderElementsOf`: none lost, none twice) and that the buffer ends empty [Lab: BoundedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java).
+- (3) `timedOfferGivesUpWithoutDisturbingABlockedProducer` blocks a producer in `put` on a full buffer, then calls `offer` with a 200 ms timeout: it returns `false` after at least 200 ms and less than 2 s, the producer is still `WAITING`, the size is still 1, and after one `take` the producer's item, not the offered one, is in the buffer. `timedPollGivesUpWithoutDisturbingABlockedConsumer` is the mirror image for `poll` and `take`. `timedCallsSucceedAsSoonAsTheyCan` checks the immediate cases with a zero timeout, then a one-minute `offer` and `poll` that report `TIMED_WAITING` and return as soon as a `take` or a `put` makes them possible [Lab: BoundedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java).
+- (4) `interruptedPutLeavesTheBufferUnchanged` interrupts a `put` blocked on a full buffer: it throws `InterruptedException` and the buffer holds only its original item. `interruptedTakeLeavesTheBufferUnchanged` interrupts a blocked `take` and a blocked one-minute `poll`: both throw, and the next item put is still there for the test to take. `alreadyInterruptedCallerChangesNothing` sets the test thread's own status before each of the four methods, on a buffer where none of them would wait: each throws `InterruptedException`, the status is clear afterwards, and the buffer is unchanged [Lab: BoundedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java).
+- (5) `sizeStaysWithinBounds` samples `size()` and `isEmpty()` from the test thread while 4 producers and 4 consumers move 10,000 items through a buffer of capacity 4, and asserts every sampled size lies between 0 and 4. `sizeAndIsEmptyMoveOneWayWithOneKindOfThread` lets 4 producers fill a buffer of capacity 64 and asserts that successive samples of `size()` never decrease and `isEmpty()` never returns to `true`; then 4 consumers empty it, with the reverse assertions. One sampling thread makes these invariants valid: each read takes the buffer's lock, so successive reads see the buffer's states in order ([§6](#6-synchronized-monitors-intrinsic-locks-and-reentrancy)) [Lab: BoundedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java).
+- (6) `wokenConsumerWaitsAgainWhileEmpty` and `wokenProducerWaitsAgainWhileFull` produce a wake-up that changes nothing: the test reads the private `lock` field by reflection and calls `notifyAll()` on it (for the alternative, `signalAll()` on both conditions). It then waits until the waiter has been in a waiting state once more, which `ThreadInfo.getWaitedCount()` shows: it counts "the number of times that a thread has been in the `WAITING` or `TIMED_WAITING` state" [Src: JDK 25, java.lang.management.ThreadInfo](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadInfo.java). The waiter must still be waiting, the full buffer must still hold one item, and the next `take` or `put` must serve the waiter. In the lab, replacing the two untimed `while` loops of `BoundedBuffer` with `if` made both tests fail for `BoundedBuffer` and pass for the untouched alternative (observed 2026-12-21, one run, JDK 25.0.5.1). `solutionUsesOnlyOnePrivateMonitor` reads the solution's source and asserts that it never mentions `java.util.concurrent` or `synchronized (this)` and never calls `notify(`, and by reflection that `lock` is a `private final Object`, no field's type comes from `java.util.concurrent` and no method is `synchronized` [Lab: BoundedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java).
+
+The test of the consumer half of criterion 6:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java
+    @ParameterizedTest(name = "[{index}] {0}")
+    @MethodSource("implementations")
+    @DisplayName("Ex11.2 · (6) a consumer woken while the buffer is still empty re-tests, waits again, and takes"
+            + " the next item")
+    void wokenConsumerWaitsAgainWhileEmpty(Implementation impl) throws Exception {
+        BlockingBuffer<String> buffer = impl.withCapacity(1);
+        Attempt<String> consumer = Attempt.start("ex2-consumer", buffer::take);
+        ThreadStates.awaitState(consumer.thread(), Thread.State.WAITING);
+        long waitsBefore = waitedCount(consumer.thread());
+
+        impl.wakeAllWaiters().accept(buffer);
+        awaitWaitingAgain(consumer, waitsBefore);
+
+        assertThat(consumer.isDone())
+                .as("the woken consumer went back to waiting")
+                .isFalse();
+        buffer.put("x");
+        assertThat(consumer.await()).isEqualTo("x");
+        assertThat(buffer.isEmpty()).isTrue();
+    }
+
+    private static void notifyAllOnTheMonitor(BlockingBuffer<?> buffer) {
+        Object lock = field(buffer, "lock");
+        synchronized (lock) {
+            lock.notifyAll();
+        }
+    }
+```
+
+The whole class (65 test runs: 14 test methods, 13 of them once per implementation and criterion 2's twenty times each) was green in 3 of 3 runs (2026-12-21, JDK 25.0.5.1).
+
+**Alternative approach:** a `ReentrantLock` with two `Condition`s, `notFull` and `notEmpty`, which is how `ArrayBlockingQueue` is built [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java). A `Condition` "factors out the `Object` monitor methods" into separate objects, "to give the effect of having multiple wait-sets per object" [Src: JDK 25, java.util.concurrent.locks.Condition](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/Condition.java), so producers wait in one set and consumers in the other, and `signal()` ("wakes up one waiting thread") wakes one of the kind the change enables. The loops stay: a `Condition` also permits spurious wake-ups and should "always be waited upon in a loop" [Src: JDK 25, java.util.concurrent.locks.Condition](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/Condition.java), and a barging thread can still take the item first. `awaitNanos` returns the time left, so the timed loop needs no clock of its own, and `lockInterruptibly()` gives the "already interrupted" refusal for free. The same tests pass against it [Lab: BoundedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java).
+
+```java
+package dev.interview.concurrency.m11.ex2;
+
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+// Exercise 11.2's alternative: the same buffer on a ReentrantLock with two Conditions, the design of
+// ArrayBlockingQueue (module 12). Producers wait in notFull's wait set and consumers in notEmpty's, so one signal()
+// wakes exactly one thread of the kind that can use the change. The loops stay: a Condition also permits spurious
+// wake-ups, and a newcomer can take the slot or item before the signalled thread gets the lock back.
+public final class ConditionBoundedBuffer<T> implements BlockingBuffer<T> {
+
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition notEmpty = lock.newCondition();
+    private final Condition notFull = lock.newCondition();
+    private final ArrayDeque<T> items; // guarded by lock
+    private final int capacity;
+
+    public ConditionBoundedBuffer(int capacity) {
+        if (capacity < 1) {
+            throw new IllegalArgumentException("capacity must be at least 1: " + capacity);
+        }
+        this.capacity = capacity;
+        this.items = new ArrayDeque<>(capacity);
+    }
+
+    @Override
+    public void put(T item) throws InterruptedException {
+        Objects.requireNonNull(item, "item");
+        lock.lockInterruptibly(); // throws, status cleared, if the caller is already interrupted
+        try {
+            while (items.size() == capacity) {
+                notFull.await();
+            }
+            insert(item);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean offer(T item, Duration timeout) throws InterruptedException {
+        Objects.requireNonNull(item, "item");
+        long nanos = timeout.toNanos();
+        lock.lockInterruptibly();
+        try {
+            while (items.size() == capacity) {
+                if (nanos <= 0) {
+                    return false;
+                }
+                nanos = notFull.awaitNanos(nanos); // returns the time left, so the loop needs no clock of its own
+            }
+            insert(item);
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public T take() throws InterruptedException {
+        lock.lockInterruptibly();
+        try {
+            while (items.isEmpty()) {
+                notEmpty.await();
+            }
+            return remove();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public Optional<T> poll(Duration timeout) throws InterruptedException {
+        long nanos = timeout.toNanos();
+        lock.lockInterruptibly();
+        try {
+            while (items.isEmpty()) {
+                if (nanos <= 0) {
+                    return Optional.empty();
+                }
+                nanos = notEmpty.awaitNanos(nanos);
+            }
+            return Optional.of(remove());
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public int size() {
+        lock.lock();
+        try {
+            return items.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean isEmpty() {
+        return size() == 0;
+    }
+
+    @Override
+    public int capacity() {
+        return capacity;
+    }
+
+    // Call only while holding lock. One item enables at most one consumer, and every notEmpty waiter is a consumer.
+    private void insert(T item) {
+        items.addLast(item);
+        notEmpty.signal();
+    }
+
+    // Call only while holding lock. One free slot enables at most one producer.
+    private T remove() {
+        T item = items.removeFirst();
+        notFull.signal();
+        return item;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex2/ConditionBoundedBuffer.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex2/ConditionBoundedBuffer.java)</sub>
+
+**Trade-offs:** the `Condition` version wakes one thread per change instead of all of them, which matters when dozens of threads wait on one buffer: with `notifyAll`, every `put` wakes every waiting producer only for it to go back to sleep, the herd of [§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)'s failure modes. It also gives timed and interruptible lock acquisition and an optional fair ordering ([12](12-concurrency-locks-atomics-collections.md)). The price is the `try`/`finally` around every `unlock()`, which `synchronized` writes for you, and a correctness argument that now leans on the library: `signal()` is safe here only because a `Condition` implementation that lets an interrupt win over a signal "must ensure that the signal is redirected to another waiting thread, if there is one" [Src: JDK 25, java.util.concurrent.locks.Condition](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/Condition.java). In application code, neither: use `ArrayBlockingQueue` or `LinkedBlockingQueue`, whose `put`, `offer`, `take` and `poll` are this exercise, written and tested by the JDK ([12](12-concurrency-locks-atomics-collections.md)). The hand-written monitor version is for understanding what they do, and for interviews.
+
+**Interviewer follow-ups.**
+- *"Producers are done for the day. How do consumers blocked in `take()` find out?"* Add state, not a signal. A `closed` flag guarded by the same lock; `close()` sets it and calls `notifyAll()`; `take` waits `while (items.isEmpty() && !closed)` and, after the loop, returns the next item if there is one, otherwise reports "closed" (an empty `Optional`, or an exception). Because consumers wait for a condition on state, a consumer that arrives after `close()` sees the flag and never waits; one that waited for a notification would wait forever ([§7](#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)). `put` after `close()` should throw. The alternative is a *poison pill*, one marker item per consumer, which needs no new state but requires knowing how many consumers there are.
+- *"Why does `size()` take the lock? Reading an `int` is atomic."* Atomicity is not the problem; visibility and consistency are. Without the lock, no happens-before edge orders the reader after the last `put` or `take`, so it may see a stale value ([§8](#8-the-java-memory-model-visibility-reordering-and-happens-before)); and `ArrayDeque.size()` reads fields that another thread is changing in the middle of an `addLast`, on a class that is not thread-safe. The criterion 5 tests rely on the lock: each read is ordered after the changes before it.
+- *"The service now runs its workers on virtual threads. Does this buffer still work?"* Yes, and since Java 24 it no longer costs a carrier thread: `Object.wait()` unmounts a waiting virtual thread instead of pinning it [Changed in Java 24: JEP 491] [Doc: JEP 491](https://openjdk.org/jeps/491). On Java 21 to 23 each virtual thread waiting in `wait` held its carrier, and JEP 491 records that "the maintainers of many libraries have modified their code to use java.util.concurrent locks" for that reason; with pinning gone, it says, the choice between `synchronized` and those locks can be made "based solely upon which best solves the problem at hand" [Doc: JEP 491](https://openjdk.org/jeps/491). [14](14-concurrency-virtual-threads.md) has the details.
+- *"Two consumers must take items in the order they asked."* Neither version guarantees it. Which woken thread gets the monitor first is not specified [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java), and a barging newcomer can beat both. The items leave in FIFO order; the threads are served in no promised order. Where fairness matters, a `ReentrantLock` created with `fair = true` (as `new ArrayBlockingQueue<>(capacity, true)` does) orders lock acquisition; the Javadoc warns that programs using fair locks under many threads "may display lower overall throughput" [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java) ([12](12-concurrency-locks-atomics-collections.md)).
+
+**Tests:** [BoundedBufferTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/BoundedBufferTest.java) (criteria 1 to 6, against both implementations), with the test-side helper [Attempt](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex2/Attempt.java).
+
+</details>
+
 <!-- /TASK: EX-M11-02 -->
 
 <!-- TASK: EX-M11-03 -->
