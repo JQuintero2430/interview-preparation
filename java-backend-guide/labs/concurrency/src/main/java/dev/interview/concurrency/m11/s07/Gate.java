@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s07;
 
 import java.time.Duration;
 
-// A one-shot gate built on a guarded block (M11 §7): threads wait until some thread opens it, then all of them pass.
+// A one-shot gate built on a guarded block (§7): threads wait until some thread opens it, then all of them pass.
 // The condition lives in a field guarded by a private lock; every wait sits in a loop that re-checks it, and open()
 // uses notifyAll because every waiter is waiting for the same event and all of them may proceed.
 public final class Gate {

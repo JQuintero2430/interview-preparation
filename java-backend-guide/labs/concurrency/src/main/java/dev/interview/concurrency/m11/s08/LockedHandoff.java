@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s08;
 
 import java.util.OptionalInt;
 
-// The fix for RacyHandoff (M11 §8): the same two plain fields, now written and read only while holding one private
+// The fix for RacyHandoff (§8): the same two plain fields, now written and read only while holding one private
 // monitor. The writer's unlock happens-before every later lock of the same monitor (JLS §17.4.5), so a reader whose
 // lock comes after that unlock sees ready == true and, through program order and transitivity, data as well.
 public final class LockedHandoff implements Handoff {

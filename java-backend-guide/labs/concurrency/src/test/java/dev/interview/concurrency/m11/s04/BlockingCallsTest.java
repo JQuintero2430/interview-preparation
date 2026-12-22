@@ -22,7 +22,7 @@ import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-// What Thread.interrupt() does to a thread blocked in each kind of call (M11 §4). Each test waits until the thread
+// What Thread.interrupt() does to a thread blocked in each kind of call (§4). Each test waits until the thread
 // is in the call (ThreadStates), interrupts it, and checks how the call ended and what the interrupt status is.
 class BlockingCallsTest {
 

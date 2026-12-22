@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s02;
 
 import java.util.concurrent.atomic.AtomicReference;
 
-// start() creates a new thread that calls run(); calling run() yourself is an ordinary method call (M11 §2).
+// start() creates a new thread that calls run(); calling run() yourself is an ordinary method call (§2).
 public final class StartVsRun {
 
     private StartVsRun() {}

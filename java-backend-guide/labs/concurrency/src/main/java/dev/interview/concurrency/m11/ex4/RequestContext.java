@@ -4,7 +4,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.Callable;
 
-// Exercise 11.4's request context: who the current unit of work acts for (M11 §11, §12). The record is immutable, so
+// Exercise 11.4's request context: who the current unit of work acts for (§11, §12). The record is immutable, so
 // the same instance can be handed to another thread without a lock. The ThreadLocal is private: code reads the context
 // with current() and can only install one for the length of a call (runWith, callWith), which puts the previous value
 // back in a finally block. There is no public set, so no code path can leave a context on a pooled thread.

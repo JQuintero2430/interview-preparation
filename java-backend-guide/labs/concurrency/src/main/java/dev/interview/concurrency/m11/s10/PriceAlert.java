@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s10;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
-// The fix for LeakyPriceAlert (M11 §10): the constructor only assigns fields, and a static factory subscribes the
+// The fix for LeakyPriceAlert (§10): the constructor only assigns fields, and a static factory subscribes the
 // finished object. Nobody can see the alert before its constructor ends, so onPrice always reads the real threshold.
 public final class PriceAlert implements PriceListener {
 

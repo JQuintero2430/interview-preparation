@@ -82,6 +82,25 @@ class ContextualExecutorTest {
 
     @ParameterizedTest(name = "[{index}] {0}")
     @MethodSource("implementations")
+    @DisplayName("Ex11.4 · (2) invokeAll and invokeAny reach execute too, so their tasks see the submitter's context")
+    void invokeAllAndInvokeAnyCarryTheContext(Implementation impl) throws Exception {
+        try (ExecutorService pool = Executors.newFixedThreadPool(2, daemons())) {
+            ContextualExecutor executor = impl.over(pool);
+            Callable<Seen> observe = () -> Seen.now(impl);
+
+            List<Future<Seen>> all = impl.callWith(ACME, () -> executor.invokeAll(List.of(observe, observe, observe)));
+            Seen any = impl.callWith(GLOBEX, () -> executor.invokeAny(List.of(observe, observe)));
+
+            assertThat(all).hasSize(3);
+            for (Future<Seen> task : all) {
+                assertThat(task.get(BOUND, TimeUnit.SECONDS).context()).containsSame(ACME);
+            }
+            assertThat(any.context()).containsSame(GLOBEX);
+        }
+    }
+
+    @ParameterizedTest(name = "[{index}] {0}")
+    @MethodSource("implementations")
     @DisplayName("Ex11.4 · (3) a task submitted without a context sees none, never the previous task's")
     void taskSubmittedWithoutAContextSeesNone(Implementation impl) throws Exception {
         try (ExecutorService pool = Executors.newSingleThreadExecutor(daemons())) {

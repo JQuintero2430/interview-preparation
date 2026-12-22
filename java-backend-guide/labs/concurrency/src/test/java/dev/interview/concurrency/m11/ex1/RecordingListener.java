@@ -8,7 +8,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import org.awaitility.Awaitility;
 
 // Records what a ReportWorker reports, in order, from the worker's thread. The tests read it after
-// awaitTermination returns true: join's happens-before edge makes every recorded event visible (M11 §3).
+// awaitTermination returns true: join's happens-before edge makes every recorded event visible (§3).
 final class RecordingListener implements JobListener {
 
     private final List<String> events = new CopyOnWriteArrayList<>();

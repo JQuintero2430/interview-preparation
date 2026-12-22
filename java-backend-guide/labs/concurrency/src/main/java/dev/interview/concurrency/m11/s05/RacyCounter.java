@@ -1,6 +1,6 @@
 package dev.interview.concurrency.m11.s05;
 
-// A hit counter with a lost-update bug (M11 §5). count++ is three steps, a read, an add and a write, and nothing
+// A hit counter with a lost-update bug (§5). count++ is three steps, a read, an add and a write, and nothing
 // stops two threads from interleaving them, so two increments can store the same value and one of them is lost.
 public final class RacyCounter {
 

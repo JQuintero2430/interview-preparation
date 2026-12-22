@@ -1,6 +1,6 @@
 package dev.interview.concurrency.m11.s06;
 
-// Which monitor each kind of method locks (M11 §6). The instance methods marked synchronized lock this object; the
+// Which monitor each kind of method locks (§6). The instance methods marked synchronized lock this object; the
 // static ones lock SeatCounter.class; venue() locks nothing. Holding one of those monitors blocks only the code that
 // asks for the same monitor.
 public final class SeatCounter {

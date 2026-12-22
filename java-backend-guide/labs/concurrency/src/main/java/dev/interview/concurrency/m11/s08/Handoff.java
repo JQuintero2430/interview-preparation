@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s08;
 
 import java.util.OptionalInt;
 
-// One value handed from a writer thread to a reader thread (M11 §8): the writer calls publish once, readers poll until
+// One value handed from a writer thread to a reader thread (§8): the writer calls publish once, readers poll until
 // a value is present. RacyHandoff and LockedHandoff implement it with the same two fields, without and with a
 // happens-before edge between the writer and the reader.
 public interface Handoff {

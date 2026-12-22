@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s07;
 import java.util.ArrayDeque;
 import java.util.Objects;
 
-// The classic producer-consumer bounded buffer, built only on one object's monitor (M11 §7). put waits while the
+// The classic producer-consumer bounded buffer, built only on one object's monitor (§7). put waits while the
 // buffer is full and take while it is empty. Producers and consumers wait on the same monitor for two different
 // conditions, so every state change uses notifyAll: a notify could wake a thread of the wrong kind and leave the
 // one that could proceed asleep. Production code uses a BlockingQueue instead (12).

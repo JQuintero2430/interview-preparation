@@ -5,7 +5,7 @@ import java.util.ArrayDeque;
 import java.util.Objects;
 import java.util.Optional;
 
-// Exercise 11.2's solution: a bounded FIFO buffer built only on one private object's monitor (M11 §6, §7). Producers
+// Exercise 11.2's solution: a bounded FIFO buffer built only on one private object's monitor (§6, §7). Producers
 // wait for "not full" and consumers for "not empty" in the same wait set, so every wait sits in a while loop that
 // re-tests its own condition, and every change of state calls notifyAll: a notify could wake a thread of the wrong
 // kind and strand the one that could proceed. A caller whose interrupt status is set, or who is interrupted while it

@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s10;
 import java.util.Objects;
 import java.util.function.Supplier;
 
-// Double-checked locking done right (M11 §10). The fast path is one volatile read into a local: a thread that reads a
+// Double-checked locking done right (§10). The fast path is one volatile read into a local: a thread that reads a
 // non-null reference sees the object fully built, because the volatile write that stored it happens-before that read
 // (JLS §17.4.5). The slow path re-checks under the lock, so the factory runs once. The local variable means the field
 // is read once on the fast path and the method returns what it checked.

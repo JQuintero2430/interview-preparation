@@ -1,6 +1,6 @@
 package dev.interview.concurrency.m11.s01;
 
-// Threads share the heap and keep their locals on their own stacks (M11 §1).
+// Threads share the heap and keep their locals on their own stacks (§1).
 public final class SharedAndPrivate {
 
     private SharedAndPrivate() {}

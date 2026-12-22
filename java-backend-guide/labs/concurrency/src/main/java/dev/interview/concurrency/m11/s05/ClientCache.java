@@ -4,7 +4,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Function;
 
-// A lazily filled cache of expensive clients, one per endpoint (M11 §5). getCheckThenAct shows the bug: several
+// A lazily filled cache of expensive clients, one per endpoint (§5). getCheckThenAct shows the bug: several
 // threads can find the key absent and each create a client; the last put wins and the other clients are leaked.
 // get() makes the check and the creation one atomic map operation.
 public final class ClientCache<C> {

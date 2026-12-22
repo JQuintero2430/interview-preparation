@@ -1,6 +1,6 @@
 package dev.interview.concurrency.m11.s04;
 
-// A CPU-bound task that can be cancelled (M11 §4). Nothing interrupts a thread that is computing: the loop must ask.
+// A CPU-bound task that can be cancelled (§4). Nothing interrupts a thread that is computing: the loop must ask.
 // It polls every 1,024 candidates and, when asked to stop, throws InterruptedException after Thread.interrupted()
 // has cleared the status, the same convention as the JDK's own blocking methods.
 public final class PrimeCounter {

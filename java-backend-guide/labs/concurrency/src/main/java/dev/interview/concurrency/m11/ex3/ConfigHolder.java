@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.ex3;
 import java.util.Map;
 
 // Exercise 11.3's configuration reload: copy-on-write publication of an immutable Config through one volatile field
-// (M11 §9, §10). Readers never lock: one volatile read returns a complete snapshot. Reloads are serialized by a private
+// (§9, §10). Readers never lock: one volatile read returns a complete snapshot. Reloads are serialized by a private
 // lock, so the read of the current version and the write of the next one cannot interleave with another reload. A
 // reload that fails to parse throws before the field is written, and readers keep the previous snapshot.
 public final class ConfigHolder {

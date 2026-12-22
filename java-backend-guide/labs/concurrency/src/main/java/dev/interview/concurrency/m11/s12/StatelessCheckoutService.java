@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s12;
 
 import java.util.Objects;
 
-// The fix (M11 §12): the per-request data stays in parameters and locals, which each thread has on its own stack.
+// The fix (§12): the per-request data stays in parameters and locals, which each thread has on its own stack.
 // The only field is a final reference to a collaborator that is itself safe to share, so the service has no shared
 // mutable state of its own and needs no lock.
 public final class StatelessCheckoutService implements CheckoutService {

@@ -5,7 +5,7 @@ import java.util.List;
 import java.util.concurrent.ThreadFactory;
 
 // Exercise 11.1's solution: runs a list of jobs, in order, on one named platform thread that the worker owns, and
-// stops them by interruption (M11 §4). The worker's loop is the code that owns the thread, so it is the one place
+// stops them by interruption (§4). The worker's loop is the code that owns the thread, so it is the one place
 // that reads the interrupt status and decides: an InterruptedException, or a job that returns or throws with the
 // status set, is CANCELLED; the status is restored before anything is reported, and no further job starts.
 public final class ReportWorker {
@@ -71,6 +71,16 @@ public final class ReportWorker {
     // Every way out of execute() passes through the finally block once. An Error is not caught: it leaves after the
     // clean-up and reaches the thread's UncaughtExceptionHandler.
     private JobOutcome execute(Job job) {
+        JobOutcome outcome = null;
+        try {
+            outcome = attempt(job);
+        } finally {
+            outcome = cleanUp(job, outcome);
+        }
+        return outcome;
+    }
+
+    private JobOutcome attempt(Job job) {
         try {
             job.execute();
             return cancelRequested() ? JobOutcome.CANCELLED : JobOutcome.COMPLETED;
@@ -79,8 +89,18 @@ public final class ReportWorker {
             return JobOutcome.CANCELLED;
         } catch (Exception e) {
             return cancelRequested() ? JobOutcome.CANCELLED : failed(job, e);
-        } finally {
+        }
+    }
+
+    // A clean-up that throws must not take the worker down with it: the failure is reported like a job's own, a job
+    // that had completed becomes FAILED, and the next job still runs. The interrupt status is not touched.
+    private JobOutcome cleanUp(Job job, JobOutcome outcome) {
+        try {
             job.cleanUp();
+            return outcome;
+        } catch (RuntimeException e) {
+            listener.failed(job.id(), e);
+            return outcome == JobOutcome.COMPLETED ? JobOutcome.FAILED : outcome;
         }
     }
 

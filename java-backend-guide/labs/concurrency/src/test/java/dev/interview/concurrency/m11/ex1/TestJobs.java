@@ -2,8 +2,8 @@ package dev.interview.concurrency.m11.ex1;
 
 import java.time.Duration;
 
-// Jobs the tests need besides the lab's three: one that finishes, one that fails, one that ends the worker with an
-// Error, and three ways a job may meet the interrupt from inside a sleep.
+// Jobs the tests need besides the lab's three: one that finishes, one that fails, one whose clean-up fails, one that
+// ends the worker with an Error, and three ways a job may meet the interrupt from inside a sleep.
 final class TestJobs {
 
     static final Duration LONG = Duration.ofHours(1);
@@ -24,6 +24,24 @@ final class TestJobs {
         return new Body(id, () -> {
             throw error;
         });
+    }
+
+    // Finishes its work, then fails to release what it holds.
+    static Job failingCleanUp(String id, RuntimeException cause) {
+        return new Job() {
+            @Override
+            public String id() {
+                return id;
+            }
+
+            @Override
+            public void execute() {}
+
+            @Override
+            public void cleanUp() {
+                throw cause;
+            }
+        };
     }
 
     // Written against an API that cannot declare InterruptedException: restores the status and returns.

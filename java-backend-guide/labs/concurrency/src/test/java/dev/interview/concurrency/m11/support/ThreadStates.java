@@ -4,8 +4,8 @@ import java.time.Duration;
 import java.util.concurrent.locks.LockSupport;
 
 // Waits, with a deadline, until another thread is where a test needs it. No API signals "this thread is now
-// blocked", so the only option is to poll getState() (or the stack) with short timed parks (M11 §3). Read-only
-// after SEC-M11-03: §4, §6, §7 and the exercises reuse it instead of sleeping.
+// blocked", so the only option is to poll getState() (or the stack) with short timed parks (§3). §4, §6, §7
+// and the exercises use it instead of sleeping.
 public final class ThreadStates {
 
     public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(5);

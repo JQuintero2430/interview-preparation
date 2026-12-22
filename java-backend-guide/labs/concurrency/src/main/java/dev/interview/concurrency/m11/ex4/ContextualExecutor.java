@@ -8,7 +8,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.UnaryOperator;
 
 // Exercise 11.4's executor: a Decorator over any ExecutorService that hands each task the context of the thread that
-// submitted it (M11 §11). AbstractExecutorService turns submit, invokeAll and invokeAny into calls to execute on the
+// submitted it (§11). AbstractExecutorService turns submit, invokeAll and invokeAny into calls to execute on the
 // submitting thread, so execute is the single place where the context is captured. How it is captured and installed is
 // a Strategy (the task decorator): RequestContext::wrap for the ThreadLocal version, ScopedRequestContext::wrap for
 // the scoped-value one. Lifecycle methods go straight to the delegate.

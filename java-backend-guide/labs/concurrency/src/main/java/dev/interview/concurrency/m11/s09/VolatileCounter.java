@@ -1,6 +1,6 @@
 package dev.interview.concurrency.m11.s09;
 
-// BROKEN on purpose (M11 §9): the §5 hit counter with its field declared volatile. Every read and write of count is
+// BROKEN on purpose (§9): the §5 hit counter with its field declared volatile. Every read and write of count is
 // now ordered and visible, but count++ is still a read, an add and a write, and nothing stops two threads from
 // interleaving them, so increments are still lost. volatile gives visibility and ordering, not atomicity.
 public final class VolatileCounter {

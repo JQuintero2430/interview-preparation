@@ -6,7 +6,7 @@ import java.net.Socket;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-// Unstarted daemon threads, each built to sit in one Thread.State once started (M11 §3). Every scene ends when the
+// Unstarted daemon threads, each built to sit in one Thread.State once started (§3). Every scene ends when the
 // thread is interrupted, when its socket is closed, or when the thing it waits for happens.
 public final class StateScenes {
 

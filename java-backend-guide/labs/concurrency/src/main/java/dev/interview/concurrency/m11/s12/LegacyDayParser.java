@@ -5,7 +5,7 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.TimeZone;
 
-// The bug (M11 §12): one SimpleDateFormat shared by every thread. Its Javadoc says date formats are not synchronized
+// The bug (§12): one SimpleDateFormat shared by every thread. Its Javadoc says date formats are not synchronized
 // and recommends one instance per thread; parse and format keep intermediate results in fields of the instance, so
 // concurrent calls can interfere.
 public final class LegacyDayParser {

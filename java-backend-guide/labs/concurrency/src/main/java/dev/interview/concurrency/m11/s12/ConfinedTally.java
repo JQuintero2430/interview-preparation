@@ -9,7 +9,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-// "Don't share" by thread confinement (M11 §12): a plain HashMap, which is not thread-safe, owned by one thread. Any
+// "Don't share" by thread confinement (§12): a plain HashMap, which is not thread-safe, owned by one thread. Any
 // thread may call record or snapshot; both only submit a task to a single-thread executor, and only those tasks touch
 // the map. The executor runs its tasks one at a time, and submitting a task happens-before the task runs, so the map
 // needs no lock. No task here can throw, so the owner thread is never replaced.

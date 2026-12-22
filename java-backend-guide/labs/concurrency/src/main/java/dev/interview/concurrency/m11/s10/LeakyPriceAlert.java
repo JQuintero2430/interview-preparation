@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s10;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
-// BROKEN on purpose (M11 §10): the constructor lets "this" escape before the final field is assigned. The feed calls
+// BROKEN on purpose (§10): the constructor lets "this" escape before the final field is assigned. The feed calls
 // onPrice during subscribe, so onPrice reads thresholdInCents before the constructor writes it and sees the default 0
 // (JLS §17.5.2), and the alert fires for a price that is below the real threshold. The final field guarantee of
 // JLS §17.5 does not apply, because another party saw the object before its constructor finished.

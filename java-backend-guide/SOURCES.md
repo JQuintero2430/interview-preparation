@@ -1699,6 +1699,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 
 ## 11 concurrency-threads-and-jmm
 
+- https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/ThreadLocalSecurityContextHolderStrategy.java
+- https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/SecurityContextHolder.java
+- https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeprscan.html
+- https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/InheritableThreadLocal.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Runtime.html#availableProcessors()
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.Builder.html#inheritInheritableThreadLocals(boolean)

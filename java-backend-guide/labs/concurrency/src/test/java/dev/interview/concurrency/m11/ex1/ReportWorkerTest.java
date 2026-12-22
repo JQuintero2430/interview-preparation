@@ -241,6 +241,20 @@ class ReportWorkerTest {
     }
 
     @Test
+    @DisplayName("Ex11.1 · (4, 5) a clean-up that throws is reported as that job's failure, and the worker runs the"
+            + " next job")
+    void throwingCleanUpIsReportedAndTheWorkerContinues() throws InterruptedException {
+        IllegalStateException cause = new IllegalStateException("temp file of r-1 is locked");
+        start(TestJobs.failingCleanUp("r-1", cause), TestJobs.quick("r-2"));
+
+        assertThat(worker.awaitTermination(BOUND)).isTrue();
+        assertThat(listener.failures()).containsExactly(java.util.Map.entry("r-1", cause));
+        assertThat(listener.events())
+                .containsExactly("started r-1", "failed r-1", "r-1 FAILED", "started r-2", "r-2 COMPLETED");
+        assertThat(crashes.uncaught()).isNull();
+    }
+
+    @Test
     @DisplayName("Ex11.1 · (5) an Error ends the worker and reaches the thread's UncaughtExceptionHandler")
     void errorEndsTheWorker() throws InterruptedException {
         AssertionError error = new AssertionError("ledger totals differ");

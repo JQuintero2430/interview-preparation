@@ -13,7 +13,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 // Exercise 11.4, criterion 4: the fix people try first, an InheritableThreadLocal, fails criterion 2 on a pool. The
-// value is copied once, when the worker thread is created, from whichever thread caused the creation (M11 §11). Each
+// value is copied once, when the worker thread is created, from whichever thread caused the creation (§11). Each
 // test runs the same three submissions through ContextualExecutor as the control.
 class InheritanceContrastTest {
 

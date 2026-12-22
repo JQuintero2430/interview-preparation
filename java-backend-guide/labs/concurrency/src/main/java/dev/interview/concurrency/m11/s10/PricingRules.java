@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s10;
 import java.util.HashMap;
 import java.util.Map;
 
-// Discount rules built in two steps, the way much real code builds them (M11 §10): construct, then load. Its fields
+// Discount rules built in two steps, the way much real code builds them (§10): construct, then load. Its fields
 // are plain, so it is effectively immutable at best: nobody changes it after load, but nothing in the class makes a
 // loaded instance visible to other threads. Publish it safely (a BlockingQueue, an executor, a volatile field, a lock)
 // or another thread may see it at its defaults: version 0 and a null map (JLS §17.4.5).

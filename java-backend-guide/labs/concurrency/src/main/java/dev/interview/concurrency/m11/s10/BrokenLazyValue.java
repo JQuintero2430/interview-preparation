@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s10;
 import java.util.Objects;
 import java.util.function.Supplier;
 
-// BROKEN on purpose (M11 §10): double-checked locking as old articles wrote it, with a plain field. The lock still
+// BROKEN on purpose (§10): double-checked locking as old articles wrote it, with a plain field. The lock still
 // makes the factory run once, so a test that counts creations passes. The bug is on the fast path: the unsynchronized
 // read has no happens-before edge to the writes inside the factory, so a thread can see a non-null reference to an
 // object whose plain fields still read as their defaults; and the second read of the field in the return statement

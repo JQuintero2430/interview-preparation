@@ -2725,11 +2725,67 @@ Appended by PLAN-M11 (S20261216-1801-claudecode-cloud). Plan: [M11](modules/M11.
 - Done by: S20261221-1801-claudecode-cloud (main session)
 
 ### REVIEW-M11 · L
-- Status: `todo` · Deps: CLOSE-M11 · needs: none
+- Status: `done` · Deps: CLOSE-M11 · needs: none
 - Files touched: `_meta/reviews/REVIEW-M11.md`, `_meta/TASKS.md` (FIX tasks), `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: RUN.md §4 (independent review); the module file; [M11](modules/M11.md); STYLE-GUIDE; [QUALITY-BAR](QUALITY-BAR.md).
 - Acceptance: run in a session different from every `Done by` session of M11's tasks, or by a fresh read-only subagent given only the module path, QUALITY-BAR, STYLE-GUIDE and M11; every finding has a severity, location and fix, and becomes a FIX task or a recorded rejection.
-- Done by: 
+- Done by: S20261222-0001-claudecode-cloud (five fresh read-only general-purpose subagents on sonnet, one per line range, in a session other than every M11 module-task `Done by`; the main session transcribed their verdicts into [REVIEW-M11](reviews/REVIEW-M11.md): CHANGES_REQUIRED, 4 BLOCKER · 4 MAJOR · 25 MINOR · 17 NIT → FIX-M11-01..08; no rejection)
+
+### FIX-M11-01 · M · Interrupt, scoped-value, `Callable`, `Thread`-subclass, `setDaemon`, `join` and `ThreadLocal` claims (REVIEW-M11 findings 23–27, 29–33)
+- Status: `done` · Deps: REVIEW-M11 · needs: none
+- Files touched: `modules/11-concurrency-threads-and-jmm.md` (Summary l.3530, §11 l.2984/l.3222/l.3227, Q11.04, Q11.05, Q11.08, Q11.09 only); if a claim gets a new lab test, `labs/concurrency/src/test/java/dev/interview/concurrency/m11/` (the test file named in the LOG), `_meta/reviews/REVIEW-M11.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M11 findings 23–27 and 29–33; JEP 506 (Rebinding scoped values); `Thread.setDaemon`, `Thread.join`, `ThreadLocal` and `ThreadLocalMap` source in `/opt/jdk-25/lib/src.zip`; JLS 25 §17.4.4; `BlockingCallsTest` display names; Q11.09 table.
+- Acceptance: each finding's text is corrected as its Fix says (or better), every changed claim has a basis tag (a lab test for any new behavioral claim); no new fact without a basis; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0; Standard checks row 6 row 11 flags none; Standard checks rows 3 and 4 for `concurrency` exit 0 if Java changed.
+- Done by: S20261222-0001-claudecode-cloud (main session)
+
+### FIX-M11-02 · S · `notify` does not inflate; §6–§9 version notes, dashboard numbers, 08 link, CAS gloss (REVIEW-M11 findings 15–18, 21, 22)
+- Status: `done` · Deps: REVIEW-M11 · needs: none
+- Files touched: `modules/11-concurrency-threads-and-jmm.md` (l.1455, l.1763, l.1770, l.1790, l.1857, l.2291, l.2551 only), `_meta/reviews/REVIEW-M11.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M11 findings 15–18, 21, 22; jdk-25-ga `src/hotspot/share/runtime/synchronizer.cpp` (raw.githubusercontent.com) l.779–832; JSR 133 FAQ; module 08 Q08.05 anchor.
+- Acceptance: no text says `notify` inflates a lock; the dashboard number agrees with one 3 s call at a time; the `UseBiasedLocking` link targets `08-jvm-memory-and-class-loading.md#q08-05`; l.2291 and l.2551 say what changed in Java 5 with a basis tag; CAS is glossed at first use; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0; Standard checks row 6 row 11 flags none.
+- Done by: S20261222-0001-claudecode-cloud (main session)
+
+### FIX-M11-03 · M · §1–§5 corrections: interrupt test account, Security items, state diagram, markers, monitor gloss, basis tags (REVIEW-M11 findings 1–5, 8–13)
+- Status: `done` · Deps: REVIEW-M11 · needs: none
+- Files touched: `modules/11-concurrency-threads-and-jmm.md` (§1–§5 only), `_meta/reviews/REVIEW-M11.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M11 findings 1–5 and 8–13; `m11/s04/BlockingCallsTest`, `CancellationTest`, `m11/s03/ThreadStatesTest`, `m11/s05/ReadModifyWriteTest` (read-only); STYLE-GUIDE §4.1, §4.2; the l.449 and l.1089 markers.
+- Acceptance: l.866 and l.872 describe only what the named tests assert; the two Security items use the corrected numbers and attack name; the Mermaid state diagram has the `TIMED_WAITING --> BLOCKED` edge and correct interrupt edges; status markers at the first mention of `getId`, `stop`, `suspend`; "monitor" glossed before §3 relies on it; l.111, l.198, l.200 tagged; l.1369/l.1393 no longer cite a Lab tag for manual runs; the Legacy/Version notes repetition reduced; `UserThreadProbe` has numbered steps; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0; Standard checks row 6 row 11 flags none.
+- Done by: S20261222-0001-claudecode-cloud (main session)
+
+### FIX-M11-04 · M · Question-bank corrections Q11.11–Q11.30: javac `[identity]` warning, `jdeprscan` on removed methods, Q11.18/.20/.26/.30 details (REVIEW-M11 findings 36–41, 44, 45)
+- Status: `done` · Deps: REVIEW-M11 · needs: none
+- Files touched: `modules/11-concurrency-threads-and-jmm.md` (Q11.11, Q11.13, Q11.15, Q11.18, Q11.20, Q11.26, Q11.30 only); if the `[identity]` warning is asserted in the lab, `labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java` (one new test), `_meta/reviews/REVIEW-M11.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M11 findings 36–41, 44, 45; javac 25 lint categories (`javac --help-lint`); `jdeprscan` man page (JDK 25); module 07 l.1843; `Q11OutputsTest` `q11_20_latchEdge`, `SharedFormatterTest` (read-only unless the new test is added).
+- Acceptance: Q11.15's follow-up states the javac 25 `[identity]` warning for value-based classes (basis: a lab test or a recorded javac run) and keeps "no warning" only for ordinary non-final fields; Q11.11's `jdeprscan` advice is verified for the JDK it names or reduced to what JDK 25 was observed to do; findings 38–41, 44, 45 corrected as their Fix says; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0; Standard checks row 6 row 11 flags none; Standard checks rows 3 and 4 for `concurrency` exit 0 if Java changed.
+- Done by: S20261222-0001-claudecode-cloud (main session; also touched `SOURCES.md`, 2 URLs under 11, see LOG)
+
+### FIX-M11-05 · M · Tests of the broken double-checked-locking holders assert one racy outcome (REVIEW-M11 findings 19, 42)
+- Status: `done` · Deps: REVIEW-M11 · needs: none
+- Files touched: `labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/DoubleCheckedLockingTest.java` (`brokenLazyValue_alsoCreatesOnce` only), `labs/concurrency/src/test/java/dev/interview/concurrency/m11/outputs/Q11OutputsTest.java` (`q11_25_constructOnce` only), `modules/11-concurrency-threads-and-jmm.md` (l.2918, Q11.25 l.4952–4954 only), `_meta/reviews/REVIEW-M11.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M11 findings 19, 42; STYLE-GUIDE §7.5 (nondeterministic tests assert an invariant or the permitted set); the `BrokenLazyValue` and `BrokenRateTable` sources (read-only).
+- Acceptance: for the broken holders the tests assert only the guaranteed invariant (one construction; every non-null result is the same object; `null` permitted) and their display names say so; the module text claims no more than the tests assert; Standard checks rows 3 and 4 for `concurrency` exit 0; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0; Standard checks row 6 row 11 flags none.
+- Done by: S20261222-0001-claudecode-cloud (main session)
+
+### FIX-M11-06 · S · Reader-facing bookkeeping: callout label, task ID in `ThreadStates`, SYLLABUS/STYLE-GUIDE references, "the source" wording (REVIEW-M11 findings 6, 7, 14, 20/47, 28, 43)
+- Status: `done` · Deps: REVIEW-M11 · needs: none
+- Files touched: `modules/11-concurrency-threads-and-jmm.md` (l.264, l.547, l.672–673, l.2169, l.2283, l.2639, l.2721, l.3549, l.3553, l.3889, l.3928, l.3969, l.4954 only), `labs/concurrency/src/test/java/dev/interview/concurrency/m11/support/ThreadStates.java` (comment only), `_meta/reviews/REVIEW-M11.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M11 findings 6, 7, 14, 20, 28, 43, 47; STYLE-GUIDE §6 (fixed callout labels).
+- Acceptance: `grep -cE 'SYLLABUS|STYLE-GUIDE|SEC-M11|the source (answer|table)|source errors' modules/11-concurrency-threads-and-jmm.md` → 0 outside `<!-- ledger -->` comments; the l.547 callout reads `**Framework vs language.**`; the `ThreadStates` Complete is byte-identical to its file again; Standard checks rows 3 and 4 for `concurrency` exit 0 (comment change); `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0; Standard checks row 6 row 11 flags none.
+- Done by: S20261222-0001-claudecode-cloud (main session)
+
+### FIX-M11-07 · M · `(M11 §N)` comments in lab sources and displayed snippets (REVIEW-M11 finding 48)
+- Status: `done` · Deps: REVIEW-M11 · needs: none
+- Files touched: the `labs/concurrency/src/{main,test}/java/dev/interview/concurrency/m11/**` files whose comments contain `(M11 §` (68 files at review time; comments only), `modules/11-concurrency-threads-and-jmm.md` (the 54 snippet lines only), `_meta/reviews/REVIEW-M11.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M11 finding 48; STYLE-GUIDE §7 (Completes byte-identical, Excerpts in order).
+- Acceptance: `grep -rc '(M11 §' labs/concurrency/src modules/11-concurrency-threads-and-jmm.md` → 0; every Complete is byte-identical to its file and every Excerpt in order (re-run the snippet check); Standard checks rows 3 and 4 for `concurrency` exit 0; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0; Standard checks row 6 row 11 flags none.
+- Done by: S20261222-0001-claudecode-cloud (main session)
+
+### FIX-M11-08 · M · Exercises and references: `cleanUp()` that throws, `invokeAll`/`invokeAny` test, contrast test named, Connections layout, §12 source links, Spring Security tags (REVIEW-M11 findings 34, 35, 46, 49, 50, 51)
+- Status: `done` · Deps: REVIEW-M11 · needs: none
+- Files touched: `modules/11-concurrency-threads-and-jmm.md` (§12 l.3282/l.3488, l.3206/l.3213, Ex11.1, Ex11.4, Connections only), `labs/concurrency/src/main/java/dev/interview/concurrency/m11/ex1/ReportWorker.java` (or the `Job` contract), `labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex1/` (one new test), `labs/concurrency/src/test/java/dev/interview/concurrency/m11/ex4/ContextualExecutorTest.java` (one new test), `SOURCES.md` (Spring Security 7.1.2 URLs under 11, if new), `_meta/reviews/REVIEW-M11.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: REVIEW-M11 findings 34, 35, 46, 49, 50, 51; Ex11.1 and Ex11.4 text and labs; Spring Security 7.1.2 tagged sources.
+- Acceptance: a throwing `cleanUp()` is either handled (reported to the listener, next job runs, interrupt status kept) with a test, or excluded by the stated contract and Constraints; `invokeAll`/`invokeAny` propagate the context under a named criterion-2 test; bullet (3) names `swallowingJobHidesTheRequest`; Connections "Builds on" split into sub-bullets; §12 classes and the two Src tags linked; snippets of changed lab files re-copied (Completes byte-identical); Standard checks rows 3 and 4 for `concurrency` exit 0; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0; Standard checks row 6 row 11 flags none.
+- Done by: S20261222-0001-claudecode-cloud (main session)
 
 ## Phase D: source removal tasks (RUN.md §10.2, gate G2)
 
@@ -2825,3 +2881,4 @@ Take an S task from here only when nothing in RUN.md §4 steps 1 to 3 fits. HOUS
 | HOUSE-25 | S | todo | `DevirtualizationTest.newReceiverClass_trapsAndRecompiles` (10 §2) failed again in a full `jvm` build after HOUSE-23 (S20261215-1801, first of two full builds; the second was green): `CallSiteProbe did not finish in 60 s` from `ChildJvm.run`, not the probe's own `IllegalStateException`. A hypothesis to check first: `ChildJvm` reads the child's pipe only after exit, and `-XX:+PrintInlining -XX:+PrintCompilation -Xlog:deoptimization=debug` over many batches may fill the pipe and block the child (09 §1 and 08 §5 moved such logs to files for that reason); otherwise the codelist waits take longer than the bound on a loaded machine. Fix the cause (for example log to a file in a `@TempDir`), keep the assertions. Files: `labs/jvm/src/test/java/dev/interview/jvm/m10/s02/DevirtualizationTest.java` (that test and its helper only), `labs/jvm/src/test/java/dev/interview/jvm/m10/s02/CallSiteProbe.java` if needed, 10 §2 only if what the test shows changes (FIX-style edit, logged), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`. Acceptance: targeted runs green 5 of 5, two of them with CPU burners; one full row-3 build green; spotless (row 4). |
 | HOUSE-28 | S | done (S20261216-1201-claudecode-cloud, claude-opus-5-5) | PROGRESS.md row 10 `closed` → `done` (CLOSE-M10, REVIEW-M10 and FIX-M10-01..04 are `done` in TASKS), as HOUSE-18 did for 09; the stale "Modules done: 0/55." line set to the count of `done` rows (11/55). Files: `PROGRESS.md`, `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`. Acceptance: row 5 `check-links --planned` exit 0. |
 | HOUSE-29 | S | done (S20261216-1801-claudecode-cloud) | PROGRESS.md row 11 `planned` → `writing` (PLAN-M11 done), as HOUSE-18 did for row 10. Files: `PROGRESS.md`, `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`. Acceptance: row 5 `check-links --planned` exit 0. |
+| HOUSE-32 | S | done (S20261222-0001-claudecode-cloud) | PROGRESS.md row 11 `closed` → `done` (CLOSE-M11, REVIEW-M11 and FIX-M11-01..08 are `done` in TASKS), as HOUSE-28 did for 10; "Modules done" 11/55 → 12/55. Files: `PROGRESS.md`, `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`. Acceptance: row 5 `check-links --planned` exit 0. |

@@ -5,7 +5,7 @@ import java.time.Duration;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
-// A Runnable boundary (M11 §4): run() cannot declare InterruptedException, so it catches it, restores the interrupt
+// A Runnable boundary (§4): run() cannot declare InterruptedException, so it catches it, restores the interrupt
 // status for the code that owns the thread, and returns. A cancellation is not a failure, so it is not reported as one.
 public final class StockSyncTask implements Runnable {
 

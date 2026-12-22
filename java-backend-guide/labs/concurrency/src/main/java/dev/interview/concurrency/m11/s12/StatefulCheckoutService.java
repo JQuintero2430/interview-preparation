@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s12;
 
 import java.util.Objects;
 
-// The bug (M11 §12): one instance serves every request thread, and it keeps "the current order" in a field. The
+// The bug (§12): one instance serves every request thread, and it keeps "the current order" in a field. The
 // field is shared mutable state with no protection, so a request that is slow in pricing can finish with the order
 // id that another request wrote in the meantime. In a single-threaded test it is always right.
 public final class StatefulCheckoutService implements CheckoutService {

@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s09;
 
 import java.util.Objects;
 
-// Copy-on-write publication of an immutable snapshot through one volatile reference (M11 §9). The single reload thread
+// Copy-on-write publication of an immutable snapshot through one volatile reference (§9). The single reload thread
 // builds a complete PriceRules and assigns it; request threads read the reference once and use that snapshot for the
 // whole request. The volatile write happens-before every later read of the field (JLS §17.4.5), so a reader sees
 // each new snapshot, and the versions it sees never go backwards.

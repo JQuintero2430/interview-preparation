@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s05;
 import java.util.HashMap;
 import java.util.Map;
 
-// The fix for RacyInventory (M11 §5): the check and the act run under one lock, so no other reserve can run between
+// The fix for RacyInventory (§5): the check and the act run under one lock, so no other reserve can run between
 // them. The map itself is a plain HashMap: every access to it holds this object's monitor, so the lock, not the map,
 // makes the class thread-safe.
 public final class Inventory {

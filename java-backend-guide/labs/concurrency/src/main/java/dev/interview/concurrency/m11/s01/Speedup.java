@@ -1,6 +1,6 @@
 package dev.interview.concurrency.m11.s01;
 
-// Amdahl's and Gustafson's laws as plain functions (M11 §1). p is the fraction of the run time that can run in
+// Amdahl's and Gustafson's laws as plain functions (§1). p is the fraction of the run time that can run in
 // parallel and n the number of processors (threads that really run at the same time). Amdahl measures p on one
 // processor; Gustafson measures it on the n-processor run.
 public final class Speedup {

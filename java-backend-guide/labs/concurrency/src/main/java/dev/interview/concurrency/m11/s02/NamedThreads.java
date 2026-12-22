@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s02;
 
 import java.util.concurrent.ThreadFactory;
 
-// Thread.Builder (final since Java 21): every property is chosen in one place before the thread exists (M11 §2).
+// Thread.Builder (final since Java 21): every property is chosen in one place before the thread exists (§2).
 public final class NamedThreads {
 
     private NamedThreads() {}

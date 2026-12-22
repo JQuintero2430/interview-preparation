@@ -7,7 +7,7 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Consumer;
 
-// Reads lines from a classic java.net.Socket on its own platform thread (M11 §4). Thread.interrupt() does not unblock
+// Reads lines from a classic java.net.Socket on its own platform thread (§4). Thread.interrupt() does not unblock
 // a platform thread that is blocked in a read on such a socket, so cancel() also closes the socket: the blocked read
 // then fails with an IOException and the thread ends.
 public final class SocketLineReader {

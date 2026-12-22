@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.ex3;
 import java.util.Objects;
 import java.util.function.Supplier;
 
-// Exercise 11.3's solution: a lazily computed value, safe to share between threads (M11 §8, §9, §10). Double-checked
+// Exercise 11.3's solution: a lazily computed value, safe to share between threads (§8, §9, §10). Double-checked
 // locking on a volatile field that holds a private sentinel until the value exists, so null is an ordinary value. The
 // supplier runs under the lock: at most one call at a time, and exactly one successful call. If it throws, the
 // exception reaches the caller, nothing is stored, and the next get() calls the supplier again.

@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -523,7 +524,8 @@ class Q11OutputsTest {
 
     @Test
     @DisplayName("Q11.25 · broken, volatile and holder versions each construct once for 8 threads that call"
-            + " getInstance() together; the holder constructs nothing before the first call")
+            + " getInstance() together (the broken one may also return null); the holder constructs nothing before the"
+            + " first call")
     void q11_25_constructOnce() throws Exception {
         assertThat(Q11_25.HolderRateTable.CONSTRUCTIONS).hasValue(0); // loading the outer class did not build it
 
@@ -531,7 +533,14 @@ class Q11OutputsTest {
         List<Q11_25.VolatileRateTable> fixed = callTogether(8, Q11_25.VolatileRateTable::getInstance);
         List<Q11_25.HolderRateTable> holder = callTogether(8, Q11_25.HolderRateTable::getInstance);
 
-        assertThat(broken).hasSize(8).allSatisfy(table -> assertThat(table).isSameAs(broken.getFirst()));
+        // The broken version's second racy read may legally return null; every non-null result is the one instance,
+        // and the constructing thread always gets it.
+        List<Q11_25.BrokenRateTable> brokenNonNull =
+                broken.stream().filter(Objects::nonNull).toList();
+        assertThat(broken).hasSize(8);
+        assertThat(brokenNonNull)
+                .isNotEmpty()
+                .allSatisfy(table -> assertThat(table).isSameAs(brokenNonNull.getFirst()));
         assertThat(fixed).hasSize(8).allSatisfy(table -> assertThat(table).isSameAs(fixed.getFirst()));
         assertThat(holder).hasSize(8).allSatisfy(table -> assertThat(table).isSameAs(holder.getFirst()));
         assertThat(Q11_25.BrokenRateTable.CONSTRUCTIONS).hasValue(1); // the lock half of the broken idiom works

@@ -1,6 +1,6 @@
 package dev.interview.concurrency.m11.s06;
 
-// Reentrancy and exceptions under one monitor (M11 §6). transfer() holds this object's lock and calls deposit(),
+// Reentrancy and exceptions under one monitor (§6). transfer() holds this object's lock and calls deposit(),
 // which asks for the same lock again: the thread already owns it, so it re-enters instead of waiting for itself.
 // withdraw() throws inside the synchronized method, and the JVM releases the lock on the way out.
 public class Account {

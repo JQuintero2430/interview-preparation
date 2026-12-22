@@ -39,7 +39,8 @@ class DoubleCheckedLockingTest {
     }
 
     @RepeatedTest(20)
-    @DisplayName("M11 §10 · the broken double-checked holder also creates once: a creation count cannot catch its bug")
+    @DisplayName("M11 §10 · the broken double-checked holder also creates once: a creation count cannot catch its bug;"
+            + " every non-null result is that one object, and a racing caller may legally get null")
     void brokenLazyValue_alsoCreatesOnce() throws InterruptedException {
         AtomicInteger creations = new AtomicInteger();
         BrokenLazyValue<PricingRules> lazy = new BrokenLazyValue<>(() -> load(creations));
@@ -47,7 +48,10 @@ class DoubleCheckedLockingTest {
         Set<Object> seen = callAtOnce(lazy::get);
 
         assertThat(creations).hasValue(1);
-        assertThat(seen).hasSize(1);
+        // The JMM permits null from the second racy read, so only the non-null results are constrained: the creating
+        // thread always sees its own write, so exactly one distinct object appears.
+        assertThat(seen.stream().filter(identity -> ((Identity) identity).target() != null))
+                .hasSize(1);
     }
 
     @Test

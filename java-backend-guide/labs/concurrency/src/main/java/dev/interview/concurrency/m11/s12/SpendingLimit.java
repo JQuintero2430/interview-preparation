@@ -1,6 +1,6 @@
 package dev.interview.concurrency.m11.s12;
 
-// "Synchronize" (M11 §12): shared mutable state with an invariant, 0 <= spentCents <= limitCents, guarded by one
+// "Synchronize" (§12): shared mutable state with an invariant, 0 <= spentCents <= limitCents, guarded by one
 // private lock on every read and every write. The check and the update of tryCharge run under the same lock, so two
 // threads can never both pass the check for the last cent.
 public final class SpendingLimit {
@@ -30,7 +30,7 @@ public final class SpendingLimit {
     }
 
     public long remainingCents() {
-        synchronized (lock) { // a read needs the lock too, for visibility (M11 §6)
+        synchronized (lock) { // a read needs the lock too, for visibility (§6)
             return limitCents - spentCents;
         }
     }

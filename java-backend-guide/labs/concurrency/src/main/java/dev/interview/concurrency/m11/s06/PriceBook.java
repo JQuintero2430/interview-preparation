@@ -4,7 +4,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
-// A synchronized statement on a private lock object (M11 §6). No code outside this class can reach the lock, so no
+// A synchronized statement on a private lock object (§6). No code outside this class can reach the lock, so no
 // caller can hold it by accident, and the critical sections are only the map accesses.
 public final class PriceBook {
 

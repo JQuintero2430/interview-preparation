@@ -5,7 +5,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 
 // Plain arrays moved between threads by the happens-before edges of Thread.start, Thread.join, and an executor's
-// submit and Future.get (M11 §8). No field or array here is volatile and no code locks: each read sees the write it
+// submit and Future.get (§8). No field or array here is volatile and no code locks: each read sees the write it
 // needs only because a JLS rule (§17.4.5) or a java.util.concurrent guarantee orders the write before it.
 public final class Edges {
 

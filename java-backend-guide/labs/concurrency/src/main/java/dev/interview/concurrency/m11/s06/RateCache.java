@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s06;
 import java.util.HashMap;
 import java.util.Map;
 
-// The fix (M11 §6): the lock guards only the map, and the remote call runs with no lock held. Two threads that miss
+// The fix (§6): the lock guards only the map, and the remote call runs with no lock held. Two threads that miss
 // the same pair at once may both fetch it (the last write wins, harmless for a rate that both fetched), which is
 // the price of never making a cached read wait for a remote call. Fetching once per key is computeIfAbsent's job
 // (§5, 12).

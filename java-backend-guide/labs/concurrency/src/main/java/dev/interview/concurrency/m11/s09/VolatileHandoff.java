@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s09;
 import dev.interview.concurrency.m11.s08.Handoff;
 import java.util.OptionalInt;
 
-// The volatile fix for §8's RacyHandoff (M11 §9): data stays a plain field and only the ready flag is volatile. The
+// The volatile fix for §8's RacyHandoff (§9): data stays a plain field and only the ready flag is volatile. The
 // writer writes data, then the flag (a release); a reader that reads the flag as true (an acquire) sees data too,
 // because the volatile write happens-before that read and program order links each side (JLS §17.4.5).
 public final class VolatileHandoff implements Handoff {

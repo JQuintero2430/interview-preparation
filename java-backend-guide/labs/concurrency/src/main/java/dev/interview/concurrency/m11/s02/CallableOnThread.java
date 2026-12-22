@@ -4,7 +4,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.FutureTask;
 
 // A Thread runs a Runnable, which returns nothing and throws no checked exception. FutureTask adapts a Callable:
-// it is a Runnable for the thread and a Future for the caller, which receives the value or the exception (M11 §2).
+// it is a Runnable for the thread and a Future for the caller, which receives the value or the exception (§2).
 public final class CallableOnThread {
 
     private CallableOnThread() {}

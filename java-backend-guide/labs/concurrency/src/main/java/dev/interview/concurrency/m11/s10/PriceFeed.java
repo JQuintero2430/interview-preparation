@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 // A price feed that, like many event buses, replays the latest price to a new subscriber at once, on the caller's
-// thread, inside subscribe (M11 §10). That replay is what turns a constructor that subscribes "this" into a call on an
+// thread, inside subscribe (§10). That replay is what turns a constructor that subscribes "this" into a call on an
 // object whose constructor has not finished.
 public final class PriceFeed {
 

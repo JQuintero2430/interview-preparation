@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s05;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-// Stock reservation with a check-then-act bug (M11 §5). Each map call is thread-safe, but the check (get) and the
+// Stock reservation with a check-then-act bug (§5). Each map call is thread-safe, but the check (get) and the
 // act (put) are two calls: two buyers can both see one unit left and both reserve it. There is no data race here,
 // because every access goes through ConcurrentHashMap; the bug is a race condition in the compound action.
 public final class RacyInventory {

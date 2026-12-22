@@ -5,7 +5,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 
-// A per-thread instance of a stateful helper (M11 §11). A MessageDigest holds the hash being computed between update
+// A per-thread instance of a stateful helper (§11). A MessageDigest holds the hash being computed between update
 // and digest, so two threads must not share one; creating one per call costs a provider lookup. withInitial gives
 // each thread its own instance, created on that thread's first get. Every Java implementation must support SHA-256
 // (MessageDigest Javadoc), so the lookup cannot fail on a conforming JDK.
