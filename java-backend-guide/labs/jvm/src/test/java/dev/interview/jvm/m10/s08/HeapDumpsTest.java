@@ -4,7 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.sun.management.HotSpotDiagnosticMXBean;
-import dev.interview.jvm.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Path;
 import java.util.List;

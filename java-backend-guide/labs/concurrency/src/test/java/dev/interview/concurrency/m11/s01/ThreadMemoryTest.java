@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s01;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.concurrency.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.RepeatedTest;

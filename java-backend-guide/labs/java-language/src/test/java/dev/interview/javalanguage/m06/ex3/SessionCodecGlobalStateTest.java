@@ -2,7 +2,7 @@ package dev.interview.javalanguage.m06.ex3;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m06.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.io.IOException;
 import java.io.ObjectInputFilter;
 import java.io.UncheckedIOException;

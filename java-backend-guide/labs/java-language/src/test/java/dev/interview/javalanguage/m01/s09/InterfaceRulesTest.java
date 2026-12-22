@@ -2,7 +2,7 @@ package dev.interview.javalanguage.m01.s09;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.reflect.Modifier;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;

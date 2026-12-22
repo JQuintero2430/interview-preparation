@@ -5,7 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import dev.interview.jvm.m08.s02.FieldType;
 import dev.interview.jvm.m08.s02.ObjectLayout;
 import dev.interview.jvm.support.AgentJar;
-import dev.interview.jvm.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
 import java.util.List;

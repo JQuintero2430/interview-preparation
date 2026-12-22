@@ -4,9 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.interview.jvm.m08.s05.Greeter;
-import dev.interview.jvm.support.ChildJvm;
-import dev.interview.jvm.support.InMemoryCompiler;
 import dev.interview.jvm.support.PrintedFlags;
+import dev.interview.testsupport.ChildJvm;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;

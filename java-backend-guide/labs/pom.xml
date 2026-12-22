@@ -22,6 +22,7 @@
         <module>jvm</module>
         <module>persistence</module>
         <module>spring-transactions</module>
+        <module>test-support</module>
     </modules>
 
     <properties>

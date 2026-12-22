@@ -1,5 +1,6 @@
 package dev.interview.jvm.support;
 
+import dev.interview.testsupport.ChildJvm;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;

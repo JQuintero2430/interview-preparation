@@ -3,7 +3,7 @@ package dev.interview.jvm.m08.s05;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.classfile.ClassFile;
 import java.lang.constant.ClassDesc;
 import java.util.List;

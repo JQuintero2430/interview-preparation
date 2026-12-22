@@ -3,7 +3,7 @@ package dev.interview.javalanguage.m01.s01;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.io.IOException;
 import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;

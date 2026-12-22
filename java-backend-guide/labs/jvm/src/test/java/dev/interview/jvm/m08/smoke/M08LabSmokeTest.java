@@ -2,8 +2,8 @@ package dev.interview.jvm.m08.smoke;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.jvm.support.ChildJvm;
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.ChildJvm;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.Opcode;

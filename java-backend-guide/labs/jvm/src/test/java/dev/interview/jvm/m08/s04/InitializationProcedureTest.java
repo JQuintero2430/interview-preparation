@@ -3,7 +3,7 @@ package dev.interview.jvm.m08.s04;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.interview.jvm.m08.support.InitLog;
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.time.Duration;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;

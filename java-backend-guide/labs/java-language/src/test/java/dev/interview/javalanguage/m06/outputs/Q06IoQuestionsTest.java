@@ -6,7 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import dev.interview.javalanguage.m06.outputs.Q06_24.CleanupReport;
 import dev.interview.javalanguage.m06.outputs.Q06_25.CartSession;
 import dev.interview.javalanguage.m06.s07.CharsetReport;
-import dev.interview.javalanguage.m06.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;

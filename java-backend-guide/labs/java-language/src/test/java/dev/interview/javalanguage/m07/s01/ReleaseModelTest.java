@@ -3,8 +3,8 @@ package dev.interview.javalanguage.m07.s01;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
-import dev.interview.javalanguage.m05.support.ClassFileView;
+import dev.interview.testsupport.ClassFileView;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.io.IOException;
 import java.lang.module.ModuleFinder;
 import java.nio.charset.StandardCharsets;

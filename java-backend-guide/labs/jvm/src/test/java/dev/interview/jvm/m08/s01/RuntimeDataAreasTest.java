@@ -4,7 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.interview.jvm.m08.s01.JvmMemoryAreas.Area;
 import dev.interview.jvm.m08.s01.JvmMemoryAreas.Kind;
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;

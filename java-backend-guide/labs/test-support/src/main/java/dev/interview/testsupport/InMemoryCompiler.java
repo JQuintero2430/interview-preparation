@@ -1,4 +1,4 @@
-package dev.interview.jvm.support;
+package dev.interview.testsupport;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -19,7 +19,6 @@ import javax.tools.JavaFileObject;
 import javax.tools.SimpleJavaFileObject;
 import javax.tools.ToolProvider;
 
-// Copy of java-language m01.support.InMemoryCompiler (labs stay independent Maven modules, M08 plan §1).
 // In memory so compile-time questions run inside the test JVM without scratch files on disk.
 public final class InMemoryCompiler {
 

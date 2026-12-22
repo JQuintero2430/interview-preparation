@@ -9,7 +9,7 @@ import dev.interview.jvm.m10.s08.HeapFiller;
 import dev.interview.jvm.m10.s10.NativeMemoryGrower;
 import dev.interview.jvm.m10.support.JdkTool;
 import dev.interview.jvm.m10.support.RunningJvm;
-import dev.interview.jvm.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.io.IOException;
 import java.lang.management.LockInfo;
 import java.lang.management.ManagementFactory;

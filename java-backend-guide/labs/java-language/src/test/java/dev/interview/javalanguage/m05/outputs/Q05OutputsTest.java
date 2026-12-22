@@ -6,9 +6,9 @@ import static org.assertj.core.api.Assertions.assertThatNullPointerException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
-import dev.interview.javalanguage.m01.support.OutputCapture;
 import dev.interview.javalanguage.m05.s05.Employee;
+import dev.interview.testsupport.InMemoryCompiler;
+import dev.interview.testsupport.OutputCapture;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.file.Files;

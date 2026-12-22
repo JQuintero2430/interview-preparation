@@ -2,9 +2,9 @@ package dev.interview.concurrency.m11.smoke;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.concurrency.support.ChildJvm;
-import dev.interview.concurrency.support.InMemoryCompiler;
-import dev.interview.concurrency.support.OutputCapture;
+import dev.interview.testsupport.ChildJvm;
+import dev.interview.testsupport.InMemoryCompiler;
+import dev.interview.testsupport.OutputCapture;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;

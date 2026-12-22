@@ -3,7 +3,7 @@ package dev.interview.jvm.m10.s09;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import dev.interview.jvm.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;

@@ -4,7 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.interview.jvm.m08.s05.InMemoryClassLoader;
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.classfile.constantpool.MethodRefEntry;
 import java.util.HashMap;
 import java.util.List;

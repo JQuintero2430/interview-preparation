@@ -2,7 +2,7 @@ package dev.interview.javalanguage.m07.s07;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m06.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;

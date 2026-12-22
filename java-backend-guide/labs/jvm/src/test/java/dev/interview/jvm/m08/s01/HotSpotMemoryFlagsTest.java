@@ -3,9 +3,9 @@ package dev.interview.jvm.m08.s01;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import dev.interview.jvm.support.ChildJvm;
 import dev.interview.jvm.support.PrintedFlags;
 import dev.interview.jvm.support.PrintedFlags.Flag;
+import dev.interview.testsupport.ChildJvm;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;

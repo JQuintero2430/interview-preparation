@@ -1,4 +1,4 @@
-package dev.interview.javalanguage.m05.support;
+package dev.interview.testsupport;
 
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;

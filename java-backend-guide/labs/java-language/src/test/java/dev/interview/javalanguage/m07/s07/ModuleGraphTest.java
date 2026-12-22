@@ -3,8 +3,8 @@ package dev.interview.javalanguage.m07.s07;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
 import dev.interview.javalanguage.m07.support.ModuleWorkspace;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.module.ModuleDescriptor;
 import java.lang.module.ModuleFinder;
 import java.lang.module.ResolutionException;

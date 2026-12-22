@@ -3,8 +3,8 @@ package dev.interview.javalanguage.m04.outputs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
-import dev.interview.javalanguage.m01.support.OutputCapture;
+import dev.interview.testsupport.InMemoryCompiler;
+import dev.interview.testsupport.OutputCapture;
 import java.util.ConcurrentModificationException;
 import java.util.List;
 import java.util.Map;

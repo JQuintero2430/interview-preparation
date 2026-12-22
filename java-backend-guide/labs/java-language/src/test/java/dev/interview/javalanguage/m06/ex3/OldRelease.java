@@ -2,7 +2,7 @@ package dev.interview.javalanguage.m06.ex3;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.util.Map;
 
 // Plays an earlier release: compiles a class under the same name as one in this release and loads it

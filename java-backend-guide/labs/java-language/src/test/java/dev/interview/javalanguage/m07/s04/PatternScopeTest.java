@@ -2,8 +2,8 @@ package dev.interview.javalanguage.m07.s04;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
-import dev.interview.javalanguage.m05.support.ClassFileView;
+import dev.interview.testsupport.ClassFileView;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.classfile.CodeModel;
 import java.lang.classfile.Instruction;
 import java.lang.classfile.MethodModel;

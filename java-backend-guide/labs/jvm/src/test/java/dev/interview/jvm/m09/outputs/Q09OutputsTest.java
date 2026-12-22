@@ -8,7 +8,7 @@ import dev.interview.jvm.m09.s05.CacheChurnWorkload;
 import dev.interview.jvm.m09.s09.SafepointLogLine;
 import dev.interview.jvm.m09.support.GcLogLines;
 import dev.interview.jvm.m09.support.GcLogLines.Pause;
-import dev.interview.jvm.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.List;

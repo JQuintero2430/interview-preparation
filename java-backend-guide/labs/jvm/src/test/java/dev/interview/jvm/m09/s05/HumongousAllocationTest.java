@@ -2,7 +2,7 @@ package dev.interview.jvm.m09.s05;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.jvm.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;

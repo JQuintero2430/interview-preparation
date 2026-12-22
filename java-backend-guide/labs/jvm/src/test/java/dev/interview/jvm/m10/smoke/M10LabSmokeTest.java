@@ -2,7 +2,7 @@ package dev.interview.jvm.m10.smoke;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.jvm.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;

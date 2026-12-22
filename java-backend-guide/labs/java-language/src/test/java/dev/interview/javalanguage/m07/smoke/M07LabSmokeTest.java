@@ -2,7 +2,7 @@ package dev.interview.javalanguage.m07.smoke;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.time.LocalDate;
 import java.util.Map;
 import org.junit.jupiter.api.DisplayName;

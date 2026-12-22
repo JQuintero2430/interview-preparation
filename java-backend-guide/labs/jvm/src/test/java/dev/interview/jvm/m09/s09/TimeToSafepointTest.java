@@ -3,8 +3,8 @@ package dev.interview.jvm.m09.s09;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.interview.jvm.m09.support.GcLogLines;
-import dev.interview.jvm.support.ChildJvm;
 import dev.interview.jvm.support.PrintedFlags;
+import dev.interview.testsupport.ChildJvm;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;

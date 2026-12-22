@@ -3,7 +3,7 @@ package dev.interview.javalanguage.m07.s08;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.net.http.HttpClient;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;

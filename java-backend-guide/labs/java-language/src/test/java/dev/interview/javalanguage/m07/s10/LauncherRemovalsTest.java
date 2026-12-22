@@ -3,7 +3,7 @@ package dev.interview.javalanguage.m07.s10;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.javalanguage.m06.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.lang.reflect.InvocationTargetException;
 import java.util.List;
 import java.util.Map;

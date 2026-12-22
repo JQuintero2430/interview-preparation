@@ -2,7 +2,7 @@ package dev.interview.javalanguage.m01.s05;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m01.support.OutputCapture;
+import dev.interview.testsupport.OutputCapture;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 

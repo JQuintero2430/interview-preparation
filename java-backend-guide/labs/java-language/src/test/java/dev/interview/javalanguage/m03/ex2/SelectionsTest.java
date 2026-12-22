@@ -3,7 +3,7 @@ package dev.interview.javalanguage.m03.ex2;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.ArrayList;

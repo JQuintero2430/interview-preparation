@@ -1,4 +1,4 @@
-package dev.interview.javalanguage.m06.support;
+package dev.interview.testsupport;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -28,18 +28,30 @@ public final class ChildJvm {
     // Output is decoded as UTF-8, so a test can see exactly which bytes the child wrote.
     public static Result run(Class<?> mainClass, Map<String, String> environment, List<String> jvmOptions)
             throws IOException, InterruptedException {
+        return run(mainClass.getName(), environment, jvmOptions, List.of());
+    }
+
+    public static Result run(String mainClass, List<String> jvmOptions, List<String> programArguments)
+            throws IOException, InterruptedException {
+        return run(mainClass, Map.of(), jvmOptions, programArguments);
+    }
+
+    private static Result run(
+            String mainClass, Map<String, String> environment, List<String> jvmOptions, List<String> programArguments)
+            throws IOException, InterruptedException {
         Path java = Path.of(System.getProperty("java.home"), "bin", "java");
         List<String> command = new ArrayList<>();
         command.add(java.toString());
         command.addAll(jvmOptions);
-        command.addAll(List.of("-cp", System.getProperty("java.class.path"), mainClass.getName()));
+        command.addAll(List.of("-cp", System.getProperty("java.class.path"), mainClass));
+        command.addAll(programArguments);
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true);
         builder.environment().keySet().removeAll(ECHOED_OPTION_VARIABLES);
         builder.environment().putAll(environment);
         Process process = builder.start();
         if (!process.waitFor(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
             process.destroyForcibly();
-            throw new IllegalStateException(mainClass.getName() + " did not finish in " + TIMEOUT_SECONDS + " s");
+            throw new IllegalStateException(mainClass + " did not finish in " + TIMEOUT_SECONDS + " s");
         }
         String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         return new Result(process.exitValue(), output.lines().toList());

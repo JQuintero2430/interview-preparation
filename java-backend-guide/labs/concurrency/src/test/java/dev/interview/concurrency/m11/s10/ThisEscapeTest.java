@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s10;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.concurrency.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.util.List;
 import java.util.Map;
 import javax.tools.Diagnostic;

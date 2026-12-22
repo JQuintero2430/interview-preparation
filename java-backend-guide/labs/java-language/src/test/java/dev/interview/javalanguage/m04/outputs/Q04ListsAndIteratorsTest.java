@@ -3,7 +3,7 @@ package dev.interview.javalanguage.m04.outputs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;

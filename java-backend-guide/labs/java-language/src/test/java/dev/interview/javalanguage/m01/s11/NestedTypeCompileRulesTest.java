@@ -3,7 +3,7 @@ package dev.interview.javalanguage.m01.s11;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.Map;

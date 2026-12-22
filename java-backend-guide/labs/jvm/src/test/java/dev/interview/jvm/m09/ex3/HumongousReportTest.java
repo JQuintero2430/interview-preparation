@@ -3,7 +3,7 @@ package dev.interview.jvm.m09.ex3;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import dev.interview.jvm.m09.s05.G1Regions;
-import dev.interview.jvm.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;

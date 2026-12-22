@@ -4,10 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.sun.net.httpserver.HttpServer;
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
-import dev.interview.javalanguage.m01.support.OutputCapture;
-import dev.interview.javalanguage.m05.support.ClassFileView;
 import dev.interview.javalanguage.m07.support.ModuleWorkspace;
+import dev.interview.testsupport.ClassFileView;
+import dev.interview.testsupport.InMemoryCompiler;
+import dev.interview.testsupport.OutputCapture;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;

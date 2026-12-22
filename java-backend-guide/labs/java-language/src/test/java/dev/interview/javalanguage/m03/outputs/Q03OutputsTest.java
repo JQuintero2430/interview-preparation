@@ -3,10 +3,10 @@ package dev.interview.javalanguage.m03.outputs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
-import dev.interview.javalanguage.m01.support.OutputCapture;
 import dev.interview.javalanguage.m03.ex1.RequestContext;
 import dev.interview.javalanguage.m03.ex3.TypeRef;
+import dev.interview.testsupport.InMemoryCompiler;
+import dev.interview.testsupport.OutputCapture;
 import java.lang.reflect.Method;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;

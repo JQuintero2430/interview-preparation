@@ -8,7 +8,7 @@ import dev.interview.jvm.m08.ex3.CopyFixtures.Order;
 import dev.interview.jvm.m08.ex3.CopyFixtures.OrderForm;
 import dev.interview.jvm.m08.s05.InMemoryClassLoader;
 import dev.interview.jvm.m08.support.InitLog;
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.invoke.MethodHandle;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;

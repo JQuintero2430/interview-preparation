@@ -1,7 +1,7 @@
 package dev.interview.jvm.m08.ex1;
 
 import dev.interview.jvm.m08.ex1.api.Plugin;
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;

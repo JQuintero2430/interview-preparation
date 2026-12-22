@@ -1,4 +1,4 @@
-package dev.interview.javalanguage.m01.support;
+package dev.interview.testsupport;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;

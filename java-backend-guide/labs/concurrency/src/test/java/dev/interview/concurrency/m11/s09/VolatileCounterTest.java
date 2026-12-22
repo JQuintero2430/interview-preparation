@@ -2,7 +2,7 @@ package dev.interview.concurrency.m11.s09;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.concurrency.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.file.Path;

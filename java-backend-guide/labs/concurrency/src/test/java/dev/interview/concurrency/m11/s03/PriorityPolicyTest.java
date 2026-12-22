@@ -3,7 +3,7 @@ package dev.interview.concurrency.m11.s03;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import dev.interview.concurrency.support.ChildJvm;
+import dev.interview.testsupport.ChildJvm;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;

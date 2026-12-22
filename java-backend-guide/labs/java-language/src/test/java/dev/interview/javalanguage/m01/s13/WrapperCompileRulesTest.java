@@ -2,7 +2,7 @@ package dev.interview.javalanguage.m01.s13;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.file.Files;

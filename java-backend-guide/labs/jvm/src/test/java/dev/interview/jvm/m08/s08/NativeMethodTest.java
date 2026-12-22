@@ -3,7 +3,7 @@ package dev.interview.jvm.m08.s08;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.jvm.support.ClassFileView;
+import dev.interview.testsupport.ClassFileView;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.classfile.MethodModel;

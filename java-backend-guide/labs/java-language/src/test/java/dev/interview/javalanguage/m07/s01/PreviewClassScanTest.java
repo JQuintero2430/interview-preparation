@@ -2,7 +2,7 @@ package dev.interview.javalanguage.m07.s01;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.javalanguage.m01.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.FileSystem;

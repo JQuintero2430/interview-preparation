@@ -2,7 +2,7 @@ package dev.interview.jvm.m08.s05;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.ref.ReferenceQueue;
 import java.lang.ref.WeakReference;
 import java.util.Map;

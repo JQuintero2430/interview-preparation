@@ -3,8 +3,8 @@ package dev.interview.jvm.m08.s04;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import dev.interview.jvm.support.ClassFileView;
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.ClassFileView;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.lang.classfile.Attributes;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.FieldModel;

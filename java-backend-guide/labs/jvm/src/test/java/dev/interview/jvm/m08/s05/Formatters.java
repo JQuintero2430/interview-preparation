@@ -1,6 +1,6 @@
 package dev.interview.jvm.m08.s05;
 
-import dev.interview.jvm.support.InMemoryCompiler;
+import dev.interview.testsupport.InMemoryCompiler;
 import java.util.Map;
 
 // Two versions of one library class, compiled in memory, shared by the §5 tests.
