@@ -380,15 +380,295 @@ In the lab, the source blocks its first fetch until the test releases it. Agains
 Drilled in [Q12.01](#q12-01), [Q12.02](#q12-02), [Q12.03](#q12-03) and [Q12.04](#q12-04).
 
 ## 2. `Condition`, `LockSupport` and the `AbstractQueuedSynchronizer`
-<!-- TASK: SEC-M12-02 -->
 ### The problem it solves
+
+An audit service accepts events from about 200 request threads and writes them to the database in batches of 500 rows, because one bulk insert is far cheaper than 500 single ones. The first version is [11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)'s guarded block: one private monitor, a list of pending events with a fixed capacity, request threads that `wait()` while the list is full, and one flusher thread that `wait()`s until 500 events are pending. Both kinds of thread wait in the *same* wait set, because a monitor has only one.
+
+That one detail decides everything else. When a request thread adds the 500th event, it must wake the flusher, but `notify()` wakes an arbitrary member of the wait set, which is most likely one of the waiting request threads: it re-checks, finds the list still full, waits again, and the notification is gone. Under the right timing every thread ends up waiting and nobody is left to notify, the "lost wake-up" that 11 §7 described. So the code uses `notifyAll()`, which is correct and expensive: with 150 request threads waiting for space, every `add` wakes all 150 of them and the flusher, each one takes the monitor in turn only to find nothing changed for it, and goes back to sleep. During a database slowdown, exactly when the list stays full, the service spends its CPU on wake-ups that do nothing. What the code needs is two waiting rooms on one lock: request threads wait for "space free", the flusher waits for "batch ready", and each change wakes only the kind of thread that can use it.
+
+`java.util.concurrent.locks.Condition` gives a `Lock` any number of such waiting rooms. Underneath it, and underneath `ReentrantLock`, `Semaphore` and `CountDownLatch`, sits one piece of machinery, the `AbstractQueuedSynchronizer`, which parks and wakes threads through `LockSupport`. This section teaches the three from the top down: conditions to use, the parking primitive under them, and the framework that explains why a thread dump shows every one of these waiters as `WAITING`, never `BLOCKED`.
+
 ### Mental model
+
+Keep [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)'s service counter. A `Condition` is a waiting room next to it, with its own name on the door, and a lock can have as many as the code needs. A customer at the counter who cannot be served yet (`await()`) gives the counter back, which lets the next person in, and sits down in the named room. When the clerk sees that something has changed, they open *one* door and call out: `signal()` calls the person who has waited longest in that room, `signalAll()` calls everyone in it. The person called does not go straight to the counter: they join the end of the ordinary line, because the clerk is still busy with the customer who made the call, and once back at the counter they check again whether their business can be done now. That last check is the `while` loop, and it is still required.
+
+`LockSupport` is the layer below, a single token slot that every thread has. `unpark(t)` puts a token in `t`'s slot; there is room for one, so a second `unpark` adds nothing. `park()` takes the token if there is one and carries on at once; otherwise the thread sleeps until a token arrives, until it is interrupted, or, now and then, for no reason at all. The `AbstractQueuedSynchronizer` (AQS) is the ticket machine built from those tokens: a queue of sleeping threads and one number on a display. AQS does not know what the number means. `ReentrantLock` reads it as "how many times the owner has locked", `Semaphore` as "permits left", `CountDownLatch` as "count still to go", and each of them only tells AQS when a thread may take a turn.
+
+```mermaid
+flowchart TD
+    A(["acquire"]) --> T{"tryAcquire: CAS on state"}
+    T -- "success" --> O(["owns it: return"])
+    T -- "failure" --> Q["enqueue a node at the tail"]
+    Q --> P["park"]
+    P -- "unparked, interrupted or spurious" --> F{"first in the queue?"}
+    F -- "yes" --> T
+    F -- "no" --> P
+    R(["release"]) --> TR{"tryRelease: state back to free?"}
+    TR -- "yes" --> U["unpark the first queued thread"]
+    TR -- "no (still held)" --> E(["return"])
+    U --> E
+```
+
+What to notice: every explicit lock, semaphore and latch in the JDK runs this one loop, and only the two diamonds that say `tryAcquire` and `tryRelease` differ between them; a newcomer runs `tryAcquire` *before* joining the queue, which is where [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)'s barging comes from; and a thread waiting here is parked, so its state is `WAITING` or `TIMED_WAITING`.
+
+```mermaid
+flowchart LR
+    H["holds the lock"] -- "await(): release every hold" --> C["condition queue (parked)"]
+    C -- "signal() by the lock holder" --> L["lock queue (still parked)"]
+    C -- "interrupt or timeout" --> L
+    L -- "holder unlocks, this thread wins tryAcquire" --> H2["holds the lock again, hold count restored"]
+    H2 --> R(["await returns, or throws InterruptedException"])
+```
+
+What to notice: `signal()` moves a waiter from one queue to the other and does not hand it the lock; whatever ended the wait, the thread leaves `await` only after it has the lock back, so even an interrupted `await` throws while holding the lock.
+
 ### How it actually works
+
+**The `Condition` contract.** "`Condition` factors out the `Object` monitor methods (`wait`, `notify` and `notifyAll`) into distinct objects to give the effect of having multiple wait-sets per object", and a `Condition` comes from its lock, `lock.newCondition()` [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). Waiting "atomically releases the associated lock and suspends the current thread, just like `Object.wait`", and "before this method can return the current thread must re-acquire the lock associated with this condition"; the waiting forms are `await()`, `awaitUninterruptibly()`, `awaitNanos(long)`, `await(long, TimeUnit)` and `awaitUntil(Date)`, and the waking forms are `signal()` and `signalAll()` [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). For a `ReentrantLock`'s conditions the Javadoc adds four promises: calling a waiting or signalling method without holding the lock throws `IllegalMonitorStateException`; waiting releases the lock and, before returning, reacquires it with "the lock hold count restored to what it was when the method was called"; an interrupted wait throws `InterruptedException` and clears the interrupt status; and "waiting threads are signalled in FIFO order" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html) (`newCondition`). In the lab, a thread that locked twice and then called `await` left the lock free for another thread's `tryLock()`, was counted by `hasWaiters` and `getWaitQueueLength`, and had a hold count of 2 again when `await` returned; `signal`, `signalAll` and `await` without the lock each threw `IllegalMonitorStateException`, and so did `hasWaiters`, which also requires the lock [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). The memory effect matches the monitor's: `Condition.await` is one of the "acquiring" methods that a release on the same synchronizer happens-before [Doc: java.util.concurrent package summary, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility), the same unlock-to-lock edge as in [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized).
+
+**The loop stays.** "When waiting upon a `Condition`, a 'spurious wakeup' is permitted to occur", and the interface's advice is that a `Condition` "should always be waited upon in a loop, testing the state predicate that is being waited for" [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). The JDK implementation adds a second reason, independent of spurious wake-ups: a signalled thread does not get the lock directly, it queues for it, and on a non-fair lock a thread that was never waiting can take the lock first and consume the item or the slot the signal announced ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized), barging). The timed form fits the loop: `awaitNanos` "returns an estimate of the number of nanoseconds remaining to wait given the supplied `nanosTimeout` value upon return, or a value less than or equal to zero if it timed out", so the caller re-waits with the value it got back and needs no clock of its own [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). In the lab, `awaitNanos(100 ms)` in that loop with no signal returned a value ≤ 0 after at least 100 ms and well within 5 s, with the lock held again [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). `awaitUntil` takes a `java.util.Date`, so code that keeps its deadlines as `System.nanoTime()` values or `java.time` types uses `awaitNanos` instead.
+
+**Several conditions per lock, and `signal` vs `signalAll`.** The interface's own example is a bounded buffer with `notFull` and `notEmpty` on one lock, "so that we can use the optimization of only notifying a single thread at a time when items or spaces become available" [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html), and it says there is no reason to write that class: `ArrayBlockingQueue` is exactly it. Its source holds one `final ReentrantLock lock` and two conditions; `enqueue` ends with `notEmpty.signal()` and `dequeue` with `notFull.signal()` [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java) ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) covers the queue). The choice between `signal` and `signalAll` follows [11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)'s rule for `notify`, now applied per condition: `signal()` is safe when every thread waiting on that condition waits for the same predicate and the change enables at most one of them; when one change enables many (a flush that frees hundreds of slots, a gate that opens), use `signalAll()`. Separate conditions are what make the first case common: in a monitor both kinds of waiter share one wait set, so `notify` is rarely safe; with a condition per kind of waiter, `signal` usually is. In the lab, with a waiter on each of two conditions of one lock, `signal()` on one condition let its waiter finish while the other stayed `WAITING` and was still counted by `getWaitQueueLength` on its own condition [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java).
+
+**What `signal` really does.** AQS's `ConditionObject`, the class behind every `ReentrantLock` condition, documents `signal()` as moving "the longest-waiting thread, if one exists, from the wait queue for this condition to the wait queue for the owning lock" [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java) (`ConditionObject.signal`). The source shows the two queues: "Upon await, a node is inserted into a condition queue. Upon signal, the node is enqueued on the main queue"; the condition queue is a plain linked list, because it is "only accessed when exclusively held" [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java). `await` saves the state (the hold count), calls `release(savedState)` to free the lock in one step whatever the count, parks until its node is on the lock queue, and then reacquires with the saved state, which is how the hold count comes back. In the lab, while a thread waited in `await`, `LockSupport.getBlocker` returned an `AbstractQueuedSynchronizer$ConditionObject` and `hasQueuedThread` was `false`; right after the lock holder called `signal()`, `hasWaiters` was `false`, `hasQueuedThread` was `true` and `await` had not returned; it returned only after the holder unlocked [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). Interruption takes the same route: an interrupted waiter leaves the condition queue, waits in the lock queue like anyone else, and throws `InterruptedException` only once it holds the lock again, which the lab checked with `isHeldByCurrentThread()` inside the `catch` [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). This is why a `catch (InterruptedException e)` around `await` still sits inside the `try` whose `finally` unlocks. If the interrupt arrives *after* the signal, `await` returns normally and only sets the interrupt status again (the source comment reads "interrupted after signal"), so the signal is not lost; the interface requires exactly that of any implementation that favors the interrupt: "the signal is redirected to another waiting thread, if there is one" [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). `awaitUninterruptibly` keeps waiting through an interrupt and returns with the status set; in the lab it was still counted by `hasWaiters` after `interrupt()` and finished only when signalled, with its interrupt status set [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java).
+
+**`LockSupport`: one permit per thread.** "This class associates, with each thread that uses it, a permit … A call to `park` will return immediately if the permit is available, consuming it in the process; otherwise it *may* block. A call to `unpark` makes the permit available, if it was not already available. (Unlike with Semaphores though, permits do not accumulate. There is at most one.)" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). In HotSpot the permit is an `int` field of the thread's `Parker`: `unpark` sets it to 1 (not "adds 1"), and `park` swaps it to 0 and returns at once if it was positive [Src: HotSpot jdk-25-ga, os_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp) (`Parker::park`, `Parker::unpark`). Because the permit is remembered, an `unpark` that arrives *before* the `park` is not lost, which is the property that makes the primitive usable: "races between one thread invoking `park` and another thread trying to `unpark` it will preserve liveness, due to the permit" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). That is the reverse of `notify`, which does nothing if no thread is waiting yet ([11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)). `park` returns when another thread unparks it, when it is interrupted, or "spuriously (that is, for no reason)", and "does *not* report which of these caused the method to return": it throws nothing and leaves the interrupt status as it is [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). In the lab, a thread that unparked itself twice returned from `parkNanos(1 minute)` at once and then parked in its loop until the test unparked it; a parked thread that was interrupted returned from `park` without an exception and with its status still set; and in HotSpot, `parkNanos(1 minute)` on an already interrupted thread returned at once three times in a row, because the status stays set and `Parker::park` returns early when it finds an interrupt pending [Lab: LockSupportTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/LockSupportTest.java) [Src: HotSpot jdk-25-ga, os_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp).
+
+**The blocker and the intended use.** The forms `park(Object blocker)`, `parkNanos(Object, long)` and `parkUntil(Object, long)` (`@since 1.6`) record an object "to permit monitoring and diagnostic tools to identify the reasons that threads are blocked", readable through `getBlocker(Thread)`, and their use "is strongly encouraged"; the normal blocker inside a lock is `this` [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). The source sets the blocker before parking and clears it in a `finally` [Src: JDK 25, java.util.concurrent.locks.LockSupport](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/LockSupport.java); in the lab, `getBlocker` returned the object while the thread was parked and `null` after it ended [Lab: LockSupportTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/LockSupportTest.java). The Javadoc is explicit that these methods "are designed to be used as tools for creating higher-level synchronization utilities, and are not in themselves useful for most concurrency control applications", that `park` belongs only in a loop of the form `while (!canProceed()) { … LockSupport.park(this); }`, that "reliable usage requires the use of volatile (or atomic) variables to control when to park or unpark", and that "any intermediary uses of `park`, including implicitly via class loading, could lead to an unresponsive thread (a 'lost unpark')" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). For a virtual thread ([14](14-concurrency-virtual-threads.md)), `park` takes a different path that unmounts it from its carrier (`if (t.isVirtual()) JLA.parkVirtualThread()`) [Src: JDK 25, java.util.concurrent.locks.LockSupport](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/LockSupport.java), which is why every lock and synchronizer in this module lets a waiting virtual thread give its carrier back.
+
+**The `AbstractQueuedSynchronizer`.** AQS "provides a framework for implementing blocking locks and related synchronizers (semaphores, events, etc) that rely on first-in-first-out (FIFO) wait queues", built around "a single atomic `int` value to represent state", read and changed only through `getState`, `setState` and `compareAndSetState` [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html). A subclass, meant to be a private helper class inside the synchronizer, overrides only `tryAcquire`, `tryRelease`, `tryAcquireShared`, `tryReleaseShared` and `isHeldExclusively`, which must be short and must not block; "all other methods are declared `final`", and they "carry out all queuing and blocking mechanics" [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html). The core is the loop in the diagram, which the Javadoc writes as "`while (!tryAcquire(arg))` { enqueue thread if it is not already queued; possibly block current thread }" and "`if (tryRelease(arg))` unblock the first queued thread" [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html). The queue "is a variant of a 'CLH' (Craig, Landin, and Hagersten) lock queue", a linked list in which a thread enqueues with "a single atomic operation on 'tail'" and parks with `LockSupport.park(this)`; the queue is created only "upon first contention", so an uncontended lock never allocates a node; and a thread unparked at the head retries `tryAcquire` a growing number of times ("up to 256") before parking again, to cope with barging newcomers [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java).
+
+**Exclusive and shared mode, and what `state` means.** "When acquired in exclusive mode, attempted acquires by other threads cannot succeed. Shared mode acquires by multiple threads may (but need not) succeed", and when a shared acquire succeeds "the next waiting thread (if one exists) must also determine whether it can acquire as well" [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html), so opening a latch wakes its waiters one after another down the queue. The JDK's synchronizers are AQS subclasses that differ in the meaning of `state`: `ReentrantLock`'s `Sync` "uses AQS state to represent the number of holds on the lock" (exclusive) [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java); `Semaphore`'s `Sync` uses it for the permits, set from the constructor's `permits` [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java); `CountDownLatch`'s `Sync` "uses AQS state to represent count" [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java) (both shared; [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) uses them). Only exclusive mode supports conditions: `ConditionObject` needs `isHeldExclusively` and a `release` of the whole state [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html). AQS extends `AbstractOwnableSynchronizer`, whose owner thread field is what "enables monitoring and diagnostic tools to assist users in determining which threads hold locks" [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html): it is where [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)'s `getLockedSynchronizers()` found the `NonfairSync` its owner held. In the lab, three threads waiting on a twenty-line shared-mode synchronizer (the Code below) were `WAITING` with the synchronizer's `Sync` as blocker, one `open()` let all three through, a timed wait on the closed gate returned `false` within its bound, and an interrupted wait threw `InterruptedException` [Lab: ReadyGateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ReadyGateTest.java).
+
+**What tools see.** Every waiter in this module parks, so a thread waiting for an explicit lock, a condition, a semaphore permit, a latch or a blocking queue is `WAITING` (`TIMED_WAITING` with a timeout) and never `BLOCKED`, which is reserved for monitors [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html). The blocker tells them apart: a lock waiter's blocker is the lock's `Sync` ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)), a condition waiter's is the `ConditionObject`, set by `await` with `LockSupport.setCurrentBlocker(this)` [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java) [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). A thread dump prints the blocker on the "parking to wait for" line and JFR records it in `jdk.ThreadPark`; reading both is [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)'s and [10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)'s. A thread waiting on a condition owns nothing and is not trying to acquire anything, so `ThreadMXBean.findDeadlockedThreads()`, which "finds cycles of platform threads that are in deadlock waiting to acquire object monitors or ownable synchronizers" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html), reports nothing for a hang made of lost signals ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection) is the case it does find).
+
 ### Code
+
+The first example is the audit batcher from the opening. The approach: one `ReentrantLock` guards the pending list, and two conditions separate the two kinds of waiting thread, so each change wakes only the threads that can use it.
+
+1. `add` waits on `spaceFree` while the list is at capacity, in a `while` loop.
+2. After adding, it signals `batchReady` exactly when the list reaches a full batch; `signal()` is enough, because only the flusher waits there and one batch serves one flusher.
+3. `nextBatch` waits on `batchReady` with `awaitNanos` until a full batch is pending or its time is up, re-waiting with the time `awaitNanos` returned.
+4. It then takes everything pending and calls `spaceFree.signalAll()`, because emptying the list frees many slots at once and every waiting producer may proceed.
+5. Every method takes the lock with `lockInterruptibly()` or `lock()` before `try` and unlocks in `finally` ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)).
+
+```java
+package dev.interview.concurrency.m12.s02;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+// M12 §2: request threads add items, one flusher takes them in batches (for example rows for one bulk insert). Two
+// kinds of thread wait for two different things, so the lock has two Conditions: producers wait in spaceFree while
+// the buffer is full, the flusher waits in batchReady until a full batch is pending or its time is up. Every await
+// sits in a loop that re-checks the state, because a wake-up is a hint, not a promise.
+public final class BatchCollector<T> {
+
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Condition spaceFree = lock.newCondition(); // producers wait here
+    private final Condition batchReady = lock.newCondition(); // the flusher waits here
+    private final List<T> pending; // guarded by lock
+    private final int batchSize;
+    private final int capacity;
+
+    public BatchCollector(int batchSize, int capacity) {
+        if (batchSize < 1 || capacity < batchSize) {
+            throw new IllegalArgumentException("need 1 <= batchSize <= capacity: " + batchSize + ", " + capacity);
+        }
+        this.batchSize = batchSize;
+        this.capacity = capacity;
+        this.pending = new ArrayList<>(capacity);
+    }
+
+    public void add(T item) throws InterruptedException {
+        lock.lockInterruptibly();
+        try {
+            while (pending.size() == capacity) {
+                spaceFree.await(); // releases the lock while waiting, holds it again on return
+            }
+            pending.add(item);
+            if (pending.size() == batchSize) {
+                batchReady.signal(); // one flusher can use a full batch: wake one, and only a flusher
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // Waits until a full batch is pending or maxWait has passed, then takes everything pending (possibly nothing).
+    public List<T> nextBatch(Duration maxWait) throws InterruptedException {
+        long nanos = maxWait.toNanos();
+        lock.lockInterruptibly();
+        try {
+            while (pending.size() < batchSize && nanos > 0) {
+                nanos = batchReady.awaitNanos(nanos); // returns the time left, so the loop needs no clock
+            }
+            List<T> batch = List.copyOf(pending);
+            pending.clear();
+            spaceFree.signalAll(); // many slots freed at once: every waiting producer may proceed
+            return batch;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public int pending() {
+        lock.lock();
+        try {
+            return pending.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s02/BatchCollector.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s02/BatchCollector.java)</sub>
+
+In the lab, a flusher waiting in `nextBatch(1 minute)` stayed `TIMED_WAITING` after two adds and returned the moment the third completed a batch of three; with one item pending, `nextBatch(100 ms)` returned that item after at least 100 ms; two producers parked on a full list both continued after one `nextBatch`; and four producers adding 2,500 items each through a list of capacity 32 with one flusher delivered every item exactly once (multiset equality) in 20 of 20 repetitions in each of 3 runs [Lab: BatchCollectorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/BatchCollectorTest.java). The same design with one condition and `signalAll()` everywhere would also be correct; it would just wake 150 producers whenever an event is added.
+
+The second example rebuilds [11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)'s one-shot `Gate` on AQS, the way `CountDownLatch` is built. The approach: let AQS do all the queuing and parking, and write only the two methods that say what the state means.
+
+1. State 0 means closed and 1 means open; AQS starts at 0.
+2. `tryAcquireShared` returns a negative number while closed (fail: AQS queues and parks the caller) and a positive one when open (pass, and the next queued thread may pass too). Shared mode, because any number of threads may pass.
+3. `tryReleaseShared` sets the state to 1 and returns `true`, which tells AQS to wake the queued threads.
+4. The public methods only forward: `await()` to `acquireSharedInterruptibly`, the timed `await` to `tryAcquireSharedNanos`, `open()` to `releaseShared`.
+
+```java
+package dev.interview.concurrency.m12.s02;
+
+import java.time.Duration;
+import java.util.concurrent.locks.AbstractQueuedSynchronizer;
+
+// M12 §2: 11 §7's one-shot Gate rebuilt on the AbstractQueuedSynchronizer, the way CountDownLatch is built. AQS
+// keeps the queue, parks and wakes the threads; this class only says what its int state means (0 closed, 1 open)
+// and when a shared acquire may succeed. It is the BooleanLatch of the AQS Javadoc with a timed await added.
+public final class ReadyGate {
+
+    private final Sync sync = new Sync();
+
+    public void open() {
+        sync.releaseShared(1); // sets the state, then AQS wakes the first waiter, which wakes the next, and so on
+    }
+
+    public boolean isOpen() {
+        return sync.isOpen();
+    }
+
+    public void await() throws InterruptedException {
+        sync.acquireSharedInterruptibly(1);
+    }
+
+    public boolean await(Duration timeout) throws InterruptedException {
+        return sync.tryAcquireSharedNanos(1, timeout.toNanos());
+    }
+
+    // Shared mode: any number of threads may pass once the gate is open, so acquire never takes anything away.
+    private static final class Sync extends AbstractQueuedSynchronizer {
+
+        boolean isOpen() {
+            return getState() != 0;
+        }
+
+        @Override
+        protected int tryAcquireShared(int ignored) {
+            return isOpen() ? 1 : -1; // negative: fail and queue; positive: pass, and the next waiter may pass too
+        }
+
+        @Override
+        protected boolean tryReleaseShared(int ignored) {
+            setState(1); // a volatile write: what the opener did before open() is visible to every thread let through
+            return true; // true: wake the waiters
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s02/ReadyGate.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s02/ReadyGate.java)</sub>
+
+The class is the `BooleanLatch` of the AQS Javadoc's usage examples with a timed `await` added [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html). Compared with the `wait`/`notifyAll` version in 11 §7, there is no loop, no lock and no timeout arithmetic in the class: AQS's acquire loop is the guarded block. In application code, use `CountDownLatch(1)` instead ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)); the point of writing it is to see that a JDK synchronizer is this small.
+
+The last example shows `signal` moving a waiter between the two queues. The approach: park a thread in `await`, then, while holding the lock, check which queue it is in before and after `signal()`.
+
+1. The waiter locks and awaits a flag in a loop; the test waits until it is `WAITING`.
+2. The test takes the lock: the waiter's blocker is the `ConditionObject` and it is not in the lock's queue.
+3. The test sets the flag and signals: the waiter has left the condition queue and is now queued for the lock, which the test still holds, so `await` has not returned.
+4. Only after the test unlocks does the waiter finish.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java
+@Test
+@DisplayName("M12 §2 · signal moves the waiter from the condition queue to the lock queue; it runs after unlock")
+void signalMovesTheWaiterToTheLockQueue() throws InterruptedException {
+    ReentrantLock lock = new ReentrantLock();
+    Condition changed = lock.newCondition();
+    AtomicBoolean ready = new AtomicBoolean(); // guarded by lock
+    AtomicBoolean returned = new AtomicBoolean();
+    Thread waiter = Threads.startDaemon("waiter", () -> {
+        awaitFlag(lock, changed, ready);
+        returned.set(true);
+    });
+    ThreadStates.awaitState(waiter, Thread.State.WAITING);
+
+    lock.lock();
+    try {
+        assertThat(LockSupport.getBlocker(waiter).getClass().getName())
+                .isEqualTo("java.util.concurrent.locks.AbstractQueuedSynchronizer$ConditionObject");
+        assertThat(lock.hasQueuedThread(waiter)).isFalse(); // in the condition queue only
+        ready.set(true);
+        changed.signal();
+
+        assertThat(lock.hasWaiters(changed)).isFalse();
+        assertThat(lock.hasQueuedThread(waiter)).isTrue(); // now queued for the lock, which this thread holds
+        assertThat(returned).isFalse(); // await cannot return before it holds the lock again
+    } finally {
+        lock.unlock();
+    }
+    Threads.joinAll(Threads.DEFAULT_BOUND, waiter);
+
+    assertThat(returned).isTrue();
+}
+```
+
 ### Failure modes and operations
+
+- **`await` under `if` instead of `while`.** A spurious wake-up, a `signalAll` meant for another predicate, or a barging thread that took the item between the signal and the reacquire lets the thread run with its condition false: a `take` that removes from an empty list, a producer that overfills [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). Nothing fails at the `await`; the damage appears later as an exception or corrupted state. [Exercise 11.2](11-concurrency-threads-and-jmm.md#ex11-2)'s tests catch the `if` version by forcing a wake-up that changes nothing.
+- **Signalling the wrong condition, or forgetting to signal.** A path that changes the state and does not signal the condition its waiters use (an early `return`, a `remove` method added later that frees a slot without `spaceFree.signal()`) leaves threads parked although they could proceed. If every thread ends up waiting, the service hangs with idle CPU, every thread `WAITING` on a `ConditionObject`, and no deadlock for `findDeadlockedThreads()` to report, because a condition wait is not an acquire [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). Timed waits (`awaitNanos`) turn such a bug into latency instead of a hang, which is one reason the flusher above waits with a limit.
+- **`signal()` where the waiters are not interchangeable.** If threads waiting for different predicates share one condition (producers of large and small items, readers of different keys), `signal()` can wake one whose predicate is still false; it waits again, and the signal that would have released another thread is spent: the lost wake-up of [11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups) on a smaller scale. Give each predicate its own condition, or use `signalAll()`.
+- **`signalAll()` under load.** Correct but not free: every waiter moves to the lock queue and must reacquire the lock one at a time, re-check and, usually, wait again, so a change that can serve one thread costs a wake-up and a lock hand-off per waiter [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java) (`doSignal` with `all`). With hundreds of waiters this is the herd of the opening; separate conditions with `signal()` remove it.
+- **`awaitUninterruptibly` in code that must stop.** Shutdown interrupts the thread, the wait continues, and the thread ends only if someone signals [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). Use `await` or `awaitNanos` on every path a shutdown or a cancelled request must be able to end.
+- **Hand-written `park` loops.** A loop that parks until a plain (non-`volatile`) flag changes may never see the change; "orderings of calls to these methods are maintained with respect to volatile variable accesses, but not necessarily non-volatile variable accesses" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). A loop that ignores the interrupt status spins at full CPU once its thread is interrupted, because in HotSpot `park` keeps returning at once while the status is set [Lab: LockSupportTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/LockSupportTest.java); the Javadoc's `FIFOMutex` example clears the status with `Thread.interrupted()` inside the loop and restores it on the way out for this reason [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). And a library call inside the loop that itself parks and is unparked can consume the permit meant for the loop, a "lost unpark" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html).
+- **Operations.** There are no JVM flags for conditions or AQS; the knobs are the code's: which waiting method, its timeout, and the lock's fairness, which also decides the order in which signalled threads get the lock back ("for *fair* locks favors those threads that have been waiting the longest") [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). To observe, export `getWaitQueueLength(condition)` as a gauge: it must be called with the lock held and "serves only as an upper bound on the actual number of waiters", so it is for monitoring, not control [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). In a thread dump, many threads parked on one `ConditionObject` with nobody holding the lock is a missing or misdirected signal; many threads parked on one `Sync` is lock contention ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). Conditions, like locks, exist inside one JVM, so a restart drops every waiter, and two instances of a service never signal each other.
+
+> [!NOTE]
+> **Version notes.** Java 5: `Condition`, `LockSupport` and `AbstractQueuedSynchronizer` added with `java.util.concurrent.locks` [Src: JDK 25, java.util.concurrent.locks.LockSupport](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/LockSupport.java) (`@since 1.5`). Java 6: the blocker forms `park(Object)`, `parkNanos(Object, long)`, `parkUntil(Object, long)` and `getBlocker`, plus `AbstractOwnableSynchronizer` and `AbstractQueuedLongSynchronizer` (`@since 1.6` in the same sources). Java 14: `LockSupport.setCurrentBlocker` (`@since 14`), and AQS's internals rewritten: the JDK 13 source tracks each node with a `waitStatus` field whose values are `SIGNAL` (−1), `CONDITION` (−2), `PROPAGATE` (−3) and `CANCELLED` (1), the JDK 14 source with status bits `WAITING`, `COND` and `CANCELLED`, and untimed condition waits block through `ForkJoinPool.managedBlock` [Changed in Java 14: AQS queue nodes and condition waits rewritten] [Src: JDK 13, AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-13%2B33/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java) [Src: JDK 14, AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-14%2B36/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java). Articles that explain AQS with `waitStatus` and `SIGNAL` describe the Java 8 and 11 code; the public API and its contracts did not change. Java 21: virtual threads final [Doc: JEP 444](https://openjdk.org/jeps/444); `LockSupport.park` on a virtual thread unmounts it, as the JDK 25 source shows [Src: JDK 25, java.util.concurrent.locks.LockSupport](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/LockSupport.java) ([14](14-concurrency-virtual-threads.md)). Java 25 (default): as Java 14 for everything in this section.
+
 ### Best practices and anti-patterns
+
+- **Use a `BlockingQueue`, `CountDownLatch` or `Semaphore` before writing your own conditions**, because the JDK classes are these exact patterns, tested, with timeouts and interruption already right; the `Condition` Javadoc itself says its bounded-buffer example has no reason to exist next to `ArrayBlockingQueue` [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html).
+- **Give each kind of waiting thread its own `Condition`**, because then every waiter of a condition waits for the same predicate and `signal()` becomes safe, instead of `signalAll()` waking everyone [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java).
+- **Always `await` in a `while` loop that re-tests the predicate**, because spurious wake-ups are permitted and a barging thread can consume what the signal announced [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html).
+- **Use `signal()` only when one change enables at most one waiter and all waiters of the condition are interchangeable; otherwise `signalAll()`**, because a `signal()` that wakes the wrong thread is lost, and a `signalAll()` that wakes too many only costs time.
+- **Signal on every path that changes the predicate, while holding the lock**, because a forgotten signal leaves threads parked with nothing to report it, and signalling without the lock throws `IllegalMonitorStateException` [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java).
+- **Prefer `awaitNanos` in a loop with the returned time to `await(time, unit)` in a loop**, because `awaitNanos` hands back the time left, so a wake-up that changes nothing does not restart the full timeout [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html).
+- **Keep the `catch (InterruptedException e)` of an `await` inside the `try` whose `finally` unlocks, and restore or propagate the interrupt**, because `await` throws only after it holds the lock again, and the exception cleared the status [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java).
+- **Do not call `LockSupport.park` in application code**; if you build a synchronizer, extend AQS in a private nested class, because AQS already handles the permit, the queue, cancellation, timeouts and interruption that a hand-written park loop gets wrong [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html).
+- **When you must park, use the blocker forms with `this`**, because the blocker is what a thread dump and `getBlocker` show, and a bare `park()` leaves the reader of the dump guessing [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html).
+- **Never synchronize on a `Condition` or call its `wait`/`notify`**, because its monitor "has no specified relationship" with the `Condition`'s own methods, so mixing them coordinates nothing [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html).
+- **Security:** bound every wait that a request thread can reach (`awaitNanos`, a timed `offer`/`poll`, `tryAcquire(timeout)`), because a wait without a limit lets one client that stops reading, or a flood of requests during an outage, park every request thread on one condition, a denial of service that needs no exploit.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M12-02 -->
+
+- **"A `Condition` removes the need for the `while` loop."** Correction: the loop stays; spurious wake-ups are permitted, and a signalled thread competes for the lock with threads that never waited [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). Why it exists: separate conditions do remove the *wrong kind* of wake-up, and that is mistaken for removing every unwanted one.
+- **"`signal()` hands the lock to the waiting thread."** Correction: it moves the waiter from the condition queue to the lock's queue; the waiter runs only after the signalling thread unlocks and the waiter wins the lock [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). Why it exists: "signal" suggests a hand-off, and a waiter that seems to "wake up" right after the `unlock` hides the queue in between.
+- **"An `unpark` before the `park` is lost, like a `notify` before the `wait`."** Correction: the permit remembers it, so the next `park` returns at once; only extra `unpark`s are dropped, because there is at most one permit [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html) [Lab: LockSupportTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/LockSupportTest.java). Why it exists: `notify` really is lost when nobody waits ([11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)), and `park`/`unpark` look like its low-level twin.
+- **"`park` throws `InterruptedException` like `sleep`."** Correction: it returns without telling why, and leaves the interrupt status set; the caller must check it [Lab: LockSupportTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/LockSupportTest.java). Why it exists: every other blocking call in the JDK that responds to interruption does so by throwing.
+- **"Threads waiting for a `ReentrantLock` or a condition are `BLOCKED`."** Correction: they are parked, so `WAITING` or `TIMED_WAITING`; `BLOCKED` means waiting for a monitor [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html) [Lab: ReadyGateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ReadyGateTest.java). Why it exists: in everyday speech a thread stuck on a lock is "blocked", and dashboards that count only `BLOCKED` threads then miss all explicit-lock contention.
+- **"AQS is a lock."** Correction: it is a framework that implements no synchronization interface; locks, semaphores and latches are built on it by giving its `int` state a meaning [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html). Why it exists: it appears in every lock's stack trace and class name (`ReentrantLock$NonfairSync`), so it is taken for the lock itself.
+- **"AQS waiters spin on the CPU."** Correction: AQS parks waiting threads; it only retries `tryAcquire` a bounded number of times when a woken first thread loses to a newcomer ("Except in this case, AQS locks do not spin") [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java). Why it exists: "CLH queue" is known as a spinlock design, and the AQS queue is a variant of it.
+
+Drilled in [Q12.05](#q12-05), [Q12.06](#q12-06) and [Q12.07](#q12-07).
 
 ## 3. `ReadWriteLock` and `StampedLock`: shared reads and optimistic reads
 <!-- TASK: SEC-M12-03 -->
