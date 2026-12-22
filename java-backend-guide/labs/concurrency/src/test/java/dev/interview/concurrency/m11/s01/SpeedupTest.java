@@ -56,6 +56,19 @@ class SpeedupTest {
     }
 
     @Test
+    @DisplayName("M11 §1 · Gustafson's 1988 case: serial parts of 0.4 % to 0.8 % on 1,024 processors give about 201"
+            + " to 112 as a fixed-size speed-up and about 1,020 to 1,016 as a scaled one")
+    void gustafsonSandiaCase() {
+        assertThat(Speedup.amdahl(1 - 0.004, 1024)).isCloseTo(201.1, within(0.1));
+        assertThat(Speedup.amdahl(1 - 0.008, 1024)).isCloseTo(111.5, within(0.1));
+        assertThat(Speedup.gustafson(1 - 0.004, 1024)).isCloseTo(1019.9, within(0.1));
+        assertThat(Speedup.gustafson(1 - 0.008, 1024)).isCloseTo(1015.8, within(0.1));
+        // The paper's form N + (1 - N) * s' is the same line as (1 - p) + p * n with s' = 1 - p.
+        double serial = 0.006;
+        assertThat(Speedup.gustafson(1 - serial, 1024)).isCloseTo(1024 + (1 - 1024) * serial, within(1e-9));
+    }
+
+    @Test
     @DisplayName("M11 §1 · the formulas reject a fraction outside [0, 1] and fewer than one processor")
     void rejectsInvalidInput() {
         assertThatIllegalArgumentException().isThrownBy(() -> Speedup.amdahl(1.5, 4));
