@@ -1699,7 +1699,8 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 
 ## 11 concurrency-threads-and-jmm
 
-- Gustafson, J. L., "Reevaluating Amdahl's Law", Sandia National Laboratories, 1988 (cited in 11 §1 as `[Doc: Gustafson, "Reevaluating Amdahl's Law", 1988]`; no URL: the publisher and author hosts are not reachable from the cloud environment and Jorge chose not to allow them; quotes checked on 2026-12-22 against the full text Jorge supplied)
+- https://doi.org/10.1145/42411.42415 (Gustafson, J. L., "Reevaluating Amdahl's law", Communications of the ACM 31(5): 532–533, May 1988; DOI metadata checked with api.crossref.org 2026-12-22; quotes checked against the full text Jorge supplied, the publisher page is not reachable from the cloud environment)
+- https://doi.org/10.1145/1465482.1465560 (Amdahl, G. M., "Validity of the single processor approach to achieving large scale computing capabilities", AFIPS '67 Spring Joint Computer Conference, 1967; metadata checked with api.crossref.org 2026-12-22; cited bibliographically only, the paper itself not read)
 - https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/ThreadLocalSecurityContextHolderStrategy.java
 - https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/SecurityContextHolder.java
 - https://docs.oracle.com/en/java/javase/25/docs/specs/man/jdeprscan.html
