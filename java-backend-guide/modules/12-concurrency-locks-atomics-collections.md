@@ -673,12 +673,292 @@ Drilled in [Q12.05](#q12-05), [Q12.06](#q12-06) and [Q12.07](#q12-07).
 ## 3. `ReadWriteLock` and `StampedLock`: shared reads and optimistic reads
 <!-- TASK: SEC-M12-03 -->
 ### The problem it solves
+
+An API gateway sends every request to a backend chosen by tenant: a routing table of a few thousand entries, read on every request (several thousand reads per second across 200 request threads) and replaced about once a minute, when the configuration service publishes a change. The first version guards the table with one `ReentrantLock` ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)). That is correct, and it makes every lookup wait for every other lookup, although none of them changes anything: two reads never conflict, yet a mutual-exclusion lock lets only one thread in at a time. When a refresh is slow, because it parses a large document while holding the lock, every request thread queues behind it, and the gateway's latency jumps once a minute.
+
+What the table needs is a lock that knows the difference between reading and writing: any number of readers at once, a writer alone. `java.util.concurrent.locks.ReadWriteLock` is that contract and `ReentrantReadWriteLock` its implementation. `StampedLock` (Java 8) goes one step further for very short reads: an *optimistic read* that takes no lock at all, reads the fields, and then checks whether a writer came by in the meantime. Both come with rules that a plain lock does not have (a reader cannot become a writer, a `StampedLock` is not reentrant, an optimistic read may see garbage until it is checked), and both can be *slower* than a plain lock when the reads are tiny. This section teaches when each one pays off, and the simpler design that often beats both.
+
 ### Mental model
+
+A `ReadWriteLock` is a museum room with a sign on the door. Visitors (readers) may enter while other visitors are inside; the restorer (the writer) may enter only when the room is empty, and while the restorer works nobody else enters. A visitor already in the room who decides to restore a painting cannot just start: they must leave, wait for the room to empty, and come back as the restorer. If they wait *inside* for the room to empty, they wait for themselves, forever. The restorer, on the other hand, may put on a visitor badge before taking off the work clothes, so there is never a moment when another restorer could slip in: that is a downgrade.
+
+A `StampedLock` adds a third way in: looking through the window. The visitor notes the number on a counter above the door (the *stamp*), looks at the painting from outside, and then checks the counter again. Every restorer who enters changes the number. If the number is the same, what the visitor saw was a picture nobody touched; if it changed, the visitor saw something that may have been half repainted and must look again, this time from inside the room. Looking through the window costs nothing and blocks no one, but nothing seen through it may be trusted before the second look at the counter.
+
+```mermaid
+sequenceDiagram
+    participant R as Reader
+    participant L as StampedLock
+    participant W as Writer
+    R->>L: tryOptimisticRead() returns stamp s
+    R->>R: copy x and y into locals (no lock held)
+    W->>L: writeLock()
+    W->>W: change x and y
+    W->>L: unlockWrite()
+    R->>L: validate(s) returns false
+    R->>L: readLock()
+    R->>R: copy x and y again
+    R->>L: unlockRead()
+    R->>R: use the copies
+```
+
+What to notice: the reader held nothing while it copied the fields, so the writer did not wait for it; the copies taken before `validate` may mix old and new values, so the reader does nothing with them except throw them away; and only the copies taken under the read lock (or before a `validate` that returned `true`) are used.
+
 ### How it actually works
+
+**The `ReadWriteLock` contract.** A `ReadWriteLock` "maintains a pair of associated locks, one for read-only operations and one for writing. The read lock may be held simultaneously by multiple reader threads, so long as there are no writers. The write lock is exclusive" [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html). Both are ordinary `Lock`s, used with the `lock()`-then-`try`/`finally` idiom of [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized). The memory effect is the one a reader needs: "a thread successfully acquiring the read lock will see all updates made upon previous release of the write lock" [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html). In the lab, while one thread held the read lock, a second thread's `readLock().tryLock()` succeeded and `getReadLockCount()` was 2; a thread asking for the write lock in the meantime was `WAITING` and queued, and it got the lock as soon as the reader left [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java).
+
+**Whether it pays off.** The interface's own Javadoc is the best summary of the trade-off: whether a read-write lock beats a mutual-exclusion lock "depends on the frequency that the data is read compared to being modified, the duration of the read and write operations, and the contention for the data"; a collection "initially populated with data and thereafter infrequently modified, while being frequently searched … is an ideal candidate"; but "if the read operations are too short the overhead of the read-write lock implementation (which is inherently more complex than a mutual exclusion lock) can dominate the execution cost", and "only profiling and measurement will establish whether the use of a read-write lock is suitable" [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html). The source shows why short reads suffer. In JDK 25 every read acquire is a compare-and-set on the one `state` word that all readers share (`compareAndSetState(c, c + SHARED_UNIT)`), every release another, and each reader also updates its own hold count, kept in a `ThreadLocal` with a one-entry cache for the last reader [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) (`tryAcquireShared`, `HoldCounter`, `cachedHoldCounter`). Readers never wait for one another, but they all write the same memory location, so on many cores a single `Map.get` behind a read lock is dominated by that shared counter ([§7](#7-contention-longadder-striping-and-false-sharing-contended) explains why a contended word is expensive). The read-write lock wins when the read section is long (a scan, a search in a large sorted structure, a computation over the data) and writes are rare.
+
+**`ReentrantReadWriteLock`: reentrancy, downgrade, no upgrade.** "This lock allows both readers and writers to reacquire read or write locks in the style of a `ReentrantLock`"; "a writer can acquire the read lock, but not vice-versa"; "downgrading from the write lock to a read lock" works "by acquiring the write lock, then the read lock and then releasing the write lock. However, upgrading from a read lock to the write lock is **not** possible", and "if a reader tries to acquire the write lock it will never succeed" [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html). The reason is in the semantics, not the implementation: two readers who both want to upgrade would each wait for the other to leave, so the lock refuses the move for everyone. In the lab, a thread holding the read lock got `false` from the write lock's `tryLock()` and from `tryLock(100 ms)`, although no other thread held anything, and `true` from the same call once it had released its read hold; a reader that called `writeLock().lockInterruptibly()` parked (`WAITING`, queued) with nobody able to wake it and left only when interrupted; and a thread that took the write lock, then the read lock, then released the write lock still held a read hold, while another thread could take the read lock but not the write lock [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java). Hold counts are per thread and per mode (`getReadHoldCount`, `getWriteHoldCount`; `getReadLockCount` counts every reader's holds), and unlocking a lock the thread does not hold throws `IllegalMonitorStateException` for both locks [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java). Only the write lock has conditions: "`readLock().newCondition()` throws `UnsupportedOperationException`" [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html), which the lab confirms [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java). Both locks support `lockInterruptibly` and the timed `tryLock` [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html).
+
+**Who goes first: readers, writers and fairness.** "This class does not impose a reader or writer preference ordering for lock access." In the default non-fair mode "the order of entry to the read and write lock is unspecified", and "a nonfair lock that is continuously contended may indefinitely postpone one or more reader or writer threads, but will normally have higher throughput than a fair lock". In fair mode, threads "contend for entry using an approximately arrival-order policy": when the lock is released, either the longest-waiting writer gets the write lock or a group of readers that waited longer than every writer gets the read lock, and a new reader blocks "if either the write lock is held, or there is a waiting writer thread" [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html). The non-fair mode is not a free-for-all either. Its `NonfairSync` lets writers always barge (`writerShouldBlock` returns `false`), and makes a new reader queue when the thread at the head of the wait queue is a writer, "as a heuristic to avoid indefinite writer starvation"; the comment calls it "only a probabilistic effect", because a writer queued behind other waiting readers is not seen [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) (`NonfairSync.readerShouldBlock`, `apparentlyFirstQueuedIsExclusive`). In the lab, with one reader holding the lock and a writer queued, a new reader's `lock()` parked behind the writer although only a reader held the lock, while `readLock().tryLock()` from the test thread succeeded at once [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java): the untimed `tryLock()` methods "do not honor this fair setting and will immediately acquire the lock if it is possible, regardless of waiting threads" [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html), the same exception as `ReentrantLock`'s in [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized).
+
+**How the two locks share one state.** `ReentrantReadWriteLock` is one AQS synchronizer ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)) used in both modes: the write lock is an exclusive acquire, the read lock a shared one. In JDK 25 its `Sync` extends `AbstractQueuedLongSynchronizer` and splits the `long` state into two `int` halves: "the lower one representing the exclusive (writer) lock hold count, and the upper the shared (reader) hold count" (`SHARED_SHIFT = 32`), with a maximum of `Integer.MAX_VALUE` holds of each kind; exceeding it throws an `Error` ("Maximum lock count exceeded") [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java). Through JDK 24 the same design packed both counts into AQS's `int` state, 16 bits each, so the limit was 65535 of each [Src: JDK 24, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) (`SHARED_SHIFT = 16`; the class Javadoc names "65535 recursive write locks and 65535 read locks"). Because readers and writers wait in the same queue, a writer's waiter parks on the lock's `Sync` like any AQS waiter, which is what a thread dump shows as `ReentrantReadWriteLock$NonfairSync` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+
+**`StampedLock`: three modes and a stamp.** `StampedLock` is "a capability-based lock with three modes for controlling read/write access"; its acquisition methods return a `long` stamp, the "try" forms return 0 on failure, and "lock release and conversion methods require stamps as arguments, and fail if they do not match the state of the lock" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). *Writing* (`writeLock`, `unlockWrite`) and *reading* (`readLock`, `unlockRead`) behave like a read-write lock. *Optimistic reading* is the new part: "`tryOptimisticRead` returns a non-zero stamp only if the lock is not currently held in write mode", and "`validate` returns true if the lock has not been acquired in write mode since obtaining a given stamp" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). Underneath it is a sequence lock (seqlock): the source describes "a sequence number that is odd when write-locked and even otherwise", with a small reader count beside it (7 bits, "127 readers", plus an overflow word), and `validate` only compares the stamp's version bits with the current state's after a load fence (`U.loadFence(); return (stamp & SBITS) == (state & SBITS)`) [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java). That is why an optimistic read is so cheap: it reads one `volatile` field twice and writes nothing, so readers do not contend with each other at all. In the lab, an optimistic stamp stayed valid across a read lock taken and released, became invalid the moment a writer held the lock (and `tryOptimisticRead()` then returned 0), stayed invalid after the writer left, and `validate(0)` was always `false` [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java).
+
+**What an optimistic read may see.** "Fields read while in optimistic read mode may be wildly inconsistent", so "optimistic read sections should only read fields and hold them in local variables for later use after validation"; the Javadoc warns in particular about reading a reference and then following it ("first reading an object or array reference, and then accessing one of its fields, elements or methods"), which can hit a half-built or replaced object [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). The memory guarantee is conditional: "actions prior to the most recent write mode unlock action are guaranteed to happen-before those following a `tryOptimisticRead` only if a later `validate` returns true; otherwise there is no guarantee that the reads between `tryOptimisticRead` and `validate` obtain a consistent snapshot" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). Those unvalidated reads are a data race in the sense of [11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before): each field may show an older or a newer value independently of the other, and a non-`volatile` `double` or `long` may even be read half from one write and half from another [Doc: JLS 25 §17.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7); the pattern is correct only because nothing computed from them escapes before `validate`. What the lab asserts is the invariant of the correct pattern, never the race: three readers using validate-and-fall-back while a writer moved a point 20,000 times along the line x = y never saw a point off that line, in 20 of 20 repetitions in each of 3 runs [Lab: StampedPointTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedPointTest.java).
+
+**What `StampedLock` is not.** It is not reentrant: "they are not reentrant, so locked bodies should not call other unknown methods that may try to re-acquire locks" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). In the lab, the thread holding the write stamp got 0 from its own `tryWriteLock()` and `tryReadLock()`, and a thread that called `writeLockInterruptibly()` while holding the write lock parked waiting for itself until it was interrupted [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java). It has no owner: "unlike most `Lock` implementations, StampedLocks have no notion of ownership. Locks acquired in one thread can be released or converted in another" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html); in the lab a second thread released the first thread's write stamp, and unlocking with a stale or wrong-mode stamp threw `IllegalMonitorStateException` [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java). It is not a `Lock` and has no conditions: it "does not directly implement the `Lock` or `ReadWriteLock` interfaces", but offers the views `asReadLock()`, `asWriteLock()` and `asReadWriteLock()`, whose `newCondition()` throws `UnsupportedOperationException` [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html) [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java). And it promises no scheduling policy: it "does not consistently prefer readers over writers or vice versa", and "all 'try' methods are best-effort" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html); the source adds that `writeLock` and `readLock` first try one unconditional compare-and-set and "may 'barge' their way in" ahead of queued threads, while queued waiters follow "a mainly-FIFO scheme" [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java). Its waiting threads park, like AQS waiters, though `StampedLock` keeps its own CLH-style queue rather than extending AQS [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java).
+
+**Conversions.** `tryConvertToWriteLock(stamp)` "attempts to 'upgrade' a mode, returning a valid write stamp if (1) already in writing mode (2) in reading mode and there are no other readers or (3) in optimistic read mode and the lock is available"; `tryConvertToReadLock` and `tryConvertToOptimisticRead` go the other ways [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). So `StampedLock` *can* upgrade a read, which `ReentrantReadWriteLock` cannot, but only when the caller is the sole reader, and a failed conversion returns 0 for the caller to handle (release and take the write lock). In the lab, a sole reader's stamp converted to a write stamp in one step, the same call with a second reader present returned 0, and converting a valid optimistic stamp produced a write stamp that invalidated the optimistic stamp it came from [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java). The static checks `isWriteLockStamp`, `isReadLockStamp`, `isLockStamp` and `isOptimisticReadStamp` (`@since 10`) let a `finally` block release whatever mode the stamp ended in [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java).
+
+**The simpler alternative: swap an immutable snapshot.** For data that is replaced as a whole, like the routing table of the opening, neither lock is needed: build a new immutable map, publish it through a `volatile` field (or an `AtomicReference`), and let readers read the field. Readers then take no lock and write no shared memory, and the `volatile` write and read give the happens-before edge that makes the whole map visible ([11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity), [11 §10](11-concurrency-threads-and-jmm.md#10-safe-publication-final-fields-and-double-checked-locking)). It is the copy-on-write idea that `CopyOnWriteArrayList` applies to lists ([§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)). A read-write lock is the right tool when the data is updated *in place* (a large map whose entries change one at a time, a structure too big to copy on every change), and `StampedLock` when a few primitive fields are read far more often than they change and the read must not write shared memory.
+
 ### Code
+
+The first example is the routing table. The approach: a `ReentrantReadWriteLock` lets lookups share the table; a lookup that finds the table stale reloads it under the write lock and downgrades, because it cannot upgrade.
+
+1. `route` takes the read lock and checks `stale`.
+2. If the table is stale, it releases the read lock first: asking for the write lock while holding the read lock would wait forever.
+3. `reloadAndDowngrade` takes the write lock and checks `stale` again, because another reader may have reloaded between the unlock and the lock.
+4. After reloading, it takes the read lock *before* releasing the write lock (the downgrade), so no writer can change the routes between the reload and the read.
+5. The method either returns holding the read lock or throws holding nothing, so `route` needs one `try`/`finally` for the read, and a failed load leaves no lock held.
+
+```java
+package dev.interview.concurrency.m12.s03;
+
+import java.util.Map;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+// M12 §3: a read-mostly routing table. Thousands of route() calls per second share the read lock; a reload, rare,
+// takes the write lock. A reader that finds the table stale cannot upgrade its read lock, so it releases it, takes
+// the write lock, checks again, reloads, and downgrades (read lock taken before the write lock is released), so
+// the routes it then reads are the ones it loaded.
+public final class RoutingTable {
+
+    private final ReentrantReadWriteLock rwl = new ReentrantReadWriteLock();
+    private final Lock read = rwl.readLock();
+    private final Lock write = rwl.writeLock();
+    private final RouteSource source;
+    private Map<String, String> routes = Map.of(); // guarded by rwl
+    private boolean stale = true; // guarded by rwl
+
+    public RoutingTable(RouteSource source) {
+        this.source = source;
+    }
+
+    // Returns the backend for a tenant, or null if it has no route. Loads the table first if it is stale.
+    public String route(String tenant) {
+        read.lock();
+        if (stale) {
+            read.unlock(); // a reader cannot upgrade: asking for the write lock now would wait forever
+            reloadAndDowngrade(); // returns holding the read lock, or throws holding nothing
+        }
+        try {
+            return routes.get(tenant);
+        } finally {
+            read.unlock();
+        }
+    }
+
+    // The next route() call reloads the table.
+    public void invalidate() {
+        write.lock();
+        try {
+            stale = true;
+        } finally {
+            write.unlock();
+        }
+    }
+
+    // For tests and metrics: how many read holds exist right now, and whether a writer holds the lock.
+    int readLockCount() {
+        return rwl.getReadLockCount();
+    }
+
+    boolean isWriteLocked() {
+        return rwl.isWriteLocked();
+    }
+
+    private void reloadAndDowngrade() {
+        write.lock();
+        try {
+            if (stale) { // check again: another reader may have reloaded between our unlock and our lock
+                routes = Map.copyOf(source.load());
+                stale = false;
+            }
+            read.lock(); // downgrade: a writer may take the read lock
+        } finally {
+            write.unlock(); // still holding the read lock, so no writer can change routes before we read them
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s03/RoutingTable.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s03/RoutingTable.java)</sub>
+
+In the lab, eight threads released together by a barrier onto a stale table caused exactly one load, and all eight got the right backend, in 20 of 20 repetitions in each of 3 runs; `invalidate()` made the next call reload; and a load that threw propagated its exception with no read or write hold left, so the next call loaded again [Lab: RoutingTableTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/RoutingTableTest.java). For this table, whose refresh replaces everything, the `volatile` snapshot of the last part of How it works is simpler and cheaper: the class is here to show the upgrade rule and the downgrade, which appear whenever a read-write lock guards data that readers sometimes have to repair.
+
+The second example is the `StampedLock` Javadoc's point, as a vehicle position that a dispatcher reads far more often than the GPS feed moves it. The approach: try the optimistic read first and fall back to a read lock only when a write got in the way.
+
+1. `moveTo` takes the write lock, sets both fields, and unlocks with the stamp it got.
+2. `coordinates` takes an optimistic stamp (0 if a writer holds the lock) and copies both fields into locals, doing nothing else with them.
+3. If `validate(stamp)` is `true`, no write happened since the stamp, so the two copies belong to the same move: return them.
+4. Otherwise it counts a fallback and reads again under `readLock()`, which waits for the writer.
+
+```java
+package dev.interview.concurrency.m12.s03;
+
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.StampedLock;
+
+// M12 §3: the StampedLock Javadoc's Point, as a vehicle position that a dispatcher reads far more often than the
+// GPS feed moves it. Reads first try an optimistic read: copy the fields into locals, then validate the stamp. Only
+// if a write happened in between (or is in progress) does the read fall back to a real read lock.
+public final class StampedPoint {
+
+    public record Coordinates(double x, double y) {}
+
+    private final StampedLock lock;
+    private final AtomicLong fallbackReads = new AtomicLong(); // how often the optimistic read failed
+    private double x; // guarded by lock
+    private double y; // guarded by lock
+
+    public StampedPoint() {
+        this(new StampedLock());
+    }
+
+    StampedPoint(StampedLock lock) { // tests pass a lock they can hold themselves
+        this.lock = lock;
+    }
+
+    public void moveTo(double newX, double newY) {
+        long stamp = lock.writeLock();
+        try {
+            x = newX;
+            y = newY;
+        } finally {
+            lock.unlockWrite(stamp);
+        }
+    }
+
+    public Coordinates coordinates() {
+        long stamp = lock.tryOptimisticRead(); // 0 if a writer holds the lock right now
+        double currentX = x; // possibly racy reads: only copied, never acted on before validate
+        double currentY = y;
+        if (lock.validate(stamp)) { // no write since the stamp: the two copies belong together
+            return new Coordinates(currentX, currentY);
+        }
+        fallbackReads.incrementAndGet();
+        return readLocked();
+    }
+
+    public long fallbackReads() {
+        return fallbackReads.get();
+    }
+
+    private Coordinates readLocked() {
+        long stamp = lock.readLock();
+        try {
+            return new Coordinates(x, y);
+        } finally {
+            lock.unlockRead(stamp);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s03/StampedPoint.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s03/StampedPoint.java)</sub>
+
+In the lab, with no writer, 1,000 reads took no lock (the fallback count stayed 0); with the test holding the write lock, a read parked in `readLock()` (`WAITING`, fallback count 1) and returned the point as soon as the write lock was released [Lab: StampedPointTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedPointTest.java). The fallback count is worth exporting as a metric: if most reads fall back, writes are too frequent for optimistic reading, and a plain read-write lock or a snapshot would do better. The Javadoc's version loops back to the read lock with a labelled `continue` and releases in `finally` with `isReadLockStamp`; the two-path version above does the same with fewer moving parts, because the read under the lock always succeeds.
+
+The last example shows the non-fair mode's writer heuristic, the reason readers do not starve a writer forever by default. The approach: hold the read lock in one thread, queue a writer, then send a new reader and see where it ends up.
+
+1. A first reader takes the read lock and holds it.
+2. A writer asks for the write lock and parks: it is first in the queue.
+3. A late reader asks for the read lock. Only a reader holds the lock, so it could share it, but it parks behind the writer.
+4. The untimed `tryLock()` ignores the queue and gets the read lock at once.
+5. When the first reader leaves, the writer goes, then the late reader.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java
+@Test
+@DisplayName("M12 §3 · non-fair mode: a new reader queues behind a waiting writer, but readLock().tryLock() barges")
+void newReaderQueuesBehindWaitingWriter() throws InterruptedException {
+    ReentrantReadWriteLock rwl = new ReentrantReadWriteLock(); // non-fair, the default
+    CountDownLatch release = new CountDownLatch(1);
+    Thread firstReader = holdInAnotherThread("first-reader", rwl.readLock(), release);
+    Thread writer = Threads.startDaemon("writer", () -> lockAndUnlock(rwl.writeLock()));
+    ThreadStates.awaitState(writer, Thread.State.WAITING);
+    Thread lateReader = Threads.startDaemon("late-reader", () -> lockAndUnlock(rwl.readLock()));
+    try {
+        // Only a reader holds the lock, yet the late reader parks: the head of the queue is a writer.
+        ThreadStates.awaitState(lateReader, Thread.State.WAITING);
+        assertThat(rwl.hasQueuedThread(lateReader)).isTrue();
+        assertThat(rwl.getReadLockCount()).isEqualTo(1);
+
+        assertThat(rwl.readLock().tryLock()).isTrue(); // untimed tryLock ignores the queue
+        rwl.readLock().unlock();
+    } finally {
+        release.countDown();
+    }
+    Threads.joinAll(Threads.DEFAULT_BOUND, firstReader, writer, lateReader);
+    assertThat(rwl.getReadLockCount()).isZero();
+    assertThat(rwl.isWriteLocked()).isFalse();
+}
+```
+
 ### Failure modes and operations
+
+- **The upgrade deadlock.** A thread that holds the read lock and calls `writeLock().lock()` waits for all readers to leave, itself included, and never returns; `lock()` ignores interrupts, so only a restart ends it [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html) [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java). Worse, every writer that arrives later queues behind it and, in non-fair mode, so do new readers, because the head of the queue is now a writer: one thread's mistake stops the whole data structure. The thread dump shows the thread `WAITING` on the lock's `Sync` in `writeLock().lock()`, called from code that took the read lock a few frames lower; nothing names it as a holder, because `ThreadMXBean` lists only the write lock under its owner's locked synchronizers, never a read hold, and `findDeadlockedThreads()` does not report it either, since there is no owner to follow [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java) ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection) covers the cycles it does find). It typically appears when a "refresh on read" path is added to code that already reads under the read lock.
+- **Writer starvation, and reader starvation.** With many overlapping readers, a writer waits until the read count reaches zero. The non-fair heuristic stops *new* readers only while the writer is at the head of the queue, and the class says a continuously contended non-fair lock "may indefinitely postpone one or more reader or writer threads" [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html); long read sections (a slow report under the read lock) are what make it bite. Fair mode bounds the writer's wait, at the cost of throughput, and makes readers wait behind every queued writer. `StampedLock` gives no policy at all, and its `readLock`/`writeLock` may barge [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java). The symptom is a refresh that is "applied" minutes late, or a write latency that tracks read load; the evidence is a writer `WAITING` in `writeLock().lock()` with a non-zero `getReadLockCount()` and `getQueueLength()` growing.
+- **Re-entering a `StampedLock`.** A method that holds the write stamp and calls a listener, a logger with a callback, or another public method of the same class that locks again deadlocks on itself, with no exception and no owner for a dump to name [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java). Keep `StampedLock` inside one small class whose locked bodies call nothing you do not own, as the Javadoc says it is designed for ("internal utilities in the development of thread-safe components") [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html).
+- **Acting on unvalidated optimistic reads.** Code that divides by a field, indexes an array with it, follows a reference or allocates based on it before `validate` can throw (`ArithmeticException`, `ArrayIndexOutOfBoundsException`, `NullPointerException`) or loop on a value that never existed, because those reads are racy and "may be wildly inconsistent" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). Such bugs appear only under concurrent writes, rarely, and pass every single-threaded test.
+- **A lost stamp.** A `StampedLock` has no owner, so nothing releases a stamp that an exception skipped: the write lock stays taken, and every later reader and writer waits. Release in `finally`, and keep the stamp in a local variable, never a field another thread could overwrite. Releasing with the wrong stamp throws `IllegalMonitorStateException` [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java).
+- **A read-write lock around a tiny read.** Under load the shared reader count becomes the bottleneck: every reader's acquire and release is a compare-and-set on the same word [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java), and "many read-write lock implementations still serialize all threads through a small section of code" [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html). Adding cores then adds contention, not throughput ([§7](#7-contention-longadder-striping-and-false-sharing-contended)).
+- **Operations.** There are no JVM flags; the knobs are the fairness constructor argument (default non-fair) [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html) and the choice of lock. For observability, `ReentrantReadWriteLock` offers `getReadLockCount()`, `isWriteLocked()`, `getQueueLength()` and `hasQueuedThreads()`, "designed for monitoring system state, not for synchronization control" [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html); `StampedLock` offers `isWriteLocked()`, `isReadLocked()` and `getReadLockCount()`, plus whatever fallback count the code keeps. Waiting threads of both are parked, so JFR's `jdk.ThreadPark` events show them, not `jdk.JavaMonitorEnter` ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)). Both locks exist in one JVM only; `StampedLock`s "always deserialize into initial unlocked state, so they are not useful for remote locking" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html), and two instances of a service share nothing (distributed locks are [27](27-redis.md)'s).
+
+> [!WARNING]
+> **Production scenario: the read-write lock that made the cache slower.** "We replaced `synchronized` with a `ReentrantReadWriteLock` on our product cache because it is 99% reads. On the 8-core staging box it looked fine; on the 64-core production hosts p99 latency got worse and CPU went up. Why?" Reasoning: each read is a single `HashMap.get`, so the cost is the lock itself, and with a read-write lock every read is two compare-and-sets on one shared state word plus a per-thread hold-count update [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java). With 64 cores hammering that word, the cache line that holds it moves between cores on every read ([§7](#7-contention-longadder-striping-and-false-sharing-contended)), and failed CASes retry. The interface Javadoc predicts exactly this: for short reads "the overhead of the read-write lock implementation … can dominate the execution cost" [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html). Evidence: a CPU profile with the time in `ReentrantReadWriteLock$Sync.tryAcquireShared` and `tryReleaseShared` rather than in the map, few threads actually parked (readers rarely wait, they spin on CAS failures), and the same code faster on fewer cores. Fix: for a cache replaced as a whole, an immutable map in a `volatile` field; for one updated entry by entry, a `ConcurrentHashMap` ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)), whose reads take no lock at all; `StampedLock` optimistic reads if it must stay a few fields under one lock. Prevention: measure on the production core count before changing a lock, and keep the read-write lock for read sections long enough to matter.
+
+> [!NOTE]
+> **Version notes.** Java 5: `ReadWriteLock` and `ReentrantReadWriteLock` added with `java.util.concurrent.locks` (`@since 1.5`) [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java). Java 8: `StampedLock` (`@since 1.8`) [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java), delivered with the Java 8 concurrency updates of JEP 155, whose text announces "additional Lock and Future classes" without naming it [Doc: JEP 155](https://openjdk.org/jeps/155). Java 10: the static stamp checks `isWriteLockStamp`, `isReadLockStamp`, `isLockStamp` and `isOptimisticReadStamp` (`@since 10`, same source). Java 14: `StampedLock`'s queue rewritten alongside AQS's ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)): the JDK 13 source has `WNode` wait nodes and spin constants (`SPINS`, `HEAD_SPINS`), the JDK 14 source `ReaderNode` and `WriterNode` on the AQS-style queue [Changed in Java 14: StampedLock wait queue rewritten] [Src: JDK 13, StampedLock](https://github.com/openjdk/jdk/blob/jdk-13%2B33/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java) [Src: JDK 14, StampedLock](https://github.com/openjdk/jdk/blob/jdk-14%2B36/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java); the API did not change. Java 25: `ReentrantReadWriteLock`'s `Sync` moved from `AbstractQueuedSynchronizer` (16-bit counts, at most 65535 read holds and 65535 write holds) to `AbstractQueuedLongSynchronizer` (32-bit counts, at most `Integer.MAX_VALUE` of each) [Changed in Java 25: ReentrantReadWriteLock hold limit raised from 65535 to Integer.MAX_VALUE] [Src: JDK 24, ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java); code on Java 24 or earlier (Java 21 included) that nests read locks deeply (recursive traversals, one hold per level) can still hit "Maximum lock count exceeded" at 65536.
+
 ### Best practices and anti-patterns
+
+- **Start with a plain lock, a `ConcurrentHashMap` or an immutable snapshot; move to a read-write lock only when measurement shows readers waiting for readers**, because a read-write lock costs more per acquire than a mutual-exclusion lock and wins only with long reads and rare writes [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html).
+- **For data replaced as a whole, publish a new immutable object through a `volatile` field instead of locking**, because readers then neither wait nor write shared memory, and the `volatile` edge makes the whole object visible ([11 §10](11-concurrency-threads-and-jmm.md#10-safe-publication-final-fields-and-double-checked-locking)).
+- **Never ask for the write lock while holding the read lock: release the read lock, take the write lock, and re-check the condition**, because the upgrade waits forever and another thread may have done the work in between [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java) [Lab: RoutingTableTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/RoutingTableTest.java).
+- **Downgrade by taking the read lock before releasing the write lock**, because that is the only order that keeps other writers out between the write and the read [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html).
+- **Keep read sections free of writes to the guarded data**, because the read lock is shared: two readers that both "fix up" a field race each other exactly as without a lock.
+- **Choose fair mode only when a bounded writer wait matters more than throughput**, because fairness makes every reader queue behind any waiting writer, and the default heuristic already keeps a queued writer at the head from being overtaken [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java).
+- **In an optimistic read, copy fields into locals, validate, and only then use them; fall back to `readLock()` on failure**, because unvalidated reads may be inconsistent and the read lock always gives a consistent view [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html) [Lab: StampedPointTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedPointTest.java).
+- **Do not follow references inside an optimistic read section**; validate after reading the reference and again after reading through it, or use the read lock, because the object may be replaced or half-initialized while you read it [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html).
+- **Keep a `StampedLock` private to one small class and never call unknown code while holding a stamp**, because it is not reentrant and a callback that locks again deadlocks its own thread [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java).
+- **Release every stamp in `finally`, from a local variable**, because there is no owner to release it on your behalf, and a lost write stamp blocks every thread that uses the lock.
+- **Do not pick `StampedLock` when you need conditions, reentrancy, or a `Lock` to pass to other code**, because it has none of them; its `Lock` views throw on `newCondition()` [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java).
+- **Security:** never expose a stamp outside the component (as a lease token in an API, a field another class can read), because stamps "are not cryptographically secure (i.e., a valid stamp may be guessable)" and a `StampedLock` lets any thread that presents a matching stamp release or convert the lock [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html); and bound the write-lock waits a request can trigger (`tryLock(timeout)`), because long read sections let a flood of requests delay writers without limit.
+
 ### Misconceptions and traps
+
+- **"A read-write lock is always faster for read-heavy code."** Correction: only when read sections are long enough that readers would otherwise wait for each other; for short reads its shared reader count and extra bookkeeping make it slower than a plain lock, and the Javadoc says only measurement decides [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html). Why it exists: "many readers at once" sounds like pure gain, and the cost of the shared counter is invisible in the code.
+- **"You can upgrade a read lock to a write lock."** Correction: `ReentrantReadWriteLock` never allows it, and the attempt waits forever (`tryLock` returns `false`); `StampedLock.tryConvertToWriteLock` upgrades only a sole reader and returns 0 otherwise [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java) [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java). Why it exists: the reverse, downgrading, is allowed, and database locks do support shared-to-exclusive upgrades (with deadlocks the database detects and breaks).
+- **"`StampedLock` is a faster drop-in `ReentrantReadWriteLock`."** Correction: it is not a `Lock`, not reentrant, has no owner and no conditions, takes and returns stamps, and gives no fairness option, so replacing one with the other changes the calling code and its failure modes [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). Why it exists: both offer a read mode and a write mode, and `asReadWriteLock()` looks like an adapter for exactly that swap.
+- **"An optimistic read is a lock."** Correction: it takes nothing and blocks no writer; it is a version number read before and checked after, and what was read in between may be inconsistent until `validate` returns `true` [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html) [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java). Why it exists: it is a method of a lock class and returns a stamp like the real locking methods do.
+- **"Readers on a non-fair `ReentrantReadWriteLock` starve writers forever."** Correction: a new reader queues when a writer is at the head of the queue, which the source calls a heuristic against "indefinite writer starvation"; starvation remains possible under continuous contention, but it is not the default outcome [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java). Why it exists: textbook reader-preference locks do starve writers, and "non-fair" suggests no protection at all.
+- **"A `ReentrantReadWriteLock` holds at most 65535 read locks."** Correction: that was the limit through Java 24; since Java 25 each count is 32 bits, so the limit is `Integer.MAX_VALUE` [Src: JDK 24, ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java). Why it exists: it was true for twenty years, and articles about the 16-bit split of AQS's `int` state still describe the old code.
+
+Drilled in [Q12.08](#q12-08) and [Q12.09](#q12-09).
 <!-- /TASK: SEC-M12-03 -->
 
 ## 4. Deadlock, livelock and starvation: conditions, lock ordering and detection

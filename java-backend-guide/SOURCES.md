@@ -1876,14 +1876,21 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Lock.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.20.2
 - https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.7
 - https://github.com/openjdk/jdk/blob/jdk-13%2B33/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java
+- https://github.com/openjdk/jdk/blob/jdk-13%2B33/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java
 - https://github.com/openjdk/jdk/blob/jdk-14%2B36/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java
+- https://github.com/openjdk/jdk/blob/jdk-14%2B36/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java
+- https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/VirtualThread.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java
@@ -1893,6 +1900,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/Lock.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/LockSupport.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java
+- https://openjdk.org/jeps/155
 - https://openjdk.org/jeps/444
 - https://openjdk.org/jeps/491
 
