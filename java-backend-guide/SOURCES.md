@@ -1932,6 +1932,18 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/193
 - https://openjdk.org/jeps/444
 - https://openjdk.org/jeps/491
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/aarch64.ad
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_aarch64/orderAccess_linux_aarch64.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_x86/orderAccess_linux_x86.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandles.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/X-VarHandle.java.template
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicReference.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.unsupported/share/classes/sun/misc/Unsafe.java
+- https://openjdk.org/jeps/188
+- https://openjdk.org/jeps/471
+- https://openjdk.org/jeps/498
 
 ## 17 spring-transactions
 

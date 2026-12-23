@@ -1516,15 +1516,277 @@ Drilled in [Q12.13](#q12-13), [Q12.14](#q12-14) and [Q12.15](#q12-15); [§6](#6-
 <!-- /TASK: SEC-M12-05 -->
 
 ## 6. `VarHandle`: atomic access to fields and arrays, and memory-ordering modes
-<!-- TASK: SEC-M12-06 -->
 ### The problem it solves
+
+A product-catalogue cache holds four million `CacheEntry` objects, and the eviction policy needs a hit count on each one, updated by every request thread. The obvious version gives each entry an `AtomicInteger hits` field. It is correct, but each entry now points to a second object: four million extra objects, each with its own header, and one more pointer to follow on every hit (object layout and headers are [08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers)'s). [§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem) showed the older answer, a field updater, which keeps the `int` inside the entry but checks the receiver's class on every call (`accessCheck` in the JDK 25 source) [Src: JDK 25, java.util.concurrent.atomic.AtomicIntegerFieldUpdater](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicIntegerFieldUpdater.java). Libraries that could not afford either went around the platform: they took `sun.misc.Unsafe`, asked it for the field's memory offset, and called `compareAndSwapInt(object, offset, expected, new)` directly. That is fast, but nothing checks the offset or the types, and the methods are now on their way out of the JDK. JEP 193 states the problem the same way: the only options were "a stand-alone `AtomicInteger` (adding both space overhead and additional concurrency issues to manage indirection)", field updaters "(often encountering more overhead than the operation itself)", or `sun.misc.Unsafe`, which is "unsafe (and unportable and unsupported)" [Doc: JEP 193](https://openjdk.org/jeps/193).
+
+A second need comes from the same libraries: a queue or a cache that publishes an object to readers wants the ordering guarantee it actually needs and no stronger one. A `volatile` write orders more than a one-way publication requires, and the JLS offers nothing between a plain field and a `volatile` one ([11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity)).
+
+A **`VarHandle`** (`java.lang.invoke.VarHandle`, [Final since Java 9, JEP 193]) solves both. It is "a dynamically strongly typed reference to a variable", such as a static field, an instance field or an array element, with access "under various *access modes*, including plain read/write access, volatile read/write access, and compare-and-set" [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html). This section explains how a `VarHandle` is created and called, the access modes from plain to volatile, the atomic updates and fences, how the JDK itself uses `VarHandle` and its internal `Unsafe`, and why application code should still prefer the atomic classes and locks.
+
 ### Mental model
+
+A `VarHandle` is a typed remote control for one kind of variable. You build it once for "the `hits` field of `CacheEntry`" or "an element of a `long[]`", and then point it at a particular entry or a particular array and index on each call. The buttons on the remote are the access modes: read, write, compare-and-set, add, each in a choice of strengths. Pressing "compare-and-set" on the `hits` remote with entry `e` does exactly what `AtomicInteger.compareAndSet` would do, but on the `int` that lives inside `e`, so no second object is needed.
+
+The strengths are the part to get right. Think of a shared notebook ([11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)): a *plain* write is a note in pencil that another reader may not see, or may see out of order with your other notes; an *opaque* write is in ink and never torn, but promises nothing about the notes around it; a *release* write is "everything I wrote before this is already in the notebook", and the matching *acquire* read is "I read this before anything after it"; a *volatile* write also takes a place in one order that every thread agrees on.
+
+| Mode (weakest first) | Read / write methods | What it guarantees [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html) | Typical use |
+|---|---|---|---|
+| Plain | `get` / `set` | As a non-`volatile` field: bitwise atomic only for references and values of at most 32 bits, "no observable ordering constraints" for other threads | Data confined to one thread, or ordered by a later release or a lock |
+| Opaque | `getOpaque` / `setOpaque` | Bitwise atomic and "coherently ordered with respect to accesses to the same variable"; "no assurance of memory ordering effects with respect to other threads" | A progress or statistics value read on its own, where no other variable depends on it |
+| Release / acquire | `setRelease` / `getAcquire` | Opaque, plus: acquire reads "and their subsequent accesses are ordered after matching *Release* mode writes and their previous accesses" | Publishing an object or a slot to readers (one-way handoff) |
+| Volatile | `getVolatile` / `setVolatile` | Acquire and release, plus "all *Volatile* operations are totally ordered with respect to each other"; the same as a `volatile` field | The default when two variables or two threads must agree on an order |
+
+What to notice: each row adds a guarantee to the one above it, and only the last row is the `volatile` that [11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity) proves programs correct with.
+
 ### How it actually works
+
+**Creating a handle.** A field handle comes from a `MethodHandles.Lookup`: `MethodHandles.lookup().findVarHandle(CacheEntry.class, "hits", int.class)` for an instance field, `findStaticVarHandle` for a static field, and `unreflectVarHandle` to convert a `java.lang.reflect.Field`. Access is checked "immediately on behalf of the lookup class", once, when the handle is created, not on every call as core reflection does [Src: JDK 25, java.lang.invoke.MethodHandles](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandles.java) [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html). Because the check is done at creation, the Javadoc warns that a handle to a private field "can be used in any place by any caller who receives a reference to it", so it should be kept private. `findVarHandle` needs the field's exact declared type (asking for `long.class` on an `int` field throws `NoSuchFieldException`), and, unlike a field updater, it accepts a field that is not `volatile` [Lab: FieldHandleTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/FieldHandleTest.java). An array handle comes from `MethodHandles.arrayElementVarHandle(long[].class)`; its coordinates are the array and an `int` index, and it checks the index like an array access (`ArrayIndexOutOfBoundsException: Index 4 out of bounds for length 4`) [Lab: ArrayElementHandleTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/ArrayElementHandleTest.java). `byteArrayViewVarHandle` and `byteBufferViewVarHandle` view a `byte[]` or a `ByteBuffer` as `int`s, `long`s and so on, and off-heap memory goes through the Foreign Function & Memory API's `MemorySegment` ([08 §8](08-jvm-memory-and-class-loading.md#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)).
+
+**Variable type, coordinates and access mode types.** Each handle has a *variable type* (`int` for `hits`) and a list of *coordinate types* that locate one variable (`CacheEntry` for a field; `long[]` and `int` for an array element) [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html). Every access mode has an *access mode type*, a `MethodType` built from them: for `compareAndSet` on the `count` field of a class `Probe` it prints `(Probe,int,int)boolean`, and for `getAndAdd` on a `long[]` element `(long[],int,long)long` [Lab: CallSiteTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java) [Lab: ArrayElementHandleTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/ArrayElementHandleTest.java). There are 31 access modes in `VarHandle.AccessMode` on Java 25: four reads, four writes, eleven compare-and-set, compare-and-exchange and get-and-set variants, three get-and-add variants and nine bitwise ones [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). Not every mode applies to every variable: on a `final` field only the reads are supported, numeric modes need a numeric primitive, bitwise modes need `boolean` or an integral type, and an unsupported mode throws `UnsupportedOperationException` with the method name as its message (`set`, `compareAndSet`, `getAndAdd`) [Src: JDK 25, java.lang.invoke.MethodHandles](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/MethodHandles.java) [Lab: FieldHandleTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/FieldHandleTest.java). For `float` and `double`, CAS compares bit patterns, so `-0.0` and `+0.0` differ and one NaN may not match another.
+
+**Signature polymorphism: why a wrong call compiles.** The access mode methods are declared as `native Object get(Object... args)` and so on, marked `@MethodHandle.PolymorphicSignature` [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). For such a *signature polymorphic* method, javac does not convert the arguments to `Object[]`: it records the static types of the arguments as written, and the return type from the cast around the call (`Object` for an uncast expression, `void` for a statement), in the call site's descriptor [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html). Nothing checks that descriptor at compile time. When the call runs, the handle compares it with its access mode type and, by default, adapts it "as if by `asType`": references are cast, primitives are boxed, unboxed or widened. So in the lab `(long) COUNT.get(probe)` on an `int` field works (widening); `(short) COUNT.get(probe)` throws `WrongMethodTypeException` ("cannot convert MethodHandle(VarHandle,Probe)int to (VarHandle,Probe)short"); `COUNT.compareAndSet(probe, 0L, 1L)` compiles and throws `WrongMethodTypeException` ("cannot convert MethodHandle(VarHandle,Probe,int,int)boolean to (VarHandle,Probe,long,long)boolean"), leaving the field unchanged; and a reference that does not cast, an `Integer` passed as `Object` to a `String` field's `set`, throws `ClassCastException` ("Cannot cast java.lang.Integer to java.lang.String") [Lab: CallSiteTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java). `withInvokeExactBehavior()` (`@since 16`) returns a handle that accepts only an exact match: there even the widening cast and a `getAndAdd` used as a statement (descriptor `void` against `int`) fail with `WrongMethodTypeException` [Lab: CallSiteTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java) [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). Calling an access mode method through `Method.invoke` does not work at all: it throws `UnsupportedOperationException` ("VarHandle access mode methods cannot be invoked reflectively") [Lab: FieldHandleTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/FieldHandleTest.java). The same mechanism is what `MethodHandle.invokeExact` uses ([08 §7](08-jvm-memory-and-class-loading.md#7-reflection-methodhandles-and-their-cost)).
+
+**Why the handle lives in a `static final` field.** JEP 193 says handles "should be held in static final fields", which "ensures that constant folding will occur for access mode method invocations, such as folding away method signature checks and/or argument cast checks" [Doc: JEP 193](https://openjdk.org/jeps/193). Once the JIT treats the handle as a constant, it can inline the whole chain down to the memory access ([10 §2](10-jvm-performance-and-troubleshooting.md#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)). That chain is short: for an `int` field, `compareAndSet` ends in `UNSAFE.compareAndSetInt(Objects.requireNonNull(handle.receiverType.cast(holder)), handle.fieldOffset, expected, value)` on the JDK-internal `jdk.internal.misc.Unsafe`, the same intrinsic `AtomicInteger` calls ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)) [Src: JDK 25, java.lang.invoke.VarHandleInts, generated from X-VarHandle.java.template](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/X-VarHandle.java.template). The receiver cast and the null check in that line are the "safety checks" JEP 193 accepted, with the goal that the generated code be "almost identical" to the `sun.misc.Unsafe` version [Doc: JEP 193](https://openjdk.org/jeps/193).
+
+**Memory ordering modes.** The four strengths of the table are defined in the `VarHandle` Javadoc, not in the JLS: chapter 17 of the JLS 25 defines plain and `volatile` accesses, locks and `final` fields, and contains no opaque or acquire/release access modes [Doc: JLS 25 chapter 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html). JEP 193 designed the modes "to be compatible with C/C++11 atomics without depending on a revised update to the Java Memory Model" [Doc: JEP 193](https://openjdk.org/jeps/193), the Javadoc says that "more precise phrasing ... may accompany future updates of the Java Language Specification" [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html), and JEP 188, "Java Memory Model Update", is an informational JEP still in Draft status [Doc: JEP 188](https://openjdk.org/jeps/188). In practice, reason with happens-before only about `volatile` and locks, and treat the weaker modes as the Javadoc's contract. The access modes "override any memory ordering effects specified at the declaration site": `get` on a `volatile` field is a plain read, and mixing modes on one variable needs "extreme care since the Java Memory Model may permit surprising results" [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). `setRelease` "ensures that prior loads and stores are not reordered after this access", and `getAcquire` "ensures that subsequent loads and stores are not reordered before this access"; their API notes compare them with C++ `memory_order_release` and `memory_order_acquire` [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). The lab asserts only the guarantee: in 50 repetitions, a reader that sees a `PriceList` through `getAcquire` always sees the three plain fields the writer set before `setRelease` [Lab: ReleaseAcquireTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/ReleaseAcquireTest.java). What a weaker pair, plain or opaque, would let a reader see is claimed from the Javadoc only (STYLE-GUIDE §7.5).
+
+**Atomic updates and fences.** Each read-modify-write mode exists with volatile effects and usually in acquire, release and, for weak CAS, plain variants: `compareAndSet`, `compareAndExchange` (returns the witness value, as in [§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)), `weakCompareAndSet` (may fail spuriously, for retry loops), `getAndSet`, `getAndAdd`, and `getAndBitwiseOr`/`And`/`Xor` [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html). JEP 193's own example of a numeric mode is "get-and-add with plain memory order effects for writing and acquire memory order effects for reading", which is `getAndAddAcquire` [Doc: JEP 193](https://openjdk.org/jeps/193). The static fences order accesses around a point rather than on one variable: `fullFence` ("loads and stores before the fence will not be reordered with loads and stores after the fence", like C++ `memory_order_seq_cst`), `acquireFence` (loads before, against loads and stores after), `releaseFence` (loads and stores before, against stores after), `loadLoadFence` and `storeStoreFence` [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). How much each costs depends on the processor. In C2-compiled code on x86-64, the acquire and release barriers match an instruction rule with "(empty encoding)" and size 0, so they only stop the compiler from reordering, while on AArch64 the same barriers emit `dmb ishld` (acquire) and `dmb ishst` plus `dmb ishld` (release) [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad) [Src: HotSpot jdk-25-ga, aarch64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/aarch64.ad). HotSpot's own C++ runtime shows the same split: on Linux x86 only its store-load `fence()` emits an instruction (`lock; addl $0,0(%rsp)`), on Linux AArch64 `acquire()` and `release()` are hardware fences [Src: HotSpot jdk-25-ga, orderAccess_linux_x86.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_x86/orderAccess_linux_x86.hpp) [Src: HotSpot jdk-25-ga, orderAccess_linux_aarch64.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os_cpu/linux_aarch64/orderAccess_linux_aarch64.hpp). That is why a mode that is too weak can look correct on x86 and fail on ARM servers.
+
+**How the JDK uses them.** `AtomicReference`, `AtomicBoolean`, `AtomicIntegerArray`, `AtomicReferenceArray`, `FutureTask` and `ConcurrentLinkedQueue` keep `static final VarHandle` fields and do their CAS through them. `AtomicInteger`, `AtomicLong` and `ConcurrentHashMap` call `jdk.internal.misc.Unsafe` instead; `AtomicInteger`'s source explains that it was "intended to be implemented using VarHandles, but there are unresolved cyclic startup dependencies" [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java) [Src: JDK 25, java.util.concurrent.atomic.AtomicReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicReference.java) [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java). The lab checks the static field types of these classes [Lab: JdkUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/JdkUsageTest.java). Every atomic class documents its methods "with memory effects as specified by" a `VarHandle` mode, so the table above is also the specification of `AtomicInteger.lazySet` (`setRelease`), `getPlain`, `getOpaque` and `getAcquire`.
+
+**`sun.misc.Unsafe` on the way out.** The `sun.misc.Unsafe` in the `jdk.unsupported` module is a separate class from the JDK's internal one. JEP 471 deprecated its memory-access methods for removal in Java 23, naming the replacements one by one: `compareAndSwap[Type]` → `VarHandle::compareAndSet`, `putOrdered[Type]` → `VarHandle::setRelease`, `get[Type]Volatile` → `VarHandle::getVolatile`, and `objectFieldOffset` is among the methods whose use cases "are now addressed by `VarHandle` and `MemorySegment::ofArray`" [Doc: JEP 471](https://openjdk.org/jeps/471). JEP 498 made Java 24 warn "on the first occasion that any memory-access method" is used [Doc: JEP 498](https://openjdk.org/jeps/498). In the lab, on Java 25, a CAS through `sun.misc.Unsafe` prints exactly one `WARNING: A terminally deprecated method in sun.misc.Unsafe has been called` block, naming `objectFieldOffset` (the first such call) and the calling class, and then succeeds; with `--sun-misc-unsafe-memory-access=deny` the same program ends with `Exception in thread "main" java.lang.UnsupportedOperationException: objectFieldOffset` [Lab: UnsafeWarningTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/UnsafeWarningTest.java). The other values are `allow` (no warning) and `debug` (a warning and a stack trace on every use) [Doc: JEP 471](https://openjdk.org/jeps/471). [08 §8](08-jvm-memory-and-class-loading.md#8-native-code-and-memory-jni-and-the-foreign-function--memory-api) covers the off-heap half of the same migration.
+
 ### Code
+
+**A hit count inside each entry.** The approach: declare the count as an ordinary `int` field of the entry and update it through one `VarHandle` shared by all entries, so the entry carries four bytes for the count and no extra object.
+
+1. Create the handle once, in a `static final` field initialized in a static block; `findVarHandle` throws checked exceptions, which a static initializer must wrap.
+2. `recordHit()` calls `getAndAdd(this, 1)`. The `(int)` cast gives javac the call site's return type, so the descriptor matches the access mode type `(CacheEntry,int)int` and the call needs no adaptation.
+3. `hits()` reads the field directly: it is declared `volatile`, so a plain Java read is a volatile read. (Through the handle, `get` would be a *plain* read, because the access mode overrides the declaration.)
+
+```java
+package dev.interview.concurrency.m12.s06;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+
+// M12 §6: a cache entry that counts its own hits. The count is an int field of the entry, updated atomically through
+// one static final VarHandle shared by every entry, so a million entries carry a million ints and no AtomicInteger
+// objects.
+public final class CacheEntry {
+
+    private static final VarHandle HITS;
+
+    static {
+        try {
+            HITS = MethodHandles.lookup().findVarHandle(CacheEntry.class, "hits", int.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    private final String key;
+    private final String value;
+    private volatile int hits;
+
+    public CacheEntry(String key, String value) {
+        this.key = key;
+        this.value = value;
+    }
+
+    // Counts one hit and returns the new count. The cast tells javac the call site's return type: int.
+    public int recordHit() {
+        return (int) HITS.getAndAdd(this, 1) + 1;
+    }
+
+    public int hits() {
+        return hits;
+    }
+
+    public String key() {
+        return key;
+    }
+
+    public String value() {
+        return value;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s06/CacheEntry.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s06/CacheEntry.java)</sub>
+
+In the lab, four threads recording 10,000 hits each on one entry always leave 40,000 (20 repetitions), and a hand-written `getVolatile` + `compareAndSet` loop on a `volatile int` field gives the same invariant [Lab: FieldHandleTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/FieldHandleTest.java).
+
+**Atomic updates on array elements.** The approach: keep a histogram as one `long[]` and update each bucket through an array-element handle, so the buckets are contiguous primitives instead of one `AtomicLong` object each.
+
+1. `MethodHandles.arrayElementVarHandle(long[].class)` gives a handle whose coordinates are `(long[], int)`.
+2. `increment` passes the array, the index and `1L`; the element is updated atomically, independently of its neighbours.
+3. `get` uses `getVolatile`, because `counts[bucket]` would be a plain array read: `volatile` cannot be declared on array elements ([11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity)).
+
+```java
+package dev.interview.concurrency.m12.s06;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+
+// M12 §6: a latency histogram as one plain long[] whose elements are updated atomically through an array-element
+// VarHandle, instead of one AtomicLong object per bucket (or an AtomicLongArray wrapper around the same array).
+public final class BucketCounts {
+
+    private static final VarHandle COUNTS = MethodHandles.arrayElementVarHandle(long[].class);
+
+    private final long[] counts;
+
+    public BucketCounts(int buckets) {
+        this.counts = new long[buckets];
+    }
+
+    public void increment(int bucket) {
+        COUNTS.getAndAdd(counts, bucket, 1L);
+    }
+
+    // A volatile read of one element: a plain counts[bucket] would be an ordinary array read with no ordering.
+    public long get(int bucket) {
+        return (long) COUNTS.getVolatile(counts, bucket);
+    }
+
+    public int buckets() {
+        return counts.length;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s06/BucketCounts.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s06/BucketCounts.java)</sub>
+
+`AtomicLongArray` does the same thing behind a class and is the better choice in application code; `BucketCounts` shows the mechanism. Four threads spreading 16,000 increments each over 8 buckets leave exactly 8,000 in every bucket in 20 of 20 repetitions [Lab: ArrayElementHandleTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/ArrayElementHandleTest.java).
+
+**Release/acquire publication.** The approach: a slot that one producer fills and readers poll, with the weakest pair of modes that still publishes the object safely.
+
+1. The field is a plain `T value`; it is only ever accessed through the handle. Generic fields are looked up by their erasure, `Object.class`.
+2. `publish` uses `setRelease`: every write the producer made before it (the object's fields) is ordered before the write of the reference.
+3. `poll` uses `getAcquire`: a reader that sees the reference sees those earlier writes. Opaque on either side would drop that guarantee.
+
+```java
+package dev.interview.concurrency.m12.s06;
+
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+
+// M12 §6: a single-slot handoff from one producer to its consumers. The field is not volatile; every access goes
+// through the VarHandle in release (write) and acquire (read) mode, which is enough to publish an object: a reader
+// that sees the reference also sees every write the producer made before setRelease.
+public final class Handoff<T> {
+
+    private static final VarHandle VALUE;
+
+    static {
+        try {
+            VALUE = MethodHandles.lookup().findVarHandle(Handoff.class, "value", Object.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    @SuppressWarnings("unused") // accessed only through VALUE
+    private T value;
+
+    public void publish(T item) {
+        VALUE.setRelease(this, item);
+    }
+
+    // Returns the published item, or null if nothing has been published yet.
+    @SuppressWarnings("unchecked")
+    public T poll() {
+        return (T) VALUE.getAcquire(this);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s06/Handoff.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s06/Handoff.java)</sub>
+
+A `volatile` field or an `AtomicReference` would publish just as safely with stronger ordering; release/acquire is what a library chooses after it has shown that nothing else depends on the total order.
+
+**A wrong call site compiles.** The approach: call `compareAndSet` on an `int` field with `long` literals, which javac accepts because the method is signature polymorphic, and observe the failure at run time.
+
+1. `0L` and `1L` make the call site's descriptor `(VarHandle,Probe,long,long)boolean`.
+2. The handle's access mode type is `(Probe,int,int)boolean`; `long` cannot be converted to `int` by `asType`, so the call throws before touching the field.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java
+    @Test
+    @DisplayName("M12 §6 · a call site with the wrong static types compiles and fails at run time")
+    void wrongArgumentTypesFailAtRunTime() {
+        Probe probe = new Probe();
+
+        assertThatThrownBy(() -> {
+                    boolean swapped = COUNT.compareAndSet(probe, 0L, 1L);
+                })
+                .isInstanceOf(WrongMethodTypeException.class)
+                .hasMessage(
+                        "cannot convert MethodHandle(VarHandle,Probe,int,int)boolean to (VarHandle,Probe,long,long)boolean");
+        assertThat(probe.count).isZero();
+    }
+```
+
+#### Legacy
+
+Before Java 9, libraries reached the same CAS through `sun.misc.Unsafe`: take the singleton from its private `theUnsafe` field, compute the field's offset once, and pass object and offset on each call. Nothing checks that the offset belongs to that object's class or that the types match. On Java 25 the program still works, with the warning above.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/UnsafeCasProbe.java
+    @SuppressWarnings("removal")
+    public static void main(String[] args) throws ReflectiveOperationException {
+        Field theUnsafe = Unsafe.class.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Unsafe unsafe = (Unsafe) theUnsafe.get(null);
+        long offset = unsafe.objectFieldOffset(UnsafeCasProbe.class.getDeclaredField("value"));
+        UnsafeCasProbe probe = new UnsafeCasProbe();
+        boolean swapped = unsafe.compareAndSwapInt(probe, offset, 0, 1);
+        System.out.println("cas=" + swapped + " value=" + probe.value);
+    }
+```
+
+The migration is mechanical: the offset becomes a `static final VarHandle`, and `unsafe.compareAndSwapInt(probe, offset, 0, 1)` becomes `VALUE.compareAndSet(probe, 0, 1)` [Doc: JEP 471](https://openjdk.org/jeps/471).
+
 ### Failure modes and operations
+
+- **A handle that is not a constant.** A `VarHandle` looked up on every call, or kept in an instance field, a local variable or a map, does the lookup and access check each time and loses the constant folding that removes the signature and cast checks [Doc: JEP 193](https://openjdk.org/jeps/193). The code stays correct and becomes slower on a hot path; the evidence is a CPU profile with time in `java.lang.invoke` frames ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)). Keep handles in `static final` fields.
+- **A wrong call site found in production.** Because javac does not check the descriptor, a refactoring that changes a field from `int` to `long`, or a literal written as `1` where the variable is `long`, compiles everywhere and fails only when that path runs, with `WrongMethodTypeException` or `ClassCastException` [Lab: CallSiteTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java). A rarely taken path (an eviction, an error branch) can ship broken. Each handle's call sites need a test that runs them; a handle created with `withInvokeExactBehavior()` turns silent adaptations into failures in those tests.
+- **Weaker modes without a proof.** A mode one step too weak (opaque where acquire was needed, a plain read of a flag that guards other data) gives a race the JMM allows but x86 rarely shows, because there the processor already keeps the order that acquire and release ask for and C2 emits no instruction for them; the same code on AArch64 hosts, where the barriers are real `dmb` instructions, or after a JIT change that reorders the loads, can show stale or half-initialized data [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad) [Src: HotSpot jdk-25-ga, aarch64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/aarch64.ad). No test can prove the weaker mode correct, which is why the argument must be written down and reviewed.
+- **Mixed access to one variable.** A field updated through the handle in one method and written with a plain assignment in another (`entry.hits = 0` in a reset) is a data race again: the plain write is not atomic with the CAS, and the Javadoc warns that mixed access may give "surprising results" [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). The symptom is a lost reset or a lost update under load. Route every access to the variable through the handle, or through `volatile` semantics that the design accounts for.
+- **Contention.** A `VarHandle` CAS on a hot field contends exactly like an `AtomicInteger`, because it ends in the same intrinsic [Src: JDK 25, java.lang.invoke.VarHandleInts, generated from X-VarHandle.java.template](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/X-VarHandle.java.template): the losers retry on the CPU and nothing parks ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)). Adjacent array elements and adjacent fields of small objects share cache lines, so updating neighbours from different threads also contends (false sharing, [§7](#7-contention-longadder-striping-and-false-sharing-contended)).
+- **`Unsafe` warnings after a JDK upgrade, and the next step.** On Java 24 and 25 a library that still calls the memory-access methods of `sun.misc.Unsafe` prints the warning block once at its first use [Lab: UnsafeWarningTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/UnsafeWarningTest.java). JEP 498 announces that "JDK 26 or later will throw an exception whenever a memory-access method is used" [Doc: JEP 498](https://openjdk.org/jeps/498). Observability: the warning names the method and the calling class and JAR; `--sun-misc-unsafe-memory-access=debug` prints a stack trace on every use, and a JFR recording started on the command line records `jdk.DeprecatedInvocation` events for terminally deprecated methods [Doc: JEP 471](https://openjdk.org/jeps/471). Deployment: run the test suite with `deny` before upgrading, so the libraries that break are found in CI rather than at startup.
+
+> [!IMPORTANT]
+> **Production scenario: the queue that lost messages only on ARM.** *As the interviewer frames it:* "We moved our order-ingest service to ARM instances to cut costs. It uses a small in-house ring buffer between the network threads and the workers. Since the move, a few orders a day are processed with an empty customer ID, though every order we log on the network side has one. On the x86 fleet this never happened, and the buffer's stress test passes on both."
+> **Reasoning.** An order that is complete when it is enqueued and incomplete when it is dequeued points at publication: the worker saw the reference to the order before the writes that filled it in. Reading the buffer's code finds the cause: the producer writes each slot with `setRelease`, but the consumer reads it with `getOpaque`, chosen because it "is cheaper". Opaque gives "no assurance of memory ordering effects with respect to other threads" [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java), so the order's fields may be read before the slot. On x86-64, C2 emits no instruction for an acquire barrier, because the processor keeps those reads in order anyway, so the bug was invisible; on AArch64 an acquire is a real `dmb ishld`, and leaving it out lets the processor reorder the reads [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad) [Src: HotSpot jdk-25-ga, aarch64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/aarch64.ad). The stress test passes because it asserts nothing the JMM guarantees about weak modes, and no test can force the reordering. Fix: `getAcquire` on the consumer side, which makes the pair a release/acquire publication [Lab: ReleaseAcquireTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/ReleaseAcquireTest.java); or replace the buffer with an `ArrayBlockingQueue` ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)) unless a profile shows the JDK queue is the bottleneck. Prevention: a review rule that any access mode weaker than volatile comes with a written ordering argument naming the matching release for every acquire, and CI on the production architecture.
+
+> [!WARNING]
+> **Legacy / deprecated.** `sun.misc.Unsafe` (module `jdk.unsupported`) gave libraries field offsets, CAS, ordered writes and off-heap memory with no type, bounds or lifetime checks; it became the standard trick for fast atomics on fields before Java 9. Its memory-access methods are [Deprecated for removal since Java 23 — use VarHandle and MemorySegment] [Doc: JEP 471](https://openjdk.org/jeps/471), and since Java 24 the first use prints a warning [Doc: JEP 498](https://openjdk.org/jeps/498). Migration: `objectFieldOffset` + `compareAndSwapInt` → a `static final VarHandle` from `findVarHandle` + `compareAndSet`; `putOrderedInt` → `setRelease`; `getIntVolatile`/`putIntVolatile` → `getVolatile`/`setVolatile`; off-heap memory → `MemorySegment` and `Arena` ([08 §8](08-jvm-memory-and-class-loading.md#8-native-code-and-memory-jni-and-the-foreign-function--memory-api)) [Doc: JEP 471](https://openjdk.org/jeps/471). The JDK's own classes use `jdk.internal.misc.Unsafe`, which is not exported and is not the class being removed. Finding the libraries that still call it is part of [07 §10](07-java-modern-language-features.md#10-migration-paths-from-java-8-to-25).
+
+> [!NOTE]
+> **Version notes.** Java 8 and earlier: no `VarHandle`; field-level atomics need a field updater or `sun.misc.Unsafe`, and `lazySet` (`@since 1.6`, today specified as `setRelease`) is the atomic classes' only write weaker than volatile [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java). Java 9: `VarHandle`, `MethodHandles.Lookup.findVarHandle`, `arrayElementVarHandle` and the fences [Final since Java 9, JEP 193] [Doc: JEP 193](https://openjdk.org/jeps/193). Java 16: `withInvokeExactBehavior()` and `hasInvokeExactBehavior()` (`@since 16`) [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). Java 18: `sun.misc.Unsafe.objectFieldOffset` [Deprecated for removal since Java 18 — use VarHandle] [Src: JDK 25, sun.misc.Unsafe](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.unsupported/share/classes/sun/misc/Unsafe.java). Java 22: `MemorySegment` for off-heap access [Doc: JEP 471](https://openjdk.org/jeps/471). Java 23: the remaining memory-access methods of `sun.misc.Unsafe` deprecated for removal and the `--sun-misc-unsafe-memory-access` option added, default `allow` [Doc: JEP 471](https://openjdk.org/jeps/471). Java 24: default `warn` [Doc: JEP 498](https://openjdk.org/jeps/498). Java 25 (default): as Java 24; the warning observed in the lab [Lab: UnsafeWarningTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/UnsafeWarningTest.java).
+
 ### Best practices and anti-patterns
+
+- **Use the atomic classes, locks and concurrent collections in application code, and reach for `VarHandle` only in infrastructure where a measurement shows the extra objects or the updater overhead matter**, because the handle gives the same CAS ([Src: JDK 25, java.lang.invoke.VarHandleInts, generated from X-VarHandle.java.template](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/X-VarHandle.java.template)) with less safety: no compile-time type check and an easy path to weaker modes. This is [11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity)'s advice applied here.
+- **Hold every handle in a `private static final` field, created in a static initializer**, because a constant handle is what lets the JIT fold away its checks and inline the access [Doc: JEP 193](https://openjdk.org/jeps/193), and a private one cannot be used by code that was never meant to have the access [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html).
+- **Cast every result to the variable's exact type and pass arguments of the exact types (`1L` for a `long`)**, because the call site's static types are the descriptor, and only an exact match avoids a run-time adaptation or a `WrongMethodTypeException` [Lab: CallSiteTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java).
+- **Cover every access mode call site with a test that runs it**, because javac does not check the types and a wrong call site fails only when it executes [Lab: CallSiteTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java).
+- **Start with volatile modes (`getVolatile`, `setVolatile`, `compareAndSet`) and weaken one only with a written ordering argument**, because the weaker modes are defined only in the Javadoc, are not covered by the JLS happens-before rules, and fail mostly on weaker hardware [Doc: JLS 25 chapter 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html) [Src: HotSpot jdk-25-ga, aarch64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/aarch64.ad).
+- **Pair every `setRelease` with a `getAcquire` (or stronger) on the reading side**, because the release orders the writer's earlier writes only for a reader whose read is an acquire [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java).
+- **Do not mix plain Java accesses and handle accesses on one variable**, because the plain access is neither atomic with the handle's updates nor ordered by them, and the Javadoc itself warns about mixed access.
+- **Prefer a `VarHandle` to a new field updater, and both to `sun.misc.Unsafe`**, because JEP 193 was written to replace the updaters' overhead and `Unsafe`'s lack of checks [Doc: JEP 193](https://openjdk.org/jeps/193), and `Unsafe`'s memory-access methods already warn and will throw [Doc: JEP 498](https://openjdk.org/jeps/498).
+- **Security:** do not hand a `VarHandle` for a private field to code you do not trust, because access is checked only when the handle is created, and whoever holds it can read and write the field from anywhere [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html); and treat the `sun.misc.Unsafe` warning as a supply-chain finding, because it names a dependency that bypasses the platform's integrity checks and will stop working [Doc: JEP 471](https://openjdk.org/jeps/471).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M12-06 -->
+
+- **"`VarHandle` is faster than `AtomicInteger`."** Correction: both end in the same `Unsafe` CAS intrinsic (`compareAndSetInt` and `getAndAddInt`), so one operation costs the same [Src: JDK 25, java.lang.invoke.VarHandleInts, generated from X-VarHandle.java.template](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/X-VarHandle.java.template) [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java); the saving is the separate `AtomicInteger` object per field, which matters only with very many instances. Why it exists: `VarHandle` is described as the low-level API, and low-level is read as fast; JEP 193's performance goal is to match `Unsafe`, not to beat the atomics.
+- **"`getOpaque` is like reading a `volatile`."** Correction: opaque guarantees only that the access is bitwise atomic and coherent for that one variable; it orders nothing else, so a reader can see a reference before the fields it points to [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). Why it exists: both are "not plain" and both are bitwise atomic for every type, `long` and `double` included [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java), and on x86 the missing ordering rarely shows (Failure modes above).
+- **"`setRelease` makes the write visible to other threads immediately."** Correction: release is about *order*, not timing: it promises that earlier writes are not reordered after it, and only a reader that later acquires the value gets that order [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). No access mode promises "immediately"; even `volatile` only promises that a read that comes later in the synchronization order sees the write ([11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)). Why it exists: "release" sounds like "flush", and the older name of the same write, `AtomicInteger.lazySet`, suggests a write that is merely late.
+- **"`sun.misc.Unsafe` is fine because the JDK uses it."** Correction: the JDK uses `jdk.internal.misc.Unsafe`, an internal class in `java.base` that is not exported [Lab: JdkUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/JdkUsageTest.java); the public `sun.misc.Unsafe` in `jdk.unsupported` is the one whose memory-access methods are deprecated for removal, warn on Java 25 and are planned to throw [Doc: JEP 471](https://openjdk.org/jeps/471) [Lab: UnsafeWarningTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/UnsafeWarningTest.java). Once true: in Java 8 the JDK's concurrency classes did call `sun.misc.Unsafe` itself [Src: jdk8u, AtomicInteger](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/atomic/AtomicInteger.java); in Java 25 they use the internal class or `VarHandle`. Why it exists: years of blog posts and libraries (serializers, off-heap caches, Netty-style buffers) used `sun.misc.Unsafe` successfully.
+- **"If it compiles, the `VarHandle` call has the right types."** Correction: access mode methods are signature polymorphic; javac records whatever types the call site has, and the check happens at run time [Lab: CallSiteTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java). Why it exists: everywhere else in Java, a call with the wrong argument types is a compile error.
+- **"A `VarHandle` on a `volatile` field always gives volatile access."** Correction: the access mode decides: `get` and `set` are plain even on a `volatile` field [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). Why it exists: with a field updater and with ordinary Java code the declaration decides, and `get` reads like the safe default.
+
+Drilled in [Q12.16](#q12-16); [§7](#7-contention-longadder-striping-and-false-sharing-contended) continues with what happens when many threads update the same or neighbouring variables.
 
 ## 7. Contention: `LongAdder`, striping and false sharing (`@Contended`)
 <!-- TASK: SEC-M12-07 -->
