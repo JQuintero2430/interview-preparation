@@ -963,13 +963,273 @@ Drilled in [Q12.08](#q12-08) and [Q12.09](#q12-09).
 
 ## 4. Deadlock, livelock and starvation: conditions, lock ordering and detection
 <!-- TASK: SEC-M12-04 -->
+<!-- ledger: data-storage-md-01-07, honeywell-optum-md-01-26 -->
 ### The problem it solves
+
+An inventory service keeps one `Warehouse` object per site, each guarded by its own `ReentrantLock` ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)), so that moves between different sites run in parallel. Moving stock locks the source warehouse, then the destination, takes the units from one and adds them to the other. It worked for months. Then a release added a nightly rebalancing job that moves stock back from the busy sites to the quiet ones, and the next morning two pods stopped answering stock moves. CPU was idle, memory was fine, no exception was logged, and a restart fixed it until it happened again a week later. One request thread was moving units from Bogotá to Lima and held Bogotá's lock; the rebalancer was moving units from Lima to Bogotá at the same moment and held Lima's lock. Each was waiting for the lock the other held, and neither would ever let go. Every later move that touched either warehouse queued behind them, until the request pool was full of threads waiting for locks that would never be released.
+
+That is a **deadlock**: "two or more threads are blocked forever, waiting for each other" [Doc: The Java Tutorials, Deadlock](https://docs.oracle.com/javase/tutorial/essential/concurrency/deadlock.html). Nothing in the JVM notices it or ends it, and nothing in the code was wrong in isolation: each method took its locks correctly; only the *order* differed between the two paths. This section explains why such cycles form, the four conditions every deadlock needs and the technique that removes each one, how to find a deadlock from inside the process, and the two cousins that are not deadlocks but stop progress too: **livelock** and **starvation**, plus the **lock convoy** that makes a hot lock slower than one thread.
+
 ### Mental model
+
+Draw every thread as a circle and add an arrow from a thread to the thread it is waiting for ("T1 waits for T2, because T2 holds the lock T1 wants"). That drawing is the *wait-for graph*. A thread waiting for a lock is fine as long as the arrows end somewhere: the last thread in the chain holds what it needs, finishes, releases, and the chain unwinds. A deadlock is the moment the arrows close into a loop. Every thread in the loop waits for the next, and nobody in it can ever finish to release anything.
+
+A global lock order is a staircase that everyone climbs in the same direction. Every lock gets a number, and a thread may only ask for a lock with a higher number than the ones it holds. Then every arrow in the graph points "up", from a thread holding lower-numbered locks to a thread holding a higher-numbered one, and a chain of arrows that only goes up can never come back to where it started. Two people climbing the same staircase can wait for each other at a landing, but they can never block each other forever.
+
+```mermaid
+flowchart LR
+    subgraph Opposite["Opposite order: a cycle"]
+        direction LR
+        T1["T1 holds A"] -->|"waits for B"| T2["T2 holds B"]
+        T2 -->|"waits for A"| T1
+    end
+    subgraph Ordered["Global order: A before B"]
+        direction LR
+        U2["T2 holds nothing"] -->|"waits for A"| U1["T1 holds A, takes B"]
+        U1 --> Done["T1 finishes and releases"]
+    end
+```
+
+What to notice: with opposite orders each thread holds one lock and waits for the other, so the two arrows close a loop; with a global order T2 must ask for A *before* it holds anything, so it waits holding nothing, T1 gets B unopposed, and no arrow can ever lead back to T1.
+
+Livelock is the corridor dance: two people trying to pass each other both step left, then both step right, again and again, busy and polite and never past each other [Doc: The Java Tutorials, Starvation and Livelock](https://docs.oracle.com/javase/tutorial/essential/concurrency/starvelive.html). Starvation is the person at the shop counter who is always overtaken: the queue moves, just never for them.
+
 ### How it actually works
+
+**The language leaves deadlock to you.** The JLS is explicit: "The Java programming language neither prevents nor requires detection of deadlock conditions. Programs where threads hold (directly or indirectly) locks on multiple objects should use conventional techniques for deadlock avoidance, creating higher-level locking primitives that do not deadlock, if necessary" [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1). A thread `BLOCKED` on a monitor cannot be interrupted out of the wait ([11 §6](11-concurrency-threads-and-jmm.md#6-synchronized-monitors-intrinsic-locks-and-reentrancy)), and `ReentrantLock.lock()` ignores interrupts too ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)), so a deadlock built from those waits lasts until the process ends. In the lab, two threads that took two `ReentrantLock`s in opposite order with `lockInterruptibly`, aligned by a barrier so that each held its first lock before asking for the second, deadlocked on every run: both were `WAITING`, `findDeadlockedThreads()` returned exactly their two ids, and interrupting them ended both waits with `InterruptedException` and left both locks free [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java). Interruption is the only way out the code itself can offer, and only for waits that accept it.
+
+**The four conditions.** Coffman, Elphick and Shoshani's 1971 survey of deadlocks in operating systems named four conditions that must all hold at once for a deadlock to exist, and every prevention technique since works by removing one of them [Doc: Coffman, Elphick and Shoshani, "System Deadlocks", ACM Computing Surveys 3(2), 67–78, 1971](https://doi.org/10.1145/356586.356588). In Java terms:
+
+| Condition | What it means with Java locks | Technique that removes it | What it costs |
+|---|---|---|---|
+| Mutual exclusion | A lock has one owner at a time (a monitor, a `ReentrantLock`, a write lock) | Do not lock: immutable snapshots, confinement, atomics and lock-free structures ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem), [11 §12](11-concurrency-threads-and-jmm.md#12-thread-safety-strategies-confinement-immutability-and-synchronization)) | Only works where the state fits one atomic variable or can be copied; multi-object invariants still need a lock |
+| Hold and wait | A thread keeps the locks it has while it waits for another | Take all locks at once or none: `tryLock` the second lock, and on failure release the first before waiting; or one coarse lock for the whole operation | Retries and back-off (`tryLock`), or less parallelism (one coarse lock) |
+| No preemption | Nobody can take a lock away from its owner | Let the waiter give up: timed `tryLock`, `lockInterruptibly` plus a cancelling caller | The caller must handle "did not get it" (retry, fail the request) |
+| Circular wait | The wait-for graph can close a loop | A global lock order: every thread takes locks in the same order | Every code path must know and follow the order, including future ones |
+
+The table's last column is design reasoning, not measurement. Lock ordering is the usual choice for a fixed small set of locks per operation, because it costs nothing at run time; timed `tryLock` with back-off is the choice when no order can be imposed (the locks belong to different modules, or the set is discovered while running).
+
+**Breaking circular wait: a global order.** The order needs a key that is total, stable and unique: a database id, an account number, a warehouse id. The lab's `StockTransfers.move` always locks the warehouse with the lower id first, whatever the direction of the move; 8 threads making 2,000 moves each between 4 warehouses, in every direction at once, finished within the bound and conserved the total stock in 20 of 20 repetitions in each of 3 runs [Lab: StockTransfersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/StockTransfersTest.java). When objects have no natural key, `System.identityHashCode` is tempting, but it is not unique: `Object.hashCode` returns distinct integers for distinct objects only "as far as is reasonably practical", and the contract states that unequal objects need not produce distinct hash codes [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java) (`hashCode`; `identityHashCode` returns the same value [Src: JDK 25, java.lang.System](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java)). Two objects with equal identity hashes have no order between them, so the usual fallback takes a third, global "tie-breaker" lock first in that rare case, which makes the two inner acquisitions safe whatever their order. The lab's mover refuses two different warehouses with the same id with an `IllegalArgumentException` rather than guess an order [Lab: StockTransfersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/StockTransfersTest.java). A move from a warehouse to itself is a no-op that takes no lock: with a reentrant lock it would not deadlock, but it would be a pointless double acquisition.
+
+**Breaking hold and wait or no preemption: `tryLock` with back-off.** `tryMove` never waits while it holds a lock: it calls the untimed `tryLock()` on the source, then on the destination, and if the second fails it releases the first, parks for a random time between 10 µs and 1 ms, and tries again until its budget runs out. In the lab the same workload finished within the bound with every warehouse holding exactly its initial stock plus the moves that succeeded, in 20 of 20 repetitions in each of 3 runs; while another thread held the destination's lock, `tryMove` returned `false` well within 2 s with a 100 ms budget, held nothing and moved nothing; and a mover parked in its back-off ended with `InterruptedException` when interrupted [Lab: StockTransfersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/StockTransfersTest.java). The randomness matters. Two movers that back off for the *same* fixed time after colliding can collide again on the next try, and the next: that is livelock (below). A random delay makes the next attempts land at different moments. The untimed `tryLock()` barges past queued threads, even on a fair lock ("does not honor the fairness setting") [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html); the timed `tryLock(timeout, unit)` honors fairness and waits, so it fits a single lock better than a pair ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)).
+
+**Orders you do not see.** Most production lock-order inversions are not two methods written side by side. They are a lock held while calling code that takes another lock: a listener or callback invoked under the lock, an overridable method, a logging appender, a cache loader, a library that synchronizes internally. The caller's order is "my lock, then whatever the callee takes", and a second path elsewhere takes them the other way round. Monitors make this easier to hit, because `synchronized` methods on two objects that call each other take both monitors in call order; that is 11's `transferTo` example ([11 §6](11-concurrency-threads-and-jmm.md#6-synchronized-monitors-intrinsic-locks-and-reentrancy)). The Tutorial's own deadlock example is exactly this shape: two `synchronized` methods that call each other on two objects [Doc: The Java Tutorials, Deadlock](https://docs.oracle.com/javase/tutorial/essential/concurrency/deadlock.html). Calling alien code with no lock held ("open calls") removes the hidden edge.
+
+**Deadlocks that are not lock cycles.** The four conditions apply to any resource, not only locks, and the cycles that involve something other than a lock are the ones the tools miss. In the lab, a thread held a lock while it waited on a `CountDownLatch`, and the only thread that would count the latch down first needed that lock: both were `WAITING` forever, and `findDeadlockedThreads()` returned `null`, because a latch has no owner the JVM can follow; interrupting the latch waiter released the lock and the other thread finished [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java). The same blind spot covers a bounded pool whose tasks wait for other tasks queued in the same pool (thread-starvation deadlock, [13](13-concurrency-executors-and-completablefuture.md) and [Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18)), a cycle through a read lock, which has no owner ([§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)), class initialization ([Q08.13](08-jvm-memory-and-class-loading.md#q08-13)), and a cycle that crosses into the database, where each Java thread is `RUNNABLE` in a socket read while two transactions wait for each other's rows ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+
+**Detection inside the process.** `ThreadMXBean.findDeadlockedThreads()` "finds cycles of platform threads that are in deadlock waiting to acquire object monitors or ownable synchronizers": each thread "owns one lock while trying to acquire another lock already held by another platform thread in the cycle". `findMonitorDeadlockedThreads()` looks at monitors only. Both return `null` when there is no cycle, both say "cycles that include virtual threads are not found", and the first is "designed for troubleshooting use, but not for synchronization control. It might be an expensive operation" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). An *ownable synchronizer* is a synchronizer that records an exclusive owner thread, such as a `ReentrantLock` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). In the lab, a thread waiting for a lock held by a thread that was not waiting for anything was not reported (`null`, not an empty array); the `ReentrantLock` cycle was reported by `findDeadlockedThreads()` while `findMonitorDeadlockedThreads()` returned `null`; and a monitor cycle, which cannot be broken from inside the process, was run in a child JVM, where both methods named both threads [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java). That child's `main` printed the result and returned, and the JVM exited although the two threads were still deadlocked, because they were daemon threads and a program exits when its last non-daemon thread ends [Doc: JLS 25 §12.8](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.8). With non-daemon threads the process would hang at shutdown instead. Reading the same cycle in a thread dump ("Found one Java-level deadlock") is [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) and [Q10.17](10-jvm-performance-and-troubleshooting.md#q10-17).
+
+**What happens next: nothing, unless you planned for it.** The JVM picks no victim and rolls nothing back; the JLS requires no detection at all [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1). A database is different: PostgreSQL checks for a deadlock after `deadlock_timeout` and aborts one of the transactions, which the application sees as an error it can retry ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks); [24](24-jpa-performance-and-locking.md) and [26](26-postgresql-internals.md) go further). So in Java, recovery is designed in: waits that can time out or be interrupted, and a caller that cancels them; otherwise the only recovery is a restart. Deadlocks between processes that hold distributed locks are [27](27-redis.md)'s.
+
+**Livelock.** "As with deadlock, livelocked threads are unable to make further progress. However, the threads are not blocked — they are simply too busy responding to each other to resume work" [Doc: The Java Tutorials, Starvation and Livelock](https://docs.oracle.com/javase/tutorial/essential/concurrency/starvelive.html). The backend form is two `tryLock` loops that collide, both release, both wait the same fixed time and collide again; or two services that retry each other's failed calls on the same schedule. The threads are `RUNNABLE` or in short timed waits, so a dump shows them busy and the deadlock detector shows nothing. The fixes break the symmetry: a random back-off (as `tryMove` uses), a bound on attempts, or a global order so that one side always wins.
+
+**Starvation.** "Starvation describes a situation where a thread is unable to gain regular access to shared resources and is unable to make progress" [Doc: The Java Tutorials, Starvation and Livelock](https://docs.oracle.com/javase/tutorial/essential/concurrency/starvelive.html). With locks, its usual source is non-fair acquisition: a non-fair `ReentrantLock` "does not guarantee any particular access order", while a fair one favors "the longest-waiting thread" and guarantees "lack of starvation", at a cost: fair locks under many threads "may display lower overall throughput (i.e., are slower; often much slower)" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). Even a fair lock does not make the *scheduler* fair: "one of many threads using a fair lock may obtain it multiple times in succession while other active threads are not progressing and not currently holding the lock" (same page). Starvation is permitted, not promised, so the lab never asserts that it happens; [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized) asserted only the deterministic part, that queued threads are served in order on a fair lock and that an untimed `tryLock()` barges. The other common forms are writers starved by a stream of readers ([§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)), and a shared queue or pool that one kind of task fills so that another kind never runs ([13](13-concurrency-executors-and-completablefuture.md)). Thread priorities are no fix: [11 §2](11-concurrency-threads-and-jmm.md#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities) explains why they are only hints.
+
+**Lock convoys.** When many threads queue on one hot lock, each release has to wake the next waiter: AQS's `release` calls `signalNext`, which unparks the thread at the head of the queue [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java) (`release`, `signalNext`). The woken thread must then be scheduled before it can run its critical section, so if every hand-off goes to a parked thread (which is what fairness enforces), the lock spends part of each hand-off owned by nobody, the queue never drains, and throughput can fall below what one thread working alone would reach. That is the convoy. A non-fair lock reduces it by letting a thread that is already running take the lock first ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized), barging), which is exactly why it has better throughput and weaker ordering. The real fix is less time under the lock or fewer threads needing it: [Q11.29](11-concurrency-threads-and-jmm.md#q11-29) covers the scaling side, and [§7](#7-contention-longadder-striping-and-false-sharing-contended) striping.
+
 ### Code
+
+The first example is the deadlock-free mover. The approach: two strategies over the same `Warehouse` (an id, a stock count and a `ReentrantLock`), one that removes the circular wait with a global order and one that removes hold-and-wait with `tryLock` and a random back-off.
+
+1. Both methods reject non-positive amounts and treat a move to the same warehouse as a no-op, before taking any lock.
+2. `move` picks the warehouse with the lower id as `first`, whatever the direction, and refuses two different warehouses with the same id, because they have no order.
+3. It takes both locks with `lockInterruptibly`, so a caller can still cancel a wait, and releases them in reverse order in nested `finally` blocks, so a failure inside (not enough stock) leaves both locks free.
+4. `tryMove` calls `attempt`, which takes the source lock with the untimed `tryLock()`, then the destination; if the second fails it returns `false`, and its `finally` releases the first, so it never waits holding a lock.
+5. Between attempts, `backOff` parks for a random 10 µs to 1 ms, so two colliding movers do not retry in lock-step, and turns an interrupt into `InterruptedException`.
+6. `tryMove` returns `false` once its budget has passed; nothing has moved then.
+
+```java
+package dev.interview.concurrency.m12.s04;
+
+import java.time.Duration;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.locks.LockSupport;
+
+// M12 §4: two ways to move stock between two warehouses without deadlock.
+// move() breaks the circular wait: every thread takes the lower id first, so no cycle of waiting threads can form.
+// tryMove() breaks hold-and-wait: it never waits while holding a lock; when it cannot take both, it releases what it
+// holds, backs off for a random time (so two movers do not retry in lock-step) and tries again until its budget ends.
+public final class StockTransfers {
+
+    private static final long MIN_BACKOFF_NANOS = Duration.ofMillis(1).toNanos() / 100; // 10 µs
+    private static final long MAX_BACKOFF_NANOS = Duration.ofMillis(1).toNanos();
+
+    private StockTransfers() {}
+
+    public static void move(Warehouse from, Warehouse to, int units) throws InterruptedException {
+        requirePositive(units);
+        if (from == to) {
+            return;
+        }
+        Warehouse first = lowerId(from, to);
+        Warehouse second = first == from ? to : from;
+        first.lock().lockInterruptibly();
+        try {
+            second.lock().lockInterruptibly();
+            try {
+                from.take(units);
+                to.put(units);
+            } finally {
+                second.lock().unlock();
+            }
+        } finally {
+            first.lock().unlock();
+        }
+    }
+
+    // Returns false if both locks could not be taken within the budget; nothing has moved then.
+    public static boolean tryMove(Warehouse from, Warehouse to, int units, Duration budget)
+            throws InterruptedException {
+        requirePositive(units);
+        if (from == to) {
+            return true;
+        }
+        long deadline = System.nanoTime() + budget.toNanos();
+        while (!attempt(from, to, units)) {
+            if (System.nanoTime() - deadline >= 0) {
+                return false;
+            }
+            backOff();
+        }
+        return true;
+    }
+
+    private static boolean attempt(Warehouse from, Warehouse to, int units) {
+        if (!from.lock().tryLock()) {
+            return false;
+        }
+        try {
+            if (!to.lock().tryLock()) {
+                return false; // the finally below releases from's lock before anyone waits
+            }
+            try {
+                from.take(units);
+                to.put(units);
+                return true;
+            } finally {
+                to.lock().unlock();
+            }
+        } finally {
+            from.lock().unlock();
+        }
+    }
+
+    private static void backOff() throws InterruptedException {
+        LockSupport.parkNanos(ThreadLocalRandom.current().nextLong(MIN_BACKOFF_NANOS, MAX_BACKOFF_NANOS));
+        if (Thread.interrupted()) {
+            throw new InterruptedException("interrupted while backing off");
+        }
+    }
+
+    private static Warehouse lowerId(Warehouse a, Warehouse b) {
+        if (a.id() == b.id()) {
+            throw new IllegalArgumentException("two warehouses share id " + a.id() + ": no lock order between them");
+        }
+        return a.id() < b.id() ? a : b;
+    }
+
+    private static void requirePositive(int units) {
+        if (units <= 0) {
+            throw new IllegalArgumentException("units must be positive: " + units);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s04/StockTransfers.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s04/StockTransfers.java)</sub>
+
+The second example is the deadlock itself, built on purpose so that it forms on every run. The approach: two threads take two locks in opposite order, and a barrier makes sure each holds its first lock before it asks for the second, so the timing that production needs "bad luck" for happens every time.
+
+1. `lockBoth` takes its first lock, waits at the barrier for the other thread to hold its own first lock, then asks for the second.
+2. The test polls `findDeadlockedThreads()` with a bound until the cycle appears, and checks that it contains exactly the two threads, that `findMonitorDeadlockedThreads()` sees nothing (no monitor is involved), and that both threads are `WAITING`.
+3. It interrupts both threads in `finally`: `lockInterruptibly` turns the interrupt into `InterruptedException`, the inner `finally` releases the first lock, and both locks end up free.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java
+@Test
+@DisplayName(
+        "M12 §4 · two threads taking two ReentrantLocks in opposite order deadlock and ThreadMXBean reports both")
+void oppositeOrderDeadlocks() throws InterruptedException {
+    ReentrantLock a = new ReentrantLock();
+    ReentrantLock b = new ReentrantLock();
+    CyclicBarrier bothHoldOne = new CyclicBarrier(2);
+    AtomicReference<Throwable> endedA = new AtomicReference<>();
+    AtomicReference<Throwable> endedB = new AtomicReference<>();
+    Thread t1 = Threads.startDaemon("takes-a-then-b", () -> lockBoth(a, b, bothHoldOne, endedA));
+    Thread t2 = Threads.startDaemon("takes-b-then-a", () -> lockBoth(b, a, bothHoldOne, endedB));
+    try {
+        long[] cycle = awaitCycle();
+        assertThat(cycle).containsExactlyInAnyOrder(t1.threadId(), t2.threadId());
+        assertThat(THREADS.findMonitorDeadlockedThreads()).isNull(); // no monitor is involved
+        assertThat(t1.getState()).isEqualTo(Thread.State.WAITING);
+        assertThat(t2.getState()).isEqualTo(Thread.State.WAITING);
+    } finally {
+        t1.interrupt(); // lockInterruptibly is the way out; lock() would wait forever
+        t2.interrupt();
+    }
+    Threads.joinAll(Threads.DEFAULT_BOUND, t1, t2);
+    assertThat(endedA.get()).isInstanceOf(InterruptedException.class);
+    assertThat(endedB.get()).isInstanceOf(InterruptedException.class);
+    assertThat(a.isLocked()).isFalse();
+    assertThat(b.isLocked()).isFalse();
+    assertThat(THREADS.findDeadlockedThreads()).isNull();
+}
+
+// Takes first, waits until the other thread holds its first lock too, then asks for second.
+private static void lockBoth(
+        ReentrantLock first, ReentrantLock second, CyclicBarrier bothHoldOne, AtomicReference<Throwable> ended) {
+    try {
+        first.lockInterruptibly();
+        try {
+            bothHoldOne.await();
+            second.lockInterruptibly();
+            second.unlock();
+        } finally {
+            first.unlock();
+        }
+    } catch (InterruptedException | BrokenBarrierException e) {
+        ended.set(e);
+    }
+}
+```
+
 ### Failure modes and operations
+
+- **Deadlocks that need rare timing.** A lock-order inversion deadlocks only when both paths run at the same moment and each gets its first lock before the other's second, so it may pass every test and months of production, then appear under load or after a release changes call frequencies, as in the opening. The probability grows with concurrency, and every request thread that touches either lock afterwards joins the queue: a deadlock of two threads becomes a full pool and a service that answers nothing (pool exhaustion, [13](13-concurrency-executors-and-completablefuture.md)). The lab forces the timing with a barrier precisely because unforced runs prove nothing [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java).
+- **A new code path that breaks the order.** The order is a convention in the code, not a property of the locks: nothing stops the next developer from locking `to` before `from`. Keep the multi-lock acquisition in one method (as `StockTransfers` does) that every path must call, and document the order on the class that owns the locks.
+- **Nested locks across modules.** A library that synchronizes internally, a logging appender that locks while your code holds a lock, a cache loader that calls back into your service: each adds a hidden edge to the wait-for graph. The evidence is a dump where the cycle passes through frames you did not write ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+- **Retry storms instead of deadlocks.** A `tryLock` loop with no back-off, or a fixed one, turns a deadlock into a livelock: CPU busy, threads `RUNNABLE` or in short timed waits, no progress and no detector output [Doc: The Java Tutorials, Starvation and Livelock](https://docs.oracle.com/javase/tutorial/essential/concurrency/starvelive.html). Under load the retries themselves add contention. Bound the attempts or the time, randomize the back-off, and count failed attempts as a metric, because a rising "lock not acquired" rate is the early warning.
+- **Latches and conditions that are never signalled.** A `countDown` skipped by an exception, or a signal sent before the waiter arrives, leaves threads `WAITING` forever with no owner to blame; the detector reports nothing [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java). Count down in `finally`, and wait with a timeout (`await(timeout, unit)`), so the failure becomes an error instead of a hang ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)).
+- **Observability.** The JVM has no flag that prevents or breaks deadlocks [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1); what it offers is evidence. A thread dump runs the cycle search and prints any Java-level deadlock ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)); in-process, a watchdog can call `findDeadlockedThreads()` on a schedule and log the `ThreadInfo` of the threads it returns, but the method "might be an expensive operation" and is for troubleshooting [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html), so run it rarely (once a minute, not per request). JFR records the parking (`jdk.ThreadPark`) and monitor waits (`jdk.JavaMonitorEnter`) that precede a hang ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)). Neither method finds cycles that involve virtual threads (same Javadoc); for those, the JSON thread dump of [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) shows the waiting threads, and [14](14-concurrency-virtual-threads.md) covers virtual threads.
+- **Deployment.** A deadlock built from `synchronized` or `lock()` survives until the process ends, so the operational recovery is a restart: a liveness check that fails when the watchdog finds a cycle lets the orchestrator restart the instance, and a thread dump taken *before* the restart is the only evidence of the cause. Rolling restarts hide the bug without fixing it, which is why the opening's deadlock came back every week.
+
+> [!IMPORTANT]
+> **Production scenario: the refresh that waited for its own helpers.** *As the interviewer frames it:* "Our price service refreshes its cache every five minutes using four loader threads. Since last week, after a refresh some pods stop serving prices. A thread dump shows no deadlock, just the refresh thread and the four loaders all `WAITING`. What is going on?"
+> **Reasoning.** "No deadlock found" only means no cycle of *owned* locks; a cycle through a latch is invisible to the detector [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java) [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). Read the stacks instead: the refresh thread holds the cache's `ReentrantLock` (it appears in its locked ownable synchronizers with `Thread.print -l`, [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) and is parked in `CountDownLatch.await`; each loader is parked in `ReentrantLock.lock` on that same lock, from the line that stores its results in the cache, before its `countDown`. Last week's change moved the store into the loaders. The refresh waits for the loaders, the loaders wait for the lock the refresh holds: a deadlock across two kinds of resource. Fix: never wait while holding the lock; the loaders return their results (futures, [13](13-concurrency-executors-and-completablefuture.md)), the refresh waits for them with no lock held and then swaps the new data in one short locked step (or publishes an immutable snapshot, [§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)). Prevention: `await` with a timeout so a hang becomes a logged failure, `countDown` in `finally`, and a review rule that no code blocks on another thread while holding a lock.
+
 ### Best practices and anti-patterns
+
+- **When an operation needs several locks, take them in one global order defined by a stable unique key, inside one method every caller uses**, because a single place that orders the locks cannot be bypassed by accident, and an order removes the circular wait every deadlock needs [Lab: StockTransfersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/StockTransfersTest.java).
+- **Do not order by `System.identityHashCode` alone; add a tie-breaker lock or use a real key**, because identity hashes of distinct objects can be equal, and two objects with equal keys have no order [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java).
+- **Never call code you do not own (listeners, callbacks, overridable methods, remote clients) while holding a lock**, because the locks it takes add edges to the wait-for graph that you cannot see or order ([11 §6](11-concurrency-threads-and-jmm.md#6-synchronized-monitors-intrinsic-locks-and-reentrancy)).
+- **Never block on another thread (a latch, a future, a queue, a pool) while holding a lock**, because the detector cannot see that cycle and nothing will break it [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java).
+- **Prefer `lockInterruptibly` or a timed `tryLock` over `lock()` and `synchronized` where a deadlock is conceivable**, because they are the only waits a caller can end without restarting the process [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java) [Lab: StockTransfersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/StockTransfersTest.java).
+- **When you use `tryLock` and retry, release everything before waiting, randomize the back-off and bound the total time**, because a fixed delay can repeat the same collision forever (livelock) and an unbounded loop hides the failure instead of reporting it [Doc: The Java Tutorials, Starvation and Livelock](https://docs.oracle.com/javase/tutorial/essential/concurrency/starvelive.html).
+- **Hold as few locks as possible, for as short as possible**, because a thread that holds one lock and needs no other can never be part of a lock cycle, and shorter hold times shrink both the deadlock window and convoys.
+- **Count down latches and release permits in `finally`, and wait on them with timeouts**, because a skipped signal hangs its waiters forever with nothing for a dump to report.
+- **Choose a fair lock only when bounded waiting is a requirement, and measure the throughput cost**, because fairness prevents starvation at the lock but makes every hand-off go to a parked thread, which the Javadoc warns is "often much slower" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html).
+- **Take a thread dump (or log `findDeadlockedThreads()`) before restarting a hung instance**, because the restart destroys the only evidence of which code paths formed the cycle ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+- **Security:** do not let request input decide which locks are taken in which order without the global order applied, and bound every lock wait a request can cause, because a client that can send two crafted requests at once (a transfer A→B and one B→A) can otherwise deadlock request threads on purpose and, by repeating it, exhaust the pool: a denial of service that needs no load.
+
 ### Misconceptions and traps
+
+- **"The JVM detects and breaks deadlocks."** Correction: the JLS "neither prevents nor requires detection of deadlock conditions" [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1); HotSpot can *find* cycles when asked (a thread dump, `ThreadMXBean`), but it never ends one [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java). Why it exists: databases do detect and break deadlocks by aborting a transaction ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks)), and the dump's "Found one Java-level deadlock" line sounds like the JVM is handling it.
+- **"Deadlock needs `synchronized`."** Correction: any wait that holds one resource while asking for another can deadlock: `ReentrantLock`s in opposite order, a lock plus a latch, pool tasks waiting on tasks of the same pool, database rows [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java). Why it exists: the classic textbook and Tutorial examples use `synchronized` methods [Doc: The Java Tutorials, Deadlock](https://docs.oracle.com/javase/tutorial/essential/concurrency/deadlock.html), and explicit locks are often introduced as "the safer alternative".
+- **"`tryLock` cannot deadlock, so it is always the fix."** Correction: it removes the wait-forever, but a careless retry loop livelocks, an unbounded one hangs as surely as a deadlock while burning CPU, and every caller must handle "did not get the lock"; a global order fixes the cause at no run-time cost [Lab: StockTransfersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/StockTransfersTest.java). Why it exists: `tryLock` is the visible API difference from `synchronized`, so it gets presented as the deadlock answer.
+- **"Starvation and deadlock are the same thing."** Correction: deadlocked threads all wait for each other and nobody makes progress; a starved thread waits while others keep making progress, and livelocked threads run without making progress [Doc: The Java Tutorials, Starvation and Livelock](https://docs.oracle.com/javase/tutorial/essential/concurrency/starvelive.html). They have different evidence (a cycle in the dump; one thread's wait time growing; busy CPU with no throughput) and different fixes (order; fairness or shorter holds; random back-off). Why it exists: all three look like "requests hang" from outside.
+- **"If `findDeadlockedThreads()` returns `null`, nothing is stuck."** Correction: it only finds cycles of platform threads over monitors and ownable synchronizers; latches, semaphores, read locks, pools, class initialization, virtual threads and database waits are invisible to it [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html) [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java). Why it exists: the method's name promises more than its Javadoc does.
+- **"A fair lock makes every thread progress equally."** Correction: it orders the lock's queue, not the CPU: "fairness of locks does not guarantee fairness of thread scheduling", so one thread may still get the lock several times in a row [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). Why it exists: "fair" reads as a promise about the whole system.
+
+Drilled in [Q12.10](#q12-10), [Q12.11](#q12-11) and [Q12.12](#q12-12); built hands-on in [Exercise 12.1](#ex12-1).
 <!-- /TASK: SEC-M12-04 -->
 
 ## 5. Atomics and compare-and-set: `AtomicInteger`, `AtomicReference` and the ABA problem
