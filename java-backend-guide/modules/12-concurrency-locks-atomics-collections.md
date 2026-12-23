@@ -1235,12 +1235,284 @@ Drilled in [Q12.10](#q12-10), [Q12.11](#q12-11) and [Q12.12](#q12-12); built han
 ## 5. Atomics and compare-and-set: `AtomicInteger`, `AtomicReference` and the ABA problem
 <!-- TASK: SEC-M12-05 -->
 ### The problem it solves
+
+An order service shows "orders placed today" on its operations dashboard. The first version kept the number in a `volatile long` field and ran `ordersToday++` on every request thread. During the first sale the dashboard reported a few thousand orders fewer than the database held. `volatile` made every write visible, but `++` is three steps (read, add, write), and two threads that read the same value both wrote the same result, so one increment disappeared ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write), [11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity), [Q11.22](11-concurrency-threads-and-jmm.md#q11-22)). The fix in review was a `synchronized` method around the increment. It was correct, but now every request thread queued on one monitor to perform one addition, and under load the profile showed threads `BLOCKED` on a lock whose whole critical section was a single instruction's worth of work.
+
+The same service had a second problem of the same shape: a reference to the current discount table that a refresh job replaced, while an admin endpoint could also replace it. "Replace it, but only if nobody else replaced it since I read it" needs a read and a conditional write that no other thread can split, and a lock is again the only tool the language itself offers ([11 §6](11-concurrency-threads-and-jmm.md#6-synchronized-monitors-intrinsic-locks-and-reentrancy)).
+
+The **atomic classes** of `java.util.concurrent.atomic` solve both: they are "a small toolkit of classes that support lock-free thread-safe programming on single variables" [Doc: Java 25 API, java.util.concurrent.atomic](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html). Their core operation is **compare-and-set** (CAS). This section explains what CAS does and how HotSpot runs it, the retry loop built on it and why it is lock-free but not wait-free, the classes and their memory effects, the **ABA problem** that CAS cannot see, and where atomics stop being the right tool.
+
 ### Mental model
+
+CAS is an edit with a condition attached: "set this variable to *new*, but only if it still holds *expected*; tell me whether you did". It is the in-memory version of an HTTP `PUT` with `If-Match`: the write goes through only if the resource still has the version you read, and if someone changed it first you re-read and try again. Nobody waits for anybody; a thread that loses simply repeats its read, its computation and its conditional write.
+
+```mermaid
+flowchart LR
+    Read["read current value v"] --> Compute["compute next = f(v)"]
+    Compute --> CAS{"CAS(v, next): does the variable still hold v?"}
+    CAS -->|"yes: next is written"| Done["done"]
+    CAS -->|"no: another thread wrote first"| Read
+```
+
+What to notice: a failed CAS writes nothing and costs only a retry, and it fails only because some other thread's CAS succeeded, so the group as a whole always makes progress even when one unlucky thread does not.
+
+The condition compares *values*, not history. If the variable went from A to B and back to A while you were computing, CAS cannot tell, and says yes. For a counter that is harmless (5 is 5); for a reference to a node that was removed and reused, it is the ABA problem, shown below.
+
 ### How it actually works
+
+**The contract.** `AtomicInteger.compareAndSet(expectedValue, newValue)` "atomically sets the value to `newValue` if the current value `== expectedValue`", returns `true` on success, and "false return indicates that the actual value was not equal to the expected value"; its memory effects are those of `VarHandle.compareAndSet` [Doc: Java 25 API, AtomicInteger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html). In the lab, `compareAndSet(10, 9)` on a value of 10 returned `true` and left 9; a second `compareAndSet(10, 8)` returned `false` and left 9 untouched. `compareAndExchange` (Java 9) returns the *witness* instead of a boolean: the value it found, which equals the expected value when it wrote and is the competing value when it did not, so a loop can retry without a separate `get()` [Lab: CompareAndSetTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/CompareAndSetTest.java). Everything else in the class is built from that one conditional write plus volatile reads and writes: `get()` has the memory effects of `getVolatile` and `set()` those of `setVolatile` [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java), so an atomic is at least as strong as a `volatile` field for visibility ([11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity)), and a successful CAS both reads and writes with volatile semantics, which gives the same happens-before edges ([11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)). The weaker modes (`getPlain`, `getOpaque`, `getAcquire`, `setRelease` and the `lazySet` that predates it) are [§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)'s subject.
+
+**Inside `AtomicInteger`.** The class is a `private volatile int value` plus static access to it through the JDK-internal `jdk.internal.misc.Unsafe`; a comment explains that it was "intended to be implemented using VarHandles, but there are unresolved cyclic startup dependencies". `incrementAndGet()` is one line, `return U.getAndAddInt(this, VALUE, 1) + 1;`, and `compareAndSet` is `U.compareAndSetInt(this, VALUE, expectedValue, newValue)` [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java). Both `Unsafe` methods are marked `@IntrinsicCandidate`: `compareAndSetInt` is `native`, and `getAndAddInt` has a Java body (read with `getIntVolatile`, then loop on `weakCompareAndSetInt` until it succeeds) that the JIT may replace [Src: JDK 25, jdk.internal.misc.Unsafe](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/misc/Unsafe.java). An *intrinsic* is a method the JIT compiler replaces with hand-written machine code instead of compiling its Java body ([10 §2](10-jvm-performance-and-troubleshooting.md#2-what-the-jit-does-inlining-devirtualization-intrinsics-and-deoptimization)); HotSpot lists `_compareAndSetInt` among its intrinsics [Src: HotSpot jdk-25-ga, vmIntrinsics.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/vmIntrinsics.hpp).
+
+**The instruction, in HotSpot.** On x86-64, C2 compiles a CAS on an `int` to `lock cmpxchgl` (the format string reads "If rax == $mem_ptr then store $newval into $mem_ptr"), and a `getAndAdd` whose result is used to `lock xaddl`, a single fetch-and-add with no retry loop at all [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad) (`compareAndSwapI`, `xaddI`). On AArch64, HotSpot emits the single `cas` instruction of the Large System Extensions when `UseLSE` is on, and otherwise a load-exclusive/store-exclusive pair (`ldaxr`/`stlxr`) whose store can fail, in which case the strong CAS tries again [Src: HotSpot jdk-25-ga, macroAssembler_aarch64.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/macroAssembler_aarch64.cpp) (`MacroAssembler::cmpxchg`). The x86 `lock` prefix is a CPU mechanism that makes one instruction atomic; it has nothing to do with a Java lock: no Java thread is queued, parked or reported as `BLOCKED`. That is the whole difference from the `synchronized` fix in the opening, and also why contention on an atomic shows up as CPU time rather than as waiting threads (Failure modes below).
+
+**Lock-free, not wait-free.** A CAS loop (read, compute, CAS, repeat on failure) can fail only because another thread's CAS on the same variable succeeded in between, so at every moment *some* thread is making progress: that is what **lock-free** means. It is not **wait-free**: no bound exists on how many times one particular thread fails, and under heavy contention a thread can lose many rounds in a row. Java 7's `incrementAndGet` was exactly such a loop in Java code (`for (;;) { int current = get(); int next = current + 1; if (compareAndSet(current, next)) return next; }`); Java 8 changed it to `unsafe.getAndAddInt(this, valueOffset, 1) + 1` [Src: jdk7u, AtomicInteger](https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/concurrent/atomic/AtomicInteger.java) [Src: jdk8u, AtomicInteger](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/atomic/AtomicInteger.java), which on x86-64 compiles to the single `lock xadd` above, so the increment no longer retries there. Either way the result is exact: in the lab, 4 threads calling `incrementAndGet` 25,000 times each, released together by a barrier, always ended at 100,000, in 20 of 20 repetitions in each of 3 runs [Lab: AtomicCountersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AtomicCountersTest.java).
+
+**Functional updates re-run the function.** `updateAndGet`, `getAndUpdate`, `accumulateAndGet` and `getAndAccumulate` (Java 8) take a function and run the CAS loop for you. Their Javadoc says the function "should be side-effect-free, since it may be re-applied when attempted updates fail due to contention among threads" [Doc: Java 25 API, AtomicInteger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html). The JDK 25 loop reads `prev`, computes `next = f(prev)`, tries `weakCompareAndSetVolatile(prev, next)`, and on failure re-reads; it calls the function again only if the value actually changed (`haveNext = (prev == (prev = get()))`), so a spurious failure of the weak CAS repeats the CAS but not the function [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java). In the lab, 4 threads × 1,000 `updateAndGet(x -> x + 1)` calls whose function also counted its own invocations always ended at 4,000, with the function called at least 4,000 times, in 20 of 20 repetitions in each of 3 runs [Lab: AtomicCountersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AtomicCountersTest.java); in three plain manual runs of the same workload on 2026-12-23 (JDK 25.0.5.1, 4 CPUs) the function ran 4,000, 5,363 and 4,220 times. The test asserts only "at least", because how many retries happen depends on the scheduling of that run (STYLE-GUIDE §7.5).
+
+**Weak CAS.** `weakCompareAndSetPlain`, `weakCompareAndSetVolatile` and their acquire and release forms "possibly atomically" set the value: they may fail even when the value matched: the `VarHandle` Javadoc says such an operation "may fail spuriously (typically, due to memory contention)" [Doc: Java 25 API, AtomicInteger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html) [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html). HotSpot's AArch64 code says the same of its own weak CAS: it "doesn't retry and may fail spuriously" [Src: HotSpot jdk-25-ga, macroAssembler_aarch64.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/macroAssembler_aarch64.cpp). So weak CAS belongs only inside a retry loop, which re-reads and tries again anyway. The old `weakCompareAndSet` [Deprecated since Java 9 — use weakCompareAndSetPlain] has plain memory effects, but its name suggests volatile ones, which is the reason the Javadoc gives for deprecating it [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java).
+
+**The classes.**
+
+| Class | Holds | Typical use | Basis |
+|---|---|---|---|
+| `AtomicBoolean`, `AtomicInteger`, `AtomicLong` | one primitive | flags, sequence numbers, counters with low contention | [Doc: package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html) |
+| `AtomicReference<V>` | one reference | swapping an immutable snapshot or configuration | [Doc: AtomicReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicReference.html) |
+| `AtomicIntegerArray`, `AtomicLongArray`, `AtomicReferenceArray` | an array whose elements are updated atomically, with "`volatile` access semantics for their array elements" | per-slot counters, slots of a table | [Doc: package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html) |
+| `AtomicIntegerFieldUpdater`, `AtomicLongFieldUpdater`, `AtomicReferenceFieldUpdater` | nothing: CAS on a named `volatile` field of other objects, found by reflection | many objects that each need one atomic field, without one extra object each | [Doc: AtomicIntegerFieldUpdater](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicIntegerFieldUpdater.html) |
+| `AtomicStampedReference<V>` | a reference plus an `int` stamp, compared and set together | version numbers against ABA | [Doc: AtomicStampedReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicStampedReference.html) |
+| `AtomicMarkableReference<V>` | a reference plus a `boolean` mark | "logically deleted" flags in linked structures | [Doc: AtomicMarkableReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicMarkableReference.html) |
+| `LongAdder`, `LongAccumulator`, `DoubleAdder`, `DoubleAccumulator` | a sum spread over cells | counters under heavy contention | [§7](#7-contention-longadder-striping-and-false-sharing-contended) |
+
+The package summary adds that these classes "are not general purpose replacements for `java.lang.Integer`": they do not define `equals`, `hashCode` or `compareTo`, so they are poor hash-map keys [Doc: Java 25 API, java.util.concurrent.atomic](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html).
+
+**Field updaters.** An updater is created once, as a `static final`, for a class and a field name, and then does CAS on that field of any instance. It checks the field when it is created: in the lab, a non-`volatile` `int` field gave `IllegalArgumentException: Must be volatile type`, a `volatile long` field asked for through `AtomicIntegerFieldUpdater` gave `Must be integer type`, and a missing field gave a plain `RuntimeException` wrapping `NoSuchFieldException` [Lab: FieldUpdaterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/FieldUpdaterTest.java) [Src: JDK 25, java.util.concurrent.atomic.AtomicIntegerFieldUpdater](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicIntegerFieldUpdater.java). The point is footprint: an `AtomicInteger` field is a reference to a separate object, an updated `volatile int` is just the int. JEP 193 lists the old choices as "a stand-alone AtomicInteger (adding both space overhead and additional concurrency issues to manage indirection)" or "atomic FieldUpdaters (often encountering more overhead than the operation itself)", and introduced `VarHandle` (Java 9) to replace both inside the JDK [Doc: JEP 193](https://openjdk.org/jeps/193); new code that needs atomic access to its own fields uses a `VarHandle` ([§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)), and updaters remain in older code.
+
+**CAS on references compares identity.** `AtomicReference.compareAndSet` succeeds only if the current reference is `==` to the expected one, never by `equals`. In the lab, a CAS whose expected value was a distinct but equal `String` failed; with boxed integers, a CAS from `100` to `101` succeeded, while one from `1000` to `1001` failed, because each `1000` literal was boxed into a new `Integer` [Lab: CompareAndSetTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/CompareAndSetTest.java). The JLS guarantees identical boxes only for values from −128 to 127 (and `true`, `false` and the characters up to `\u007f`); "for other values, the rule disallows any assumptions about the identity of the boxed values" [Doc: JLS 25 §5.1.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-5.html#jls-5.1.7). An `AtomicReference<Integer>` used as a counter therefore works in a unit test with small numbers and fails above 127: use `AtomicInteger`. Identity versus equality in general is [02 §1](02-java-equality-immutability-records.md#1-identity-vs-equality-and-the-equals-contract).
+
+**The ABA problem.** CAS asks "is the value still what I saw?", and assumes that "yes" means "nothing happened". That assumption breaks when the value can return to what it was while meaning something else. The textbook case is a **Treiber stack**: a lock-free stack whose only shared variable is the top pointer; `push` sets the new node's `next` to the current top and CASes the top to the new node, and `pop` reads the top and the node below it, then CASes the top from the first to the second; the lab's `RecyclingStack` is one [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java). If popped nodes are reused (an object pool, a free list, off-heap memory managed by hand), a slow pop can be fooled:
+
+```mermaid
+sequenceDiagram
+    participant T1 as Thread 1 (slow pop)
+    participant Top as top pointer
+    participant T2 as Thread 2
+    T1->>Top: read top = node A (holds "A"), below it node B
+    Note over T1: paused before its CAS
+    T2->>Top: pop A (node A goes to the pool)
+    T2->>Top: pop B (node B goes to the pool)
+    T2->>Top: push "D", reusing node A: top = node A again
+    T1->>Top: CAS(top: A → B) succeeds
+    Note over Top: top = node B, already popped; "D" is lost
+```
+
+What to notice: the CAS compared node identities, and node A really was on top again; what had changed was its meaning, which no single-reference comparison can see.
+
+The lab replays that interleaving step by step in one thread, so it happens on every run without any race: on the stack with a plain `AtomicReference` top, the slow pop's CAS succeeded, it returned `"A"`, which thread 2 had already popped, the stack then read `B, C` (B popped a second time, D gone), and the next push reused node B while it was still the top, so its `next` pointed to itself and the stack became an endless cycle of the new value. The same replay on a stack whose top is an `AtomicStampedReference` failed the slow pop's CAS (node A matched, but the stamp was 6 instead of 3), the stack still read `D, C`, and a fresh pop succeeded [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java). `AtomicStampedReference` compares and sets the reference *and* an `int` stamp together; the implementation keeps them in an immutable internal `Pair` object and swaps the whole pair, so each successful update allocates one [Src: JDK 25, java.util.concurrent.atomic.AtomicStampedReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicStampedReference.java). Under contention, 4 threads that each pushed and popped 2,000 values on the stamped, recycling stack never lost or duplicated a value, in 20 of 20 repetitions in each of 3 runs [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java).
+
+**Why garbage collection usually prevents ABA, and when it does not.** If every push allocates a fresh node and nothing recycles them, the slow thread's local variable keeps node A reachable, (a reachable object is one that "can be accessed in any potential continuing computation from any live thread" [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1), and the collector reclaims only objects that are no longer reachable); so a later `new Node` can never be `==` to it, and the CAS cannot be fooled by "the same node". That is why a structure such as `ConcurrentLinkedQueue`, which allocates a new node for every element it adds [Src: JDK 25, java.util.concurrent.ConcurrentLinkedQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentLinkedQueue.java), needs no stamps. ABA returns as soon as identity can repeat: pooled objects, a free list like the lab's, indexes into an array used as references, off-heap memory, and values with no identity at all, such as boxed integers inside the cached range or plain `int`s, where "A again" is truly indistinguishable from "A still". For a counter that is fine; for an `int` used as a slot index or a state machine that can return to an earlier state, it is the same bug.
+
+**Several fields that must change together.** CAS covers one variable. When two values must stay consistent (a count and a total; the start of a rate-limit window and the number of calls in it), put them into one immutable object and CAS the reference: each writer builds a new object from the current one and swaps it in, so every reader sees a pair that one update produced. In the lab, 4 writers each recorded 10,000 amounts of 25 through `updateAndGet` on an `AtomicReference<Totals>`, while a reader checked every snapshot it could get: no snapshot ever had `sum != 25 × count`, and the final totals were exactly 40,000 and 1,000,000, in 20 of 20 repetitions in each of 3 runs [Lab: RunningTotalsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/RunningTotalsTest.java). The cost is one allocation per update, and under contention a failed CAS throws away the object it built. When an invariant spans several *objects* that each have their own identity (two accounts in a transfer), no single CAS can cover it: that is a lock ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized), with the ordering rules of [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)) or a transaction ([17](17-spring-transactions.md)).
+
 ### Code
+
+The first example is the multi-field case from the end of "How it actually works". The approach: keep the two numbers in one immutable record and let `AtomicReference.updateAndGet` run the CAS loop, so there is no window in which one field is updated and the other is not.
+
+1. `Totals` is a record with `count` and `sum`; `plus(amount)` returns a *new* record, so a published `Totals` never changes.
+2. `record(amount)` calls `updateAndGet` with `totals -> totals.plus(amount)`: read the current record, build the next one, CAS it in, and on failure build again from the newer record. The function has no side effects, because it may run more than once.
+3. `snapshot()` is a single volatile read of the reference, so a reader gets one record that one update produced.
+
+```java
+package dev.interview.concurrency.m12.s05;
+
+import java.util.concurrent.atomic.AtomicReference;
+
+// M12 §5: two numbers that must change together (how many orders, and their total), kept in one immutable record
+// behind one AtomicReference. A writer builds the next record from the current one and swaps it in with a
+// compare-and-set (updateAndGet), so a reader always gets a pair that belongs together: never the count of one
+// update with the total of another.
+public final class RunningTotals {
+
+    public record Totals(long count, long sum) {
+
+        static final Totals EMPTY = new Totals(0, 0);
+
+        Totals plus(long amount) {
+            return new Totals(count + 1, sum + amount);
+        }
+    }
+
+    private final AtomicReference<Totals> current = new AtomicReference<>(Totals.EMPTY);
+
+    public void record(long amount) {
+        current.updateAndGet(totals -> totals.plus(amount)); // side-effect-free: it may run more than once
+    }
+
+    public Totals snapshot() {
+        return current.get();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/RunningTotals.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/RunningTotals.java)</sub>
+
+The second example is a CAS used as a one-way switch, the most common atomic idiom after counters: something must happen exactly once (release a permit, close a connection, complete a future), and several threads may try at the same moment. The approach: a `volatile int` state field updated through a static field updater, and a CAS from `HELD` to `RELEASED` that only one caller can win.
+
+1. One `AtomicIntegerFieldUpdater<Lease>` is created for the class, as a `static final`; creating it checks that `state` exists, is an `int` and is `volatile`.
+2. `release()` tries `compareAndSet(this, HELD, RELEASED)`. Exactly one caller sees `true`; every concurrent or later caller sees `false` and returns without running the action.
+3. Only the winner runs `onRelease`, after the state has changed, so the action cannot run twice even if it throws.
+
+```java
+package dev.interview.concurrency.m12.s05;
+
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
+
+// M12 §5: a lease whose release action must run exactly once, however many threads call release(). The state is a
+// volatile int field of the lease itself, updated through one static AtomicIntegerFieldUpdater shared by every
+// lease, so each lease carries an int instead of a reference to a separate AtomicInteger object.
+public final class Lease {
+
+    private static final int HELD = 0;
+    private static final int RELEASED = 1;
+    private static final AtomicIntegerFieldUpdater<Lease> STATE =
+            AtomicIntegerFieldUpdater.newUpdater(Lease.class, "state");
+
+    private final Runnable onRelease;
+    private volatile int state = HELD;
+
+    public Lease(Runnable onRelease) {
+        this.onRelease = onRelease;
+    }
+
+    // Returns true for the one call that released the lease; every other call, concurrent or later, returns false.
+    public boolean release() {
+        if (!STATE.compareAndSet(this, HELD, RELEASED)) {
+            return false;
+        }
+        onRelease.run();
+        return true;
+    }
+
+    public boolean isReleased() {
+        return state == RELEASED;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/Lease.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/Lease.java)</sub>
+
+In the lab, 8 threads released by one barrier called `release()` on the same lease: exactly one got `true` and the action ran exactly once, in 20 of 20 repetitions in each of 3 runs [Lab: FieldUpdaterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/FieldUpdaterTest.java). An `AtomicBoolean` field would work the same way at the cost of one extra object per lease; a `VarHandle` is the modern way to do the same on the field ([§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)).
+
+The third example is the ABA fix. The lab's `RecyclingStack` is a Treiber stack that recycles popped nodes through a free list, with its top pointer as a Strategy: `PlainTop` wraps an `AtomicReference`, `StampedTop` an `AtomicStampedReference`. The approach for the stamped one: read the node and the stamp together, and CAS both, adding one to the stamp on every successful change.
+
+1. `read()` calls `get(int[])`, which returns the reference and writes the stamp into the array from the same internal pair, so the two always belong together.
+2. `compareAndSet` passes the node and stamp that `read()` saw, and the new node with `stamp + 1`; a node that left the top and came back carries a higher stamp, so the CAS fails.
+
+```java
+package dev.interview.concurrency.m12.s05;
+
+import java.util.concurrent.atomic.AtomicStampedReference;
+
+// M12 §5: a top pointer that carries a version stamp, incremented by every successful change. A compare-and-set
+// succeeds only if both the node and the stamp are unchanged, so a node that left and came back is rejected.
+final class StampedTop<T> implements Top<T> {
+
+    private final AtomicStampedReference<RecyclingStack.Node<T>> top = new AtomicStampedReference<>(null, 0);
+
+    @Override
+    public Seen<T> read() {
+        int[] stamp = new int[1];
+        RecyclingStack.Node<T> node = top.get(stamp); // reads node and stamp together, from one internal pair
+        return new Seen<>(node, stamp[0]);
+    }
+
+    @Override
+    public boolean compareAndSet(Seen<T> expected, RecyclingStack.Node<T> newTop) {
+        return top.compareAndSet(expected.node(), newTop, expected.stamp(), expected.stamp() + 1);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/StampedTop.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/StampedTop.java)</sub>
+
+The replay test plays both threads of the diagram in order. The approach: split a pop into its read (`readTop`) and its CAS (`tryComplete`), so the test can put the "fast" thread's operations between them.
+
+1. Fill the stack with A, B, C (A on top) and start the slow pop: it records node A, node B below it, and the value `"A"`.
+2. As the fast thread, pop A and B (both nodes go to the free list) and push D, which reuses node A.
+3. Finish the slow pop: with the plain top the CAS succeeds and the stack is corrupted; the companion test runs the same steps on the stamped top, where the CAS fails.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java
+@Test
+@DisplayName("M12 §5 · a recycled node makes a plain CAS succeed after A to B to A")
+void plainTopIsFooledByARecycledNode() {
+    RecyclingStack<String> stack = filledWithAbc(RecyclingStack.withPlainTop());
+
+    RecyclingStack.PendingPop<String> slow = stack.readTop(); // slow thread: top is A, below it B
+
+    assertThat(stack.pop()).isEqualTo("A"); // fast thread: A's node goes to the pool
+    assertThat(stack.pop()).isEqualTo("B"); // B's node goes to the pool
+    stack.push("D"); // reuses A's node: the top is the same node again, now holding D
+    assertThat(stack.contents(5)).containsExactly("D", "C");
+
+    assertThat(stack.tryComplete(slow)).isTrue(); // the CAS sees "same node on top" and succeeds
+    assertThat(slow.value()).isEqualTo("A"); // A is handed out a second time
+    assertThat(stack.contents(5)).containsExactly("B", "C"); // B, already popped, is back; D is lost
+
+    stack.push("E"); // reuses B's node, which is also the current top: its next now points to itself
+    assertThat(stack.contents(5)).containsExactly("E", "E", "E", "E", "E");
+}
+
+private static RecyclingStack<String> filledWithAbc(RecyclingStack<String> stack) {
+    for (String value : List.of("C", "B", "A")) {
+        stack.push(value);
+    }
+    assertThat(stack.contents(5)).containsExactly("A", "B", "C");
+    return stack;
+}
+```
+
 ### Failure modes and operations
+
+- **Hot CAS loops under contention.** When many threads update one atomic variable, every one of them needs exclusive access to the same cache line for its CAS (in HotSpot on x86-64, a `lock`-prefixed instruction on that location [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad)), so the updates are serialized by the hardware, and in a read-compute-CAS loop the losers repeat their work. Nothing parks: the threads stay `RUNNABLE`, the CPU stays busy, and throughput can stop rising, or fall, as cores are added. The evidence is a CPU profile with its time inside the update method or an `Unsafe` frame ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)), not lock events; the fix for counters is `LongAdder`, which spreads updates over cells ([§7](#7-contention-longadder-striping-and-false-sharing-contended)).
+- **Unbounded retries for one thread.** Lock-free guarantees progress for the group, not for each thread, so a thread can lose many rounds in a row while others win (unfairness). For short updates this rarely matters; for an expensive update function, every lost round repeats the expensive part. Keep the function cheap, or compute outside the loop and CAS only the result.
+- **Side effects in update functions.** A function passed to `updateAndGet` or `accumulateAndGet` "may be re-applied" [Doc: Java 25 API, AtomicInteger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html): a log line, a metric, an e-mail or a remote call inside it can happen more times than the update. Under load it does (the lab's manual runs above saw up to 5,363 calls for 4,000 updates); in a single-threaded test it never does, so the bug passes every unit test.
+- **Two atomics updated "together".** Two `AtomicLong`s for a count and a total, or for a window start and a counter, are each consistent but not consistent with each other: between the two updates another thread can read one new value and one old one, or update both in an interleaved order. The symptom is an occasional impossible reading (an average above the maximum, a rate limit exceeded right after a window reset) that no single-threaded test reproduces. The fix is one immutable holder behind one `AtomicReference` [Lab: RunningTotalsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/RunningTotalsTest.java), or a lock.
+- **ABA in recycled structures.** Object pools, free lists, ring buffers indexed by `int` and off-heap memory reuse identities, and a plain CAS then succeeds against a reused one [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java). The failure is silent corruption (an element handed out twice, an element lost, a cycle) long after the race, which is why it is found by invariant checks, not by stack traces.
+- **Allocation per update.** An immutable snapshot, and `AtomicStampedReference`'s internal pair [Src: JDK 25, java.util.concurrent.atomic.AtomicStampedReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicStampedReference.java), allocate one object per successful update and one per failed attempt that built a new value. At high update rates that is young-generation garbage, which is cheap but not free ([09](09-jvm-garbage-collection.md)); watch the allocation rate if a CAS-swapped object is large.
+- **Observability and configuration.** Atomics have no settings to tune and emit no lock events, so contention on them is invisible to JFR's monitor and park events and to the dump's lock sections ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)): a CPU profile is the tool. Correctness problems (lost updates from a non-atomic path, ABA, side effects) show up only in invariant checks: totals that do not reconcile with the database, duplicated or missing elements, counts that disagree with logs ([§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code)).
+- **Deployment.** Contention depends on how many threads run at once, so moving the same code to a host with more cores, or raising a pool size, can turn a quiet atomic into a hot spot. Test the update path at the production thread count before such a change.
+
+> [!IMPORTANT]
+> **Production scenario: the rate limiter that let bursts through.** *As the interviewer frames it:* "Our API gateway allows 1,000 calls per second per tenant. Its limiter keeps the start of the current one-second window in one `AtomicLong` and the number of calls in the window in an `AtomicInteger`. Each call checks whether the window has expired, resets both if so, then increments the count and rejects the call above 1,000. Tenants regularly get 1,200 to 1,500 calls through in a second, always right after a window boundary. Every unit test passes."
+> **Reasoning.** Each variable is atomic, but the check and the two resets are a compound action across two variables ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)): at a boundary several threads see the expired window, each resets the counter to zero, and the increments made between those resets are wiped out, so more calls than the limit fit into the new window. No exception occurs, and single-threaded tests never interleave, which is why only production at the boundary shows it. Evidence: per-tenant counts from the access log, grouped by second, exceed the limit only in the first milliseconds of a window. Fix: one immutable `Window(start, count)` record in an `AtomicReference`, replaced with a CAS loop that computes "same window, count + 1" or "new window, count 1" from the snapshot it read and rejects when the count is at the limit, the pattern of `RunningTotals` [Lab: RunningTotalsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/RunningTotalsTest.java); or a lock around the whole decision, which is simpler and fast enough at a few thousand calls per second. Prevention: a contention test that releases many threads at a window boundary with a barrier and asserts the invariant "accepted calls per window ≤ limit", and a review rule that two atomics never carry one invariant.
+
+> [!NOTE]
+> **Framework vs language.** JDK vs HotSpot: *the JLS* gives `volatile` fields their visibility and ordering ([11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity)) but has no compare-and-set; *the JDK library* defines the atomic classes and their contracts (atomicity, memory effects "as specified by" the `VarHandle` access modes, side-effect-free update functions) in its Javadoc [Doc: Java 25 API, java.util.concurrent.atomic](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/package-summary.html); *HotSpot and the CPU* supply the instruction underneath (`lock cmpxchg`, `lock xadd`, AArch64 `cas` or load/store-exclusive) [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad) [Src: HotSpot jdk-25-ga, macroAssembler_aarch64.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/macroAssembler_aarch64.cpp). Code reasons only from the contract: whether an increment retries in a loop or is one instruction is a HotSpot and CPU detail that changed between Java 7 and 8 without changing a single caller. *Spring* adds nothing here: a singleton bean's `AtomicLong` field is one variable shared by every request thread of that instance, and nothing across instances ([15](15-spring-ioc-and-bean-lifecycle.md)); counters for many instances belong in a metrics system or a database ([24](24-jpa-performance-and-locking.md)).
+
+> [!NOTE]
+> **Version notes.** Java 5: `java.util.concurrent.atomic` with `AtomicInteger`, `AtomicLong`, `AtomicBoolean`, `AtomicReference`, the array classes, the field updaters, `AtomicStampedReference` and `AtomicMarkableReference` (`@since 1.5`) [Src: JDK 25, java.util.concurrent.atomic.AtomicStampedReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicStampedReference.java). Java 6: `lazySet` (`@since 1.6`). Java 7: `incrementAndGet` and friends are CAS loops written in Java [Src: jdk7u, AtomicInteger](https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/concurrent/atomic/AtomicInteger.java). Java 8: `updateAndGet`, `getAndUpdate`, `accumulateAndGet`, `getAndAccumulate` (`@since 1.8`), and the increments delegate to `Unsafe.getAndAddInt`, a single fetch-and-add on x86-64 in compiled code [Src: jdk8u, AtomicInteger](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/atomic/AtomicInteger.java); `LongAdder` and the other adders arrive too ([§7](#7-contention-longadder-striping-and-false-sharing-contended)). Java 9: `VarHandle` (JEP 193) [Doc: JEP 193](https://openjdk.org/jeps/193), and the atomic classes gain `compareAndExchange`, the plain, opaque, acquire and release accessors, and the weak CAS family (`@since 9`) [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java); `weakCompareAndSet` [Deprecated since Java 9 — use weakCompareAndSetPlain]. Java 25 (default): as Java 9 for everything in this section.
+
 ### Best practices and anti-patterns
+
+- **Use `AtomicInteger`/`AtomicLong` for a single counter, flag or sequence that threads update independently**, because a CAS or fetch-and-add is exact without making threads wait for each other [Lab: AtomicCountersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AtomicCountersTest.java); switch to `LongAdder` when many threads update a counter that is read rarely ([§7](#7-contention-longadder-striping-and-false-sharing-contended)).
+- **Keep values that must agree in one immutable object behind one `AtomicReference`**, because each atomic is only consistent with itself, and one CAS on one reference is the only way to change two values at once without a lock [Lab: RunningTotalsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/RunningTotalsTest.java).
+- **Pass only pure functions to `updateAndGet` and `accumulateAndGet`, and act on the returned value afterwards**, because the function may run more than once per update and anything it does outside the return value happens that many times [Doc: Java 25 API, AtomicInteger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html).
+- **Use a CAS from "not done" to "done" to make an action run exactly once**, because exactly one caller can win the CAS, and the winner can act after the switch with no lock held [Lab: FieldUpdaterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/FieldUpdaterTest.java).
+- **Prefer `compareAndExchange` when a failed CAS needs the current value**, because it returns the witness in the same atomic step, while `compareAndSet` followed by `get()` may read a newer value than the one that made it fail [Lab: CompareAndSetTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/CompareAndSetTest.java).
+- **Never use `AtomicReference<Integer>` (or any boxed type) as a counter or a CAS on values**, because the CAS compares identity and boxes are shared only from −128 to 127 [Doc: JLS 25 §5.1.7](https://docs.oracle.com/javase/specs/jls/se25/html/jls-5.html#jls-5.1.7).
+- **Do not recycle nodes in a hand-written lock-free structure; if you must, stamp the reference**, because recycling is what lets a stale CAS succeed, and a stamp is what lets it fail [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java). Better still, use the JDK's concurrent collections ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes), [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)) instead of writing one.
+- **Use a lock when an invariant spans several objects or the update is a long computation**, because a CAS covers one variable, and a long computation in a CAS loop is repeated by every loser under contention.
+- **Prefer a `VarHandle` to a new field updater in new code**, because JEP 193 introduced it to replace updaters' reflective setup and overhead ([§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)) [Doc: JEP 193](https://openjdk.org/jeps/193).
+- **Security:** never let an atomic check-then-act guard a security limit (rate limits, login attempt counters, quotas) when the check and the update are separate calls, because concurrent requests sent at once by a client can all pass the check before any update lands; make the whole decision one CAS on one snapshot, or hold a lock, as in the Production scenario above.
+
 ### Misconceptions and traps
+
+- **"Atomics are lock-free, so threads never wait."** Correction: no thread *parks*, but under contention a thread can fail its CAS and retry many times, busy on the CPU without progress for itself; lock-free promises progress for the group, not for each thread, and HotSpot's instructions serialize the updates in hardware [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad). Why it exists: "lock-free" is read as "free of waiting", and the absence of `BLOCKED` threads in a dump looks like the absence of contention.
+- **"A CAS-based counter is always faster than a lock."** Correction: with few threads, yes; with many threads hammering one variable, the CAS line becomes the bottleneck and retries burn CPU, which is why the JDK added `LongAdder` ([§7](#7-contention-longadder-striping-and-false-sharing-contended)), and a lock that parks losers can use less CPU than spinning retries. Why it exists: microbenchmarks with two threads, and the true observation that an uncontended CAS costs far less than parking and waking a thread.
+- **"ABA cannot happen in Java because of garbage collection."** Correction: GC prevents it only for references to freshly allocated objects that are never reused; pooled or recycled objects, free lists, `int` indexes and states, and cached boxed values reuse identities, and a plain CAS is fooled [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java). Why it exists: ABA is usually taught with C and manual memory reuse, where it is a memory-reclamation problem that GC does solve; the identity-reuse half of the problem survives.
+- **"`AtomicInteger` makes my check-and-act atomic."** Correction: each method call is atomic; a `get()` followed by a `set()` or an `incrementAndGet()` is two atomic steps with a gap between them, exactly the check-then-act race of [11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write). The atomic version of "check and act" is one `compareAndSet`, or one `updateAndGet` whose function contains the check. Why it exists: the class name promises atomicity, and people read it as a property of the variable rather than of each operation.
+- **"`compareAndSet` on an `AtomicReference` uses `equals`."** Correction: it compares with `==`; an equal but distinct object fails the CAS [Lab: CompareAndSetTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/CompareAndSetTest.java). Why it exists: collections compare with `equals`, and with small boxed integers or literal strings, which are shared, the identity comparison happens to give the `equals` answer in tests.
+- **"`volatile` plus `AtomicInteger` methods is redundant; `volatile` alone is enough for a counter."** Correction: `volatile` gives visibility and ordering, not atomicity of `++` ([Q11.22](11-concurrency-threads-and-jmm.md#q11-22)); the atomic classes add the atomic read-modify-write on top of volatile semantics. Why it exists: both are described as "thread-safe" in passing, and a `volatile` counter seems to work in light testing because lost updates need real overlap.
+
+Drilled in [Q12.13](#q12-13), [Q12.14](#q12-14) and [Q12.15](#q12-15); [§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes) continues with the access modes underneath, and [Exercise 12.2](#ex12-2) and [Exercise 12.3](#ex12-3) use atomics as building blocks.
 <!-- /TASK: SEC-M12-05 -->
 
 ## 6. `VarHandle`: atomic access to fields and arrays, and memory-ordering modes
