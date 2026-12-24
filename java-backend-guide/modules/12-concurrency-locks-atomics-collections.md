@@ -2539,15 +2539,352 @@ Bases: [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-
 Drilled in [Q12.24](#q12-24) (the choice for listeners and work lists) and [Q12.20](#q12-20) (the synchronized-map side); [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) continues with the queues that make threads wait.
 
 ## 10. Blocking queues: `ArrayBlockingQueue`, `LinkedBlockingQueue`, `SynchronousQueue`, `DelayQueue` and producer–consumer
-<!-- TASK: SEC-M12-10 -->
 ### The problem it solves
+
+A payments service ships its audit log to a central log store. The first version writes each line from the request thread straight to the store's HTTP endpoint, so when the store slows down, every request slows down with it. The fix someone wrote one afternoon: request threads append lines to a `new LinkedBlockingQueue<>()`, and one background thread takes them and sends them in batches. Requests are fast again. Three weeks later the log store has a two-hour outage. The shipping thread retries and waits, the request threads keep adding lines, and the queue, which looks bounded because it is a "blocking" queue, keeps growing. The heap fills, full collections run back to back, and the service dies with `OutOfMemoryError` an hour into an outage that was not its own. The other half of the code has its own trouble: the team's first attempt at a hand-off buffer was the hand-written `wait`/`notify` buffer of [11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups), which every service ends up rewriting and which is easy to get subtly wrong.
+
+A *blocking queue* is the JDK's ready-made version of that buffer: a thread-safe queue whose `take` waits while it is empty and, if it has a capacity, whose `put` waits while it is full. This section covers the `BlockingQueue` contract, the implementations and what each one is for, and the *producer–consumer* pattern built on them: threads that produce work, threads that consume it, and a queue between them whose bound is what keeps a fast producer from burying a slow consumer. The lock-free queues that never make anyone wait are [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)'s; the thread pools that put a blocking queue in front of their workers are [13](13-concurrency-executors-and-completablefuture.md)'s.
+
 ### Mental model
+
+Each blocking queue is a different way of passing parcels between two rooms:
+- **A bounded queue (`ArrayBlockingQueue`, a bounded `LinkedBlockingQueue`) is a hatch with a shelf of N slots.** Packers put parcels on the shelf and leave; pickers take them from the other side. When the shelf is full, a packer stands at the hatch with the parcel in hand until a slot frees up. When it is empty, a picker stands and waits. The size of the shelf decides how far the packers can get ahead.
+- **An unbounded queue (`new LinkedBlockingQueue<>()`, `PriorityBlockingQueue`, `DelayQueue`) is a hatch onto a warehouse with no back wall.** Packers never wait, whatever the pickers do. The parcels pile up instead, and the pile is your heap.
+- **A `SynchronousQueue` is a hatch with no shelf at all.** A packer can only let go of a parcel when a picker is at the hatch to take it from their hand.
+- **A `PriorityBlockingQueue` is a triage desk.** Whoever is most urgent is seen next, nobody is turned away, and two equally urgent patients are seen in no promised order.
+- **A `DelayQueue` is a hold shelf whose parcels say "do not open before".** A picker gets only a parcel whose date has passed, and waits until the earliest one is due.
+
+```mermaid
+sequenceDiagram
+    participant P as Producers
+    participant Q as Bounded queue (capacity C)
+    participant C as Consumers (K threads)
+    P->>Q: put(item), repeatedly
+    Q-->>C: take() returns the oldest item
+    Note over P,Q: queue holds C items: the next put waits (WAITING)
+    C->>Q: take() frees a slot
+    Q-->>P: the waiting put completes
+    P->>Q: shutdown: put(STOP) once per consumer
+    Q-->>C: each consumer drains the items ahead of its STOP
+    Note over C: a consumer that takes STOP ends; K STOPs end K consumers
+```
+
+What to notice: the bound is what slows producers down to the speed of consumers. Without it, the queue absorbs the overload in memory and nothing tells the producers there is a problem, until the heap does. The STOP messages travel through the same FIFO queue as the work, so every item submitted before shutdown is processed before the consumers end.
+
 ### How it actually works
+
+**The contract: four forms of every operation.** `BlockingQueue` (Java 5) is a `Queue` that "additionally supports operations that wait for the queue to become non-empty when retrieving an element, and wait for space to become available in the queue when storing an element". Each operation comes in four forms, for when it "cannot be satisfied immediately": "one throws an exception, the second returns a special value (either `null` or `false`, depending on the operation), the third blocks the current thread indefinitely until the operation can succeed, and the fourth blocks for only a given maximum time limit before giving up" [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java):
+
+| | Throws exception | Special value | Blocks | Times out |
+|---|---|---|---|---|
+| Insert | `add(e)` | `offer(e)` → `false` | `put(e)` | `offer(e, time, unit)` → `false` |
+| Remove | `remove()` | `poll()` → `null` | `take()` | `poll(time, unit)` → `null` |
+| Examine | `element()` | `peek()` → `null` | not applicable | not applicable |
+
+In the lab, on an `ArrayBlockingQueue` of capacity 1, `remove()` and `element()` on the empty queue throw `NoSuchElementException`, `poll()` and `peek()` return `null`, and `add` on the full queue throws `IllegalStateException` with the message `Queue full` while `offer` returns `false` [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java). The rest of the contract, from the same interface [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java):
+- **No `null` elements.** `add`, `put` and `offer` throw `NullPointerException`, because "a `null` is used as a sentinel value to indicate failure of `poll` operations". The lab checks all three on two implementations.
+- **Capacity.** A queue "may be capacity bounded"; `remainingCapacity()` says how many more elements fit, and a queue "without any intrinsic capacity constraints always reports a remaining capacity of `Integer.MAX_VALUE`".
+- **No close operation.** A blocking queue does "*not* intrinsically support any kind of 'close' or 'shutdown' operation", and "a common tactic is for producers to insert special *end-of-stream* or *poison* objects, that are interpreted accordingly when taken by consumers". That is where the poison pill comes from.
+- **Atomicity.** Every queuing method is atomic, but the bulk `Collection` methods `addAll`, `containsAll`, `retainAll` and `removeAll` are "*not* necessarily performed atomically", so `addAll(c)` can fail after adding only some elements. `remove(x)` of an arbitrary element works but is "intended for only occasional use, such as when a queued message is cancelled".
+- **`drainTo(c)` and `drainTo(c, max)`** remove the elements available now, without waiting, and add them to `c`; draining a queue into itself throws `IllegalArgumentException`. In the lab, `drainTo` on an empty queue returns `0` at once, and `drainTo(batch, 3)` on five elements moves exactly the first three [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java).
+- **Memory consistency.** "Actions in a thread prior to placing an object into a `BlockingQueue` *happen-before* actions subsequent to the access or removal of that element from the `BlockingQueue` in another thread." So an object handed through a queue needs no `volatile` fields to be seen fully built; [11 §10](11-concurrency-threads-and-jmm.md#10-safe-publication-final-fields-and-double-checked-locking) explains the edge, and its lab shows a consumer always reading the producer's fully built object [Lab: HandoffPublicationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s10/HandoffPublicationTest.java).
+
+**`ArrayBlockingQueue`: one lock, two conditions.** It is "a classic 'bounded buffer', in which a fixed-sized array holds elements inserted by producers and extracted by consumers. Once created, the capacity cannot be changed" [Doc: Java 25 API, ArrayBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ArrayBlockingQueue.html). Inside, one `ReentrantLock` guards a circular array, and two `Condition`s of that lock, `notEmpty` and `notFull`, hold the waiting takers and the waiting putters ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)). `put` takes the lock with `lockInterruptibly()` and runs `while (count == items.length) notFull.await();` before it enqueues [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java). That is the guarded block of [11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups), with the one difference that matters: separate wait sets for "not full" and "not empty", so a `take` signals a putter and never wastes the signal on another taker. The constructor's optional `fair` flag is passed straight to the lock (`new ReentrantLock(fair)`), which "grants threads access in FIFO order" and "generally decreases throughput but reduces variability and avoids starvation" [Doc: Java 25 API, ArrayBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ArrayBlockingQueue.html) ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized) on fair locks). In the lab, a producer calling `put` on a full queue and a consumer calling `take` on an empty one both show `WAITING`, parked in a condition rather than `BLOCKED` on a monitor, and each finishes as soon as the other side acts; `offer(e, 100 ms)` on a full queue returns `false` after at least 100 ms and well within 2 s, and leaves the queue unchanged [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java).
+
+**`LinkedBlockingQueue`: two locks, and unbounded unless told otherwise.** It is "an optionally-bounded blocking queue based on linked nodes", and "the capacity, if unspecified, is equal to `Integer.MAX_VALUE`. Linked nodes are dynamically created upon each insertion" [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html). The source calls its design "a variant of the 'two lock queue' algorithm": a `putLock` for `put` and `offer`, a `takeLock` for `take` and `poll`, each with its own condition, and an `AtomicInteger count` both sides read, "to avoid needing to get both locks in most cases". A producer and a consumer therefore never wait for each other's lock, only for space or for elements. Like [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)'s `ConcurrentLinkedQueue`, a dequeued node is linked to itself so that old nodes do not keep newer ones reachable [Src: JDK 25, java.util.concurrent.LinkedBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/LinkedBlockingQueue.java). The Javadoc's trade-off against the array version: "Linked queues typically have higher throughput than array-based queues but less predictable performance in most concurrent applications" [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html). In the lab, `new LinkedBlockingQueue<>()` reports `Integer.MAX_VALUE` remaining and `Integer.MAX_VALUE − 3` after three offers, while `new LinkedBlockingQueue<>(2)` refuses the third `offer` [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java). That default is the whole story of the problem above: a capacity of 2^31 − 1 is a bound no heap reaches. `LinkedBlockingDeque` (Java 6) is the double-ended version, a `BlockingDeque` with the same optional bound and the same `Integer.MAX_VALUE` default [Doc: Java 25 API, LinkedBlockingDeque](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingDeque.html).
+
+**`PriorityBlockingQueue`: ordered, unbounded, `put` never blocks.** It is "an unbounded blocking queue that uses the same ordering rules as class `PriorityQueue` and supplies blocking retrieval operations", and "while this queue is logically unbounded, attempted additions may fail due to resource exhaustion (causing `OutOfMemoryError`)" [Doc: Java 25 API, PriorityBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/PriorityBlockingQueue.html). Its `put` is one line, `offer(e); // never need to block`, and its Javadoc says "As the queue is unbounded, this method will never block" [Src: JDK 25, java.util.concurrent.PriorityBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/PriorityBlockingQueue.java). Only `take` waits, for an element to exist. Three details come from the class Javadoc: it "make[s] no guarantees about the ordering of elements with equal priority", so FIFO among equals needs a sequence number as a tie-breaker; its iterator and spliterator traverse "in any particular order" only by accident; and `drainTo` removes "in priority order" [Doc: Java 25 API, PriorityBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/PriorityBlockingQueue.html). In the lab, five values put in the order 5, 1, 4, 2, 3 come out of `take` as 1, 2, 3, 4, 5, `drainTo` returns them in the same order, and `remainingCapacity()` is `Integer.MAX_VALUE` [Lab: PriorityAndDelayQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PriorityAndDelayQueueTest.java).
+
+**`DelayQueue`: elements become available when their delay runs out.** It is "an unbounded blocking queue of `Delayed` elements, in which an element generally becomes eligible for removal when its delay has expired", and an element is *expired* "when its `getDelay(TimeUnit.NANOSECONDS)` method would return a value less than or equal to zero" [Doc: Java 25 API, DelayQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/DelayQueue.html). `Delayed` extends `Comparable<Delayed>`, and the queue is a `PriorityQueue` behind one `ReentrantLock`, so the head is the element that expires first. The class "intentionally violates the general contract of `BlockingQueue`": `poll`, timed `poll`, `take` and `remove()` "disregard the presence of unexpired elements and only ever remove the *expired head*", while every other method sees all elements, so `size()` counts unexpired ones and `peek()` "may return the (non-null) head even when `take()` would block waiting for that element to expire" [Doc: Java 25 API, DelayQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/DelayQueue.html). `take` peeks at the head, calls `getDelay`, returns the head if the delay is `≤ 0`, and otherwise waits on one condition, `available`. To avoid every waiter setting a timer, it uses "this variant of the Leader-Follower pattern": the first waiter becomes the *leader* and waits with a timeout equal to the head's delay, "but other threads await indefinitely"; a `put` that installs a new, earlier head resets the leader and signals a waiter [Src: JDK 25, java.util.concurrent.DelayQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/DelayQueue.java). So the queue never watches a clock: it asks the element for its delay each time it looks, and `getDelay` must compute the remaining time from a clock on every call. The lab uses a `Delayed` whose clock the test moves by hand [Lab: PriorityAndDelayQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PriorityAndDelayQueueTest.java):
+- Before any delay has passed, `poll()` returns `null` while `peek()` shows the earliest element and `size()` is 2.
+- After the test clock moves to the first due time, `poll()` returns that element and only that one.
+- On the real clock, `take` of an element due in 150 ms returns after at least 150 ms.
+- A taker waiting `TIMED_WAITING` for an element due in an hour is woken by the `put` of an element that is already due, and takes that one.
+
+**`SynchronousQueue`: a hand-off with no capacity.** "Each insert operation must wait for a corresponding remove operation by another thread, and vice versa. A synchronous queue does not have any internal capacity, not even a capacity of one." It cannot be peeked or iterated, and "for purposes of other `Collection` methods (for example `contains`), a `SynchronousQueue` acts as an empty collection" [Doc: Java 25 API, SynchronousQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/SynchronousQueue.html). The source implements "extensions of the dual stack and dual queue algorithms" of Scherer and Scott: a waiting `take` leaves a "request" node that the next `put` fulfills, and vice versa, with no lock. The queue is "treated as a Lifo stack in non-fair mode, and a Fifo queue in fair mode", and LIFO "is generally preferable in resource management settings (for example cached thread pools) because of better temporal locality" [Src: JDK 25, java.util.concurrent.SynchronousQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/SynchronousQueue.java). In the lab, `offer` with no taker waiting returns `false` and `remainingCapacity()` is `0`; a producer in `put` is `WAITING` while `size()` is `0`, `isEmpty()` is `true`, `peek()` is `null` and `contains` of its element is `false`, and a `poll` then receives the element and releases the producer; with a taker already waiting, `offer` succeeds [Lab: HandOffQueuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/HandOffQueuesTest.java). `LinkedTransferQueue` (Java 7) generalizes the idea: an unbounded queue whose producers may either `put` and move on or `transfer` and wait until a consumer has received the element [Src: JDK 25, java.util.concurrent.TransferQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/TransferQueue.java). In the lab, `tryTransfer` with no consumer returns `false` and enqueues nothing, and a `transfer` stays `WAITING` until a consumer has taken the element [Lab: HandOffQueuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/HandOffQueuesTest.java).
+
+**Which queues the standard thread pools use.** `Executors.newFixedThreadPool` and `newSingleThreadExecutor` build their `ThreadPoolExecutor` with `new LinkedBlockingQueue<Runnable>()`, the unbounded default, and `newCachedThreadPool` uses a `SynchronousQueue<Runnable>` with up to `Integer.MAX_VALUE` threads [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java). So a fixed pool under overload queues tasks without limit, and a cached pool under overload creates threads without limit; what that means for sizing, rejection and back-pressure in pools is [13](13-concurrency-executors-and-completablefuture.md)'s.
+
+**Producer–consumer, back-pressure and shutdown.** The pattern needs three decisions beyond the queue class:
+- **The bound.** A bounded queue gives *back-pressure*: when consumers fall behind, producers are slowed (`put` waits) or told "no" (`offer` returns `false`), and the overload is visible where it starts. Which of the two depends on the producer. A batch importer can wait; a request thread with a deadline, or an event loop, must not, so it uses `offer` or the timed `offer` and has a policy for "no" (drop and count, reject the request, spill to disk). Back-pressure across services and in pools is [13](13-concurrency-executors-and-completablefuture.md)'s.
+- **Shutdown.** Since a blocking queue has no "close", a consumer stops in one of two ways. With a *poison pill*, the producer side puts one end marker per consumer after the last item; because the queue is FIFO, each consumer drains the items ahead of its pill and then ends, so nothing submitted is lost. With *interruption* ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)), `take` throws `InterruptedException` at once, which stops consumers quickly but leaves queued items behind, so the caller drains them with `drainTo` if they must be saved. Pills fit "finish what you have"; interruption fits "stop now". [Ex12.4](#ex12-4) builds both.
+- **Failures.** A consumer that lets an exception escape dies, and if it was the only one, producers then block forever on the full queue. Each item's failure is caught and recorded, so the consumer lives on.
+
+In the lab, four producers putting 2,500 items each through a queue of capacity 16 to three consumers, followed by three pills, have every item processed exactly once and all three consumers ended within 5 s, in 20 of 20 repetitions. With two pills for three consumers, two consumers end and the third stays `WAITING` in `take` on an empty queue until the test interrupts it. A lone consumer that dies on an exception leaves a producer `WAITING` on a full queue of capacity 2 after three `put`s: one item went to the dead consumer, two fill the queue, and nothing will take again [Lab: PoisonPillWorkersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PoisonPillWorkersTest.java).
+
 ### Code
+
+**Consumers that stop on a poison pill.** The approach: K consumer threads take messages from one bounded queue; a message is either work or a stop marker, and `finish` queues one stop marker per consumer behind the work.
+
+1. The queue holds a small sealed type, `Work(item)` or `Stop()`, so a pill can never be confused with a real item (a magic string or `null` could; `null` is not even allowed).
+2. `submit` is `put`: a producer waits while the queue is full, which is the back-pressure.
+3. Each consumer loops `while (queue.take() instanceof Work<T>(T item))`: the record pattern unpacks work, and a `Stop` ends the loop.
+4. `process` catches the handler's `RuntimeException`, counts it in a `LongAdder` ([§7](#7-contention-longadder-striping-and-false-sharing-contended)) and moves on, so one bad item cannot kill a consumer.
+5. `finish` puts K stop markers and joins the consumers within one shared bound.
+
+```java
+package dev.interview.concurrency.m12.s10;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
+import java.util.stream.IntStream;
+
+// M12 §10: K consumer threads take work from one bounded queue. Producers call submit, which blocks while the queue is
+// full: that wait is the back-pressure. finish() puts one Stop message per consumer behind the queued work, so each
+// consumer drains what was submitted before it and then ends on its own Stop. A handler that throws fails only its
+// item, so one bad item cannot kill a consumer and leave the producers blocked forever.
+public final class PoisonPillWorkers<T> {
+
+    private sealed interface Message<T> permits Work, Stop {}
+
+    private record Work<T>(T item) implements Message<T> {}
+
+    private record Stop<T>() implements Message<T> {}
+
+    private final BlockingQueue<Message<T>> queue;
+    private final Consumer<? super T> handler;
+    private final List<Thread> consumers;
+    private final LongAdder failed = new LongAdder();
+
+    public PoisonPillWorkers(int capacity, int consumerCount, Consumer<? super T> handler) {
+        this.queue = new ArrayBlockingQueue<>(capacity);
+        this.handler = handler;
+        this.consumers = IntStream.range(0, consumerCount)
+                .mapToObj(
+                        i -> Thread.ofPlatform().name("consumer-" + i).daemon().start(this::consume))
+                .toList();
+    }
+
+    // Blocks while the queue is full. Must not be called after finish.
+    public void submit(T item) throws InterruptedException {
+        queue.put(new Work<>(item));
+    }
+
+    // Queues one Stop per consumer and waits, within the bound shared by all of them, for every consumer to end.
+    public boolean finish(Duration bound) throws InterruptedException {
+        for (int i = 0; i < consumers.size(); i++) {
+            queue.put(new Stop<>());
+        }
+        long deadline = System.nanoTime() + bound.toNanos();
+        for (Thread consumer : consumers) {
+            consumer.join(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
+        }
+        return consumers.stream().noneMatch(Thread::isAlive);
+    }
+
+    public long failedCount() {
+        return failed.sum();
+    }
+
+    private void consume() {
+        try {
+            while (queue.take() instanceof Work<T>(T item)) {
+                process(item);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // stopping on interrupt, without draining, is Ex12.4's shutdownNow
+        }
+    }
+
+    private void process(T item) {
+        try {
+            handler.accept(item);
+        } catch (RuntimeException e) {
+            failed.increment(); // the item failed; the consumer lives on
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/PoisonPillWorkers.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/PoisonPillWorkers.java)</sub>
+
+In the lab, 10,000 items from four producers, three consumers and a queue of 16 end with every item processed exactly once and `finish` returning `true`, in 20 of 20 repetitions; a handler that throws on every tenth of 100 items leaves 10 failed and 90 processed, with both consumers still ending on their pills [Lab: PoisonPillWorkersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PoisonPillWorkersTest.java). What this class leaves out on purpose, and [Ex12.4](#ex12-4) adds: stopping now by interruption and returning the undrained items, refusing `submit` after shutdown, and `offer` with a timeout for producers that must not wait.
+
+**A log shipper that drops instead of growing.** The approach: the fix for the problem at the top of the section. Request threads must never wait for the log store, so they use the non-blocking `offer` on a bounded queue; when it is full, the line is dropped and counted, and the counter is the alarm.
+
+1. `log` calls `offer`, which returns `false` at once when the queue is full. A `false` increments `dropped`.
+2. The shipping thread waits for the first line with a timed `poll`, so it wakes up regularly to see whether `close` was called.
+3. It takes the rest of a batch with `drainTo(batch, batchSize - 1)`, which never blocks, and hands the batch to the sink.
+4. `close` sets a `volatile` flag ([11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity)); the thread keeps shipping until the queue is empty, then ends.
+
+```java
+package dev.interview.concurrency.m12.s10;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
+
+// M12 §10: request threads hand log lines to one shipping thread through a bounded queue. Request threads must never
+// wait for the log sink, so log() uses the non-blocking offer: when the queue is full the sink is behind, and the
+// line is dropped and counted instead of queued in memory. The shipping thread waits with a timed poll (so it can
+// notice close()) and then takes the rest of a batch with drainTo, which never blocks.
+public final class LogShipper {
+
+    private static final long POLL_MILLIS = 50;
+
+    private final BlockingQueue<String> lines;
+    private final Consumer<List<String>> sink;
+    private final int batchSize;
+    private final LongAdder dropped = new LongAdder();
+    private final Thread shipper;
+    private volatile boolean closed;
+
+    public LogShipper(int capacity, int batchSize, Consumer<List<String>> sink) {
+        this.lines = new ArrayBlockingQueue<>(capacity);
+        this.sink = sink;
+        this.batchSize = batchSize;
+        this.shipper = Thread.ofPlatform().name("log-shipper").daemon().start(this::shipUntilClosed);
+    }
+
+    // Never blocks. Returns false, and counts the line, when the queue is full or the shipper is closed.
+    public boolean log(String line) {
+        if (closed || !lines.offer(line)) {
+            dropped.increment();
+            return false;
+        }
+        return true;
+    }
+
+    public long droppedCount() {
+        return dropped.sum();
+    }
+
+    public int queuedCount() {
+        return lines.size();
+    }
+
+    // Ships every line accepted before this call, then stops the shipping thread. Returns false if the thread is
+    // still running after the bound (the sink is stuck).
+    public boolean close(Duration bound) throws InterruptedException {
+        closed = true;
+        shipper.join(bound);
+        return !shipper.isAlive();
+    }
+
+    private void shipUntilClosed() {
+        List<String> batch = new ArrayList<>(batchSize);
+        try {
+            while (!closed || !lines.isEmpty()) {
+                String first = lines.poll(POLL_MILLIS, TimeUnit.MILLISECONDS);
+                if (first != null) {
+                    batch.add(first);
+                    lines.drainTo(batch, batchSize - 1);
+                    sink.accept(List.copyOf(batch));
+                    batch.clear();
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // nobody interrupts this thread except to abandon it
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/LogShipper.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/LogShipper.java)</sub>
+
+In the lab, with the sink stuck on its first batch, a request thread logging 1,000 lines finishes without waiting: 100 lines are accepted (the capacity), 900 are dropped and counted, and after the sink recovers the shipped lines are the first batch and those 100, in order. With four threads logging 5,000 lines each into a queue of 64, accepted plus dropped is always 20,000, every accepted line is shipped exactly once, and no batch exceeds 16 lines, in 20 of 20 repetitions [Lab: LogShipperTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/LogShipperTest.java). Whether dropping is acceptable is a business decision: for debug logs and metrics samples it usually is, for audit records or orders it is not, and then the producer must wait or the request must fail ([Q12.26](#q12-26)).
+
+**A `Delayed` element whose delay is computed on every call.** The approach: store the due time, not the delay, and compute `due − now` in `getDelay`, because `DelayQueue` asks again each time it looks at the head.
+
+```java
+package dev.interview.concurrency.m12.s10;
+
+import java.util.concurrent.Delayed;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+
+// M12 §10: a delivery retry that becomes due at a point in time, for a DelayQueue. getDelay is computed from the clock
+// on every call, because the queue asks again each time it looks at the head; a fixed delay captured at creation would
+// never reach zero. The clock is a parameter so tests can move time by hand (production passes System::nanoTime).
+public record RetryAt(String messageId, long dueAtNanos, LongSupplier clock) implements Delayed {
+
+    public static RetryAt after(String messageId, long delayNanos, LongSupplier clock) {
+        return new RetryAt(messageId, clock.getAsLong() + delayNanos, clock);
+    }
+
+    @Override
+    public long getDelay(TimeUnit unit) {
+        return unit.convert(dueAtNanos - clock.getAsLong(), TimeUnit.NANOSECONDS);
+    }
+
+    // Earlier due time first; ties broken by id, so two retries due at the same instant are both kept in order.
+    @Override
+    public int compareTo(Delayed other) {
+        if (other instanceof RetryAt retry) {
+            int byTime = Long.compare(dueAtNanos, retry.dueAtNanos);
+            return byTime != 0 ? byTime : messageId.compareTo(retry.messageId);
+        }
+        return Long.compare(getDelay(TimeUnit.NANOSECONDS), other.getDelay(TimeUnit.NANOSECONDS));
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/RetryAt.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/RetryAt.java)</sub>
+
+The clock is a parameter only so that tests can move time by hand; production code passes `System::nanoTime`, the right clock for delays because its value is "not related to any other notion of system or wall-clock time", so adjusting the wall clock does not move it [Src: JDK 25, java.lang.System](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/System.java). The tie-break on `messageId` keeps two retries due at the same nanosecond in a stable order. The queue holds the retries but runs nothing: some thread must `take` them, and a scheduled executor ([13](13-concurrency-executors-and-completablefuture.md)) is usually the better tool for "run this later".
+
+**Choosing a blocking queue.** The criteria are whether the queue needs a bound, the order consumers must see, and whether a producer may wait.
+
+| Need | Use | Bound | Order | `put` when "full" | Inside |
+|---|---|---|---|---|---|
+| A fixed buffer between producers and consumers, predictable memory | `ArrayBlockingQueue(capacity)` | fixed at construction | FIFO | waits | one lock, two conditions, an array |
+| The same, with producers and consumers rarely contending with each other | `LinkedBlockingQueue(capacity)` | optional, default `Integer.MAX_VALUE` | FIFO | waits (if bounded) | two locks, a node per element |
+| Both ends (work stealing by hand, undo) | `LinkedBlockingDeque(capacity)` | optional, default `Integer.MAX_VALUE` | either end | waits (if bounded) | one lock, nodes |
+| A direct hand-off: the producer waits until a consumer has it | `SynchronousQueue` | none: no capacity at all | LIFO, or FIFO if fair | waits for a taker; `offer` fails without one | dual stack or dual queue, no lock |
+| Most urgent first | `PriorityBlockingQueue` | none | by `Comparable` or `Comparator`; ties unordered | never waits | one lock, a balanced binary heap |
+| Available only after a delay | `DelayQueue` | none | earliest expiry first; only expired ones come out | never waits | one lock, a `PriorityQueue`, a leader thread |
+| Sometimes wait for the consumer, sometimes not | `LinkedTransferQueue` | none | FIFO per producer | `put` never waits; `transfer` waits for a consumer | lock-free nodes (a Michael & Scott variant) |
+
+Bases: [Doc: Java 25 API, ArrayBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ArrayBlockingQueue.html), [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html), [Doc: Java 25 API, LinkedBlockingDeque](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingDeque.html), [Src: JDK 25, java.util.concurrent.SynchronousQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/SynchronousQueue.java), [Src: JDK 25, java.util.concurrent.PriorityBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/PriorityBlockingQueue.java), [Src: JDK 25, java.util.concurrent.DelayQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/DelayQueue.java) and [Src: JDK 25, java.util.concurrent.LinkedTransferQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/LinkedTransferQueue.java), as quoted above. [Q12.25](#q12-25) drills the choice.
+
 ### Failure modes and operations
+
+- **An unbounded queue hiding overload.** `new LinkedBlockingQueue<>()`, `PriorityBlockingQueue`, `DelayQueue` and the queue of a fixed thread pool accept every element, so when consumers slow down the backlog moves into the heap: latency grows by the time an item waits in the queue, then old-generation occupancy climbs, full collections follow, and finally `OutOfMemoryError` [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html) [Doc: Java 25 API, PriorityBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/PriorityBlockingQueue.html). Observability: a queue-size gauge (`size()` on `ArrayBlockingQueue`, `LinkedBlockingQueue`, `LinkedBlockingDeque`, `PriorityBlockingQueue` and `DelayQueue` reads a count, while `LinkedTransferQueue` and [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)'s linked queues traverse their nodes [Src: JDK 25, java.util.concurrent.LinkedBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/LinkedBlockingQueue.java) [Src: JDK 25, java.util.concurrent.LinkedTransferQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/LinkedTransferQueue.java)), the age of the oldest item, and in a heap dump a `LinkedBlockingQueue` dominating millions of `LinkedBlockingQueue$Node`s ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)). Fix: a capacity, and a decision for what happens at the limit.
+- **`put` on a full queue in a thread that must not block.** An event-loop thread, a request thread with a deadline, or a thread holding a lock that consumers need, waits with no timeout; the service stops responding while CPU is idle [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java). Observability: thread dumps with request threads `WAITING` under `ArrayBlockingQueue.put` or `LinkedBlockingQueue.put`, with a "parking to wait for" line ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) reads such a dump). Fix: `offer` or `offer(e, timeout)` with a policy for `false`.
+- **Consumers that die on an exception.** The consumer's `run` lets a parsing error escape, the thread ends with only an uncaught-exception log line, the queue fills, and every producer then waits forever [Lab: PoisonPillWorkersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PoisonPillWorkersTest.java). Observability: fewer consumer threads in a dump than were started, producers `WAITING` in `put`, and the one stack trace in the log. Fix: catch per item and record the failure; supervise consumer threads, or let a pool replace them ([13](13-concurrency-executors-and-completablefuture.md)).
+- **Fewer poison pills than consumers.** A consumer added later, or a pill count computed before a resize, leaves one consumer parked in `take` forever, so shutdown hangs or the JVM cannot exit if the thread is not a daemon [Lab: PoisonPillWorkersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PoisonPillWorkersTest.java). Observability: a shutdown that times out with one consumer `WAITING` in `take`. Fix: send one pill per consumer you actually started, from the same list, and bound the join.
+- **Interrupting consumers and losing the queued items.** `shutdownNow`-style stops end the consumers at once, and whatever was still queued is garbage unless someone drains it [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java). Fix: after the consumers end, `drainTo` a list and persist or report it.
+- **A `Delayed` whose `getDelay` returns a fixed value.** If `getDelay` returns the delay captured at creation instead of computing it from a clock, the element never expires and `take` waits forever, or always expires and comes out at once [Src: JDK 25, java.util.concurrent.DelayQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/DelayQueue.java). A `compareTo` that disagrees with `getDelay` makes the queue wait for the wrong head. Fix: store the due time and compute from `System.nanoTime()`, as `RetryAt` does.
+- **`DelayQueue` used as a scheduler.** It only holds elements; if the thread that takes from it dies or is never started, retries silently never run, and the queue grows [Doc: Java 25 API, DelayQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/DelayQueue.html). Fix: a `ScheduledExecutorService` ([13](13-concurrency-executors-and-completablefuture.md)), which pairs a delay queue with threads that run what comes out.
+- **A `SynchronousQueue` with `offer` and no waiting consumer.** `offer` fails whenever no consumer is waiting at that instant, even if consumers are a millisecond away, so a producer that treats `false` as "overloaded" rejects work on an idle system [Lab: HandOffQueuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/HandOffQueuesTest.java). Fix: `put`, a timed `offer`, or a small bounded queue.
+
+> [!IMPORTANT]
+> **Production scenario: the log shipper that took the service down.** *As the interviewer frames it:* "Our payments API was healthy for a year. During a two-hour outage of our central log store, the API's heap grew steadily, GC pauses got longer, and after about an hour every pod died with `OutOfMemoryError: Java heap space`. Restarted pods died again within the hour. The log store is not even on the request path: request threads hand log lines to a background shipper. What happened, and how do you make sure a logging outage can never take payments down again?"
+> **Reasoning.** "Not on the request path" means "connected through a queue", and the first question is that queue's bound. The shipper was written with `new LinkedBlockingQueue<>()`, whose capacity "if unspecified, is equal to `Integer.MAX_VALUE`", with a node allocated per insertion [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html). In the lab, that queue reports `Integer.MAX_VALUE − 3` remaining after three offers: the bound exists but no heap reaches it [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java). With the store down, the shipper stopped taking, every log line of every request stayed in memory, and the heap filled at the log rate. Restarted pods died on the same schedule because the outage was still on. Evidence: a heap dump (`-XX:+HeapDumpOnOutOfMemoryError`) whose dominator tree puts one `LinkedBlockingQueue` and millions of `LinkedBlockingQueue$Node` and `String` objects at the top ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)); a thread dump with the shipper thread inside the HTTP client's retry loop, not in `take` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)); a GC log whose post-collection old-generation occupancy rises in a straight line from the start of the outage ([09](09-jvm-garbage-collection.md)); and, if anyone exported it, a queue-size gauge rising at the log rate. Fix: a bounded queue sized to what the heap can spare, `offer` without waiting on the request path, and a counter of dropped lines, as `LogShipper` does; in the lab, a stuck sink then costs 100 queued lines and a drop count, and the logging thread never waits [Lab: LogShipperTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/LogShipperTest.java). For lines that must not be lost, such as audit records, dropping is wrong; spill them to local disk, or make the request fail, which is a product decision to take before the outage. Prevention: no unbounded queue anywhere between a request and a dependency; a size gauge and an alert on every in-process queue; dropped-line counters on the dashboard; and a chaos test that stops the log store for longer than the heap can absorb. The same failure inside a thread pool's queue is [13](13-concurrency-executors-and-completablefuture.md)'s, and [Q12.26](#q12-26) is the case where nothing may be dropped.
+
+> [!NOTE]
+> **Version notes.** Java 5: `BlockingQueue`, `ArrayBlockingQueue`, `LinkedBlockingQueue`, `PriorityBlockingQueue`, `DelayQueue`, `SynchronousQueue` and `Delayed` (`@since 1.5`) [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java); before them, each service wrote the `wait`/`notify` buffer of [11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups). Java 6: `BlockingDeque` and `LinkedBlockingDeque` [Doc: Java 25 API, LinkedBlockingDeque](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingDeque.html). Java 7: `TransferQueue` and `LinkedTransferQueue` [Src: JDK 25, java.util.concurrent.TransferQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/TransferQueue.java). Java 21: `SynchronousQueue` still has its own `TransferStack` and `TransferQueue` classes [Src: JDK 21, SynchronousQueue](https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/java/util/concurrent/SynchronousQueue.java). Java 22: it is rebuilt on `LinkedTransferQueue`, with the same API and contract [Changed in Java 22: `SynchronousQueue` extends `LinkedTransferQueue` internally] [Src: JDK 22, SynchronousQueue](https://github.com/openjdk/jdk/blob/jdk-22-ga/src/java.base/share/classes/java/util/concurrent/SynchronousQueue.java). Java 25 (default): behavior as described in this section; a virtual thread ([14](14-concurrency-virtual-threads.md)) that waits in `put` or `take` parks through `LockSupport` like any other `java.util.concurrent` wait ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)).
+
 ### Best practices and anti-patterns
+
+- **Give every queue between producers and consumers a capacity**, because the unbounded default of `LinkedBlockingQueue` (`Integer.MAX_VALUE`) turns any slowdown of the consumers into heap growth instead of a visible signal [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html) [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java).
+- **Choose the insert form by who the producer is: `put` for a producer that may wait, `offer(e, timeout)` for one with a deadline, `offer(e)` for one that must never wait**, and write down what happens on `false`, because the four forms differ only in what they do when the queue is full [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java) [Lab: LogShipperTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/LogShipperTest.java).
+- **Count what you drop or reject, and export the queue size**, because a bounded queue that drops silently replaces an `OutOfMemoryError` with data loss nobody sees (the Production scenario above).
+- **Prefer `ArrayBlockingQueue` for a fixed buffer, and a bounded `LinkedBlockingQueue` when producers and consumers contend heavily**, because the array version allocates nothing per element and the linked one lets a put and a take proceed under separate locks [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java) [Src: JDK 25, java.util.concurrent.LinkedBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/LinkedBlockingQueue.java).
+- **Stop consumers with one pill per started consumer when queued work must finish, and by interruption plus `drainTo` when it must stop now**, because a blocking queue has no close operation and each method loses something different if done halfway [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java) [Lab: PoisonPillWorkersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PoisonPillWorkersTest.java).
+- **Make the pill a value of its own type (a sealed `Stop` record), never `null` or a magic string**, because `null` is rejected by every blocking queue and a magic string can arrive as real data.
+- **Catch per item inside a consumer and record the failure**, because a consumer that dies leaves the producers blocked on a full queue for good [Lab: PoisonPillWorkersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PoisonPillWorkersTest.java).
+- **Use `drainTo` to take a batch after one blocking `take` or timed `poll`**, because it moves everything available under one lock acquisition without blocking, which suits batching to a slow sink [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java).
+- **Pass objects through a blocking queue instead of sharing them by other means**, because the queue's happens-before edge publishes the object safely and the producer can stop touching it after the hand-off ([11 §10](11-concurrency-threads-and-jmm.md#10-safe-publication-final-fields-and-double-checked-locking)) [Doc: java.util.concurrent package summary, Memory Consistency Properties](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html#MemoryVisibility).
+- **Compute `getDelay` from a monotonic clock and keep `compareTo` consistent with it**, because `DelayQueue` asks the element each time and orders by `compareTo` [Src: JDK 25, java.util.concurrent.DelayQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/DelayQueue.java) [Lab: PriorityAndDelayQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PriorityAndDelayQueueTest.java).
+- **Security:** bound every queue that clients can fill (requests per tenant, uploaded jobs, messages per connection), and reject with an error the client sees rather than queueing, because an unbounded queue lets one client exhaust the heap for everyone, and `PriorityBlockingQueue` and `DelayQueue` are unbounded by design ("attempted additions may fail due to resource exhaustion") [Doc: Java 25 API, PriorityBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/PriorityBlockingQueue.html) [Doc: Java 25 API, DelayQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/DelayQueue.html).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M12-10 -->
+
+- **"`LinkedBlockingQueue` is bounded; it is a blocking queue."** Correction: it is "optionally-bounded", and without a capacity argument its capacity is `Integer.MAX_VALUE`, so `put` effectively never blocks [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html) [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java). Why it exists: "blocking" is read as "blocks producers", and the no-argument constructor is the one in most examples, including `Executors.newFixedThreadPool`.
+- **"`SynchronousQueue` holds one element."** Correction: it has "no internal capacity, not even a capacity of one"; `offer` without a waiting consumer fails, and a waiting producer's element is invisible to `size`, `peek` and `contains` [Doc: Java 25 API, SynchronousQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/SynchronousQueue.html) [Lab: HandOffQueuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/HandOffQueuesTest.java). Why it exists: it implements `Queue`, and a queue that never holds anything sounds like a contradiction, so people picture a one-slot buffer.
+- **"`PriorityBlockingQueue.put` can block when the queue is busy or full."** Correction: the queue is unbounded and `put` "will never block"; only `take` waits, and the limit you hit is the heap [Src: JDK 25, java.util.concurrent.PriorityBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/PriorityBlockingQueue.java) [Lab: PriorityAndDelayQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PriorityAndDelayQueueTest.java). Why it exists: every `BlockingQueue` has `put` with `throws InterruptedException` in its signature, so it looks like it may wait.
+- **"Iterating a `PriorityBlockingQueue` gives the elements in priority order."** Correction: the iterator and spliterator promise no order; `take`, `poll` and `drainTo` remove in priority order [Doc: Java 25 API, PriorityBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/PriorityBlockingQueue.html) [Lab: PriorityAndDelayQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PriorityAndDelayQueueTest.java). Why it exists: the same is true of `PriorityQueue`, and in small examples the heap's array order often looks sorted.
+- **"A bigger queue makes the system faster, so set the capacity high to be safe."** Correction: a queue does not add capacity; it stores the backlog. Past the size that absorbs short bursts, a bigger queue only adds waiting time to every item and memory to the heap, and delays the moment producers learn that consumers are behind (the Production scenario above). Why it exists: a queue that rejects work looks like a failure in a dashboard, while a queue that grows looks healthy until it does not.
+- **"`DelayQueue` runs tasks after their delay."** Correction: it only makes elements available; a thread must call `take`, and `peek` and `size` include elements that are not due yet [Doc: Java 25 API, DelayQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/DelayQueue.html) [Lab: PriorityAndDelayQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PriorityAndDelayQueueTest.java). Why it exists: `ScheduledThreadPoolExecutor` is built around a delay queue of its own (its nested `DelayedWorkQueue`) [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java), so the two are described together and the queue gets credit for the threads.
+
+Drilled in [Q12.25](#q12-25) (the family and the choice), [Q12.26](#q12-26) (an unbounded queue in an outage where nothing may be dropped) and [Q12.27](#q12-27) (a clean shutdown); [Ex12.4](#ex12-4) builds the full pipeline. [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) continues with the synchronizers that coordinate threads without passing data.
 
 ## 11. Synchronizers: `CountDownLatch`, `CyclicBarrier`, `Semaphore`, `Phaser` and `Exchanger`
 <!-- TASK: SEC-M12-11 -->
