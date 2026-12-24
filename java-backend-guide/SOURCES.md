@@ -1944,6 +1944,25 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://openjdk.org/jeps/188
 - https://openjdk.org/jeps/471
 - https://openjdk.org/jeps/498
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAccumulator.html
+- https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAccumulator.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/DoubleAdder.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/vm/annotation/Contended.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java
+- https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/lang/Thread.java
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/classFileParser.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/fieldLayoutBuilder.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/flags/jvmFlagConstraintsRuntime.cpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/globalDefinitions_x86.hpp
+- https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/globalDefinitions_aarch64.hpp
+- https://openjdk.org/jeps/142
+- https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf-c2c.txt
 
 ## 17 spring-transactions
 

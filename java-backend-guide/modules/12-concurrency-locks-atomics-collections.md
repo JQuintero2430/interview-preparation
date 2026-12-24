@@ -1789,15 +1789,232 @@ The migration is mechanical: the offset becomes a `static final VarHandle`, and 
 Drilled in [Q12.16](#q12-16); [§7](#7-contention-longadder-striping-and-false-sharing-contended) continues with what happens when many threads update the same or neighbouring variables.
 
 ## 7. Contention: `LongAdder`, striping and false sharing (`@Contended`)
-<!-- TASK: SEC-M12-07 -->
 ### The problem it solves
+
+A checkout service counts its requests in one `static final AtomicLong` that every request thread increments, and keeps per-thread statistics in a shared `long[]` where thread *i* writes only slot *i*. Both are correct: no update is lost ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)). Both stop scaling as cores are added. Every `incrementAndGet` is an atomic read-modify-write of the same eight bytes (one `lock xadd` on x86-64, a CAS that may retry elsewhere, [§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)), so the cores take turns owning them. The array is worse in a way the code does not show: the slots are separate variables, but neighbouring `long`s sit on the same cache line, so threads that never touch each other's data still fight over the line. JEP 142 describes exactly that: "Memory contention occurs when two memory locations that are in use by two different cores end up on the same cache line and at least one of the cores is performing writes" [Doc: JEP 142](https://openjdk.org/jeps/142).
+
+In the lab, on a 4-CPU cloud container (JDK 25.0.5.1, one manual run of three repetitions, 2026-12-24, no JMH), 4 threads × 20 million increments took 2.2–2.5 s on one `AtomicLong` and 0.23–0.27 s on one `LongAdder`; the same work on four adjacent elements of an `AtomicLongArray` took 2.9–3.5 s, and on four elements 128 bytes apart 0.55–0.61 s. These are observations of one machine, not numbers to quote ([10 §4](10-jvm-performance-and-troubleshooting.md#4-microbenchmarking-with-jmh-and-why-naive-timing-lies) says why naive timing lies); the direction is what this section explains. It covers the two remedies, spreading one logical variable over several physical ones (`LongAdder`, `LongAccumulator`, lock striping) and keeping independent variables on separate cache lines (padding and `@Contended`), and how to tell when either is worth its memory.
+
 ### Mental model
+
+Picture a shop with one tally sheet on the counter. Every cashier must walk to the counter, take the sheet, add a mark and put it back; with eight cashiers, most of the time is spent queuing for the sheet, not counting. Give each cashier a pad instead, and add up the pads when the manager asks for the total: marking is instant, and the total costs a walk past every pad. That is a `LongAdder`: a base value plus an array of cells, where contending threads write to different cells and `sum()` adds them all.
+
+False sharing is a second, sneakier queue. The processor does not move single variables between cores; it moves whole cache lines (64 bytes in HotSpot's x86-64 and AArch64 definitions [Src: HotSpot jdk-25-ga, globalDefinitions_x86.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/globalDefinitions_x86.hpp)). Two cashiers with their own pads, but both pads glued to the same clipboard, still pass the clipboard back and forth. Padding puts each pad on its own clipboard.
+
+```mermaid
+flowchart TD
+    A["increment()"] --> B{"cells exist?"}
+    B -- no --> C["CAS base"]
+    C -- success --> D["done"]
+    C -- "failure (contention)" --> E["hash thread to a cell (probe)"]
+    B -- yes --> E
+    E --> F{"cell present?"}
+    F -- no --> G["create cell under the cellsBusy spinlock"]
+    G --> D
+    F -- yes --> H["CAS the cell"]
+    H -- success --> D
+    H -- failure --> I["rehash the probe, or double the table (up to the CPU count)"]
+    I --> E
+    S["sum()"] --> T["base + every cell, read one by one"]
+```
+
+What to notice: writers spread themselves over cells only after a CAS fails, so an uncontended adder costs one CAS on `base` like an `AtomicLong`; readers pay for the spread, because `sum()` reads every cell and is not one atomic snapshot.
+
 ### How it actually works
+
+**Cache lines and coherence, in one paragraph.** Caches keep copies of memory in lines, and a coherence protocol lets many cores hold a line for reading but only one hold it for writing. A core that writes a line another core is using must first take ownership of it, which invalidates the other copies; if both keep writing, the line moves back and forth between their caches on every write. That traffic is what JEP 142 calls memory contention, and it happens whether the two writes are to the same variable (true sharing, the `AtomicLong`) or to different variables on the same line (false sharing, the array slots) [Doc: JEP 142](https://openjdk.org/jeps/142). HotSpot's platform files define `DEFAULT_CACHE_LINE_SIZE` as 64 for both x86 and AArch64, and a default padding of twice that, because "adjacent cache line prefetchers on some hardware may pull two cache lines on access" [Src: HotSpot jdk-25-ga, globalDefinitions_x86.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/globalDefinitions_x86.hpp) [Src: HotSpot jdk-25-ga, globalDefinitions_aarch64.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/globalDefinitions_aarch64.hpp). The Java language itself knows nothing of cache lines: the JLS only promises that "updates to one field or element must not interact with reads or updates of any other field or element" [Doc: JLS §17.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6), so false sharing can slow a program but never change its results.
+
+**`LongAdder` and `Striped64`.** `LongAdder` (`@since 1.8`) extends the package-private `Striped64`, which holds a `volatile long base`, a lazily created `volatile Cell[] cells`, and a `volatile int cellsBusy` spinlock [Src: JDK 25, java.util.concurrent.atomic.Striped64](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java). `add(x)` first tries a CAS on `base`; only if the cells exist or that CAS fails does it pick a cell with the thread's probe (a per-thread hash kept for `ThreadLocalRandom`; the source's comment says "for the current carrier thread", so virtual threads share their carrier's probe) and CAS that cell; if the cell is missing or its CAS fails, the slow path `longAccumulate` takes over [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java). The class comment states the growth policy: "Upon first contention (a failed CAS on base update), the table is initialized to size 2. The table size is doubled upon further contention until reaching the nearest power of two greater than or equal to the number of CPUS"; a thread that collides at full size gets a new probe ("Marsaglia XorShift") instead of a bigger table, and cells are never removed, even when the threads that used them have ended [Src: JDK 25, java.util.concurrent.atomic.Striped64](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java). Each `Cell` is a `volatile long` updated with `weakCompareAndSetRelease` through a `VarHandle` ([§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)), and the class is annotated `@jdk.internal.vm.annotation.Contended`, because "Atomic objects residing in arrays will tend to be placed adjacent to each other, and so will most often share cache lines (with a huge negative performance impact) without this precaution" [Src: JDK 25, java.util.concurrent.atomic.Striped64](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java) [Lab: JdkContendedUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/JdkContendedUsageTest.java). In the lab, a `Cell`'s `value` field sat at offset 144 on a default JVM, after 128 bytes of padding (the test asserts at least the padding width) [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java): with at most one cell per CPU rounded up to a power of two, a contended adder on a 64-CPU host can hold 64 such cells, which is the "higher space consumption" the Javadoc trades for throughput.
+
+**Reading an adder.** `sum()` is `base` plus every non-null cell, read one after another without a lock. Its Javadoc says: "The returned value is NOT an atomic snapshot; invocation in the absence of concurrent updates returns an accurate result, but concurrent updates that occur while the sum is being calculated might not be incorporated" [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html). After the writers are joined, the sum is exact: 8 threads × 10,000 increments read 80,000 in 20 of 20 repetitions [Lab: LongAdderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/LongAdderTest.java). `reset()` "is only effective if there are no concurrent updates", and `sumThenReset()` under concurrent updates is "not guaranteed to be the final value occurring before the reset", so a scraper that reads-and-resets a live adder can lose or double-count a few increments at the boundary [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java). There is no `incrementAndGet` and no `compareAndSet`: an adder cannot tell a thread what value its own update produced. It extends `Number` but deliberately does not define `equals`, `hashCode` or `compareTo`; two adders with the same sum are not equal [Lab: LongAdderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/LongAdderTest.java).
+
+**`LongAccumulator` and the double variants.** `LongAccumulator(LongBinaryOperator, long identity)` generalizes the adder to any function: the Javadoc's example of a running maximum is `Long::max` with `Long.MIN_VALUE` as the identity, and `new LongAdder()` "is equivalent to `new LongAccumulator((x, y) -> x + y, 0L)`" [Doc: Java 25 API, LongAccumulator](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAccumulator.html) [Lab: LongAdderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/LongAdderTest.java). The contract is strict: "The order of accumulation within or across threads is not guaranteed and cannot be depended upon", the function "should be side-effect-free, since it may be re-applied when attempted updates fail due to contention", and it "should be associative and commutative" for predictable results [Doc: Java 25 API, LongAccumulator](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAccumulator.html). `accumulate` skips the CAS when the function returns the value already stored, so a maximum that rarely changes writes rarely [Src: JDK 25, java.util.concurrent.atomic.LongAccumulator](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAccumulator.java). `get()` has the same non-snapshot caveat as `sum()`, and `getThenReset()` returns to the identity [Lab: LongAdderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/LongAdderTest.java). `DoubleAdder` and `DoubleAccumulator` add a numeric caveat: because the order of accumulation is not fixed and "floating-point arithmetic is not strictly associative", `sum()` "need not be identical to the value that would be obtained in a sequential series of updates" [Src: JDK 25, java.util.concurrent.atomic.DoubleAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/DoubleAdder.java).
+
+**Striping as a general technique.** The adder is one case of a broader idea: split one hot variable or lock into *N* independent stripes chosen by hash, so that unrelated operations rarely meet. `ConcurrentHashMap` uses it twice: it locks only the first node of the bin it changes (the internals are [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)), and it counts its mappings with a `baseCount` plus an array of `@Contended` `CounterCell`s "adapted from LongAdder and Striped64", so `size()` and `mappingCount()` add them up the same way and `mappingCount()` is documented as "an estimate" under concurrent changes [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java) [Lab: JdkContendedUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/JdkContendedUsageTest.java). In application code the common form is a fixed array of locks indexed by a key's hash, the answer to [02 §8](02-java-equality-immutability-records.md#8-value-based-classes-and-identity)'s per-id lock map that grows without bound: the memory is fixed, the same key always gets the same lock, and two keys share a lock only when they fall into the same stripe (Code below). Striping trades exactness of whole-structure operations for throughput: anything that needs all stripes at once (a consistent total, a global lock) must visit or lock every stripe.
+
+**False sharing and padding.** JEP 142 (Java 8) added a way to ask HotSpot to pad a field "before and after" so that "no other field (or other object) can end up on the same cache line" [Doc: JEP 142](https://openjdk.org/jeps/142). The annotation is `jdk.internal.vm.annotation.Contended`, in a package `java.base` does not export [Lab: JdkContendedUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/JdkContendedUsageTest.java); its Javadoc defines *contention groups*: fields with the same tag are isolated from other groups but not from each other, a field without a tag gets its own anonymous group, a class-level annotation puts all unannotated fields into one group, and the effects add "significant space overhead" [Src: JDK 25, jdk.internal.vm.annotation.Contended](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/vm/annotation/Contended.java). HotSpot honors it only when three product flags allow: `EnableContended` (default `true`), `RestrictContended` (default `true`, "Restrict @Contended to trusted classes") and `ContendedPaddingWidth` (default 128, range 0–8192) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp). The class file parser ignores the annotation unless the class is "privileged", meaning loaded by the boot or platform loader (or otherwise allowed VM annotations), or `RestrictContended` is off [Src: HotSpot jdk-25-ga, classFileParser.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/classFileParser.cpp). The field layout builder then inserts a padding block of `ContendedPaddingWidth` bytes before each contention group and after the last one, and ignores the annotation on static fields [Src: HotSpot jdk-25-ga, fieldLayoutBuilder.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/fieldLayoutBuilder.cpp).
+
+The lab measures all of it with field offsets in a child JVM [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java):
+- An application class with `@Contended("g") long a, b`, `@Contended long c` and a plain `long d` is laid out as four longs 8 bytes apart by default: the annotation is silently ignored.
+- With `-XX:-RestrictContended`, `a` and `b` stay adjacent (same group), while `c` and `d` are each at least 128 bytes from the group; a class-level `@Contended` moves the whole field block past 128 bytes of padding.
+- `-XX:ContendedPaddingWidth=256` widens the gap to at least 256 bytes; `-XX:ContendedPaddingWidth=100` stops the JVM at startup with `ContendedPaddingWidth (100) must be a multiple of 8` [Src: HotSpot jdk-25-ga, jvmFlagConstraintsRuntime.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/flags/jvmFlagConstraintsRuntime.cpp).
+- `-XX:-EnableContended` did not unpad the JDK's own `Striped64.Cell` on a default JVM: the class came from the default CDS archive ([10 §3](10-jvm-performance-and-troubleshooting.md#3-warm-up-and-start-up-class-data-sharing-and-the-ahead-of-time-cache)) with its archived layout. Only with `-Xshare:off` did `value` move to offset 16.
+
+**Hand padding.** Before JEP 142, and still in libraries that cannot use an internal annotation, padding is written by hand: seven unused `long` fields around the hot one. The JVMS does not fix field order, and HotSpot chooses its own: in the lab, a class declaring `volatile int a`, then `long p1` to `p7`, then `volatile int b` had `a` at offset 12, in the gap after the 12-byte header and *before* the longs, and `b` at 72, so the two hot fields ended 60 bytes apart, close enough to share a 64-byte line (the test asserts that `a` precedes the longs and that the gap is under 64 bytes) [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java). Hand padding also protects only the fields inside one object: the object's neighbours in the heap are whatever the allocator put there ([08 §3](08-jvm-memory-and-class-loading.md#3-allocation-tlabs-escape-analysis-and-scalar-replacement) for TLABs).
+
+**Where the JDK uses `@Contended` on Java 25.** In `java.base`, on `Striped64.Cell` and `ConcurrentHashMap.CounterCell` [Src: JDK 25, java.util.concurrent.atomic.Striped64](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java) [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java). Java 8's `Thread` also annotated its `ThreadLocalRandom` seed and probe fields with `@sun.misc.Contended("tlr")` [Src: jdk8u, Thread](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/lang/Thread.java); on Java 25 those fields carry no annotation [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java) [Lab: JdkContendedUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/JdkContendedUsageTest.java).
+
 ### Code
+
+**Request statistics with adders.** The approach: a metrics holder that every request thread writes and a scraper reads now and then, so writes must not contend and reads may be slightly behind.
+
+1. Counts and sums are `LongAdder`s: `increment()` and `add(x)` spread over cells under contention.
+2. The maximum is a `LongAccumulator` with `Long::max`; latencies are never negative, so `0` is a valid identity and an empty snapshot reads 0.
+3. `snapshot()` reads each value separately; the record documents that the three numbers are not one atomic view.
+
+```java
+package dev.interview.concurrency.m12.s07;
+
+import java.util.concurrent.atomic.LongAccumulator;
+import java.util.concurrent.atomic.LongAdder;
+
+// M12 §7: request statistics written by every request thread and read by a metrics scraper a few times a minute.
+// Counts and sums are LongAdders, the maximum is a LongAccumulator, so concurrent writers spread their updates over
+// cells instead of retrying a CAS on one shared variable.
+public final class RequestStats {
+
+    private final LongAdder requests = new LongAdder();
+    private final LongAdder totalMicros = new LongAdder();
+    // Latencies are never negative, so 0 is an identity for max over them.
+    private final LongAccumulator maxMicros = new LongAccumulator(Long::max, 0L);
+
+    public void record(long latencyMicros) {
+        requests.increment();
+        totalMicros.add(latencyMicros);
+        maxMicros.accumulate(latencyMicros);
+    }
+
+    // Each value is read separately, so under concurrent writes the three numbers need not describe the same set of
+    // requests. That is acceptable for statistics; it is not acceptable for an invariant.
+    public Snapshot snapshot() {
+        return new Snapshot(requests.sum(), totalMicros.sum(), maxMicros.get());
+    }
+
+    public record Snapshot(long requests, long totalMicros, long maxMicros) {}
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s07/RequestStats.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s07/RequestStats.java)</sub>
+
+Eight threads recording latencies 1 to 8,000 once each leave exactly 8,000 requests, a total of 32,004,000 and a maximum of 8,000 after they are joined, in 20 of 20 repetitions [Lab: RequestStatsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/RequestStatsTest.java). A scrape *during* the run may see a count that includes a request whose latency is not yet in the total. In a Spring Boot service, the same job is usually done by a Micrometer counter or timer, which is [44](44-observability-logging-metrics-slos.md)'s.
+
+**Per-key locking with striped locks.** The approach: a fixed power-of-two array of `ReentrantLock`s, indexed by the key's spread hash, so memory stays bounded however many keys exist.
+
+1. Round the requested stripe count up to a power of two, so `hash & (n - 1)` selects a stripe.
+2. Spread the high bits of `hashCode` into the low ones, as `HashMap` does ([04 §3](04-java-collections-internals.md#3-hashmap-internals)), because the mask keeps only the low bits.
+3. `withLock` uses the `lock()` → `try` → `finally unlock()` idiom of [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized).
+
+```java
+package dev.interview.concurrency.m12.s07;
+
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
+
+// M12 §7: lock striping for per-key locking. A fixed array of locks is shared by an unbounded set of keys: each key
+// maps to one stripe by its hash, so operations on the same key always serialize, operations on keys of different
+// stripes run in parallel, and no lock is ever created or removed per key.
+public final class StripedLocks {
+
+    private final ReentrantLock[] stripes;
+
+    public StripedLocks(int minimumStripes) {
+        if (minimumStripes < 1 || minimumStripes > 1 << 16) {
+            throw new IllegalArgumentException("stripes must be between 1 and 65536: " + minimumStripes);
+        }
+        int size = Integer.highestOneBit(minimumStripes - 1) << 1;
+        stripes = new ReentrantLock[Math.max(1, size)];
+        for (int i = 0; i < stripes.length; i++) {
+            stripes[i] = new ReentrantLock();
+        }
+    }
+
+    public int stripes() {
+        return stripes.length;
+    }
+
+    public ReentrantLock lockFor(Object key) {
+        return stripes[indexFor(key)];
+    }
+
+    public <T> T withLock(Object key, Supplier<T> action) {
+        ReentrantLock lock = lockFor(key);
+        lock.lock();
+        try {
+            return action.get();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // Spreads the high bits into the low ones (as HashMap does), because the mask keeps only the low bits.
+    private int indexFor(Object key) {
+        int h = key.hashCode();
+        return (h ^ (h >>> 16)) & (stripes.length - 1);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s07/StripedLocks.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s07/StripedLocks.java)</sub>
+
+With 4 stripes for 32 keys, 8 threads making 4,000 updates each to plain `long` counters, each under its key's stripe, leave exactly 1,000 in every counter in 20 of 20 repetitions; equal keys that are different `String` objects get the same lock [Lab: StripedLocksTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/StripedLocksTest.java). Two rules come with striping: never hold two stripes at once without a global order ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)), because two keys may hash to stripes in either order; and size the array for the expected parallelism, not the number of keys. For a per-key *value*, `ConcurrentHashMap.compute` usually removes the need for an explicit lock ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)).
+
+**Seeing `@Contended` take effect.** The approach: compile a probe class that uses the internal annotation (it needs `--add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED` to compile and `jdk.internal.misc.Unsafe.objectFieldOffset` to print offsets), then run it in child JVMs with different flags.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java
+    @Test
+    @DisplayName("M12 §7 · @Contended pads fields only with -XX:-RestrictContended")
+    void paddingNeedsTheFlag() throws Exception {
+        assumeSupportedPlatform();
+
+        Map<String, Long> restricted = offsets(List.of(), "LayoutProbe$Grouped", "a", "b", "c", "d");
+        Map<String, Long> unrestricted =
+                offsets(List.of("-XX:-RestrictContended"), "LayoutProbe$Grouped", "a", "b", "c", "d");
+        long width = unrestricted.get("width");
+
+        // Restricted (the default): the annotation on an application class is ignored; four longs, 8 bytes apart.
+        assertThat(restricted.get("width")).isEqualTo(128);
+        assertThat(restricted.get("b") - restricted.get("a")).isEqualTo(8);
+        assertThat(restricted.get("c") - restricted.get("b")).isEqualTo(8);
+        assertThat(restricted.get("d") - restricted.get("c")).isEqualTo(8);
+        // Unrestricted: a and b share group "g" and stay adjacent; c, in its own group, and the plain d are at least
+        // a padding width away from the group.
+        assertThat(unrestricted.get("b") - unrestricted.get("a")).isEqualTo(8);
+        assertThat(unrestricted.get("c") - (unrestricted.get("b") + 8)).isGreaterThanOrEqualTo(width);
+        assertThat(unrestricted.get("a") - (unrestricted.get("d") + 8)).isGreaterThanOrEqualTo(width);
+    }
+```
+
+The probe's `Grouped` class declares `@Contended("g") volatile long a`, `@Contended("g") volatile long b`, `@Contended volatile long c` and `volatile long d`. On the default JVM nothing in the output reveals that the annotation was ignored: no warning is printed.
+
 ### Failure modes and operations
+
+- **A global counter that stops scaling.** A single `AtomicLong`, a `synchronized` counter or one `ConcurrentHashMap` key updated by every request makes all cores serialize on one cache line; throughput flattens or falls as cores or threads are added, and CPU stays high because no thread parks: each stalls on the line inside its `lock xadd` [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad), or retries a failed CAS in `updateAndGet`-style loops ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)). Observability: a CPU profile with samples in `incrementAndGet` or `getAndAddLong` (an `Unsafe` intrinsic, so the frame may be inlined into its caller; [10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)); for a lock, JFR `jdk.JavaMonitorEnter` or `jdk.ThreadPark` events on one address ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). Fix: `LongAdder` for statistics, striping for locks [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html).
+- **False sharing, which no Java tool names.** Independent per-thread slots, adjacent `AtomicLong`s in an array, or two hot fields of one object written by different threads contend exactly like one variable, with no lock and no failed CAS in sight [Doc: JEP 142](https://openjdk.org/jeps/142). A profiler shows time in plain stores or loads that look trivial. The tool that sees it is a hardware-counter one: on Linux, `perf c2c` ("Cache To Cache") "allows you to track down the cacheline contentions", using load-latency and store events on Intel, IBS on AMD (not supported on Zen3) and SPE on Arm64 [Doc: Linux perf-c2c(1)](https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf-c2c.txt); it needs access to the host's performance counters, which containers often do not grant.
+- **An adder used for control.** Code that checks `adder.sum() < limit` before admitting a request, or uses an adder as an ID source, gets values that are not snapshots and no per-update result [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html). The limit is exceeded under load by roughly the number of in-flight requests. Use an `AtomicLong` with `compareAndSet` or a `Semaphore` ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)) for admission, and an `AtomicLong` for sequence numbers.
+- **Memory growth.** Each contended adder grows to as many padded cells as the next power of two at or above the CPU count, and keeps them [Src: JDK 25, java.util.concurrent.atomic.Striped64](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java); each cell's field sits 128 bytes into its object by default [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java). One adder per metric is cheap; one adder per user, per URL or per map key in a `ConcurrentHashMap<String, LongAdder>` with unbounded keys multiplies that by the key count. Observability: a heap histogram with many `Striped64$Cell` instances ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)).
+- **Read-and-reset at scrape time.** `sumThenReset()` on an adder that is still being written can drop or double-count updates at the reset boundary [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java). Prefer cumulative counters that the metrics backend differentiates over time.
+- **Padding that is silently not there.** `@Contended` in application code does nothing unless the JVM runs with `-XX:-RestrictContended`, and nothing tells you [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java). Deployment: the flag is a JVM option, so it must be in every launch configuration (container entrypoint, `JAVA_TOOL_OPTIONS`), and a layout check like the lab's belongs in the test suite if performance depends on it. Hand padding fails just as silently when HotSpot reorders fields.
+
+> [!IMPORTANT]
+> **Production scenario: adding cores made the service slower.** *As the interviewer frames it:* "Our pricing API ran on 8-core instances. To cut latency we moved it to 64-core instances with the same JVM settings. Throughput per instance went up by about 20% instead of 8×, CPU is at 90%, and p99 latency got worse. GC logs are clean and there is no I/O wait."
+> **Reasoning.** High CPU with flat throughput and no GC or I/O points at threads that are busy but not making progress: spinning, retrying or stalling on memory. A CPU profile ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)) shows a large share of samples in a request-metrics class: a `static final AtomicLong` request counter and a `long[] latencyByThread` indexed by a worker number. The counter is true sharing: 64 cores run an atomic add on one variable, and each must own its cache line in turn ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem); [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad)). The array is false sharing: eight neighbouring slots share each 64-byte line, so "independent" writes contend [Doc: JEP 142](https://openjdk.org/jeps/142). On 8 cores both effects were small; contention grows with the number of cores writing. If the platform allows it, `perf c2c` on the host confirms the hot cache lines [Doc: Linux perf-c2c(1)](https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf-c2c.txt). Fix: `LongAdder` for the counter and the sums and `LongAccumulator` for the maximum (the `RequestStats` class above; [Lab: RequestStatsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/RequestStatsTest.java)), which pad their cells with `@Contended` inside the JDK; or the metrics library's own counters. Prevention: a load test at the production core count before a vertical scale-up, and a review rule that shared mutable counters on the request path are adders or metrics-library meters.
+
+> [!NOTE]
+> **Framework vs language.** JDK vs HotSpot: *the JLS* knows nothing of cache lines and guarantees only that separate fields and array elements do not interfere [Doc: JLS §17.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6); false sharing is therefore never a correctness question in Java. *The JDK library* defines `LongAdder`, `LongAccumulator` and their contracts (not a snapshot, order of accumulation unspecified) in Javadoc [Doc: Java 25 API, LongAccumulator](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAccumulator.html). *HotSpot* decides field layout, and `@Contended` is a HotSpot layout directive carried by a JDK-internal annotation, enabled for the JDK's own classes and for others only behind `-XX:-RestrictContended` [Src: HotSpot jdk-25-ga, classFileParser.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/classFileParser.cpp); it is not a Java language feature, and another JVM may ignore it. *Spring* adds nothing here; Micrometer's meters are [44](44-observability-logging-metrics-slos.md)'s.
+
+> [!NOTE]
+> **Version notes.** Java 7 and earlier: no `LongAdder`, `LongAccumulator`, `DoubleAdder` or `DoubleAccumulator` in the JDK (all `@since 1.8`) [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java) [Doc: JEP 155](https://openjdk.org/jeps/155). Java 8: adders and accumulators added [Final since Java 8, JEP 155]; `@Contended` support added to HotSpot [Final since Java 8, JEP 142] [Doc: JEP 142](https://openjdk.org/jeps/142), with the annotation at `sun.misc.Contended` (used on `Thread`'s `ThreadLocalRandom` fields) [Src: jdk8u, Thread](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/lang/Thread.java). Java 25 (default): the annotation is `jdk.internal.vm.annotation.Contended`, not exported [Lab: JdkContendedUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/JdkContendedUsageTest.java), so code compiled against `sun.misc.Contended` needs changing, and application use still needs both `--add-exports` at compile time and `-XX:-RestrictContended` at run time [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java).
+
 ### Best practices and anti-patterns
+
+- **Use `LongAdder` for counters and sums that many threads write and few read (request counts, bytes served, cache hits)**, because under contention it spreads writes over padded cells, and the Javadoc recommends it over `AtomicLong` for "collecting statistics, not for fine-grained synchronization control" [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html).
+- **Keep `AtomicLong` for sequence numbers, CAS-based logic and any value a thread must read right after its own update**, because an adder has no `incrementAndGet`, no `compareAndSet`, and a `sum()` that is not a snapshot [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java).
+- **Give a `LongAccumulator` only associative, commutative, side-effect-free functions and a true identity**, because the order of application is unspecified and the function may be re-applied after a failed CAS [Doc: Java 25 API, LongAccumulator](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAccumulator.html).
+- **Use `ConcurrentHashMap<K, LongAdder>` with `computeIfAbsent(key, k -> new LongAdder()).increment()` for a frequency map with a bounded key set**, because it is the Javadoc's own idiom, but bound the keys, because every contended adder keeps its cells [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html).
+- **Stripe locks with a fixed power-of-two array instead of a per-key lock map**, because memory stays bounded and equal keys always share a lock [Lab: StripedLocksTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/StripedLocksTest.java); and never take two stripes without a global order, because two keys can map to stripes in either order ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)).
+- **Give each thread's hot data its own object, or space array slots at least 128 bytes apart, before reaching for padding annotations**, because separate per-thread objects are rarely adjacent, while neighbouring array elements share lines; and 128 is HotSpot's own default padding [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp).
+- **Do not rely on hand padding, and use `@Contended` outside the JDK only with a measured gain and a test that checks the layout**, because HotSpot reorders fields and ignores the annotation by default, both without any message [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java).
+- **Measure contention with JMH at the production core count before and after a change** ([10 §4](10-jvm-performance-and-troubleshooting.md#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)), because contention effects scale with the number of writing cores and a laptop with 4 cores hides them.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M12-07 -->
+
+- **"`LongAdder` is always better than `AtomicLong`."** Correction: without contention the two behave alike (the adder does one CAS on `base`), and the adder costs more memory once contended and gives up exact reads, per-update results and `compareAndSet` [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html). Why it exists: benchmarks of hot counters show the adder an order of magnitude faster, as the lab observation above did, and that result gets generalized to every use of a counter.
+- **"`sum()` gives the exact count at that moment."** Correction: it adds the cells one at a time without a lock and "is NOT an atomic snapshot"; it is exact only when no update runs concurrently [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html). Why it exists: `AtomicLong.get()` is exact, and the two classes look interchangeable.
+- **"`@Contended` works in my code."** Correction: for classes outside the boot and platform loaders HotSpot ignores it unless the JVM runs with `-XX:-RestrictContended`, and the annotation is not even exported, so compiling against it needs `--add-exports` [Src: HotSpot jdk-25-ga, classFileParser.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/classFileParser.cpp) [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java). Why it exists: articles about `LongAdder`'s internals show the JDK using it, and the JDK's classes are the trusted ones.
+- **"False sharing is a correctness bug."** Correction: the JLS forbids word tearing, so writes to adjacent fields or elements never corrupt each other; false sharing costs only time [Doc: JLS §17.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6). Why it exists: it appears next to races and visibility bugs in every concurrency talk, and its fix (padding) looks like a correctness fix.
+- **"Padding by adding seven `long` fields is reliable."** Correction: the field order is HotSpot's choice; in the lab an `int` declared before seven padding longs was placed in the header gap, ahead of them, and ended 60 bytes from the other hot `int` [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java). Once true: older JVMs and libraries relied on layouts that kept declaration order more often, and libraries still use class-hierarchy padding tricks for that reason. Now: verify the layout on the JVM you run, or use the JDK's padded classes. Why it exists: 7 × 8 = 56 plus the field is 64, the cache line size, and the arithmetic looks convincing.
+- **"`-XX:-EnableContended` removes the padding from `LongAdder`."** Correction: in the lab, the JDK's `Striped64.Cell` kept its padded layout on a default JVM, because it was loaded from the CDS archive with the layout it was archived with; only `-Xshare:off` let the flag change it [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java). Why it exists: the flag's description, "Enable @Contended annotation support" [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp), says nothing about archived classes.
+
+Drilled in [Q12.17](#q12-17) and [Q12.18](#q12-18); [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes) shows the same striping inside `ConcurrentHashMap`.
 
 ## 8. `ConcurrentHashMap` internals, and what a plain `HashMap` does under concurrent writes
 <!-- TASK: SEC-M12-08 -->
