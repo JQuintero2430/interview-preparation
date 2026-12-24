@@ -2243,15 +2243,300 @@ Sixteen threads released together by one barrier load `sku-1` once and share one
 Drilled in [Q12.19](#q12-19), [Q12.20](#q12-20), [Q12.21](#q12-21), [Q12.22](#q12-22) and [Q12.23](#q12-23); [Exercise 12.3](#ex12-3) builds a memoizer that loads outside the bin lock, and [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues) covers the other concurrent collections.
 
 ## 9. Copy-on-write collections, concurrent skip lists and non-blocking queues
-<!-- TASK: SEC-M12-09 -->
 ### The problem it solves
+
+A notification service has a small in-process event bus. Its listeners live in an `ArrayList`: request threads call `publish`, which loops over the list, and a configuration watcher adds and removes listeners at runtime when a tenant turns a feature on or off. Most days nothing happens. A few times a week the logs show a `ConcurrentModificationException` thrown from `publish`, and after some config changes one listener stops getting events with no error at all. [04 §7](04-java-collections-internals.md#7-iterators-fail-fast-weakly-consistent-and-snapshot) and [Q04.26](04-java-collections-internals.md#q04-26) showed the single-threaded version of this bug, where a listener removes itself during the loop. Here the change comes from another thread, so the loop also reads plain fields that another thread is writing, which is a data race ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). The first fix tried is `Collections.synchronizedList(new ArrayList<>())`, and the exception still appears, because the wrapper does not lock a for-each loop. The second is `synchronized (listeners)` around the whole `publish` call, which works, but now every event of every request thread waits for one lock, and one slow listener stalls them all. What this bus needs is a list that readers can loop over without a lock while a rare writer changes it: a copy-on-write list.
+
+This section covers the concurrent collections other than `ConcurrentHashMap` ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)) and the blocking queues ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)): copy-on-write lists and sets, the synchronized wrappers and when they are enough, the concurrent sorted map and set built on skip lists, and the lock-free queue and deque. Each one fits one access pattern and fails badly outside it, so the section ends with a table for choosing.
+
 ### Mental model
+
+Each collection here matches a different way of sharing a document:
+- **Copy-on-write is a notice board with printed sheets.** Anyone reads the sheet that is pinned up, without asking. To change it, an editor (one at a time) prints a whole new sheet with the change and pins it over the old one. Someone who is halfway through reading the old sheet keeps reading it to the end. Reading is free; every edit costs a full reprint.
+- **A synchronized wrapper is a reading room with one key.** Every single visit, to read one line or to write one, takes the key. Reading the whole document line by line is many visits, unless the reader keeps the key for the whole time.
+- **A skip list is a sorted line of people with express lanes.** Everyone stands in key order on the ground floor. A quarter of them also hold a sign on a higher floor, and fewer still on the floors above, so a search walks the top floor until it would overshoot, then drops down a floor. A newcomer squeezes into the line by changing one neighbor's "next" link, with a compare-and-set.
+- **A non-blocking queue is a line where you join by grabbing the spot behind the last person.** If someone else grabbed it first, you look again and grab the next one. Nobody waits for a clerk, and if the line is empty you are told so at once.
+
+```mermaid
+flowchart LR
+    subgraph writer["add(e): one writer at a time"]
+        W1["synchronized (lock)"] --> W2["es = getArray()"]
+        W2 --> W3["copy = Arrays.copyOf(es, n + 1)"]
+        W3 --> W4["copy[n] = e"]
+        W4 --> W5["setArray(copy): volatile write"]
+    end
+    subgraph readers["get, iterator, for-each: any number, no lock"]
+        R1["es = getArray(): volatile read"] --> R2["walk es, which never changes"]
+    end
+    W5 -. "later reads see the new array" .-> R1
+```
+
+What to notice: the writer never changes an array that a reader may hold. It builds a new one and publishes it with one volatile write, so a reader always walks one complete version, old or new, and never a half-made one.
+
 ### How it actually works
+
+**Copy-on-write: one volatile array, replaced on every write.** `CopyOnWriteArrayList` has two fields that matter: `private transient volatile Object[] array` and `final transient Object lock`. Every mutator runs inside `synchronized (lock)`, reads the current array, makes a copy with the change (`add` uses `Arrays.copyOf(es, len + 1)` and stores the new element in the last slot), and stores the copy with `setArray`, a volatile write. Reads (`get`, `size`, `contains`, `iterator`) call `getArray()`, a volatile read, and take no lock. `set` stores the array even when the element did not change, with the comment "Ensure volatile write semantics even when oldvalue == element" [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java). That volatile write and read are what give the class its documented happens-before edge: actions in a thread before it places an object into the list happen-before actions after another thread accesses or removes that element [Doc: Java 25 API, CopyOnWriteArrayList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CopyOnWriteArrayList.html) ([11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity) explains the edge). In the lab, one `add` to a list of 100,000 elements allocates at least 400,004 bytes (a new array of 100,001 references), while an `add` to an `ArrayList` with spare capacity allocates no array [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java). The same shape, a `volatile` reference to an immutable snapshot replaced by a writer, is the hand-rolled copy-on-write of [11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity) and [§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads); this class packages it as a `List`.
+
+**Snapshot iterators.** `iterator()` captures the array at that moment: "This array never changes during the lifetime of the iterator, so interference is impossible and the iterator is guaranteed not to throw `ConcurrentModificationException`. The iterator will not reflect additions, removals, or changes to the list since the iterator was created." Its `remove`, `set` and `add` "throw `UnsupportedOperationException`" [Doc: Java 25 API, CopyOnWriteArrayList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CopyOnWriteArrayList.html). In the lab, an iterator created over `[a, b, c]` still yields `a, b, c` after the list gains `d`, loses `a` and has its first element replaced, and all three iterator mutators throw, while `removeIf` on the list itself works. Four threads appending 500 elements each while a fifth thread copies the list 200 times: every copy is a prefix of the final 2,000-element list, in 20 of 20 repetitions [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java). A prefix is exactly what "a complete earlier version" means for a list that only grows at the end. The iterator kinds side by side (fail-fast, weakly consistent, snapshot) are [Q04.25](04-java-collections-internals.md#q04-25), with why "fail-safe" is a misleading name for the last two.
+
+**Atomic operations, and the set built on the list.** Each method is atomic on its own because it runs under the one lock. `addIfAbsent(e)` searches a snapshot without the lock, then takes the lock and searches again only the part that changed since the snapshot, before appending [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java). `CopyOnWriteArraySet` is a `Set` "that uses an internal `CopyOnWriteArrayList` for all of its operations", and its `add` is that list's `addIfAbsent`. So `contains` and `add` are linear searches, and the class is "best suited for applications in which set sizes generally stay small, read-only operations vastly outnumber mutative operations" [Src: JDK 25, java.util.concurrent.CopyOnWriteArraySet](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArraySet.java). In the lab, eight threads adding the same 100 values leave exactly 100, in 20 of 20 repetitions [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java). As with `ConcurrentHashMap`, two calls in a row are not atomic together: `if (!list.contains(x)) list.add(x)` is check-then-act, and `addIfAbsent` is the one-call version. Unlike the other collections in this section, the list "permits all elements, including `null`" [Doc: Java 25 API, CopyOnWriteArrayList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CopyOnWriteArrayList.html), which the lab confirms [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java).
+
+**What copy-on-write costs.** The class Javadoc is blunt: copying on every write "is ordinarily too costly, but may be *more* efficient than alternatives when traversal operations vastly outnumber mutations" [Doc: Java 25 API, CopyOnWriteArrayList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CopyOnWriteArrayList.html). Concretely, from the source above:
+- Each write takes `O(n)` time and leaves an `n`-element array as garbage.
+- Writes are serialized on one lock, and each holds it for the whole copy, so concurrent writers to a large list queue up behind each other.
+- Reads cost one volatile read and no lock, and readers never block writers or each other.
+- A reader may work on stale data for as long as its iteration lasts, and the old array stays reachable until the last iterator over it is gone.
+
+The `java.util.concurrent` package summary states the rule of thumb: "A `CopyOnWriteArrayList` is preferable to a synchronized `ArrayList` when the expected number of reads and traversals greatly outnumber the number of updates to a list" [Doc: Java 25 API, java.util.concurrent package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html). Listener lists, interceptor chains and small configuration lists fit it. A list that every request writes, or one with tens of thousands of elements that changes every second, does not.
+
+**Synchronized wrappers: one lock, and the caller holds it for iteration.** `Collections.synchronizedList` (and `synchronizedCollection`, `synchronizedSet`, `synchronizedMap`, and the sorted and navigable variants) return a wrapper whose `mutex` is the wrapper itself. Every method runs `synchronized (mutex) { return c.add(e); }` and so on, including `forEach` and `removeIf`, but `iterator()`, `spliterator()` and `stream()` return the backing collection's objects unlocked, with the source comment "Must be manually synched by user!" [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java). The Javadoc puts it as a requirement: "It is imperative that the user manually synchronize on the returned list when traversing it via `Iterator`, `Spliterator` or `Stream`", inside `synchronized (list) { … }`, and "Failure to follow this advice may result in non-deterministic behavior" [Doc: Java 25 API, Collections.synchronizedList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Collections.html#synchronizedList(java.util.List)). The lab shows each side [Lab: SynchronizedListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SynchronizedListTest.java):
+- A loop inside `synchronized (list)` sees exactly the elements it started with, while an `add` from another thread waits `BLOCKED` until the loop releases the monitor.
+- `list.forEach(…)` holds the lock while its callback runs (another thread's `add` goes `BLOCKED`), but between two `next()` calls of `list.iterator()` no lock is held: another thread's `add` completes, and the iterator's next `next()` throws `ConcurrentModificationException`.
+- A for-each loop over the list with no lock, while another thread adds 10,000 elements, either completes or throws `ConcurrentModificationException`. The test accepts both and asserts neither, because the outcome depends on timing and the Javadoc promises nothing more.
+
+A synchronized wrapper is enough when contention is low, writes are as common as reads, iteration is rare or short, or several operations must happen atomically together, which only a single lock gives. `Vector` and `Hashtable` are the legacy classes with the same one-lock design ([Q04.08](04-java-collections-internals.md#q04-08), [Q04.12](04-java-collections-internals.md#q04-12)), and `synchronizedMap` follows the same rules ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)). The package summary explains the naming: a "synchronized" collection is "governed by a single exclusion lock", while a "concurrent" one is "thread-safe, but not governed by a single exclusion lock", and "'Synchronized' classes can be useful when you need to prevent all access to a collection via a single lock, at the expense of poorer scalability" [Doc: Java 25 API, java.util.concurrent package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html).
+
+**Concurrent sorted collections: skip lists.** `ConcurrentSkipListMap` (Java 6) is the concurrent counterpart of `TreeMap` ([04 §4](04-java-collections-internals.md#4-ordered-and-special-purpose-maps)): a `ConcurrentNavigableMap` sorted by natural order or a `Comparator`, "providing expected average *log(n)* time cost for the `containsKey`, `get`, `put` and `remove` operations and their variants", whose operations "safely execute concurrently by multiple threads". `ConcurrentSkipListSet` is the set view over it [Doc: Java 25 API, ConcurrentSkipListMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentSkipListMap.html). A skip list is a sorted linked list plus sparser linked lists of "index" nodes above it, each level skipping over more nodes, so a search starts at the top level and drops down when the next step would overshoot. The JDK's version uses no lock at all [Src: JDK 25, java.util.concurrent.ConcurrentSkipListMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentSkipListMap.java):
+- The base level is a linked list of nodes. An insertion links a new node with a CAS on its predecessor's `next` ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)), and retries if the predecessor changed.
+- A deletion first CASes the node's value to `null`, which makes it logically deleted, then CASes a marker node into its `next` so that no insertion can attach behind it, then unlinks it.
+- Index levels are linked with CAS too, and a lost race there only makes the index sparser: "even when this happens, the index lists correctly guide search". About one-quarter of the nodes get index nodes, and "The expected total space requirement for a map is slightly less than for the current implementation of `java.util.TreeMap`."
+- The count lives in a `LongAdder` ([§7](#7-contention-longadder-striping-and-false-sharing-contended)), and `size()` sums it, capping at `Integer.MAX_VALUE`.
+
+Why a skip list and not a concurrent red-black tree is a data-structures question this guide leaves out of scope; what matters here is that each change touches a few `next` links with CAS, where rebalancing a tree can change many nodes at once. The contract follows from that design. Iterators are weakly consistent. "Ascending key ordered views and their iterators are faster than descending ones". `Map.Entry` objects returned by the map "represent snapshots of mappings at the time they were produced" and "do *not* support the `Entry.setValue` method". `putAll`, `equals`, `toArray`, `containsValue` and `clear` "are *not* guaranteed to be performed atomically". And `null` keys and values are not permitted, "because some null return values cannot be reliably distinguished from the absence of elements" [Doc: Java 25 API, ConcurrentSkipListMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentSkipListMap.html). In the lab, eight threads inserting disjoint keys in random order leave 40,000 keys in ascending order; an iteration that runs while another thread inserts 10,000 keys returns keys in ascending order without duplicates, includes all 10,000 keys present at the start, and never throws (both in 20 of 20 repetitions); `null` keys and values throw `NullPointerException`, an entry's `setValue` throws `UnsupportedOperationException` and the entry keeps its old value after a `put`, and a `headMap` view shows keys added after the view was made [Lab: SkipListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SkipListTest.java). For a sorted map shared by many threads, the package summary's advice is that "a `ConcurrentSkipListMap` is normally preferable to a synchronized `TreeMap`" [Doc: Java 25 API, java.util.concurrent package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html).
+
+**Ordering defines equality.** A sorted set "performs all element comparisons using its `compareTo` (or `compare`) method, so two elements that are deemed equal by this method are, from the standpoint of the sorted set, equal" [Src: JDK 25, java.util.SortedSet](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/SortedSet.java). In the lab, a `ConcurrentSkipListSet` of session deadlines ordered only by time rejects a second session due at the same millisecond (`add` returns `false`), while one that breaks ties by session id keeps both [Lab: SkipListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SkipListTest.java). `TreeSet` behaves the same way; the concurrent version only makes the lost element harder to notice, because it disappears under load rather than in a unit test with distinct timestamps.
+
+**Non-blocking queues: `ConcurrentLinkedQueue` and `ConcurrentLinkedDeque`.** `ConcurrentLinkedQueue` (Java 5) is "an unbounded thread-safe queue based on linked nodes", FIFO, which "employs an efficient *non-blocking* algorithm based on one described in" Michael and Scott's paper on concurrent queues [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html). Non-blocking here means that no thread ever waits for a lock: a thread that loses a CAS race retries, and the thread that won has made progress. The source shows the two operations [Src: JDK 25, java.util.concurrent.ConcurrentLinkedQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentLinkedQueue.java):
+- `offer` walks from `tail` to the node whose `next` is `null` and CASes the new node into that `next`. The successful CAS "is the linearization point" (the instant the element becomes part of the queue). `tail` itself is allowed to lag and is moved only when it is two or more nodes behind, because "failing to update them every time one could is a significant optimization (fewer CASes)".
+- `poll` CASes the first live node's `item` to `null`, which "atomically removes it from the queue", and moves `head` forward. A dequeued node is linked to itself, so a slow thread still holding it knows to restart from `head`, and old nodes do not keep newer ones reachable for the garbage collector.
+- The comment also says why the textbook ABA defence is missing ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)): "in garbage collected systems, there is no possibility of ABA problems due to recycled nodes", since a node cannot be reused while any thread still refers to it.
+
+The contract: no `null` elements, because `poll` returns `null` for "empty"; weakly consistent iterators, which return every element present since the iterator's creation exactly once; bulk operations (`addAll`, `removeIf`, `forEach`) "are *not* guaranteed to be performed atomically"; the same happens-before edge as the other concurrent collections; and `size()` "is *NOT* a constant-time operation", because it "requires an O(n) traversal", and "if elements are added or removed during execution of this method, the returned result may be inaccurate" [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html). `ConcurrentLinkedDeque` (Java 7) is the double-ended version, with the same contract, including the `O(n)` `size()` [Doc: Java 25 API, ConcurrentLinkedDeque](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedDeque.html). In the lab, four producers offering 10,000 distinct values each while four consumers poll leave every value consumed exactly once, and four threads pushing and popping one `ConcurrentLinkedDeque` as a shared stack lose and duplicate nothing (both in 20 of 20 repetitions); `offer(null)` throws `NullPointerException` and `poll` on an empty queue returns `null` immediately [Lab: NonBlockingQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/NonBlockingQueueTest.java). That last point is the boundary with [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer): these queues never make anyone wait, neither a consumer on an empty queue nor a producer on a full one, because they have no capacity limit. A consumer that must sleep until work arrives, or a producer that must slow down when consumers fall behind, needs a `BlockingQueue`.
+
 ### Code
+
+**A listener registry on a copy-on-write list.** The approach: keep the listeners in a `CopyOnWriteArrayList`, so `publish` loops over a snapshot without a lock and a subscription made during an event, from any thread, applies from the next event.
+
+1. `subscribe` appends to the list (one array copy) and returns a `Subscription` whose `cancel` removes that listener (another copy).
+2. `publish` uses a plain for-each loop. The loop's iterator is a snapshot, so changes made by listeners or by other threads while it runs cannot break it.
+3. Nothing in the class locks, and nothing needs to, because the list is the only shared state.
+
+```java
+package dev.interview.concurrency.m12.s09;
+
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+
+// M12 §9: an in-process event bus whose listener list is read on every publish and changed rarely. The list is a
+// CopyOnWriteArrayList: publish iterates a snapshot without taking any lock, so a listener may subscribe or
+// unsubscribe (from inside a callback or from another thread) without a ConcurrentModificationException, and the
+// change takes effect from the next event. Each subscribe or unsubscribe copies the array, which is cheap only
+// because listeners are few and change rarely.
+public final class EventBus<E> {
+
+    private final List<Consumer<? super E>> listeners = new CopyOnWriteArrayList<>();
+
+    public Subscription subscribe(Consumer<? super E> listener) {
+        listeners.add(listener);
+        return () -> listeners.remove(listener);
+    }
+
+    // Returns how many listeners received the event: those in the snapshot taken when the loop started.
+    public int publish(E event) {
+        int delivered = 0;
+        for (Consumer<? super E> listener : listeners) {
+            listener.accept(event);
+            delivered++;
+        }
+        return delivered;
+    }
+
+    public int listenerCount() {
+        return listeners.size();
+    }
+
+    @FunctionalInterface
+    public interface Subscription {
+        void cancel();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s09/EventBus.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s09/EventBus.java)</sub>
+
+In the lab, a listener that subscribes another listener during `e1` does not throw, `e1` reaches the two original listeners only, and `e2` reaches all three. A one-shot listener that cancels itself during `e1` does not stop the listener after it, the exact bug of [Q04.26](04-java-collections-internals.md#q04-26). Two threads publishing 2,000 events each while four threads subscribe 100 listeners each end with all 401 listeners registered and no exception, in 20 of 20 repetitions [Lab: EventBusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/EventBusTest.java). A listener that throws still aborts the rest of the loop. Whether the bus should catch and log per listener is a design choice this class leaves to its caller.
+
+**An expiry index on a concurrent sorted set.** The approach: request threads add sessions keyed by expiry time, and several sweeper threads remove the expired ones. The set keeps the order without a lock, and removal of a specific entry is the claim that decides which sweeper owns it.
+
+1. Each entry is a `Deadline(dueAtMillis, id)` record, ordered by time and then by id, so two sessions due at the same millisecond are two elements (`Deadline.ORDER` in the lab).
+2. `pollExpired(now)` walks the live `headSet` of entries due by `now`, in ascending order.
+3. For each entry it calls `remove(entry)`. Exactly one caller gets `true` for a given entry, so only that sweeper reports the session.
+
+```java
+package dev.interview.concurrency.m12.s09;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ConcurrentSkipListSet;
+
+// M12 §9: sessions ordered by expiry time, shared by the request threads that add them and by several sweeper
+// threads that remove the expired ones. A ConcurrentSkipListSet keeps the order without a lock, headSet gives a live
+// view of the entries due so far, and remove(entry) succeeds for exactly one caller, so two sweepers never both
+// claim the same session.
+public final class DeadlineIndex {
+
+    private final ConcurrentSkipListSet<Deadline> deadlines = new ConcurrentSkipListSet<>(Deadline.ORDER);
+
+    public void track(String sessionId, long dueAtMillis) {
+        deadlines.add(new Deadline(dueAtMillis, sessionId));
+    }
+
+    // Removes and returns the ids due at or before nowMillis, earliest first. "" is the smallest id, so every entry
+    // due at nowMillis + 1 sorts after the bound and the exclusive head set holds exactly the entries due by now.
+    public List<String> pollExpired(long nowMillis) {
+        List<String> expired = new ArrayList<>();
+        for (Deadline due : deadlines.headSet(new Deadline(nowMillis + 1, ""))) {
+            if (deadlines.remove(due)) { // false: another sweeper claimed it first
+                expired.add(due.id());
+            }
+        }
+        return expired;
+    }
+
+    public int trackedCount() {
+        return deadlines.size();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s09/DeadlineIndex.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s09/DeadlineIndex.java)</sub>
+
+In the lab, four sweepers racing over 10,000 sessions, 8,000 of them due, claim 8,000 distinct ids between them and leave 2,000, in 20 of 20 repetitions [Lab: DeadlineIndexTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/DeadlineIndexTest.java). A `TreeSet` here would need one lock around every `add` and every sweep.
+
+**A hand-off nobody waits on.** The approach: request threads add audit records to a `ConcurrentLinkedQueue`, and a background flusher drains it on each tick. Producers never block, and the flusher takes whatever is there.
+
+1. `add` is one `offer`: a CAS on the last node, never a lock.
+2. `drainTo` polls until the queue reports empty and hands each record to the sink.
+3. `isIdle` uses `isEmpty`, not `size() == 0`, because `size()` walks the whole queue.
+
+```java
+package dev.interview.concurrency.m12.s09;
+
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.function.Consumer;
+
+// M12 §9: audit records that request threads hand to a background flusher. Nobody needs to wait: producers never
+// block, and the flusher drains whatever is there on each tick. A ConcurrentLinkedQueue is lock-free and unbounded,
+// so this shape fits only when the producers' rate is bounded elsewhere; a queue that must push back on producers
+// is a bounded BlockingQueue (§10).
+public final class PendingWrites {
+
+    private final ConcurrentLinkedQueue<String> records = new ConcurrentLinkedQueue<>();
+
+    public void add(String record) {
+        records.offer(record);
+    }
+
+    // Hands every record present when the call runs, plus any added meanwhile, to the sink; returns how many.
+    public int drainTo(Consumer<String> sink) {
+        int drained = 0;
+        String record;
+        while ((record = records.poll()) != null) {
+            sink.accept(record);
+            drained++;
+        }
+        return drained;
+    }
+
+    // isEmpty is cheap; size() would walk every node (O(n), Javadoc) and is only an estimate under concurrent use.
+    public boolean isIdle() {
+        return records.isEmpty();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s09/PendingWrites.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s09/PendingWrites.java)</sub>
+
+In the lab, a flusher draining while four producers add 5,000 records each receives all 20,000 exactly once, in 20 of 20 repetitions [Lab: PendingWritesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/PendingWritesTest.java). This design is right only when something else limits how fast producers add. If the flusher stalls, the queue grows until the heap is gone ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) and [Q12.26](#q12-26)).
+
+**Iterating a synchronized list correctly.** The approach: hold the wrapper's own monitor for the whole loop, and watch another thread's `add` wait for it.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SynchronizedListTest.java
+    @Test
+    @DisplayName("M12 §9 · iterating a synchronizedList while another thread adds needs the list's lock")
+    void iterationUnderTheListLock() throws InterruptedException {
+        List<Integer> seen = new ArrayList<>();
+        Thread adder;
+        synchronized (list) { // the wrapper is its own mutex
+            Iterator<Integer> iterator = list.iterator();
+            seen.add(iterator.next());
+            adder = Threads.startDaemon("adder", () -> list.add(4));
+            // add() needs the same monitor, so it waits until the loop is finished.
+            ThreadStates.awaitState(adder, Thread.State.BLOCKED);
+            iterator.forEachRemaining(seen::add);
+        }
+        Threads.joinAll(Threads.DEFAULT_BOUND, adder);
+
+        assertThat(seen).containsExactly(1, 2, 3);
+        assertThat(list).containsExactly(1, 2, 3, 4);
+    }
+```
+
+The lock must be the wrapper (`list`), not the `ArrayList` inside it, because the wrapper's methods synchronize on themselves. Every other thread's call waits while the loop runs, so the loop body must be short: copy the elements under the lock (`List.copyOf(list)` inside `synchronized (list)`) and do slow work on the copy.
+
+**Choosing a shared collection.** The criteria are the read/write ratio, whether order matters, whether a consumer or producer must wait, and how large the collection gets. The single-threaded table is [04 §10](04-java-collections-internals.md#10-choosing-a-collection-complexity-memory-and-workload); this one is for collections that several threads read and write.
+
+| Need | Use | Reads | Writes | Iteration | `size()` | Avoid when |
+|---|---|---|---|---|---|---|
+| Key-value lookups, any mix of reads and writes | `ConcurrentHashMap` ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)) | no lock | CAS or one bin lock | weakly consistent | estimate | several keys must change together |
+| A small list or set read far more often than changed (listeners, interceptors) | `CopyOnWriteArrayList`, `CopyOnWriteArraySet` | no lock, one volatile read | one global lock plus an `O(n)` copy | snapshot | exact for one version | writes are frequent or the list is large |
+| Several operations that must be atomic together, or low contention | `Collections.synchronizedList`/`Set`/`Map` | one global lock per call | one global lock per call | caller must hold the lock | exact under the lock | many threads read at once |
+| Sorted keys, ranges, "next after", shared by threads | `ConcurrentSkipListMap`, `ConcurrentSkipListSet` | no lock, expected `O(log n)` | CAS, expected `O(log n)` | weakly consistent, ascending | `LongAdder` sum, estimate | a hash map would do (no order needed) |
+| FIFO or LIFO hand-off where nobody waits | `ConcurrentLinkedQueue`, `ConcurrentLinkedDeque` | `poll`/`peek` CAS, `null` when empty | `offer` CAS, never blocks | weakly consistent | `O(n)` traversal, estimate | consumers must sleep until work arrives, or producers must be slowed down |
+| Producer–consumer with waiting or a bound | a `BlockingQueue` ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)) | `take` blocks when empty | `put` blocks when full (bounded) | weakly consistent | per implementation | nobody needs to wait |
+
+Bases: [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes) for the first row; [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java), [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java), [Src: JDK 25, java.util.concurrent.ConcurrentSkipListMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentSkipListMap.java) and [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html) for the next four, as quoted above. [Q12.24](#q12-24) drills the choice for listeners and work lists.
+
 ### Failure modes and operations
+
+- **Copy-on-write on a list that changes often or grows large.** Every write allocates a full-size array and holds the list's single lock while it copies [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java) [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java). Under load this shows up as allocation pressure, frequent young collections ([09](09-jvm-garbage-collection.md)) and writers queued on one monitor. Observability: JFR allocation samples whose top frames are `Arrays.copyOf` called from `CopyOnWriteArrayList.add` or `remove`, and thread dumps with several threads `BLOCKED` waiting to lock a `java.lang.Object` while the owner's stack is inside `CopyOnWriteArrayList` ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control), [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). The Production scenario below is this failure. Fix: a `ConcurrentHashMap.newKeySet()` or a `ConcurrentLinkedQueue`, whichever matches the access pattern.
+- **Long iterations over a copy-on-write list.** The iterator keeps its array reachable and keeps acting on data that may be minutes old, for example notifying a listener that was removed long ago [Doc: Java 25 API, CopyOnWriteArrayList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CopyOnWriteArrayList.html). Code that must not call a removed listener checks a flag inside the listener, or the bus delivers through a structure that removes atomically.
+- **Iterating a synchronized wrapper without its lock.** Intermittent `ConcurrentModificationException` far from the thread that modified the list, or a silently skipped element [Lab: SynchronizedListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SynchronizedListTest.java). The same applies to `stream()` pipelines and to helper code that loops over the list, such as a logging or metrics method. Observability: the exception's stack shows `ArrayList$Itr.checkForComodification` under a for-each loop or a stream pipeline over a `Collections$SynchronizedList`. Fix: hold `synchronized (list)` for the loop, call `list.forEach` (which locks), or switch to a concurrent collection.
+- **Holding the wrapper's lock for slow work.** The correct loop `synchronized (list) { for (…) slowCall(item); }` makes every other thread's `add`, `get` and `size` wait for the whole loop, with no timeout [Lab: SynchronizedListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SynchronizedListTest.java). Observability: many threads `BLOCKED` on the `Collections$SynchronizedRandomAccessList` monitor, owned by the looping thread. Fix: copy under the lock, then work on the copy.
+- **`size()` in a hot path or as a decision.** On `ConcurrentLinkedQueue` and `ConcurrentLinkedDeque`, `size()` walks every node, so a monitoring gauge or an `if (queue.size() > limit)` per request costs `O(n)` each time, and the number is already stale when it returns [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html). On `ConcurrentSkipListMap` it is a `LongAdder` sum since Java 10, cheap but still an estimate [Src: JDK 25, java.util.concurrent.ConcurrentSkipListMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentSkipListMap.java). Observability: a CPU profile with time in `ConcurrentLinkedQueue.size`. Fix: `isEmpty()` for "is there work", an `AtomicInteger` or `LongAdder` maintained beside the queue for a gauge, and a bounded queue or a `Semaphore` ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)) for limits.
+- **An unbounded `ConcurrentLinkedQueue` as a work queue.** Producers never slow down, so when consumers stall (a downstream outage, a long GC) the queue grows until `OutOfMemoryError` [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html). Consumers that poll in a loop also burn CPU while the queue is empty. Observability: a heap dump whose dominator tree shows a `ConcurrentLinkedQueue` retaining millions of `ConcurrentLinkedQueue$Node`s ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)), or a CPU profile of consumers spinning in `poll`. Fix: a bounded `BlockingQueue` with `put` and `take` ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)).
+- **A comparator that ties distinct elements in a skip-list set or map.** Two sessions due at the same millisecond count as one element, and the second `add` returns `false`, so a session is never expired or an entry is overwritten [Lab: SkipListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SkipListTest.java). It appears only under load, when timestamps collide. Fix: break ties with a unique field.
+
+> [!IMPORTANT]
+> **Production scenario: the session list that copies itself to death.** *As the interviewer frames it:* "Our push service keeps the open WebSocket sessions of each topic in a `CopyOnWriteArrayList`, and broadcasts by looping over it. It ran fine for two years with a few hundred sessions per topic. Last month a large customer moved 40,000 devices onto one topic, and the devices reconnect every few minutes. Now the service runs at 100% CPU, young collections happen several times per second, and connecting takes seconds. Broadcasts themselves still look fast."
+> **Reasoning.** Broadcasts are fast because reads take no lock. Connects are slow because every connect and every disconnect copies the whole list under one lock [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java). With 40,000 sessions, each copy is a new array of 40,000 references, at least 160 KB with 4-byte compressed references ([08 §2](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers)), and the lab confirms that each `add` allocates a full-length array [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java). If 40,000 devices reconnect every five minutes, that is about 133 disconnects and 133 connects per second, so roughly 266 copies per second, or around 40 MB of short-lived arrays per second for one topic, all made one at a time on one monitor. Evidence: a JFR recording whose allocation samples are dominated by `Arrays.copyOf` under `CopyOnWriteArrayList.add` and `remove`, thread dumps showing connect threads `BLOCKED` on a `java.lang.Object` owned by a thread inside `CopyOnWriteArrayList` ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control), [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), and a GC log whose young-collection rate tracks the reconnect rate ([09](09-jvm-garbage-collection.md)). Fix: store sessions in `ConcurrentHashMap.newKeySet()`, whose `add` and `remove` touch one bin ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)). A broadcast then iterates weakly consistently, so a device that connects during a broadcast may or may not get that message, which the protocol must tolerate anyway. Prevention: copy-on-write only for collections that are small and change rarely, load tests at the largest size a customer can create, and a per-topic session limit.
+
+> [!NOTE]
+> **Version notes.** Java 5: `CopyOnWriteArrayList`, `CopyOnWriteArraySet` and `ConcurrentLinkedQueue` added [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java) [Src: JDK 25, java.util.concurrent.ConcurrentLinkedQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentLinkedQueue.java). Java 6: `ConcurrentSkipListMap` and `ConcurrentSkipListSet` [Src: JDK 25, java.util.concurrent.ConcurrentSkipListMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentSkipListMap.java). Java 7: `ConcurrentLinkedDeque` [Doc: Java 25 API, ConcurrentLinkedDeque](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedDeque.html). Java 8: `CopyOnWriteArrayList` guards its writes with a `ReentrantLock` [Src: jdk8u, CopyOnWriteArrayList](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/CopyOnWriteArrayList.java); `ConcurrentSkipListMap.size()` "is *not* a constant-time operation" and "requires a traversal of the elements" [Src: jdk8u, ConcurrentSkipListMap](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentSkipListMap.java). Java 9: the list uses a plain monitor ("a mild preference for builtin monitors over `ReentrantLock`"), so a contended writer shows in thread dumps as `BLOCKED` on a `java.lang.Object` rather than parked on a lock [Src: JDK 9, CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-9%2B181/jdk/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java). Java 10: `ConcurrentSkipListMap` counts with a `LongAdder` [Changed in Java 10: `size()` sums a `LongAdder` instead of traversing] [Src: JDK 10, ConcurrentSkipListMap](https://github.com/openjdk/jdk/blob/jdk-10%2B46/src/java.base/share/classes/java/util/concurrent/ConcurrentSkipListMap.java). Java 21: `CopyOnWriteArrayList` implements the sequenced-collection methods (`addFirst`, `addLast`, `removeFirst`, `removeLast`, `reversed`, `@since 21`) under its lock [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java); sequenced collections are [04 §1](04-java-collections-internals.md#1-the-collections-framework-interfaces-contracts-and-sequenced-collections)'s. Java 25 (default): behavior as described in this section.
+
 ### Best practices and anti-patterns
+
+- **Use `CopyOnWriteArrayList` or `CopyOnWriteArraySet` for small collections that are read or iterated far more often than they change, such as listener lists**, because reads take no lock and iteration can never fail, while every write copies the whole array under one lock [Doc: Java 25 API, CopyOnWriteArrayList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CopyOnWriteArrayList.html) [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java).
+- **Do not use copy-on-write for collections written on every request or sized by users**, because the cost of a write grows with the size of the collection and all writes are serialized (the Production scenario above).
+- **Use `addIfAbsent` (or a `CopyOnWriteArraySet`) instead of `contains` followed by `add`**, because each call is atomic but the pair is check-then-act [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java).
+- **When you use a synchronized wrapper, iterate, stream and run every compound action inside `synchronized (wrapper)`, and keep that block short**, because only single method calls lock on their own and the Javadoc requires the manual lock for traversal [Doc: Java 25 API, Collections.synchronizedList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Collections.html#synchronizedList(java.util.List)) [Lab: SynchronizedListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SynchronizedListTest.java).
+- **Never touch the collection behind a synchronized wrapper directly**, because "it is critical that **all** access to the backing list is accomplished through the returned list" [Doc: Java 25 API, Collections.synchronizedList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Collections.html#synchronizedList(java.util.List)).
+- **Use `ConcurrentSkipListMap` or `ConcurrentSkipListSet`, not a `TreeMap` behind a lock, for sorted data shared by many threads**, because its operations run concurrently without a lock at expected `O(log n)` cost [Doc: Java 25 API, ConcurrentSkipListMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentSkipListMap.html) [Doc: Java 25 API, java.util.concurrent package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html).
+- **Give every sorted concurrent collection a comparator that is unique per element**, because elements the comparator ties are the same element to the set, and the loss appears only when values collide under load [Lab: SkipListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SkipListTest.java).
+- **Use `remove(element)` or `pollFirst` as the claim when several threads consume one sorted set or queue**, because each succeeds for exactly one caller, while reading `first()` and then removing it is check-then-act [Lab: DeadlineIndexTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/DeadlineIndexTest.java).
+- **Use `isEmpty()`, not `size()`, on `ConcurrentLinkedQueue` and `ConcurrentLinkedDeque`**, because `size()` traverses every node and is inexact under concurrent updates [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html).
+- **Use `ConcurrentLinkedQueue` only where nobody needs to wait and the producers' rate is bounded elsewhere; otherwise use a bounded `BlockingQueue`**, because it never blocks a consumer on empty or a producer on full ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)) [Lab: NonBlockingQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/NonBlockingQueueTest.java).
+- **Security:** bound every shared collection whose size a client controls (subscriptions per connection, sessions per topic, queued requests per tenant), because an unbounded concurrent queue grows until the heap is exhausted, and with copy-on-write each extra element also makes every later write slower, so a single client can degrade the service for everyone [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html) [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M12-09 -->
+
+- **"Copy-on-write is free for reads, so use it everywhere."** Correction: reads are cheap, but each write costs `O(n)` time, an `n`-element array of garbage and a turn on one global lock [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java), and the Javadoc calls the approach "ordinarily too costly" outside read-mostly use [Doc: Java 25 API, CopyOnWriteArrayList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CopyOnWriteArrayList.html). Why it exists: it is the quickest way to make a `ConcurrentModificationException` disappear, and it is tried on small lists in tests, where the copies cost nothing.
+- **"A synchronized wrapper makes iteration safe."** Correction: each method call is locked, but an iterator, a spliterator or a stream is not; the caller must hold `synchronized (list)` for the whole traversal. Only `forEach` and `removeIf` lock for you [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java) [Lab: SynchronizedListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SynchronizedListTest.java). Why it exists: the method is named "synchronized" and its Javadoc's first sentence calls the list "thread-safe"; the iteration rule is in the second paragraph.
+- **"`ConcurrentSkipListMap.size()` walks the whole map."** Once true: in Java 8 and 9 it traversed the elements and the Javadoc warned that it was not constant-time [Src: jdk8u, ConcurrentSkipListMap](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentSkipListMap.java). Now: it sums a `LongAdder` [Changed in Java 10: `size()` sums a `LongAdder` instead of traversing] [Src: JDK 10, ConcurrentSkipListMap](https://github.com/openjdk/jdk/blob/jdk-10%2B46/src/java.base/share/classes/java/util/concurrent/ConcurrentSkipListMap.java). It is still only an estimate under concurrent updates, and `ConcurrentLinkedQueue` and `ConcurrentLinkedDeque` still traverse [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html). Why it exists: Java 8 documentation and the interview material written from it.
+- **"`size()` on a concurrent collection is cheap and exact, like on `ArrayList`."** Correction: it ranges from an `O(n)` walk (the linked queues) to a sum of cells (`ConcurrentHashMap`, `ConcurrentSkipListMap`), and under concurrent updates it is an estimate: "if elements are added or removed during execution of this method, the returned result may be inaccurate" [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html), and [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes) quotes the same caveat for `ConcurrentHashMap`. Why it exists: the `Collection` interface gives every class the same `size()` method, and in single-threaded code it is always exact.
+- **"Concurrent collections have fail-safe iterators that work on a copy."** Correction: only the copy-on-write classes iterate over a copy (a snapshot); the skip lists, the linked queues and `ConcurrentHashMap` walk the live structure weakly consistently and may or may not show later changes [Lab: SkipListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SkipListTest.java) [Doc: Java 25 API, java.util.concurrent package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html). Why it exists: "fail-safe" is a blog term the JDK documentation does not use, and it lumps the two kinds together ([Q04.25](04-java-collections-internals.md#q04-25)).
+- **"`ConcurrentLinkedQueue` is the thread-safe queue to use between producers and consumers."** Correction: it is thread-safe, but `poll` returns `null` at once when it is empty and `offer` never refuses, so consumers must spin or sleep and nothing slows a fast producer [Lab: NonBlockingQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/NonBlockingQueueTest.java). Producer–consumer needs a `BlockingQueue` ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)). Why it exists: its Javadoc calls it "an appropriate choice when many threads will share access to a common collection", which is true for sharing, not for waiting.
+
+Drilled in [Q12.24](#q12-24) (the choice for listeners and work lists) and [Q12.20](#q12-20) (the synchronized-map side); [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) continues with the queues that make threads wait.
 
 ## 10. Blocking queues: `ArrayBlockingQueue`, `LinkedBlockingQueue`, `SynchronousQueue`, `DelayQueue` and producer–consumer
 <!-- TASK: SEC-M12-10 -->
