@@ -1963,6 +1963,12 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/globalDefinitions_aarch64.hpp
 - https://openjdk.org/jeps/142
 - https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf-c2c.txt
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Collections.html#synchronizedMap(java.util.Map)
+- https://github.com/openjdk/jdk/blob/jdk-9%2B181/jdk/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java
+- https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/HashMap.java
+- https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentHashMap.java
+- https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentHashMap.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/cache/annotation/Cacheable.java
 
 ## 17 spring-transactions
 

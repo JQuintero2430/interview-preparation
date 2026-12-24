@@ -2848,11 +2848,11 @@ Appended by PLAN-M12 (S20261222-0601-claudecode-cloud). Plan: [M12](modules/M12.
 - Done by: S20261224-0001-claudecode-cloud (main session)
 
 ### SEC-M12-08 · L · §8 `ConcurrentHashMap` internals, and what a plain `HashMap` does under concurrent writes
-- Status: `todo` · Deps: SEC-M12-01 (`m12.support.Threads`) · needs: none
+- Status: `done` · Deps: SEC-M12-01 (`m12.support.Threads`) · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (region `SEC-M12-08`), lab `m12/s08/**`, `VERSIONS.md` (only to append a "Java concurrency JEPs" row), `SOURCES.md`
 - Inputs: [M12](modules/M12.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §8; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of the preceding written section (for §1: the last 40 lines of 11 §6 and 11 §7, whose tools this module replaces); [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources, linked as `jdk-25-ga` GitHub blob URLs; `raw.githubusercontent.com/openjdk/jdk/jdk-25-ga/src/hotspot/…` for HotSpot sources; docs.oracle.com and openjdk.org (with `curl`) for the JLS 25, the Java 25 Javadoc, JEPs and release notes.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M12 §2 linked, not re-taught; every named test exists and passes (invariant tests green in 3 of 3 runs before they are kept; no test asserts that a race, a starvation or a reordering happens); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: (pending)
+- Done by: S20261224-0601-claudecode-cloud (main session)
 
 ### SEC-M12-09 · M · §9 Copy-on-write collections, concurrent skip lists and non-blocking queues
 - Status: `todo` · Deps: SEC-M12-01 (`m12.support.Threads`) · needs: none
