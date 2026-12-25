@@ -3217,12 +3217,500 @@ Drilled in [Q12.28](#q12-28) (the four coordination tools compared) and [Q12.29]
 ## 12. Finding contention and races in production, and testing concurrent code
 <!-- TASK: SEC-M12-12 -->
 ### The problem it solves
+
+Two tickets reach the same team in one month. The first comes from finance: the monthly statement of a few merchant accounts is off by a few cents, a different few each month, always too low. No log line shows an exception, the nightly job reports success, and replaying the same postings on a laptop gives the right totals every time. The second comes from capacity planning: a pricing service was moved to instances with twice the cores, and its throughput did not move; CPU sits at 35%. Both are concurrency bugs, and neither will be found by reading a stack trace, because there is none. The first is a *race* (a result that depends on how threads interleaved, [11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)); the second is *contention* (threads waiting for each other on a shared lock).
+
+Sections 1 to 11 explain the tools that prevent both. This section is about the evidence: how to tell a concurrency bug from its look-alikes, which JVM facilities show who waits for whom and for how long, how a production system catches a race that leaves no trace when it happens, and what a test of concurrent code can and cannot prove. Reading thread dumps and recording with JDK Flight Recorder belong to [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) and [10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control); this section says what to look for in them.
+
 ### Mental model
+
+Contention is a traffic jam and a race is a pickpocket.
+- **A traffic jam is visible while it happens.** Count the cars waiting at the light and how long each waited, and you know where the bottleneck is. Contention is the same: threads waiting for a lock are in a state the JVM can report (`BLOCKED` on a monitor, `WAITING` in a parked lock), and the JVM can count and time the waits.
+- **A pickpocket leaves nothing to see at the moment of the theft.** Nobody notices in the crowd; the loss shows up later, when someone counts the money. Finding the thief takes a count that should match and does not (a reconciliation), recordings with timestamps of who stood where (ordered logs), or recreating the crowd on purpose (a stress test). A race is the same: the two threads that interleaved badly left a wrong number and no error.
+
+```mermaid
+flowchart TD
+    S["Symptom"] --> Q{"What does it look like?"}
+    Q -->|"throughput flat as threads or cores grow, CPU far from busy"| C["Contention"]
+    Q -->|"wrong data, no exception, intermittent, load-dependent"| R["Race"]
+    Q -->|"threads stuck forever, CPU idle"| D["Deadlock or lost wake-up: §4, §11"]
+    C --> CE["Evidence: dumps in series, JFR JavaMonitorEnter / ThreadPark, ThreadMXBean blocked and waited time, the lock owner"]
+    R --> RE["Evidence: a failed invariant (reconciliation), ordered logs with thread and sequence, a barrier-aligned stress run, code review for compound actions"]
+    CE --> CF["Fix: shorter critical section, split or stripe, atomic or concurrent class, no sharing"]
+    RE --> RF["Fix: one atomic action, or one lock around the whole compound action; keep the invariant check"]
+```
+
+What to notice: the two branches use different evidence. Contention is measured while it happens; a race is inferred afterwards from an invariant that failed, so the most valuable race evidence is the check that was built before the bug.
+
 ### How it actually works
+
+**The signature of a concurrency bug.** A race needs two threads inside the same window at the same time, so it is *intermittent* (most runs miss the window), *load-dependent* (more concurrent requests mean more overlapping windows) and worse on more cores (more threads truly run at once). It throws nothing, because the JVM sees two legal writes, one of which overwrote the other. And it often disappears when someone adds logging, because the log call changes the timing and may add synchronization: `PrintStream.println` on `System.out` runs its write inside `synchronized (this)` [Src: JDK 25, java.io.PrintStream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/PrintStream.java). The JLS states the root condition: a program "is correctly synchronized if and only if all sequentially consistent executions are free of data races", and only then do "all executions of the program … appear to be sequentially consistent" [Doc: JLS §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). A higher-level race (check-then-act on a thread-safe map) needs no data race at all: each call is correct, the pair is not ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+
+**Look-alikes.** Not every intermittent wrong number is a race inside one JVM. A stale cache entry or a read from a lagging replica produces the same "sometimes old" symptom, and so does any eventually consistent store; those are distributed-systems effects ([40](40-distributed-systems-fundamentals.md)). A distributed trace that records which instance and which replica served each read tells them apart ([44](44-observability-logging-metrics-slos.md)). Two JVMs updating the same database row without a lock or a version check lose updates too; that race is the database's, and it belongs to [17](17-spring-transactions.md) and [24](24-jpa-performance-and-locking.md). Ruling these out first saves days: a race inside one JVM does not care about cache flushes or replica health, and it can be reproduced against a single instance under a stress test.
+
+**Contention evidence 1: thread dumps in series.** A single dump shows where every thread is at one instant; several dumps a few seconds apart show which waits persist. Many threads `BLOCKED` "waiting to lock" the same monitor, held by one thread that is doing slow work, is the classic hot lock; reading the dump lines is [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)'s. A thread waiting for a `java.util.concurrent` lock is not `BLOCKED`: it is `WAITING` or `TIMED_WAITING` in `LockSupport.park`, with the lock's synchronizer as its blocker ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)) [Doc: Java 25 API, ThreadInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html).
+
+**Contention evidence 2: JFR events.** JDK Flight Recorder writes a `jdk.JavaMonitorEnter` event when a thread enters a `synchronized` monitor it had to wait for, `jdk.JavaMonitorWait` for `Object.wait`, and `jdk.ThreadPark` for `LockSupport.park`, which is how `ReentrantLock`, the synchronizers and the blocking queues wait. Each records only waits at least as long as its threshold: 20 ms in `default.jfc`, 10 ms in `profile.jfc` [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc) [Src: JDK 25, profile.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/profile.jfc). A `JavaMonitorEnter` event names the monitor's class, the previous owner and the waiting thread's stack, which [10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control) shows in its lab. The threshold matters in both directions: a lock that makes thousands of requests wait 5 ms each is invisible with the defaults, and a threshold of 0 records every wait.
+
+**Contention evidence 3: `ThreadMXBean` contention monitoring.** The platform `ThreadMXBean` can count and time each thread's waits from inside the process. "When thread contention monitoring is enabled, the accumulated elapsed time that the thread has blocked for synchronization or waited for notification will be collected", and "the thread contention monitoring is disabled by default" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). The numbers live in `ThreadInfo`: `getBlockedCount()` and `getBlockedTime()` count and time the `BLOCKED` state, that is, waits "to enter or reenter a monitor"; `getWaitedCount()` and `getWaitedTime()` cover `WAITING` and `TIMED_WAITING`. Both times are "approximate accumulated elapsed time (in milliseconds)", are `-1` "if thread contention monitoring is disabled", and are "reset when the thread contention monitoring is re-enabled"; the counts are kept either way [Doc: Java 25 API, ThreadInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html). The bean "does not support monitoring or management of virtual threads" ([14](14-concurrency-virtual-threads.md)) [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). In the lab: a fresh child JVM reports contention monitoring supported, disabled, and both times `-1`; with it enabled, a thread forced to block on a held monitor for 200 ms reported one block and a blocked time of at least 100 ms and at most the measured wall time plus 50 ms; and a thread that waited for a held `ReentrantLock` was `WAITING`, its waited count went up and its blocked count did not [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java). That last point decides what to graph: blocked time alone misses every explicit lock, semaphore and queue.
+
+**Who holds the lock.** `ThreadInfo.getLockName()` names the object a thread waits for (the monitor, or the parked thread's blocker), and `getLockOwnerName()` names the thread that owns it, or is `null` if it is not owned by any thread; `getLockedSynchronizers()` lists the ownable synchronizers a thread holds, when they were requested [Doc: Java 25 API, ThreadInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html). In the lab, a thread blocked on a monitor reported the monitor's class followed by `@` and a hash, and the owner `ledger-writer`; a thread waiting for a `ReentrantLock` reported `java.util.concurrent.locks.ReentrantLock$NonfairSync@…` and the same owner [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java). The owner's own stack, in the same snapshot or dump, says what it does while everybody waits, which is usually the real finding: a remote call, a log write or a large copy inside the critical section.
+
+**From a hot lock to a fix.** A lock that every request takes is a serial part of the work, and Amdahl's Law caps the speed-up at one over that part however many cores are added ([Q11.29](11-concurrency-threads-and-jmm.md#q11-29) works the incident). The fixes, cheapest first: shrink the critical section so that slow work happens outside it ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)); split the lock by key or stripe it ([§7](#7-contention-longadder-striping-and-false-sharing-contended)); replace the lock with an atomic or a concurrent class whose single calls are atomic, such as `ConcurrentHashMap.merge`, whose "entire method invocation is performed atomically" [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java) ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem), [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)); or stop sharing the state at all ([11 §12](11-concurrency-threads-and-jmm.md#12-thread-safety-strategies-confinement-immutability-and-synchronization)). Measure again after each step, because removing one hot lock often exposes the next. A lock shared across JVMs is a different tool with different failure modes ([27](27-redis.md)).
+
+**Race evidence 1: an invariant checked in production.** A race cannot be watched, so the system must check something that a race would break. For money, the classic check is a *reconciliation*: an independent, append-only journal of every posting, and a job that compares each account's balance with the sum of its journal entries. The journal must itself be thread-safe and independent of the code under suspicion; in the lab it takes sequence numbers from an `AtomicLong` and stores entries in a `ConcurrentLinkedQueue`, and in 20 of 20 barrier-aligned runs of 8 threads (twice the 4 CPUs) × 2,000 postings its sequence numbers were exactly 1 to 16,000 [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java). The same idea at smaller scale is an assertion on totals at the end of a batch, or a counter of items in against items out.
+
+**Race evidence 2: ordered logs.** When the invariant fails, the question becomes "which postings interleaved". Each journal or log entry therefore records the thread name and a sequence number from one shared counter; sorted by sequence, the entries for one account show two postings close together from different threads, and the balance shows only one of them. Queue order is not sequence order: a thread can take a number and be preempted before it appends, so the investigation sorts by the number, not by position. Thread names that say what the thread does (`batch-a`, `ledger-writer`) make the interleaving readable in the log and in a dump; in the lab, entries from threads `batch-a` and `batch-b` came back as sequence 1 and 2 with those names [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java).
+
+**Race evidence 3: reproducing with stress.** A race that happens once a month in production can usually be made to happen in seconds by raising the overlap: many threads (more than the cores, so the scheduler preempts threads mid-operation), released together by one barrier so that they start at the same instant, each doing many iterations against a small set of keys. The lab's `stress` method does exactly that with `Threads.runConcurrently` ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)'s `CyclicBarrier`). In the lab on 2026-12-25 (JDK 25.0.5.1, 4 CPUs, three manual runs of 20 stress runs each, 8 threads × 2,000 one-cent postings to four accounts), the check-then-act ledger lost postings in 60 of 60 stress runs, up to 5,000 of 16,000 cents in one run; the merging ledger reconciled in every run. That observation is not a guarantee: on another machine the broken ledger may lose nothing in a run, which is why its test asserts only the permitted set [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java).
+
+**Race evidence 4: code review for the shapes.** Most races in service code have one of three shapes, and a reviewer can find them without running anything: *check-then-act* (`if (!map.containsKey(k)) map.put(k, v)`), a *compound action over thread-safe calls* (`get` then `put` on a `ConcurrentHashMap`, `size()` then `add`), and a *field written by one thread and read by another with no lock, `volatile` or atomic* ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write), [11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity)). The month-end ledger is the second shape: every call on the map is thread-safe, and the posting is still lost.
+
+**What a test can prove.** A test of concurrent code can show that a correct program keeps its invariant over many runs that force overlap; it cannot prove that a race is absent, because a passing run says only that the interleavings it happened to get were harmless, and it cannot reliably prove that a race is present, because the bad interleaving may not occur on that machine. The guide's labs therefore assert an invariant for a correct program and only the permitted set of outcomes for a broken one, coordinate threads with latches and barriers instead of sleeps, and bound every wait (STYLE-GUIDE §7.5; M12 plan §1). For questions about the memory model itself (can this read see a stale value, can these writes be reordered), the specialist tool is jcstress, "an experimental harness and a suite of tests to aid the research in the correctness of concurrency support in the JVM, class libraries, and hardware" [Doc: OpenJDK Code Tools, jcstress](https://openjdk.org/projects/code-tools/jcstress/). The only release on Maven Central is 0.16, uploaded in 2023 ([VERSIONS](../VERSIONS.md)), so this guide does not use it in its labs. The general treatment of testing, including repeated and parameterized tests, is [46](46-testing-junit-and-mockito.md)'s.
+
 ### Code
+
+**A contention sampler.** The approach: enable contention monitoring once, take a snapshot of every platform thread's synchronization statistics, take a second one after the load has run, and rank threads by how much blocked time they gained in between.
+
+1. `ThreadContention` copies the fields that matter out of a `ThreadInfo`: counts, times, the lock and its owner.
+2. `enable()` turns monitoring on only if it is off, because turning it on again resets every thread's accumulated times, and returns whether it was already on so the caller can restore the setting.
+3. `snapshot()` asks for every thread's info with no stack frames (cheap) and skips the `null` entries of threads that ended in between.
+4. `hottest` subtracts the first snapshot from the second, per thread present in both, and sorts by blocked time gained.
+
+```java
+package dev.interview.concurrency.m12.s12;
+
+import java.lang.management.ThreadInfo;
+
+// M12 §12: one thread's synchronization statistics, copied out of a ThreadInfo. Times are in milliseconds and are
+// -1 while contention monitoring is disabled; counts are kept either way.
+public record ThreadContention(
+        long id,
+        String name,
+        Thread.State state,
+        long blockedCount,
+        long blockedMillis,
+        long waitedCount,
+        long waitedMillis,
+        String lockName,
+        String lockOwnerName) {
+
+    public static ThreadContention of(ThreadInfo info) {
+        return new ThreadContention(
+                info.getThreadId(),
+                info.getThreadName(),
+                info.getThreadState(),
+                info.getBlockedCount(),
+                info.getBlockedTime(),
+                info.getWaitedCount(),
+                info.getWaitedTime(),
+                info.getLockName(),
+                info.getLockOwnerName());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/ThreadContention.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/ThreadContention.java)</sub>
+
+```java
+package dev.interview.concurrency.m12.s12;
+
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+// M12 §12: in-process contention evidence from ThreadMXBean. Take a snapshot, let the load run, take another, and
+// rank threads by the time they spent BLOCKED on monitors in between. Covers platform threads only.
+public final class ContentionSampler {
+
+    public record Delta(String thread, long blockedCount, long blockedMillis, long waitedCount, long waitedMillis) {}
+
+    private final ThreadMXBean threads;
+
+    public ContentionSampler(ThreadMXBean threads) {
+        this.threads = threads;
+    }
+
+    public static ContentionSampler platform() {
+        return new ContentionSampler(ManagementFactory.getThreadMXBean());
+    }
+
+    // Turns monitoring on only if it is off: enabling it again would reset every thread's accumulated times.
+    // Returns whether it was already on, so a caller that turned it on can turn it off again.
+    public boolean enable() {
+        boolean wasEnabled = threads.isThreadContentionMonitoringEnabled();
+        if (!wasEnabled) {
+            threads.setThreadContentionMonitoringEnabled(true);
+        }
+        return wasEnabled;
+    }
+
+    public void disable() {
+        threads.setThreadContentionMonitoringEnabled(false);
+    }
+
+    public Map<Long, ThreadContention> snapshot() {
+        ThreadInfo[] infos = threads.getThreadInfo(threads.getAllThreadIds(), 0);
+        return Arrays.stream(infos)
+                .filter(Objects::nonNull) // a thread that ended between the two calls has no info
+                .map(ThreadContention::of)
+                .collect(Collectors.toMap(ThreadContention::id, Function.identity()));
+    }
+
+    public static List<Delta> hottest(
+            Map<Long, ThreadContention> before, Map<Long, ThreadContention> after, int limit) {
+        return after.values().stream()
+                .filter(now -> before.containsKey(now.id()))
+                .map(now -> between(before.get(now.id()), now))
+                .sorted(Comparator.comparingLong(Delta::blockedMillis).reversed())
+                .limit(limit)
+                .toList();
+    }
+
+    private static Delta between(ThreadContention then, ThreadContention now) {
+        return new Delta(
+                now.name(),
+                now.blockedCount() - then.blockedCount(),
+                now.blockedMillis() - then.blockedMillis(),
+                now.waitedCount() - then.waitedCount(),
+                now.waitedMillis() - then.waitedMillis());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/ContentionSampler.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/ContentionSampler.java)</sub>
+
+In the lab, two snapshots around a thread forced to block for 200 ms on a held monitor put that thread first, with a blocked count of 1 and at least 100 ms of blocked time gained [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java). The sampler ranks by blocked time only; for a service whose locks are `ReentrantLock`s, semaphores or queues, rank by waited time as well, and remember that waited time also includes threads that are idle by design, such as pool workers waiting for tasks.
+
+**The month-end race and its fix.** The approach: a `Ledger` interface with two implementations that differ in one line, so the bug is visible side by side.
+
+1. `CheckThenActLedger` reads the old balance with `get` and writes the new one with `put`: two thread-safe calls that are not one atomic action.
+2. `MergingLedger` does the read, the addition and the write in one `merge`, which `ConcurrentHashMap` performs atomically for that key.
+
+```java
+package dev.interview.concurrency.m12.s12;
+
+import java.util.Map;
+
+// M12 §12: the ledger the totals job reads. Two implementations contrast a compound action over thread-safe calls
+// (CheckThenActLedger) with one atomic call (MergingLedger).
+public interface Ledger {
+
+    void post(Posting posting);
+
+    long balance(String account);
+
+    Map<String, Long> balances();
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/Ledger.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/Ledger.java)</sub>
+
+```java
+package dev.interview.concurrency.m12.s12;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+// M12 §12, broken on purpose: every call on the map is thread-safe, but get-then-put is two calls, so two threads
+// can read the same old balance and the second put overwrites the first. No exception, no corrupted map: only a
+// balance that is a few cents short, sometimes.
+public final class CheckThenActLedger implements Ledger {
+
+    private final Map<String, Long> balances = new ConcurrentHashMap<>();
+
+    @Override
+    public void post(Posting posting) {
+        Long old = balances.get(posting.account());
+        long updated = (old == null ? 0 : old) + posting.cents();
+        balances.put(posting.account(), updated);
+    }
+
+    @Override
+    public long balance(String account) {
+        return balances.getOrDefault(account, 0L);
+    }
+
+    @Override
+    public Map<String, Long> balances() {
+        return Map.copyOf(balances);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/CheckThenActLedger.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/CheckThenActLedger.java)</sub>
+
+```java
+package dev.interview.concurrency.m12.s12;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+// M12 §12, the fix: merge reads, adds and writes the balance as one atomic action on the key's bin (§8).
+public final class MergingLedger implements Ledger {
+
+    private final Map<String, Long> balances = new ConcurrentHashMap<>();
+
+    @Override
+    public void post(Posting posting) {
+        balances.merge(posting.account(), posting.cents(), Long::sum);
+    }
+
+    @Override
+    public long balance(String account) {
+        return balances.getOrDefault(account, 0L);
+    }
+
+    @Override
+    public Map<String, Long> balances() {
+        return Map.copyOf(balances);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/MergingLedger.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/MergingLedger.java)</sub>
+
+**The reconciliation that catches it.** The approach: record every posting in an independent journal before the ledger sees it, and compare the two when writers are quiet.
+
+1. `Journal.record` takes a sequence number from one `AtomicLong`, records the posting thread's name, and appends to a lock-free queue.
+2. `JournaledLedger` is a Decorator: it writes to the journal, then delegates to the real ledger, so neither ledger implementation changes.
+3. `Reconciler.check` sums the journal per account and reports every account whose balance differs, with both numbers.
+
+```java
+package dev.interview.concurrency.m12.s12;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
+
+// M12 §12: an append-only record of every posting, kept apart from the ledger it checks. Each entry carries a
+// sequence number from one atomic counter and the name of the thread that posted it, so an investigation can put
+// the postings of one account in order and see which threads interleaved.
+public final class Journal {
+
+    public record Entry(long sequence, String thread, Posting posting) {}
+
+    private final AtomicLong sequence = new AtomicLong();
+    private final Queue<Entry> entries = new ConcurrentLinkedQueue<>();
+
+    public Entry record(Posting posting) {
+        Entry entry =
+                new Entry(sequence.incrementAndGet(), Thread.currentThread().getName(), posting);
+        entries.add(entry);
+        return entry;
+    }
+
+    public List<Entry> entries() {
+        return List.copyOf(entries);
+    }
+
+    public Map<String, Long> expectedBalances() {
+        return entries.stream()
+                .map(Entry::posting)
+                .collect(Collectors.groupingBy(Posting::account, Collectors.summingLong(Posting::cents)));
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/Journal.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/Journal.java)</sub>
+
+```java
+package dev.interview.concurrency.m12.s12;
+
+import java.util.Map;
+
+// M12 §12: a Decorator that writes every posting to the journal before the ledger sees it, so the reconciliation
+// compares the ledger with an independent record instead of with itself.
+public final class JournaledLedger implements Ledger {
+
+    private final Ledger delegate;
+    private final Journal journal;
+
+    public JournaledLedger(Ledger delegate, Journal journal) {
+        this.delegate = delegate;
+        this.journal = journal;
+    }
+
+    @Override
+    public void post(Posting posting) {
+        journal.record(posting);
+        delegate.post(posting);
+    }
+
+    @Override
+    public long balance(String account) {
+        return delegate.balance(account);
+    }
+
+    @Override
+    public Map<String, Long> balances() {
+        return delegate.balances();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/JournaledLedger.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/JournaledLedger.java)</sub>
+
+```java
+package dev.interview.concurrency.m12.s12;
+
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+
+// M12 §12: the invariant check a totals job runs in production. Every account's balance must equal the sum of its
+// journal entries; a mismatch is reported with both numbers, never corrected silently. Run it when writers are
+// quiet (after the batch, or against a snapshot): a check that races with the writers reports noise.
+public final class Reconciler {
+
+    public record Mismatch(String account, long expected, long actual) {
+
+        public long difference() {
+            return expected - actual;
+        }
+    }
+
+    private Reconciler() {}
+
+    public static List<Mismatch> check(Journal journal, Ledger ledger) {
+        Map<String, Long> expected = journal.expectedBalances();
+        return expected.entrySet().stream()
+                .map(e -> new Mismatch(e.getKey(), e.getValue(), ledger.balance(e.getKey())))
+                .filter(m -> m.difference() != 0)
+                .sorted(Comparator.comparing(Mismatch::account))
+                .toList();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/Reconciler.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/Reconciler.java)</sub>
+
+In the lab, a journal entry recorded but never applied (the shape of a lost update) made the reconciler report exactly one mismatch, for `acct-2`, expected 345 and actual 300, a difference of 45 cents, and nothing for the account that matched [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java).
+
+**The stress test, and what it asserts.** The approach: line up more threads than cores behind one barrier, have each post many one-cent postings to four accounts, then assert the invariant for the fixed ledger and only the permitted set for the broken one.
+
+1. `THREADS` is twice the processor count, at least 4; each thread starts at a different account so that all four are hit from the first iteration.
+2. `stress` uses `Threads.runConcurrently`, which releases every thread through one `CyclicBarrier` and fails the test if any thread is still alive after the bound.
+3. The merging ledger must hold exactly 4,000 cents per account on a 4-CPU machine (in general, threads × 2,000 ÷ 4) and reconcile with no mismatch, in every one of 20 repetitions.
+4. The check-then-act ledger may hold anything from 1 cent to the full amount per account; the test asserts that range and that the reconciler names exactly the accounts that came up short. It never asserts that a posting was lost.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java
+// More threads than cores, so that the scheduler preempts threads in the middle of a posting, and every thread
+// released by one barrier, so that they all post at the same time.
+static final int THREADS = Math.max(4, 2 * Runtime.getRuntime().availableProcessors());
+static final int POSTINGS_PER_THREAD = 2_000;
+static final List<String> ACCOUNTS = List.of("acct-1", "acct-2", "acct-3", "acct-4");
+
+@RepeatedTest(20)
+@DisplayName("M12 §12 · a barrier-aligned stress run of the merging ledger always reconciles")
+void mergingLedgerReconciles() throws InterruptedException {
+    Journal journal = new Journal();
+    Ledger ledger = new JournaledLedger(new MergingLedger(), journal);
+
+    stress(ledger);
+
+    long expectedPerAccount = (long) THREADS * POSTINGS_PER_THREAD / ACCOUNTS.size();
+    assertThat(ledger.balances())
+            .hasSize(ACCOUNTS.size())
+            .allSatisfy((account, cents) -> assertThat(cents).isEqualTo(expectedPerAccount));
+    assertThat(Reconciler.check(journal, ledger)).isEmpty();
+}
+
+@RepeatedTest(20)
+@DisplayName(
+        "M12 §12 · the check-then-act ledger stays within its permitted set, and reconciliation names any loss")
+void checkThenActLedgerPermittedSet() throws InterruptedException {
+    Journal journal = new Journal();
+    Ledger ledger = new JournaledLedger(new CheckThenActLedger(), journal);
+
+    stress(ledger);
+
+    long expectedPerAccount = (long) THREADS * POSTINGS_PER_THREAD / ACCOUNTS.size();
+    // Permitted: any balance from one posting up to all of them. Never asserted: that a posting is lost.
+    assertThat(ledger.balances())
+            .allSatisfy((account, cents) -> assertThat(cents).isBetween(1L, expectedPerAccount));
+    List<Reconciler.Mismatch> mismatches = Reconciler.check(journal, ledger);
+    assertThat(mismatches).allSatisfy(m -> {
+        assertThat(m.expected()).isEqualTo(expectedPerAccount);
+        assertThat(m.difference()).isPositive();
+        assertThat(m.actual()).isEqualTo(ledger.balance(m.account()));
+    });
+    Set<String> shortAccounts = ledger.balances().entrySet().stream()
+            .filter(e -> e.getValue() < expectedPerAccount)
+            .map(Map.Entry::getKey)
+            .collect(Collectors.toSet());
+    assertThat(mismatches)
+            .extracting(Reconciler.Mismatch::account)
+            .containsExactlyInAnyOrderElementsOf(shortAccounts);
+}
+
+static void stress(Ledger ledger) throws InterruptedException {
+    AtomicInteger nextThread = new AtomicInteger();
+    Threads.runConcurrently(THREADS, () -> {
+        int offset = nextThread.getAndIncrement();
+        for (int i = 0; i < POSTINGS_PER_THREAD; i++) {
+            ledger.post(new Posting(ACCOUNTS.get((i + offset) % ACCOUNTS.size()), 1));
+        }
+    });
+}
+```
+
+**Choosing the evidence.** The criteria are what the symptom is and which kind of lock or state is involved.
+
+| Symptom | First evidence | What it shows | Misses |
+|---|---|---|---|
+| Throughput flat as threads or cores grow, CPU far from busy | Thread dumps a few seconds apart ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) | the same lock, the same owner, dump after dump | short waits between dumps |
+| Latency spikes, no obvious hot spot | JFR `jdk.JavaMonitorEnter`, `jdk.JavaMonitorWait`, `jdk.ThreadPark` | every wait at least the threshold long, with stacks and the monitor's previous owner | waits under the threshold (20 ms in `default.jfc`, 10 ms in `profile.jfc`) |
+| A gauge or alert on lock contention, in process | `ThreadMXBean` with contention monitoring enabled | blocked and waited counts and milliseconds per platform thread, the lock and its owner | virtual threads; times while monitoring is off (`-1`) |
+| Wrong totals, no exception | Reconciliation against an independent journal | which account, how much, and when it broke | which threads interleaved (the ordered log says) |
+| A suspected race to confirm before release | Barrier-aligned stress test with more threads than cores | the invariant of the fixed code over many runs | proof that the race is gone; memory-model outcomes (jcstress) |
+
+Bases: [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html), [Doc: Java 25 API, ThreadInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html), [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc), [Src: JDK 25, profile.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/profile.jfc), [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java), [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java). [Q12.30](#q12-30) works the month-end incident from the interviewer's side.
+
 ### Failure modes and operations
+
+- **Watching only `BLOCKED` threads.** A dashboard of blocked time, or a dump search for `BLOCKED`, sees only `synchronized`; a service built on `ReentrantLock`, semaphores and blocking queues shows zero contention while its threads queue in `park` [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java). Observability: waited counts and times next to blocked ones, `jdk.ThreadPark` next to `jdk.JavaMonitorEnter`, and the blocker named on each parked thread. Fix: graph both, and filter out threads whose waiting is by design (idle pool workers).
+- **Contention monitoring toggled at runtime.** Turning it on again resets every thread's accumulated times, so a tool that enables it on each scrape reports near-zero numbers forever; while it is off, times read `-1` and a naive average goes negative [Doc: Java 25 API, ThreadInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html). Fix: enable it once at start-up (as `ContentionSampler.enable` does, only if off), and compare deltas between snapshots, never absolute values.
+- **The JFR threshold hiding many short waits.** With the default 20 ms threshold, a lock that adds 5 ms to every request writes no event at all, and the recording "proves" there is no contention [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc). Fix: a short recording with a lower threshold for the lock events (single settings such as `jdk.JavaMonitorEnter#threshold=…`, [10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)), and the `ThreadMXBean` deltas, which have no threshold.
+- **Virtual threads missing from the numbers.** `ThreadMXBean` does not cover virtual threads, so a service that moved its request handling to them loses its in-process contention metrics without any error [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). Fix: JFR events and the virtual-thread dump format ([14](14-concurrency-virtual-threads.md)).
+- **A reconciliation that races with the writers.** A check that reads balances while postings are still being applied sees journal entries whose ledger update has not run yet, and raises false alarms; teams then learn to ignore it [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java). Fix: run it when writers are quiet (after the batch, against a snapshot, or up to a journal sequence number the ledger has confirmed), and alert on a mismatch that persists.
+- **A stress test sized for the developer's laptop.** A test with as many threads as the CI runner has cores, or with a few iterations, gives the scheduler little reason to interleave, and a broken implementation passes for months; then the test is trusted as proof [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java). Fix: size threads from `availableProcessors()` (more than the cores), release them through a barrier, run many iterations on few keys, repeat the test, and keep the reconciliation in production anyway.
+- **"Fixed" by a log line.** Adding a `System.out.println` inside the racy method adds a monitor and changes the timing, so the race may stop showing up in tests while the bug stays [Src: JDK 25, java.io.PrintStream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/PrintStream.java). Observability: the bug returns when the log level changes. Fix: find the compound action and make it one atomic action.
+
+> [!IMPORTANT]
+> **Production scenario: the fraud-score cache that made checkout slow, and the dashboard that said nothing.** *As the interviewer frames it:* "We added an in-memory cache of fraud scores to checkout, guarded by a `ReentrantLock`. p99 latency went from 120 ms to 900 ms at peak, CPU stayed at 30%, and our lock-contention dashboard, built on blocked time from JMX, stayed flat at zero. A JFR recording with the default settings showed almost no `JavaMonitorEnter` events. Where is the time going, and why did our tools miss it?"
+> **Reasoning.** Idle CPU with rising latency means threads are waiting, and the dashboard's zero is the first clue: blocked time counts only waits for a monitor, and a thread waiting for a `ReentrantLock` is `WAITING`, counted as waited, never as blocked [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java) [Doc: Java 25 API, ThreadInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html). The JFR recording missed it for the same reason: explicit locks park, so their waits are `jdk.ThreadPark` events, not `jdk.JavaMonitorEnter` ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)), and both are recorded only above the 20 ms threshold of `default.jfc` [Src: JDK 25, default.jfc](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/jdk.jfr/share/conf/jfr/default.jfc). Evidence: in the same recording, `jdk.ThreadPark` events from request threads with the cache's lock as the parked-on object; in `ThreadMXBean` snapshots taken a minute apart, request threads gaining waited time, each one's `getLockName()` reading `java.util.concurrent.locks.ReentrantLock$NonfairSync@…` and `getLockOwnerName()` naming one request thread at a time [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java); and the owner's stack inside the fraud service's HTTP client, because a cache miss called the fraud service while holding the lock. One lock held across a remote call made every checkout wait for every other customer's cache miss. Fix: never hold the lock during the remote call; compute per key, so that only callers of the same key wait for one load, and publish the loaded value with one atomic action (a map of per-key futures, [Ex12.3](#ex12-3)); and bound the remote call with a timeout ([42](42-resilience-patterns.md)). Prevention: graph waited time and `jdk.ThreadPark` next to blocked time and `JavaMonitorEnter`; review every critical section for I/O; and add a load test whose cache starts cold.
+
+> [!NOTE]
+> **Version notes.** Java 5: `ThreadMXBean` and `ThreadInfo`, with contention monitoring and the blocked and waited counts and times (`@since 1.5`) [Src: JDK 25, java.lang.management.ThreadMXBean](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadMXBean.java). Java 6: `ThreadInfo.getLockInfo()`, locked monitors and `getLockedSynchronizers()`, which made `java.util.concurrent` locks visible to monitoring (`@since 1.6`) [Src: JDK 25, java.lang.management.ThreadInfo](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadInfo.java). Java 11: JDK Flight Recorder in OpenJDK, with the lock events above ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)) [Doc: JEP 328](https://openjdk.org/jeps/328). Java 21: virtual threads, which `ThreadMXBean` does not cover ([14](14-concurrency-virtual-threads.md)) [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). Java 25 (default): unchanged in these APIs.
+
 ### Best practices and anti-patterns
+
+- **Build the invariant check before the bug**, because a race leaves no trace when it happens and the reconciliation is the only evidence it ever existed [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java).
+- **Keep the journal independent of the code it checks**, written through its own thread-safe path, because a journal updated by the same compound action loses the same postings and always agrees with the ledger.
+- **Record a sequence number and the thread name with each event that changes shared state**, because when the invariant fails, the order of the events and who wrote them is what tells a race from a bad input.
+- **Graph waited time and `jdk.ThreadPark` next to blocked time and `jdk.JavaMonitorEnter`**, because explicit locks, semaphores and queues park, and blocked numbers never see them [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java).
+- **Enable contention monitoring once and work with deltas**, because re-enabling resets the accumulated times and absolute values mix the whole life of the thread into one number [Doc: Java 25 API, ThreadInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html).
+- **Take several thread dumps a few seconds apart, not one**, because one dump cannot tell a lock held for a microsecond from one held for a minute ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+- **Look at the lock owner's stack first**, because the waiting threads only show that there is a queue; the owner shows why it is long.
+- **Fix a hot lock in order: shorter critical section, split or striped lock, atomic or concurrent class, no sharing**, because each step is cheaper and less risky than the next, and the first one is often enough.
+- **Write concurrency tests as invariants over barrier-aligned, repeated runs, with more threads than cores and bounded joins**, because that maximizes overlap without making the test flaky or able to hang the build (STYLE-GUIDE §7.5) [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java).
+- **Never assert that a race happens**, because it may not on the CI machine, and the test becomes flaky; assert the permitted set for the broken version and the invariant for the fixed one.
+- **Security:** journals and audit logs used for reconciliation carry account identifiers and amounts, and thread dumps and `ThreadInfo` snapshots carry stack traces and thread names; restrict who can read them, keep personal data out of thread names and log lines ([44](44-observability-logging-metrics-slos.md)), and never expose the JMX port or a thread-dump endpoint without authentication, because a dump shows the code paths and sometimes the data an attacker would need.
+
 ### Misconceptions and traps
+
+- **"No `BLOCKED` threads means no lock contention."** Correction: only threads waiting for a monitor are `BLOCKED`; threads waiting for a `ReentrantLock`, a semaphore or a queue are `WAITING` or `TIMED_WAITING`, and their waits are counted as waited time [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java) [Doc: Java 25 API, ThreadInfo](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadInfo.html). Why it exists: most tutorials show contention with `synchronized`, and the `BLOCKED` state's name sounds general.
+- **"The test passed 10,000 times, so there is no race."** Correction: a passing run shows only that the interleavings it got were harmless; correctness comes from the program being correctly synchronized in the JLS sense, which a reviewer establishes by reading the code [Doc: JLS §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Why it exists: for sequential code, a deterministic test that passes once passes always.
+- **"Using `ConcurrentHashMap` makes the code thread-safe."** Correction: each call is atomic, a sequence of calls is not; `get` then `put` lost postings in every one of 60 stress runs in the lab, while `merge` lost none [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java). Why it exists: "thread-safe class" is read as "thread-safe code that uses the class".
+- **"A race would throw `ConcurrentModificationException`."** Correction: that exception comes from fail-fast iterators, "on a best-effort basis", and the Javadoc warns that "it would be wrong to write a program that depended on this exception for its correctness"; a lost update throws nothing [Src: JDK 25, java.util.HashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HashMap.java). Why it exists: it is the one concurrency-sounding exception most developers have seen.
+- **"Adding a log line fixed it, so the bug was in the timing."** Correction: the log call changed the timing and, through `PrintStream`'s monitor, added synchronization; the compound action is still there and returns when the log line goes [Src: JDK 25, java.io.PrintStream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/PrintStream.java). Why it exists: the symptom disappears, which feels like a fix.
+- **"Contention monitoring is always on, and its numbers cover the whole JVM."** Correction: it is disabled by default (times read `-1`), and the bean covers platform threads only, not virtual threads [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html) [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java). Why it exists: the counts are always kept, so the API looks fully populated until someone reads the times.
+
+Drilled in [Q12.30](#q12-30) (finding the month-end race), with [Q11.12](11-concurrency-threads-and-jmm.md#q11-12) for the lost-update arithmetic and [Q11.29](11-concurrency-threads-and-jmm.md#q11-29) for the hot lock and Amdahl's Law.
 <!-- /TASK: SEC-M12-12 -->
 
 ## Summary
