@@ -2889,12 +2889,329 @@ Drilled in [Q12.25](#q12-25) (the family and the choice), [Q12.26](#q12-26) (an 
 ## 11. Synchronizers: `CountDownLatch`, `CyclicBarrier`, `Semaphore`, `Phaser` and `Exchanger`
 <!-- TASK: SEC-M12-11 -->
 ### The problem it solves
+
+Three requests from one team's backlog, all in the same week. A pricing service must not take traffic until four warm-up steps have finished: load the rate tables, prime the currency cache, check the database, compile the rules. A nightly reconciliation job splits each day's transactions across four shard threads, and the day's total can be computed only when all four have finished their part of that day, before any of them starts the next. And a partner's API allows at most ten concurrent calls per client; the eleventh gets HTTP 429 and counts against a quota. None of the three passes data from one thread to another, so the queues of [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) do not fit. Each can be built with a lock, a counter and a condition ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)), and each hand-built version has the same bugs waiting: a signal sent before anyone waits, a counter not decremented on the exception path, a waiter that never wakes because the last worker died.
+
+*Synchronizers* are the JDK's ready-made versions of these coordination shapes. This section covers the five in `java.util.concurrent`: `CountDownLatch` ("wait until N things have happened"), `CyclicBarrier` ("N threads wait for each other, again and again"), `Semaphore` ("at most N at a time"), `Phaser` (a barrier whose parties can come and go) and `Exchanger` (two threads swap objects). It explains what each guarantees, how each is built, and how each fails in production, which is almost always "someone waits forever" or "the limit quietly stopped being N".
+
 ### Mental model
+
+Each synchronizer is a different way of holding people at a door:
+- **`CountDownLatch` is a departure board counting down the boarding checks.** Passengers wait at the gate; each check that finishes ticks the counter down by one, and at zero the gate opens for everyone, for good. Late passengers walk straight through. The counter never goes back up: the next flight needs a new board.
+- **`CyclicBarrier` is a group of hikers who regroup at every summit.** Nobody goes on until the whole group is there; the last one to arrive takes the group photo (the barrier action), and then all go on to the next summit together. If one hiker turns back, the others are told the group is broken rather than left waiting on the peak.
+- **`Semaphore` is a car park with N spaces and a counter at the barrier.** A car enters only when the counter shows a free space and decrements it; leaving increments it. The counter does not know which car is which: anybody pressing "leave" frees a space, even a car that never came in.
+- **`Phaser` is a tour group whose members can join or leave at any stop.** The guide waits at each stop for everyone currently in the group; whoever signs off is no longer waited for, and when the last member signs off the tour ends.
+- **`Exchanger` is two couriers meeting halfway to swap bags.** Whoever arrives first waits for the other; each leaves with the other's bag.
+
+```mermaid
+sequenceDiagram
+    participant A as shard-0
+    participant B as shard-1
+    participant C as shard-2
+    participant X as CyclicBarrier(3, closeStage)
+    A->>X: await() (arrival index 2)
+    Note over A: WAITING
+    B->>X: await() (arrival index 1)
+    Note over B: WAITING
+    C->>X: await() (arrival index 0, the last)
+    Note over C,X: closeStage() runs in shard-2, before anyone is released
+    X-->>A: released
+    X-->>B: released
+    X-->>C: await returns 0
+    Note over A,C: count resets to 3: the next stage uses the same barrier
+```
+
+What to notice: the barrier action runs in the last thread to arrive, not in a thread of its own, and it runs before anyone is released, so it sees every party's work of that stage and every party sees its result. If any party never arrives, the others wait until a timeout, an interrupt or a `reset` breaks the barrier for all of them.
+
 ### How it actually works
+
+**`CountDownLatch`: a one-shot gate.** A latch is created with a count; `await` "block[s] until the current count reaches zero due to invocations of the `countDown` method, after which all waiting threads are released and any subsequent invocations of `await` return immediately. This is a one-shot phenomenon -- the count cannot be reset" [Doc: Java 25 API, CountDownLatch](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html). The Javadoc names its two classic uses: a count of one is "a simple on/off latch, or gate", and a count of N makes "one thread wait until N threads have completed some action". The threads that count down do not wait for anything; only `await` blocks. Inside, the class is about twenty lines over AQS ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)): its `Sync` "uses AQS state to represent count", `tryAcquireShared` succeeds only when the state is 0, and `tryReleaseShared` decrements with a CAS loop that returns `false` at once when the count is already 0 and reports `true` only on the transition to zero, which is when the waiters are woken; the constructor throws `IllegalArgumentException("count < 0")` for a negative count [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java). In the lab, a waiter stays `WAITING` after the first of two `countDown`s and passes after the second; a later `await()` and `await(0, SECONDS)` return at once; three `countDown`s on a latch of one leave `getCount()` at 0 and `toString()` ending in `[Count = 0]`; a timed `await(100 ms)` on a closed latch returns `false` after at least 100 ms and well within 2 s; and an interrupted `await` throws `InterruptedException` and leaves the count unchanged. A waiting thread's blocker is `java.util.concurrent.CountDownLatch$Sync`, the name a thread dump prints on its "parking to wait for" line [Lab: CountDownLatchTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CountDownLatchTest.java).
+
+**`CyclicBarrier`: N parties, many rounds.** A barrier "allows a set of threads to all wait for each other to reach a common barrier point", and it is "called *cyclic* because it can be re-used after the waiting threads are released". Its optional barrier action "is run once per barrier point, after the last thread in the party arrives, but before any threads are released"; each `await` returns the thread's *arrival index*, from `getParties() - 1` for the first to arrive down to 0 for the last [Doc: Java 25 API, CyclicBarrier](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CyclicBarrier.html). It is not an AQS subclass: it holds a `ReentrantLock`, a `Condition trip`, a `count` of parties still missing and a `Generation` object. `dowait` decrements `count` under the lock; the thread that brings it to 0 runs the command itself (`command.run()`), then `nextGeneration()` signals all, resets `count` to `parties` and creates a new `Generation`; the others loop on `trip.await()` until the generation changes [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java). In the lab, three threads making two trips each run the action exactly twice, each time in one of the three party threads, the one whose `await` returned 0; the indexes are 2, 1 and 0 on every trip; and a waiting party's blocker is `AbstractQueuedSynchronizer$ConditionObject`, the barrier lock's `trip` condition, in 20 of 20 repetitions [Lab: CyclicBarrierTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CyclicBarrierTest.java).
+
+**The broken barrier.** The barrier "uses an all-or-none breakage model for failed synchronization attempts: If a thread leaves a barrier point prematurely because of interruption, failure, or timeout, all other threads waiting at that barrier point will also leave abnormally via `BrokenBarrierException`" [Doc: Java 25 API, CyclicBarrier](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CyclicBarrier.html). In the source, an interrupted or timed-out waiter calls `breakBarrier()`, which marks the generation `broken`, resets `count` and signals everyone; a barrier action that throws also breaks the barrier, and the exception propagates from the `await` of the thread that ran it; and `dowait` starts with `if (g.broken) throw new BrokenBarrierException()`, so the barrier stays broken until `reset()`, which breaks the current generation and starts a new one [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java). The Javadoc warns that a reset "after a breakage has occurred for other reasons can be complicated to carry out" and that creating a new barrier may be preferable [Doc: Java 25 API, CyclicBarrier](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CyclicBarrier.html). In the lab: interrupting one of two waiting parties gives it `InterruptedException` and the other `BrokenBarrierException`, and a later `await` throws `BrokenBarrierException` at once until `reset()`; a party whose `await(100 ms)` expires gets `TimeoutException` and the waiting one `BrokenBarrierException`; `reset()` while a party waits gives it `BrokenBarrierException` and leaves the barrier usable for a full trip; and an action that throws `IllegalStateException("merge failed")` surfaces that exception in the last party and `BrokenBarrierException` in the other [Lab: CyclicBarrierTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CyclicBarrierTest.java). What breaks a barrier is a party that *leaves* it; a party that never arrives (its thread died before `await`) breaks nothing, and the others wait until one of them times out. That is why every `await` in production code has a timeout, and why `StagedTotals` in the Code below resets the barrier when a shard fails.
+
+**`Semaphore`: a count of permits, not a set of owners.** "Conceptually, a semaphore maintains a set of permits. Each `acquire` blocks if necessary until a permit is available, and then takes it. Each `release` adds a permit … However, no actual permit objects are used; the `Semaphore` just keeps a count of the number available and acts accordingly" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html). Three consequences follow, each one stated in the Javadoc: "There is no requirement that a thread that releases a permit must have acquired that permit by calling `acquire`. Correct usage of a semaphore is established by programming convention in the application"; a binary semaphore can be "released by a thread other than the owner (as semaphores have no notion of ownership)"; and the initial count "may be negative, in which case releases must occur before any acquires will be granted" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html). Inside, `Sync extends AbstractQueuedSynchronizer` and "uses AQS state to represent permits", in shared mode; release adds to the state with a CAS and throws `Error("Maximum permit count exceeded")` on overflow [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java). In the lab, 16 threads × 200 acquisitions through a semaphore of 3 never had more than 3 inside, and all 3 permits were back at the end, in 20 of 20 repetitions; two `release()` calls without any `acquire()` raised a semaphore of 2 to 4 available permits and let `tryAcquire(4)` succeed; a thread that never acquired anything released the permit that let a waiting `acquire` through; a semaphore created with −1 needed two releases before a `tryAcquire` succeeded; `release()` on `Integer.MAX_VALUE` permits threw `Error` with that message; `drainPermits()` took the 3 remaining permits of 5 at once; and a waiter's blocker is `java.util.concurrent.Semaphore$NonfairSync` [Lab: SemaphoreTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/SemaphoreTest.java).
+
+**Fairness, again.** `Semaphore(permits, true)` "guarantees that threads invoking any of the `acquire` methods are selected to obtain permits in the order in which their invocation of those methods was processed (first-in-first-out; FIFO)"; without it, "barging is permitted". The fair `FairSync.tryAcquireShared` checks `hasQueuedPredecessors()` first, the same check as a fair `ReentrantLock` ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)), and the untimed `tryAcquire()` calls `nonfairTryAcquireShared` whatever the setting [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java). The Javadoc's advice is specific: "semaphores used to control resource access should be initialized as fair, to ensure that no thread is starved out from accessing a resource. When using semaphores for other kinds of synchronization control, the throughput advantages of non-fair ordering often outweigh fairness considerations" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html).
+
+**What a semaphore limits.** A semaphore limits how many callers are *inside* a region at once. It does not hold connections, hand them out or reuse them: a connection pool such as HikariCP does that ([22](22-jdbc-and-connection-pooling.md)), and the Javadoc's own pool example keeps the items in a separate array, synchronized separately, using the semaphore only to guarantee "that an item is available for use" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html). Used as a *bulkhead*, a semaphore caps the concurrent calls to one dependency so that a slow partner can occupy at most N request threads; comparing that with a thread-pool bulkhead is [42](42-resilience-patterns.md)'s.
+
+**`Phaser`: a barrier with registration.** A phaser is "a reusable synchronization barrier, similar in functionality to `CyclicBarrier` and `CountDownLatch` but supporting more flexible usage". "Unlike the case for other barriers, the number of parties *registered* to synchronize on a phaser may vary over time": `register`, `bulkRegister` and constructors add parties, and `arriveAndDeregister` removes one. Each generation has a *phase number* that "starts at zero, and advances when all parties arrive at the phaser, wrapping around to zero after reaching `Integer.MAX_VALUE`". Arriving and waiting are separate: `arrive` and `arriveAndDeregister` "do not block, but return an associated arrival phase number", `awaitAdvance(phase)` waits for the phase to change, and `arriveAndAwaitAdvance` is the `CyclicBarrier.await` equivalent. The party that completes a phase runs `onAdvance(phase, registeredParties)`, which "also controls termination": the default "returns `true` if a deregistration has caused the number of registered parties to become zero", and after termination "all synchronization methods immediately return without waiting for advance, as indicated by a negative return value". Unlike `CyclicBarrier`, `awaitAdvance` "continues to wait even if the waiting thread is interrupted", and exceptions in the interruptible or timed versions "do not change the state of the phaser". The implementation limits a phaser to 65,535 parties; large groups use *tiering*, a tree of phasers that share a parent so that arrivals do not all contend on one state word [Doc: Java 25 API, Phaser](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Phaser.html). Inside, it is not AQS either: the whole state (unarrived count, parties, phase, terminated bit) is packed into one `volatile long` updated by CAS, and waiters park on two Treiber stacks (lock-free linked stacks) of `QNode`s, used for even and odd phases alternately "to eliminate contention when releasing some threads while adding others" [Src: JDK 25, java.util.concurrent.Phaser](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Phaser.java). In the lab: with three parties, the third `arrive` advances phase 0 to 1, and after one `arriveAndDeregister` two arrivals advance the next phase; a party registered mid-phase must also arrive before the phase advances; two `arriveAndDeregister` calls on a phaser of two terminate it, after which `register` and `arriveAndAwaitAdvance` return negative numbers at once; an `onAdvance` that returns `true` from phase 2 runs the loop of four workers exactly three rounds; `arrive` on a phaser with no parties throws `IllegalStateException`, as does `register` after `bulkRegister(65_535)`; a thread interrupted in `awaitAdvance` goes back to `WAITING`, returns the new phase when it advances and still has its interrupt status set; a timed `awaitAdvanceInterruptibly` throws `TimeoutException` and leaves the phase and the unarrived count unchanged; four workers that stay for one to four phases and deregister all finish, in 20 of 20 repetitions; and a waiter's blocker is `java.util.concurrent.Phaser$QNode` [Lab: PhaserTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/PhaserTest.java).
+
+**`Exchanger`: a two-party swap.** "A synchronization point at which threads can pair and swap elements within pairs. Each thread presents some object on entry to the `exchange` method, matches with a partner thread, and receives its partner's object on return. An Exchanger may be viewed as a bidirectional form of a `SynchronousQueue`"; its sample use is double buffering, where the thread filling a buffer swaps it for an emptied one [Doc: Java 25 API, Exchanger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Exchanger.html). The core is a single slot that the first arrival fills with a node by CAS and the second empties; because one slot "scales horribly when there are more than a few participants", the implementation adds an *elimination arena* of slots that threads spread over under contention [Src: JDK 25, java.util.concurrent.Exchanger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Exchanger.java). In the lab, two threads swap their strings; a timed `exchange` with no partner throws `TimeoutException` within its bound; and a filler and a drainer swapping 8-element buffers deliver 1,000 items exactly once and in order, in 20 of 20 repetitions [Lab: ExchangerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/ExchangerTest.java). In service code it is rare: a bounded queue ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)) is the usual hand-off.
+
+**Memory consistency.** Each class states a happens-before edge, the guarantee that makes plain fields written before the signal visible after the wait ([11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)): for a latch, "actions in a thread prior to calling `countDown()` happen-before actions following a successful return from a corresponding `await()` in another thread" [Doc: Java 25 API, CountDownLatch](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html); for a barrier, actions before `await()` happen-before the barrier action, which happens-before the actions after the other threads' `await()` returns [Doc: Java 25 API, CyclicBarrier](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CyclicBarrier.html); for a semaphore, actions before a "release" method happen-before actions after a successful "acquire" in another thread [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html); for a phaser, actions before any arrive happen-before the phase advance and `onAdvance`, which happen-before the actions after the advance [Doc: Java 25 API, Phaser](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Phaser.html); and for an exchanger, actions before `exchange()` in each thread happen-before those after the other thread's return [Doc: Java 25 API, Exchanger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Exchanger.html). In the lab, a plain `int` written before `countDown` was read correctly after `await` in 20 of 20 repetitions, which is the guarantee, not luck [Lab: CountDownLatchTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CountDownLatchTest.java); `StagedTotals` below relies on the barrier's edge to read plain `long[]` partials in its action.
+
+**Higher-level alternatives.** Much latch code in services is "start N tasks and wait for all of them". `CompletableFuture.allOf` "returns a new CompletableFuture that is completed when all of the given CompletableFutures complete", completes exceptionally if any of them does, and leaves each result in its own future, so failures reach the caller without hand-written bookkeeping [Doc: Java 25 API, CompletableFuture](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletableFuture.html); it is [13](13-concurrency-executors-and-completablefuture.md)'s. Structured concurrency, which ties subtasks to a scope that waits for them and cancels the rest on failure, is still a preview API in Java 25 [Preview in Java 25, JEP 505] [Doc: JEP 505](https://openjdk.org/jeps/505); it is [14](14-concurrency-virtual-threads.md)'s.
+
 ### Code
+
+**A readiness gate that always opens.** The approach: one latch counted by the warm-up steps, with the count-down in `finally` so that a failing step still counts, and a bounded wait so a hanging one cannot block start-up forever.
+
+1. `start` creates a latch with one count per step and starts one daemon thread per step.
+2. Each thread runs its step; a `RuntimeException` or `Error` is recorded in a concurrent queue instead of escaping.
+3. `countDown()` sits in `finally`, so the latch reaches zero whatever happened.
+4. `awaitFinished(bound)` is a timed `await`: `true` means every step finished, `false` means at least one is still running.
+5. `ready()` is "finished and nothing failed"; a readiness probe reports it.
+
+```java
+package dev.interview.concurrency.m12.s11;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+// M12 §11: a readiness gate for start-up warm-up steps (cache loads, connection checks). One thread per step runs it
+// and counts the latch down in finally, so a step that throws still counts and the gate always opens; the failure is
+// recorded instead, and the caller decides what "finished with failures" means. awaitFinished has a bound, so a step
+// that hangs makes the caller time out rather than wait forever.
+public final class WarmUpGate {
+
+    private final CountDownLatch remaining;
+    private final ConcurrentLinkedQueue<Throwable> failures = new ConcurrentLinkedQueue<>();
+
+    private WarmUpGate(int steps) {
+        this.remaining = new CountDownLatch(steps);
+    }
+
+    public static WarmUpGate start(List<? extends Runnable> steps) {
+        WarmUpGate gate = new WarmUpGate(steps.size());
+        for (int i = 0; i < steps.size(); i++) {
+            Runnable step = steps.get(i);
+            Thread.ofPlatform().name("warm-up-" + i).daemon().start(() -> gate.run(step));
+        }
+        return gate;
+    }
+
+    // True when every step has finished (successfully or not) within the bound.
+    public boolean awaitFinished(Duration bound) throws InterruptedException {
+        return remaining.await(bound.toNanos(), TimeUnit.NANOSECONDS);
+    }
+
+    public boolean ready() {
+        return remaining.getCount() == 0 && failures.isEmpty();
+    }
+
+    public List<Throwable> failures() {
+        return List.copyOf(failures);
+    }
+
+    private void run(Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException | Error e) {
+            failures.add(e);
+        } finally {
+            remaining.countDown(); // in finally: an exception must not leave the waiters stuck
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s11/WarmUpGate.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s11/WarmUpGate.java)</sub>
+
+In the lab, three steps finish and the gate is ready in 20 of 20 repetitions; with one step throwing `IllegalStateException("cache load failed")`, `awaitFinished` still returns `true`, `ready()` is `false` and the failure is reported; with one step hanging, `awaitFinished(100 ms)` returns `false` well within 2 s [Lab: WarmUpGateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/WarmUpGateTest.java). The contrast: a worker that calls `countDown()` at the end of its `try` block, after a call that throws, leaves the count at 1 and its waiter timing out [Lab: CountDownLatchTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CountDownLatchTest.java). Without the timeout, that waiter is the hung start-up of the Production scenario below.
+
+**Shards that meet at the end of every stage.** The approach: a `CyclicBarrier` with one party per shard and a barrier action that adds the shards' partial sums into the stage total; a failing shard resets the barrier so the others stop at once.
+
+1. Each shard thread computes its partial for the stage and stores it in its own slot of a plain `long[]`.
+2. It then waits at the barrier with the time left before a shared deadline.
+3. The barrier action `closeStage` runs in the last shard to arrive, before anyone is released; the happens-before edge makes every partial visible to it, and it appends the stage total.
+4. The barrier resets itself, and the shards go on to the next stage with the same barrier.
+5. A shard whose work throws, or whose wait times out, records the failure and calls `reset()`; the shards already waiting get `BrokenBarrierException` and stop.
+6. `compute` joins the shards within the deadline and returns the totals, or throws with the first failure.
+
+```java
+package dev.interview.concurrency.m12.s11;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.IntStream;
+
+// M12 §11: a batch job split into shards that must meet at the end of every stage (a day of transactions). Each shard
+// thread writes its partial sum, then waits at a CyclicBarrier; the barrier action, run by the last thread to arrive
+// before any is released, adds the partials into that stage's total. The barrier then resets for the next stage.
+// A shard that fails resets the barrier, which breaks it for the shards already waiting, so nobody waits for a
+// party that will never come; every wait also has a deadline.
+public final class StagedTotals {
+
+    @FunctionalInterface
+    public interface ShardSum {
+        long sum(int stage, int shard);
+    }
+
+    private final int stages;
+    private final ShardSum work;
+    private final long[] partials;
+    private final List<Long> totals = new ArrayList<>();
+    private final CyclicBarrier barrier;
+    private final AtomicReference<Exception> failure = new AtomicReference<>();
+    private final long deadline;
+
+    private StagedTotals(int stages, int shards, ShardSum work, Duration bound) {
+        this.stages = stages;
+        this.work = work;
+        this.partials = new long[shards];
+        this.barrier = new CyclicBarrier(shards, this::closeStage);
+        this.deadline = System.nanoTime() + bound.toNanos();
+    }
+
+    // Returns one total per stage, or throws if a shard failed or the bound passed.
+    public static List<Long> compute(int stages, int shards, ShardSum work, Duration bound)
+            throws InterruptedException {
+        return new StagedTotals(stages, shards, work, bound).run(shards);
+    }
+
+    private List<Long> run(int shards) throws InterruptedException {
+        List<Thread> threads = IntStream.range(0, shards)
+                .mapToObj(i -> Thread.ofPlatform().name("shard-" + i).daemon().start(() -> work(i)))
+                .toList();
+        for (Thread thread : threads) {
+            thread.join(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
+        }
+        if (failure.get() != null) {
+            throw new IllegalStateException("a shard failed", failure.get());
+        }
+        if (threads.stream().anyMatch(Thread::isAlive)) {
+            throw new IllegalStateException("shards still running when the bound passed");
+        }
+        return List.copyOf(totals); // join happens-before this read
+    }
+
+    private void work(int shard) {
+        try {
+            for (int stage = 0; stage < stages; stage++) {
+                partials[shard] = work.sum(stage, shard);
+                barrier.await(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            }
+        } catch (BrokenBarrierException e) {
+            // another shard failed first and recorded why; this one just stops
+        } catch (Exception e) { // the shard's own work, an interrupt or the deadline
+            failure.compareAndSet(null, e);
+            barrier.reset(); // breaks the barrier for the shards already waiting
+        }
+    }
+
+    // Runs in the last shard to arrive, before any shard is released: every partial of this stage is visible.
+    private void closeStage() {
+        totals.add(Arrays.stream(partials).sum());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s11/StagedTotals.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s11/StagedTotals.java)</sub>
+
+In the lab, four shards over five stages of 1,000 amounts return the five expected totals in stage order in 20 of 20 repetitions, and a shard that throws `IllegalArgumentException("corrupt shard file")` on stage 1 makes `compute` throw `IllegalStateException("a shard failed")` with that cause, well within its 2 s bound [Lab: StagedTotalsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/StagedTotalsTest.java). A shard that reaches `await` after another has already reset joins the new generation and waits until its own deadline, which then breaks that generation too; the deadline is what guarantees the job ends in every interleaving.
+
+**At most N calls to a partner.** The approach: a fair semaphore with N permits, a timed `tryAcquire` so a caller gives up rather than queueing without limit, and the release in `finally` on the acquired path only.
+
+1. `tryAcquire(maxWait)` waits for a permit at most `maxWait`; on `false` the call fails with `TimeoutException` and releases nothing, because it holds nothing.
+2. Only after a successful acquire does the `try` begin, so the `finally` that releases runs exactly once per permit taken.
+3. The semaphore is fair, so under saturation callers get permits in arrival order (the Javadoc's advice for resource access).
+
+```java
+package dev.interview.concurrency.m12.s11;
+
+import java.time.Duration;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+// M12 §11: at most maxInFlight concurrent calls to a partner API that allows only that many. A caller waits at most
+// maxWait for a permit, then fails fast instead of piling up. The permit is released in finally, and only on the path
+// where tryAcquire returned true, so neither an exception from the call nor a timeout can leak or over-release one.
+// Fair, so a caller that has waited longest is served first (the Semaphore Javadoc's advice for resource access).
+public final class PartnerApiLimiter {
+
+    private final Semaphore permits;
+
+    public PartnerApiLimiter(int maxInFlight) {
+        this.permits = new Semaphore(maxInFlight, true);
+    }
+
+    public <T> T call(Callable<T> request, Duration maxWait) throws Exception {
+        if (!permits.tryAcquire(maxWait.toNanos(), TimeUnit.NANOSECONDS)) {
+            throw new TimeoutException("no permit within " + maxWait);
+        }
+        try {
+            return request.call();
+        } finally {
+            permits.release();
+        }
+    }
+
+    public int availablePermits() {
+        return permits.availablePermits();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/s11/PartnerApiLimiter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/s11/PartnerApiLimiter.java)</sub>
+
+In the lab, 16 threads × 100 calls through a limit of 4, one call in seven failing, never had more than 4 calls in flight and ended with all 4 permits available in 20 of 20 repetitions; with the single permit held, a second caller failed with `TimeoutException("no permit within PT0.1S")` within 2 s, and the permit count was 1 again once the holder finished [Lab: PartnerApiLimiterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/PartnerApiLimiterTest.java). The broken shape is `acquire(); call(); release();` with no `finally`: in the lab, two failing calls through a semaphore of 2 left 0 permits and every later `tryAcquire` failing [Lab: SemaphoreTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/SemaphoreTest.java). [Ex12.2](#ex12-2) extends the limiter with a rejection type, metrics and a guard against double release.
+
+**Choosing a synchronizer.** The criteria are whether the wait happens once or every round, whether the number of participants is fixed, and whether the tool gates progress or counts capacity.
+
+| Need | Use | Reusable | Parties | Who waits | Built on |
+|---|---|---|---|---|---|
+| Wait until N events have happened (start-up, "all tasks done") | `CountDownLatch(n)` | no: one-shot | events, not threads; any thread counts down | only `await` callers | AQS, shared mode |
+| N threads wait for each other at the end of every round | `CyclicBarrier(n, action)` | yes: resets after each trip | fixed at construction | every party | `ReentrantLock` + `Condition` |
+| At most N callers inside at once | `Semaphore(n, fair)` | yes | any number of callers; permits have no owner | callers when no permit is free | AQS, shared mode |
+| Rounds with participants joining and leaving; termination | `Phaser` | yes: phases | dynamic (`register`, `arriveAndDeregister`), up to 65,535 per phaser | parties that call an await method | own CAS state + Treiber stacks |
+| Two threads swap objects (double buffering) | `Exchanger<V>` | yes | two at a time | the first of each pair | CAS slot + elimination arena |
+| Start N tasks and combine their results or failures | `CompletableFuture.allOf` ([13](13-concurrency-executors-and-completablefuture.md)) | no | futures | whoever joins | a Treiber stack of dependent completions |
+
+Bases: [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java), [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java), [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java), [Src: JDK 25, java.util.concurrent.Phaser](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Phaser.java), [Src: JDK 25, java.util.concurrent.Exchanger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Exchanger.java), [Doc: Java 25 API, CompletableFuture](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletableFuture.html).
+
 ### Failure modes and operations
+
+- **A latch never counted down after an exception.** A worker calls `countDown()` at the end of its `try` and throws before it; the count never reaches zero, and every untimed `await` waits forever with CPU idle [Lab: CountDownLatchTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CountDownLatchTest.java). Observability: threads `WAITING` with "parking to wait for … (a java.util.concurrent.CountDownLatch$Sync)" in a dump ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), and the worker's stack trace once in the log. Fix: `countDown()` in `finally`, a timed `await`, and the failures recorded where the waiter can read them (`WarmUpGate`).
+- **A latch counted for the wrong N.** A count computed from a list before an item is added or filtered out never reaches zero, or reaches it before the last task has run [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java). Fix: build the latch from the same collection that starts the tasks, or use `CompletableFuture.allOf` over the futures themselves ([13](13-concurrency-executors-and-completablefuture.md)).
+- **A barrier broken by one party, or waited on by a party that is gone.** One slow, interrupted or timed-out party breaks the barrier for all of them, and the barrier stays broken until `reset()`; a party whose thread died before `await` breaks nothing, and the others wait until their own timeout [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java) [Lab: CyclicBarrierTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CyclicBarrierTest.java). Observability: `BrokenBarrierException` in several threads' logs with one `InterruptedException` or `TimeoutException` as the cause; `isBroken()` and `getNumberWaiting()` as gauges. Fix: timed `await`, a failure path that resets or abandons the barrier, and a new barrier for a new job.
+- **Semaphore permits leaked.** An exception path between `acquire` and `release` without `finally` loses a permit each time; capacity shrinks silently until `availablePermits()` is 0 and every caller waits or times out, hours or days after the deploy [Lab: SemaphoreTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/SemaphoreTest.java). Observability: an `availablePermits()` gauge that steps down after errors and never recovers. Fix: acquire, then `try`/`finally` release; [Q12.29](#q12-29) works the incident.
+- **Semaphore permits over-released.** A `release()` in both the caller's and the library's `finally`, or in a path that never acquired (a timed `tryAcquire` that returned `false`), raises the count above N, and the limit quietly becomes N + k [Lab: SemaphoreTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/SemaphoreTest.java). Observability: `availablePermits()` above the configured limit, and the partner's 429 responses. Fix: release only on the acquired path, exactly once; [Ex12.2](#ex12-2) guards it.
+- **An untimed `acquire` or `await` on a request path.** When the dependency behind a semaphore slows down, request threads queue on `acquire` without limit, and the service's own thread pool is exhausted by threads waiting for permits [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java). Observability: many request threads `WAITING` on `Semaphore$NonfairSync` or `$FairSync`. Fix: `tryAcquire(timeout)` shorter than the request deadline, and a fast failure the client can retry.
+- **A `Phaser` whose parties never deregister.** A worker that ends (or fails) without `arriveAndDeregister` is still counted, so the next phase waits for it forever, and the phaser never terminates [Doc: Java 25 API, Phaser](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Phaser.html). Observability: `getUnarrivedParties()` stuck above zero, threads `WAITING` on `Phaser$QNode`. Fix: `arriveAndDeregister` in `finally`; `forceTermination()` to release waiters in an abort path.
+- **Assuming an interrupt stops a `Phaser` wait.** `awaitAdvance` and `arriveAndAwaitAdvance` keep waiting after an interrupt, so a shutdown that interrupts workers does not end them while a phase is incomplete [Lab: PhaserTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/PhaserTest.java). Fix: `awaitAdvanceInterruptibly` with a timeout, or `forceTermination()` in the shutdown path.
+
+> [!IMPORTANT]
+> **Production scenario: the pods that never became ready.** *As the interviewer frames it:* "We changed one line in the rate-table loader of our pricing service. On deploy, every new pod stayed 'not ready' until the orchestrator killed it, again and again. CPU was idle, there were no errors on the request path because no request ever arrived, and the old version still ran fine. Rolling back fixed it. What would you look for, and how would you make start-up fail loudly instead of hanging?"
+> **Reasoning.** Idle CPU and "never ready" point to a thread waiting, not working, so the first evidence is a thread dump of a stuck pod. The start-up thread is `WAITING` in `CountDownLatch.await` with "parking to wait for … (a java.util.concurrent.CountDownLatch$Sync)" [Lab: CountDownLatchTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CountDownLatchTest.java), and the readiness check is gated on that latch reaching zero. The latch was created with one count per warm-up step, and each step called `countDown()` as its last statement. The changed loader threw on a new rate format; its thread died with one stack trace in the log, the count stayed at 1, and `await()` without a timeout waits until the count reaches zero or the thread is interrupted, nothing else [Doc: Java 25 API, CountDownLatch](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html). The orchestrator's restart only repeated the same sequence. The fix has three parts, all in `WarmUpGate`: `countDown()` in `finally`, so the gate always opens; failures recorded and turned into a clear "not ready: rate tables failed to load" state, or an exit with a non-zero status, rather than silence; and a timed `await`, so even a step that hangs (a database that never answers) ends start-up with an error after a bound [Lab: WarmUpGateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/WarmUpGateTest.java). Prevention: every `await` has a timeout, every latch count-down sits in `finally`, and a start-up test runs with one warm-up step forced to fail.
+
+> [!NOTE]
+> **Version notes.** Java 5: `CountDownLatch`, `CyclicBarrier`, `Semaphore`, `Exchanger` and `BrokenBarrierException` (`@since 1.5`) [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java) [Src: JDK 25, java.util.concurrent.Exchanger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Exchanger.java); before them, coordination was hand-written with `wait`/`notify` ([11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)). Java 7: `Phaser` (`@since 1.7`) [Src: JDK 25, java.util.concurrent.Phaser](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Phaser.java). Java 8: `CompletableFuture.allOf`, the usual replacement for "start N tasks, wait for all" ([13](13-concurrency-executors-and-completablefuture.md)). Java 25 (default): the five synchronizers are unchanged in API; structured concurrency is a preview API [Preview in Java 25, JEP 505] [Doc: JEP 505](https://openjdk.org/jeps/505) ([14](14-concurrency-virtual-threads.md)).
+
 ### Best practices and anti-patterns
+
+- **Call `countDown()` in `finally`**, because a worker that throws before counting down leaves every waiter stuck, and the latch can never be reset to recover [Doc: Java 25 API, CountDownLatch](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html) [Lab: WarmUpGateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/WarmUpGateTest.java).
+- **Give every `await`, `acquire` and `exchange` in service code a timeout**, because each untimed form waits until the event or an interrupt and nothing else, and the event may never come [Doc: Java 25 API, CountDownLatch](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html) [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html).
+- **Release a permit in `finally`, only on the path that acquired it, exactly once**, because the semaphore counts and does not check: a skipped release shrinks the limit and an extra one raises it [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html) [Lab: SemaphoreTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/SemaphoreTest.java).
+- **Make a semaphore that guards a resource fair**, because the Javadoc recommends it "to ensure that no thread is starved out", and accept the lower throughput it costs; keep the default non-fair one for other kinds of coordination [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html).
+- **Export `availablePermits()`, `getCount()` or `getUnarrivedParties()` as gauges, never use them as conditions**, because they are snapshots that may be stale by the time they are read ("not in general useful for synchronization control", as the `Phaser` Javadoc says of its own) but are the earliest signal of a leak [Doc: Java 25 API, Phaser](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Phaser.html).
+- **Keep barrier actions and `onAdvance` short and non-throwing**, because they run in a party thread while all the others wait, and an exception from a barrier action breaks the barrier for every party [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java) [Lab: CyclicBarrierTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CyclicBarrierTest.java).
+- **Create a new barrier for a new job instead of resetting a broken one**, because the Javadoc warns that a reset after a breakage "can be complicated to carry out" while other threads may still be arriving [Doc: Java 25 API, CyclicBarrier](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CyclicBarrier.html).
+- **Deregister from a `Phaser` in `finally`**, because a party that leaves without deregistering is waited for in every later phase [Doc: Java 25 API, Phaser](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Phaser.html) [Lab: PhaserTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/PhaserTest.java).
+- **Prefer `CompletableFuture.allOf` or an executor's `invokeAll` to a latch when the tasks produce results or can fail**, because a latch carries neither results nor exceptions and the error handling around it is hand-written ([13](13-concurrency-executors-and-completablefuture.md)) [Doc: Java 25 API, CompletableFuture](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletableFuture.html).
+- **Use a synchronizer instead of `Thread.sleep` to order threads in tests**, because a sleep only makes an ordering likely while a latch or barrier makes it certain; every test in this module follows that rule (M12 plan §1).
+- **Security:** a semaphore guarding something clients can trigger (exports, report generation, calls to a paid API) needs a timed `tryAcquire` and a per-tenant limit, because with an untimed `acquire` one client's burst parks request threads until the server has none left for anyone else, and a shared limit lets one tenant take all N permits [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html).
+
 ### Misconceptions and traps
+
+- **"A `Semaphore` is a lock with N owners."** Correction: it has no notion of ownership; "no actual permit objects are used", any thread may release, and a release without an acquire raises the count above its initial value [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html) [Lab: SemaphoreTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/SemaphoreTest.java). Why it exists: a binary semaphore is taught as a mutex, and `acquire`/`release` read like `lock`/`unlock`; but `ReentrantLock.unlock` from a non-owner throws ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)) and `release` never does.
+- **"`CountDownLatch` can be reset, or counted back up."** Correction: "the count cannot be reset"; `countDown` at zero does nothing, and there is no method that raises the count; the Javadoc points to `CyclicBarrier` for a resetting version [Doc: Java 25 API, CountDownLatch](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html) [Lab: CountDownLatchTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CountDownLatchTest.java). Why it exists: other counters (`AtomicInteger`, `Semaphore`) go both ways, and `getCount()` makes the latch look like one of them.
+- **"A `CyclicBarrier` action runs in a separate thread, after the parties are released."** Correction: it runs in the last thread to arrive, before any party is released, and that thread's `await` returns 0 [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java) [Lab: CyclicBarrierTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CyclicBarrierTest.java). Why it exists: it is passed as a `Runnable`, the type usually handed to an executor.
+- **"A `Semaphore` pools connections."** Correction: it limits how many callers proceed; it holds, hands out and reuses nothing, and the Javadoc's pool example keeps the items in its own synchronized structure [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html). A connection pool ([22](22-jdbc-and-connection-pooling.md)) does the holding. Why it exists: pools are the first example in every textbook, so the counter gets the credit for the pool around it.
+- **"Interrupting the workers ends any synchronizer wait."** Correction: true for `CountDownLatch.await`, `CyclicBarrier.await`, `Semaphore.acquire` and `Exchanger.exchange`, but `Phaser.awaitAdvance` and `arriveAndAwaitAdvance` keep waiting, and `Semaphore.acquireUninterruptibly` exists for the same reason [Doc: Java 25 API, Phaser](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Phaser.html) [Lab: PhaserTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/PhaserTest.java). Why it exists: most blocking methods in `java.util.concurrent` throw `InterruptedException`, so the exceptions go unnoticed.
+- **"A thread that dies before reaching a `CyclicBarrier` breaks it."** Correction: only a party that leaves the barrier (interrupt, timeout, failed action, `reset`) breaks it; a party that never arrives just leaves the others waiting, untimed forever [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java). Why it exists: the "all-or-none breakage model" reads as if any failure anywhere breaks the barrier.
+
+Drilled in [Q12.28](#q12-28) (the four coordination tools compared) and [Q12.29](#q12-29) (a leaked-permit incident); [Ex12.2](#ex12-2) builds a permit-limited client and [Ex12.4](#ex12-4) uses a latch or phaser to start a pipeline without sleeps. [§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code) turns to finding contention and races in production.
 <!-- /TASK: SEC-M12-11 -->
 
 ## 12. Finding contention and races in production, and testing concurrent code
