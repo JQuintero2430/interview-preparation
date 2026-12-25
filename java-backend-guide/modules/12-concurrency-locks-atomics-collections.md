@@ -3722,27 +3722,506 @@ Drilled in [Q12.30](#q12-30) (finding the month-end race), with [Q11.12](11-conc
 <!-- TASK: QB-M12-01 -->
 <a id="q12-01"></a>
 ### Q12.01 · Difference · `ReentrantLock` vs `synchronized`: what the explicit lock adds, what it costs, and which to choose
+<!-- ledger: data-storage-md-01-12 -->
+
+An interviewer asks: "Both `synchronized` and `ReentrantLock` give you mutual exclusion. What can `ReentrantLock` do that the keyword cannot, what does it cost you, and which one do you reach for in new code on Java 25?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Both are reentrant, exclusive and give the same memory guarantee: an unlock happens-before the next lock of the same lock. `ReentrantLock` adds what an object with methods can offer: `tryLock()` and `tryLock(timeout)` to give up, `lockInterruptibly()` to be called off, an optional fair ordering, several `Condition`s per lock, locking that is not tied to one block, and inspection (owner, hold count, queue length). It costs the automatic release: only an `unlock()` in `finally` frees it, and a path that skips it leaves the lock held for good, even after the owner thread has ended. Choose `synchronized` by default, and `ReentrantLock` when the code needs one of its features. The old virtual-thread reason (pinning) is gone since Java 24.
+
+**Full explanation.** The two locks share their core. A monitor can be locked "multiple times; each unlock reverses the effect of one lock operation" [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1), and `ReentrantLock` counts holds the same way [Lab: ReentrantLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/ReentrantLockBasicsTest.java). Every `Lock` must "enforce the same memory synchronization semantics as provided by the built-in monitor lock" [Doc: Java 25 API, Lock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Lock.html), so code that is correct with one is correct with the other as far as visibility goes [Lab: GuardedCounterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/GuardedCounterTest.java).
+
+What the explicit lock adds, each checked in [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)'s lab:
+
+1. **Giving up.** `tryLock()` returns `false` at once and `tryLock(100, MILLISECONDS)` after the time; a thread waiting to enter a monitor has no such exit [Lab: ReentrantLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/ReentrantLockBasicsTest.java). This is what lets a cache serve a stale value instead of queuing behind a slow refresh [Lab: PriceListCacheTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/PriceListCacheTest.java).
+2. **Being called off.** A thread in `lockInterruptibly()` leaves with `InterruptedException` when interrupted; a thread in `lock()`, like one `BLOCKED` on a monitor, keeps waiting [Lab: LockInterruptionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/LockInterruptionTest.java).
+3. **Fair ordering**, optional: `new ReentrantLock(true)` grants waiters in arrival order [Lab: FairnessTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/FairnessTest.java) ([Q12.04](#q12-04)).
+4. **Several wait queues.** One monitor has one wait set; a lock has any number of `Condition`s ([Q12.05](#q12-05)).
+5. **Any scope, any order.** The `Lock` Javadoc: a monitor "forces all lock acquisition and release to occur in a block-structured way", while a `Lock` can be acquired and released "in different scopes" [Doc: Java 25 API, Lock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Lock.html), which hand-over-hand traversal of a linked structure needs.
+6. **Inspection**: `isLocked`, `getHoldCount`, `getQueueLength`, and a `toString()` that names the owner, for gauges and tests rather than control flow [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html).
+
+What it costs, and therefore what `synchronized` still does better:
+
+- **It cannot be left locked.** The JVM releases a monitor when its block ends, normally or by an exception. "The absence of block-structured locking removes the automatic release of locks" [Doc: Java 25 API, Lock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Lock.html): in the lab, a thread that took a `ReentrantLock` and returned left it locked after the thread had terminated [Lab: ReentrantLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/ReentrantLockBasicsTest.java). [Q12.03](#q12-03) shows three ways to get the release wrong.
+- **It is shorter.** One keyword instead of a field, `lock()`, `try`, `finally` and `unlock()`, so there is less to review.
+- **Tools see it as a lock without help.** A thread waiting for a monitor is `BLOCKED` on the object; a thread waiting for a `ReentrantLock` is parked, `WAITING`, with the lock's `Sync` as its blocker [Lab: LockObservabilityTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/LockObservabilityTest.java), and JFR records it as `jdk.ThreadPark` instead of `jdk.JavaMonitorEnter` ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)), so a dashboard that counts `BLOCKED` threads misses explicit-lock contention. In a thread dump the monitor owner shows `- locked <0x…>` in its own stack, while the `ReentrantLock` owner appears only under "Locked ownable synchronizers", which `Thread.print` prints only with `-l` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+
+Speed is not a criterion. Uncontended, HotSpot 25 takes a monitor with one CAS on the object header ([11 §6](11-concurrency-threads-and-jmm.md#6-synchronized-monitors-intrinsic-locks-and-reentrancy)) and a `ReentrantLock` with one CAS on its state field [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java); under contention both make threads wait, and only a measurement of the real workload says which is faster. Nor, on Java 25, is the virtual-thread argument. In Java 21 to 23 a virtual thread blocked inside `synchronized` pinned its carrier, and JEP 444 advised moving such code to `ReentrantLock` [Doc: JEP 444](https://openjdk.org/jeps/444); since Java 24 virtual threads that block in `synchronized` "release their underlying platform threads" [Doc: JEP 491](https://openjdk.org/jeps/491) ([14](14-concurrency-virtual-threads.md) covers what still pins). The decision rule is therefore about features: `synchronized` unless the code needs a timeout, interruptible waiting, fairness, several conditions or non-block-structured locking.
+
+**Follow-ups an interviewer will ask.**
+- *Then is `ReentrantLock` faster?* There is no general answer: both take one CAS when uncontended, and under contention both queue threads, so the answer is a measurement of your workload ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)). Contention itself is the cost to remove ([§7](#7-contention-longadder-striping-and-false-sharing-contended), [Q11.29](11-concurrency-threads-and-jmm.md#q11-29)).
+- *You switched a slow `synchronized` method to `ReentrantLock` and nothing improved. Why?* Because it uses `lock()`, which waits exactly as long as monitor entry and ignores interrupts [Lab: LockInterruptionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/LockInterruptionTest.java). Only a timed or interruptible acquire, with a plan for when it fails, changes the behavior [Lab: PriceListCacheTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/PriceListCacheTest.java).
+- *Can you write `synchronized (lock)` on a `ReentrantLock` field?* It compiles and takes the object's monitor, which has no relationship with the lock's own methods, so it excludes nothing against code that calls `lock.lock()`; the Javadoc recommends never doing it [Doc: Java 25 API, Lock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Lock.html).
+- *Does either lock work across two instances of the service?* No. Both live in one JVM; a "one at a time" rule across a cluster needs a distributed lock ([27](27-redis.md)) or a database lock ([24](24-jpa-performance-and-locking.md)).
+
+**Trap to avoid.** Saying "`ReentrantLock` is reentrant and `synchronized` is not": both are reentrant [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1). The name describes a property the keyword already had. The difference is in giving up, interruption, fairness, conditions and scope, and in who releases the lock.
+
+</details>
 
 <a id="q12-02"></a>
 ### Q12.02 · Output · `tryLock()` by the owner, by another thread while it is held, and `getHoldCount()` after nested locks: what does it print?
 
+This `main` runs in a fresh JVM. What does it print, line by line?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_02.java
+    public static void main(String[] args) throws InterruptedException {
+        ReentrantLock lock = new ReentrantLock();
+
+        lock.lock();
+        System.out.println("owner tryLock(): " + lock.tryLock());
+        System.out.println("owner hold count: " + lock.getHoldCount());
+
+        Thread other = new Thread(
+                () -> {
+                    System.out.println("other tryLock(): " + lock.tryLock());
+                    System.out.println("other hold count: " + lock.getHoldCount());
+                },
+                "other");
+        other.start();
+        other.join();
+
+        lock.unlock();
+        System.out.println("after one unlock(): locked=" + lock.isLocked() + ", hold count " + lock.getHoldCount());
+        lock.unlock();
+        System.out.println("after two unlock(): locked=" + lock.isLocked() + ", hold count " + lock.getHoldCount());
+
+        try {
+            lock.unlock();
+        } catch (IllegalMonitorStateException e) {
+            System.out.println("third unlock(): " + e);
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It prints these seven lines, and the JVM exits with status 0:
+
+```text
+owner tryLock(): true
+owner hold count: 2
+other tryLock(): false
+other hold count: 0
+after one unlock(): locked=true, hold count 1
+after two unlock(): locked=false, hold count 0
+third unlock(): java.lang.IllegalMonitorStateException
+```
+
+The owner's `tryLock()` re-enters and raises the hold count to 2, so the lock stays held until a second `unlock()`; another thread's `tryLock()` fails at once and holds nothing. A third `unlock()` finds a thread that does not own the lock and throws.
+
+**Full explanation.** The lab runs this exact `main` in a child JVM and asserts the seven lines and the exit status [Lab: Q12OutputsTest.q12_02](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java). Line by line:
+
+1. `main` holds the lock, so its `tryLock()` is a re-entry: "If the current thread already holds this lock then the hold count is incremented by one and the method returns `true`" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html).
+2. `getHoldCount()` counts "each lock action that is not matched by an unlock action" of the *current* thread: one `lock()` plus one `tryLock()` is 2 [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html).
+3. On `other`, "if the lock is held by another thread then this method will return immediately with the value `false`" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). It neither waits nor queues ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)'s flowchart).
+4. `getHoldCount()` returns "zero if this lock is not held by the current thread": it is a per-thread question, not "how many holds does the lock have" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). `other.join()` makes lines 3 and 4 come before line 5.
+5. One `unlock()` subtracts one hold. The lock becomes free only when the state, which is the hold count, returns to 0 [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java) (`tryRelease`), so `isLocked()` is still `true`.
+6. The second `unlock()` brings the state to 0, clears the owner and frees the lock.
+7. `tryRelease` begins with `if (getExclusiveOwnerThread() != Thread.currentThread()) throw new IllegalMonitorStateException();`: no owner is not this thread, so it throws, with no message, and `toString()` prints only the class name [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java).
+
+The practical rule behind lines 2 and 5: every acquire that returns `true`, including a re-entering `tryLock()`, needs its own `unlock()`.
+
+**Follow-ups an interviewer will ask.**
+- *What if `other` called `lock()` instead of `tryLock()`?* The program would hang: `main` holds the lock while it waits in `other.join()`, and `other` waits for the lock without a timeout. Neither is in a lock cycle that `ThreadMXBean.findDeadlockedThreads()` reports, because it finds threads "waiting to acquire object monitors or ownable synchronizers" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html), and `main` is waiting for a thread to end, not acquiring anything. With `tryLock(1, SECONDS)`, `other` would print `false` after about a second and the program would finish.
+- *Why does `getHoldCount()` exist if code should not branch on it?* The Javadoc says it is "typically only used for testing and debugging purposes", for example `assert lock.getHoldCount() == 0;` at the top of a method that must not be entered with the lock held [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). `isHeldByCurrentThread()` serves the same purpose for "do I hold it at all".
+- *How does the owner's re-entry differ on a fair lock?* It does not: the fair `tryAcquire` checks for queued predecessors only when the lock is free, and a held lock owned by the caller is a re-entry in both modes [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java) (`FairSync`, `Sync.tryLock`).
+
+**Trap to avoid.** Answering `false` for the owner's `tryLock()` ("the lock is already taken"), or `locked=false` after the first `unlock()`. The owner re-enters, and each successful acquire is one hold to release.
+
+</details>
+
 <a id="q12-03"></a>
 ### Q12.03 · Bug hunt · `lock()` inside `try`, an early `return` that skips `unlock()`, and `unlock()` from the wrong thread
+
+A reviewer finds these three classes in a booking service. `SeatReservations` is a singleton called by request threads; `AuditTrail.append` is called by request threads that may be cancelled (interrupted) when the client goes away; `ExportJob.start` is called by an admin endpoint and must let only one export run at a time. All three "use the `ReentrantLock` idiom". Find the bugs, say what each does in production, and fix them.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_03.java
+    // Under review (1 of 3): a singleton called by request threads.
+    public static final class SeatReservations {
+        private final ReentrantLock lock = new ReentrantLock();
+        private int free;
+
+        public SeatReservations(int free) {
+            this.free = free;
+        }
+
+        public boolean reserve(int seats) {
+            lock.lock();
+            if (seats > free) {
+                return false;
+            }
+            free -= seats;
+            lock.unlock();
+            return true;
+        }
+    }
+
+    // Under review (2 of 3): called by request threads that are interrupted when their client goes away.
+    public static final class AuditTrail {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final List<String> entries = new ArrayList<>();
+
+        public void append(String entry) throws InterruptedException {
+            try {
+                lock.lockInterruptibly();
+                entries.add(entry);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        public int size() {
+            lock.lock();
+            try {
+                return entries.size();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    // Under review (3 of 3): called by an admin endpoint; only one export may run at a time.
+    public static final class ExportJob {
+        private final ReentrantLock lock = new ReentrantLock();
+
+        public CompletableFuture<Void> start(Runnable work, Executor executor) {
+            lock.lock();
+            return CompletableFuture.runAsync(work, executor).whenComplete((ignored, failure) -> lock.unlock());
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `SeatReservations.reserve` returns `false` while holding the lock, so the first request that asks for too many seats leaves the lock held and every later caller parks forever. `AuditTrail.append` acquires inside the `try`: when `lockInterruptibly()` throws, the `finally` calls `unlock()` on a lock this thread does not hold, and the resulting `IllegalMonitorStateException` replaces the `InterruptedException`, losing both the cause and the cancellation. `ExportJob.start` locks on the caller's thread and unlocks on whichever pool thread completes the work, which throws `IllegalMonitorStateException` and leaves the lock owned by the caller. Fixes: `lock()` immediately before `try` and `unlock()` first in `finally`, and a `Semaphore` for a permit that another thread releases.
+
+**Full explanation.** Each bug is demonstrated by a test in the lab [Lab: Q12OutputsTest.q12_03](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) (the `q12_03_…` tests).
+
+1. **The early return.** `reserve(5)` with 2 seats free returns `false` and never reaches `unlock()`. In the lab the lock is then still locked, the caller's hold count is 1 and another thread's `tryLock()` returns `false`. Nothing throws, nothing is logged. A `ReentrantLock` is released only by `unlock()`, never because a method returned or a thread ended [Lab: ReentrantLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/ReentrantLockBasicsTest.java), and the request thread goes back to its pool still owning it. From then on every `reserve` parks in `lock()`, and so does every request that calls it, until the pool is full. The same happens if anything between `lock()` and `unlock()` throws, because there is no `finally` at all. In a thread dump this looks like many threads "parking to wait for" one `ReentrantLock$NonfairSync`, whose owner under "Locked ownable synchronizers" (with `-l`) is an idle pool thread ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized), failure modes).
+2. **The acquire inside `try`.** On an interrupted thread `lockInterruptibly()` throws `InterruptedException` before it tries the lock: the JDK 25 code is `if (Thread.interrupted()) throw new InterruptedException();`, which also clears the interrupt status [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java). Control goes to the `finally`, `unlock()` finds a thread that is not the owner and throws `IllegalMonitorStateException` [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java) (`tryRelease`), and "if the `finally` block completes abruptly for reason S, then the `try` statement completes abruptly for reason S (and reason R is discarded)" [Doc: JLS 25 §14.20.2](https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.20.2). In the lab the caller receives exactly an `IllegalMonitorStateException` with no cause, and the thread's interrupt status is `false`: the cancellation is gone, and the log shows a locking error instead of "request cancelled". The same shape hurts with a timed `tryLock` that times out, and with any custom `Lock` whose `lock()` can throw; this is why the `Lock` Javadoc places `lock()` "as the last statement before the try block" [Doc: Java 25 API, Lock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Lock.html).
+3. **The release on another thread.** `lock()` runs on the admin request thread. The action of a non-async method such as `whenComplete` "may be performed by the thread that completes the current CompletableFuture, or by any other caller of a completion method" [Doc: Java 25 API, CompletableFuture](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletableFuture.html), here the pool thread that ran `work`, and `unlock()` there throws `IllegalMonitorStateException`, because a `ReentrantLock` is owned by "the thread last successfully locking" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). `CompletionStage.whenComplete` says that "if this stage completed normally but the supplied action throws an exception, then the returned stage completes exceptionally with the supplied action's exception" [Doc: Java 25 API, CompletionStage](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletionStage.html). In the lab, `join()` throws a `CompletionException` caused by `IllegalMonitorStateException`, the admin thread still holds the lock, and another thread's `tryLock()` fails. So an export that succeeded reports failure, and the next `start()` from a different request thread parks forever; a second `start()` from the *same* thread would re-enter and start a second export. (If `work` had already finished when `whenComplete` was attached, the action would run on the caller and the unlock would succeed, so the bug depends on timing; the test holds the work on a latch to make the bad case certain.)
+
+The fix: in the first two classes, the idiom of [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized), with the early return inside the `try`. For the export, the rule "one at a time" spans two threads, so it needs a primitive without an owner. A `Semaphore` has "no notion of ownership", and "there is no requirement that a thread that releases a permit must have acquired that permit" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html); `tryAcquire()` also turns "an export is already running" into an immediate answer instead of a parked admin request. `runAsync` itself can throw (an executor that rejects the task throws from `execute`, which `runAsync` calls directly [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java) (`asyncRunStage`)), so that path releases the permit too.
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_03.java
+    // Fix 1: lock() as the last statement before try, unlock() as the first statement of finally.
+    public static final class FixedSeatReservations {
+        private final ReentrantLock lock = new ReentrantLock();
+        private int free;
+
+        public FixedSeatReservations(int free) {
+            this.free = free;
+        }
+
+        public boolean reserve(int seats) {
+            lock.lock();
+            try {
+                if (seats > free) {
+                    return false;
+                }
+                free -= seats;
+                return true;
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    // Fix 2: a failed acquire throws before the try, so the InterruptedException reaches the caller.
+    public static final class FixedAuditTrail {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final List<String> entries = new ArrayList<>();
+
+        public void append(String entry) throws InterruptedException {
+            lock.lockInterruptibly();
+            try {
+                entries.add(entry);
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        public int size() {
+            lock.lock();
+            try {
+                return entries.size();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    // Fix 3: "one export at a time" across threads needs a permit, not an owned lock: any thread may release it.
+    public static final class FixedExportJob {
+        private final Semaphore running = new Semaphore(1);
+
+        public CompletableFuture<Void> start(Runnable work, Executor executor) {
+            if (!running.tryAcquire()) {
+                return CompletableFuture.failedFuture(new IllegalStateException("an export is already running"));
+            }
+            try {
+                return CompletableFuture.runAsync(work, executor).whenComplete((ignored, failure) -> running.release());
+            } catch (RuntimeException e) { // for example RejectedExecutionException from the executor
+                running.release();
+                throw e;
+            }
+        }
+    }
+```
+
+In the lab, the fixed reservation releases the lock on the early return, the fixed audit trail lets `InterruptedException` reach the caller, and the fixed export refuses a second start while the first runs and accepts one after the pool thread released the permit [Lab: Q12OutputsTest.q12_03](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *`lock()` on a `ReentrantLock` almost never throws. Is `lock()` inside `try` harmless then?* Rarely harmful with that one method (it throws only an `Error` past 2,147,483,647 holds [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html)), but code changes: the day someone switches to `lockInterruptibly()` or a timed `tryLock`, or swaps in another `Lock`, the bug of `AuditTrail` appears. Keep the shape that is correct for every acquire.
+- *After fixing `AuditTrail`, what should its caller do with the `InterruptedException`?* Propagate it, or restore the status with `Thread.currentThread().interrupt()` before returning, because the throw cleared it; in the lab the fixed version leaves the status `false` after throwing [Lab: Q12OutputsTest.q12_03](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)).
+- *How do you recover a service whose lock leaked as in bug 1?* In-process, nothing safe: only the owner may `unlock()`, and the owner is a pool thread doing other work. Restart, then fix the code. That is the strongest argument for `synchronized` when no feature of `ReentrantLock` is needed: a monitor cannot leak this way ([Q12.01](#q12-01)).
+
+**Trap to avoid.** Fixing only the visible symptom: adding `unlock()` before the early `return` keeps the method one exception away from the same leak, and catching `IllegalMonitorStateException` in `ExportJob` hides a lock that is still held. Put every release in `finally`, and do not use an owned lock for work that ends on another thread.
+
+</details>
 
 <a id="q12-04"></a>
 ### Q12.04 · Concept · Fair vs non-fair locks: barging, throughput, and why the untimed `tryLock()` ignores fairness
 
+An interviewer asks: "`new ReentrantLock(true)` makes a fair lock. What does fair mean exactly, what is barging, why is non-fair the default, and what does `tryLock()` do on a fair lock?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A fair lock grants the lock to the longest-waiting thread. A non-fair lock, the default, lets a thread that has just arrived take a free lock before the queued thread that was just woken: that is barging. Threads already in the queue still come off it in order. Barging keeps the lock busy instead of idle while a woken thread is scheduled, so non-fair locks have higher throughput; fair locks are "often much slower" under contention but guarantee no starvation. The untimed `tryLock()` always barges, even on a fair lock; `tryLock(0, TimeUnit.SECONDS)` honors fairness.
+
+**Full explanation.** The Javadoc defines both modes: "under contention, locks favor granting access to the longest-waiting thread. Otherwise this lock does not guarantee any particular access order", and fair locks "may display lower overall throughput (i.e., are slower; often much slower) than those using the default setting, but have smaller variances in times to obtain locks and guarantee lack of starvation" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html).
+
+The mechanism is one check in the source. The non-fair `NonfairSync.initialTryLock()` starts with an unconditional CAS of the state from 0 to 1 ("first attempt is unguarded"), while `FairSync` takes a free lock only if `!hasQueuedThreads()`, and its `tryAcquire` only if `!hasQueuedPredecessors()` [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java). When the owner unlocks, AQS unparks the first queued thread ([Q12.06](#q12-06)), and that thread must be scheduled onto a CPU before it can retry. On a non-fair lock, a running thread that calls `lock()` in that window gets the lock at once, does its work and often releases it before the woken thread is even running: the lock was never idle. AQS describes the barging default as the strategy with the highest throughput, "not guaranteed to be fair or starvation-free", and states that "earlier queued threads are allowed to recontend before later queued threads" [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java). So "non-fair" means newcomers can cut in, not that the queue is shuffled. A woken head that loses to a newcomer retries a bounded number of times and parks again; that is where a non-fair lock's waiting thread can be overtaken repeatedly.
+
+The fair lock pays the scheduling delay on every hand-off under contention, which is the "often much slower". In return the waiting time is bounded by the queue in front of you. In the lab, three threads queued one after another on a fair lock acquired it in arrival order in every one of 10 repetitions [Lab: FairnessTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/FairnessTest.java).
+
+The untimed `tryLock()` is the exception: it "*will* immediately acquire the lock if it is available, whether or not other threads are currently waiting for the lock. This 'barging' behavior can be useful in certain circumstances, even though it breaks fairness. If you want to honor the fairness setting for this lock, then use `tryLock(0, TimeUnit.SECONDS)`" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). `tryLock()` never queues, so it has no place in line to respect. The lab freezes the "lock free, waiter still queued" instant with a single virtual-thread carrier and shows a fair lock answering `tryLock(0, SECONDS)` with `false` and the untimed `tryLock()` with `true` [Lab: FairnessTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/FairnessTest.java); without that trick the window lasts microseconds, which is why the test removes the race rather than hoping to hit it ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)).
+
+**Follow-ups an interviewer will ask.**
+- *Does a fair lock make the threads run fairly?* No: "fairness of locks does not guarantee fairness of thread scheduling. Thus, one of many threads using a fair lock may obtain it multiple times in succession while other active threads are not progressing and not currently holding the lock" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). It orders the grant among threads that are waiting, nothing more.
+- *When would you pick a fair lock?* When bounded waiting matters more than throughput, and you have seen starvation (a few threads waiting far longer than the rest) in a measurement, for example a lock that some threads take in a tight loop while others take it rarely. Otherwise keep the default ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized), best practices). The same fairness flag exists on `ReentrantReadWriteLock` ([§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)) and `Semaphore` ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)).
+- *Is `synchronized` fair?* It has no fairness setting, and [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)'s comparison table lists its ordering as "no promise"; code that needs arrival order needs a fair `ReentrantLock`. Starvation and the convoys it trades against are [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s subject.
+
+**Trap to avoid.** Saying "non-fair means waiting threads get the lock in random order", or "fairness is a property of every method of the lock". Queued threads keep their order on both kinds of lock; non-fair lets newcomers barge, and `tryLock()` barges even on a fair lock.
+
+</details>
+
 <a id="q12-05"></a>
 ### Q12.05 · Difference · `Condition` `await`/`signal` vs `wait`/`notify`: several conditions per lock, timed waits, and why `await` still sits in a loop
+
+An interviewer asks: "You know `wait`, `notify` and `notifyAll`. What does a `Condition` from `lock.newCondition()` give you on top of them, what stays the same, and does it remove the need for the `while` loop around the wait?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A `Condition` is a wait set that belongs to a `Lock`, and a lock can have as many as the code needs, so producers and consumers wait in different rooms and a `signal()` wakes only a thread that can use the change. What stays the same: you must hold the lock to wait or signal (`IllegalMonitorStateException` otherwise), `await` releases the lock and takes it back before returning, and the wait still sits in a `while` loop, because spurious wake-ups are permitted and a signalled thread must queue for the lock again, where another thread can get there first. Extras: `awaitNanos` returns the time left, `awaitUntil` takes a deadline, `awaitUninterruptibly` ignores interrupts, and a `ReentrantLock`'s conditions signal in FIFO order.
+
+**Full explanation.** The guarded block with `wait`/`notify` is [Q11.17](11-concurrency-threads-and-jmm.md#q11-17)'s; this answer covers only what changes. "`Condition` factors out the `Object` monitor methods (`wait`, `notify` and `notifyAll`) into distinct objects to give the effect of having multiple wait-sets per object" [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). The mapping is direct:
+
+| Monitor | `Condition` of a `ReentrantLock` |
+|---|---|
+| `synchronized (m) { … }` | `lock.lock(); try { … } finally { lock.unlock(); }` |
+| one wait set per monitor | `lock.newCondition()`, as many as needed |
+| `m.wait()` / `m.wait(ms)` | `await()`, `awaitNanos(n)` (returns the time left), `await(t, unit)`, `awaitUntil(Date)`, `awaitUninterruptibly()` |
+| `m.notify()` / `m.notifyAll()` | `signal()` / `signalAll()` on one condition |
+| `IllegalMonitorStateException` without the monitor | the same without the lock |
+
+The rows come from the `Condition` and `ReentrantLock` Javadoc [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html) [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html) (`newCondition`). In the lab, `await`, `signal` and `signalAll` without the lock each threw `IllegalMonitorStateException`; a thread that locked twice and awaited left the lock free for another thread and had its hold count of 2 back when `await` returned [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java).
+
+What several conditions buy is precision. In a monitor, producers waiting for space and a consumer waiting for items share one wait set, so `notify()` may wake the wrong kind of thread and lose the wake-up, and the safe choice is `notifyAll()`, which wakes everybody to find nothing changed for most of them ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)'s audit batcher with 150 waiting producers). With one condition per kind of waiter, every waiter of a condition waits for the same predicate, and `signal()` becomes safe whenever one change enables at most one of them. In the lab, `signal()` on one of two conditions of a lock let its waiter finish while the other waiter stayed `WAITING` [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java), and the batcher built that way delivered every item exactly once in 20 of 20 repetitions [Lab: BatchCollectorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/BatchCollectorTest.java). `ArrayBlockingQueue` is exactly this pattern, one lock with `notEmpty` and `notFull` [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java).
+
+The loop stays, for two reasons. First, "a 'spurious wakeup' is permitted to occur", so a `Condition` "should always be waited upon in a loop, testing the state predicate that is being waited for" [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html). Second, `signal()` does not hand over the lock: it moves the waiter from the condition queue to the lock's queue [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java) (`ConditionObject.signal`). In the lab, right after `signal()` the waiter was queued for the lock and `await` had not returned; it returned only after the signaller unlocked [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). Between those moments, on a non-fair lock, a thread that never waited can barge in and consume the item the signal announced ([Q12.04](#q12-04)).
+
+The timed form fits the loop better than `wait(ms)`: `awaitNanos` returns "an estimate of the number of nanoseconds remaining", so the loop re-waits with what is left and a wake-up that changed nothing does not restart the full timeout [Doc: Java 25 API, Condition](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/Condition.html); with `wait(ms)` the caller has to keep its own clock.
+
+**Follow-ups an interviewer will ask.**
+- *What happens to a thread interrupted in `await`?* It leaves the condition queue, waits for the lock like anyone else, and throws `InterruptedException` only once it holds the lock again, with the status cleared; in the lab `isHeldByCurrentThread()` was `true` inside the `catch` [Lab: ConditionBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ConditionBasicsTest.java). So the `catch` belongs inside the `try` whose `finally` unlocks. An interrupt that arrives after the signal makes `await` return normally with the status set, so the signal is not lost [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java).
+- *A service hangs, every thread is `WAITING` on one `ConditionObject`, and `findDeadlockedThreads()` returns nothing. What is the bug?* A missing or misdirected signal: some path changed the state without signalling the condition its waiters use. A condition wait is not an acquire, so no deadlock detector sees it ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer), failure modes); a thread dump shows each waiter "parking to wait for" the `ConditionObject` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+- *Should application code write conditions at all?* Usually not: a `BlockingQueue`, `CountDownLatch` or `Semaphore` is the same pattern, tested, with timeouts and interruption already right ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer), [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)). Write one when the predicate is your own, like the batcher's "a full batch, or the time is up".
+
+**Trap to avoid.** Saying that a `Condition` makes the `while` loop unnecessary, or that `signal()` hands the lock to the waiter. Separate conditions remove the wrong *kind* of wake-up, not every unwanted one, and the signalled thread still has to win the lock.
+
+</details>
 
 <a id="q12-06"></a>
 ### Q12.06 · Concept · How explicit locks and synchronizers park threads: the `AbstractQueuedSynchronizer`, its state and its wait queue
 
+An interviewer asks: "`ReentrantLock`, `Semaphore` and `CountDownLatch` look like three different tools. What do they have in common under the hood, how does a thread get queued and woken, and why does a thread dump show all their waiters as `WAITING` and never `BLOCKED`?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** All three are built on the `AbstractQueuedSynchronizer` (AQS): one atomic `int` state changed by compare-and-set, a FIFO queue of waiting threads, and `LockSupport.park`/`unpark` to put them to sleep and wake them. Each class only says what the state means and when an acquire may succeed: `ReentrantLock`'s state is the hold count (exclusive mode), `Semaphore`'s the permits left and `CountDownLatch`'s the count still to go (both shared mode). A thread that fails `tryAcquire` is added to the queue's tail and parked; a release that frees the synchronizer unparks the first queued thread, which retries. Parked threads are `WAITING` or `TIMED_WAITING`, with the synchronizer as their blocker; `BLOCKED` is reserved for monitors.
+
+**Full explanation.** AQS "provides a framework for implementing blocking locks and related synchronizers (semaphores, events, etc) that rely on first-in-first-out (FIFO) wait queues", built on "a single atomic `int` value to represent state", read and written only through `getState`, `setState` and `compareAndSetState` [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html). A synchronizer uses it through a private nested subclass that overrides only `tryAcquire`, `tryRelease`, `tryAcquireShared`, `tryReleaseShared` and `isHeldExclusively`; "all other methods are declared `final`" and "carry out all queuing and blocking mechanics" [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html).
+
+The acquire and release paths, as the Javadoc writes them: "`while (!tryAcquire(arg))` { enqueue thread if it is not already queued; possibly block current thread }" and "`if (tryRelease(arg))` unblock the first queued thread" [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html). The JDK 25 source adds the details interviews probe [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java):
+
+1. **The queue** "is a variant of a 'CLH' (Craig, Landin, and Hagersten) lock queue": a linked list of nodes, one per waiting thread, appended with "a single atomic operation on 'tail'".
+2. **Lazily created**: the queue is set up only "upon first contention", so an uncontended lock costs one CAS on the state and allocates nothing.
+3. **Parking**: a queued thread calls `LockSupport.park(this)`, so it sleeps in the operating system and uses no CPU ([Q12.07](#q12-07) shows the permit underneath).
+4. **Waking**: a release that makes `tryRelease` return `true` unparks the first queued thread, which retries `tryAcquire`. Because a newcomer may have barged in first ([Q12.04](#q12-04)), the woken head retries a growing number of times, "up to 256", before parking again; "except in this case, AQS locks do not spin".
+5. **Shared mode**: when a shared acquire succeeds, "the next waiting thread (if one exists) must also determine whether it can acquire as well" [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html), so opening a latch releases its waiters one after another down the queue.
+
+What `state` means is each class's choice. `ReentrantLock`'s `Sync` "uses AQS state to represent the number of holds on the lock" [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java), `Semaphore`'s `Sync` stores the permits [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java), `CountDownLatch`'s "uses AQS state to represent count" [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java), and in JDK 25 `ReentrantReadWriteLock` uses the `long` variant, `AbstractQueuedLongSynchronizer`, with write holds in the low 32 bits and read holds in the high 32 [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) ([§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)). Only exclusive mode supports conditions, through the nested `ConditionObject` ([Q12.05](#q12-05)). How small such a class is shows in [§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)'s `ReadyGate`, a one-shot gate in about twenty lines, the `BooleanLatch` of the AQS Javadoc with a timed wait: in the lab three threads waiting on it were `WAITING` with its `Sync` as blocker and one `open()` let all three through [Lab: ReadyGateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ReadyGateTest.java).
+
+Why dumps show `WAITING`: the `Thread.State` Javadoc reserves `BLOCKED` for "a thread blocked waiting for a monitor lock", and lists `LockSupport.park` among the causes of `WAITING` [Doc: Java 25 API, Thread.State](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.State.html). AQS parks with itself as the blocker, so `LockSupport.getBlocker`, `ThreadMXBean` and a thread dump's "parking to wait for <0x…> (a java.util.concurrent.locks.ReentrantLock$NonfairSync)" line can still say what the thread waits for [Lab: LockObservabilityTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/LockObservabilityTest.java). And AQS extends `AbstractOwnableSynchronizer`, whose owner field "enables monitoring and diagnostic tools to assist users in determining which threads hold locks" [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html): that is the "Locked ownable synchronizers" list of `Thread.print -l` ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+
+**Follow-ups an interviewer will ask.**
+- *How would you write your own synchronizer?* Prefer a JDK class first. If none fits, keep a private nested `Sync extends AbstractQueuedSynchronizer`, override only the `try…` methods for the mode you need (they "must be internally thread-safe, and should in general be short and not block"), and make the public methods forward to `acquire…`/`release…` [Doc: Java 25 API, AbstractQueuedSynchronizer](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html), exactly like `ReadyGate` [Lab: ReadyGateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/ReadyGateTest.java).
+- *Where does barging come from in this design?* From the fact that a newcomer calls `tryAcquire` before it enqueues: a free state can be taken by a thread that never queued. A fair synchronizer makes `tryAcquire` fail when `hasQueuedPredecessors()` is `true` ([Q12.04](#q12-04)).
+- *Did AQS always look like this?* No. The JDK 13 source tracked each node with a `waitStatus` (`SIGNAL`, `CONDITION`, `PROPAGATE`, `CANCELLED`); JDK 14 rewrote the queue with status bits and made untimed condition waits block through `ForkJoinPool.managedBlock` [Changed in Java 14: AQS queue nodes and condition waits rewritten] ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer), Version notes). Articles about `waitStatus` describe the old code; the contract did not change.
+
+**Trap to avoid.** Calling AQS "a lock", or saying its waiters spin. It implements no locking interface, it is the framework the locks are built from, and its waiters are parked: bounded retries happen only for a woken head that lost to a barging thread.
+
+</details>
+
 <a id="q12-07"></a>
 ### Q12.07 · Output · `LockSupport`: `unpark` before `park`, two `unpark`s, and `park` on an interrupted thread: which calls return at once?
 
+This class runs in a fresh JVM on HotSpot (JDK 25). `parksBriefly()` reports whether a one-minute `parkNanos` came back within 10 seconds. What does it print?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_07.java
+    private static final long ONE_MINUTE = TimeUnit.MINUTES.toNanos(1);
+    private static final long AT_ONCE = TimeUnit.SECONDS.toNanos(10);
+    private static volatile boolean firstParkReturned;
+    private static volatile boolean released;
+
+    public static void main(String[] args) throws InterruptedException {
+        Thread main = Thread.currentThread();
+
+        LockSupport.unpark(main); // no park yet: the permit is stored
+        System.out.println("unpark, then parkNanos(1 min) returns at once: " + parksBriefly());
+
+        Thread worker = new Thread(Q12_07::twoUnparksThenTwoParks, "worker");
+        worker.start();
+        awaitParkedAfterFirstPark(worker);
+        System.out.println("two unparks, then two parks: first returned=" + firstParkReturned + ", worker is now "
+                + worker.getState());
+        released = true;
+        LockSupport.unpark(worker);
+        worker.join();
+
+        main.interrupt();
+        System.out.println("interrupted, then parkNanos(1 min) returns at once: " + parksBriefly());
+        System.out.println("interrupt status after park: " + main.isInterrupted());
+        System.out.println("parkNanos(1 min) again returns at once: " + parksBriefly());
+        System.out.println("Thread.interrupted(): " + Thread.interrupted() + ", then " + main.isInterrupted());
+    }
+
+    private static boolean parksBriefly() {
+        long start = System.nanoTime();
+        LockSupport.parkNanos(ONE_MINUTE);
+        return System.nanoTime() - start < AT_ONCE;
+    }
+
+    private static void twoUnparksThenTwoParks() {
+        Thread self = Thread.currentThread();
+        LockSupport.unpark(self);
+        LockSupport.unpark(self); // still one permit, not two
+        LockSupport.park(); // consumes the permit and returns at once
+        firstParkReturned = true;
+        while (!released) {
+            LockSupport.park(); // no permit left: parks until main unparks it
+        }
+    }
+
+    private static void awaitParkedAfterFirstPark(Thread worker) throws InterruptedException {
+        long deadline = System.nanoTime() + AT_ONCE;
+        while (!(firstParkReturned && worker.getState() == Thread.State.WAITING)) {
+            if (System.nanoTime() > deadline) {
+                throw new IllegalStateException("worker did not park: " + worker.getState());
+            }
+            Thread.sleep(1);
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It prints these six lines, and the JVM exits with status 0:
+
+```text
+unpark, then parkNanos(1 min) returns at once: true
+two unparks, then two parks: first returned=true, worker is now WAITING
+interrupted, then parkNanos(1 min) returns at once: true
+interrupt status after park: true
+parkNanos(1 min) again returns at once: true
+Thread.interrupted(): true, then false
+```
+
+Each thread has at most one permit: an `unpark` before the `park` is stored and consumed, a second `unpark` adds nothing, so the worker's second `park` waits. A `park` on an interrupted thread returns at once without throwing and without clearing the status, so it keeps returning at once until the status is cleared.
+
+**Full explanation.** The lab runs this exact class in a child JVM and asserts the six lines and the exit status [Lab: Q12OutputsTest.q12_07](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java). The rule is in the Javadoc: "A call to `park` will return immediately if the permit is available, consuming it in the process; otherwise it *may* block. A call to `unpark` makes the permit available, if it was not already available. (Unlike with Semaphores though, permits do not accumulate. There is at most one.)" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). Line by line:
+
+1. `unpark(main)` before any park sets the permit, and the `parkNanos` consumes it and returns at once. The permit is what makes `park`/`unpark` race-free: "races between one thread invoking `park` and another thread trying to `unpark` it will preserve liveness, due to the permit" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html).
+2. The worker unparks itself twice. In HotSpot the permit is an `int` that `unpark` *sets* to 1 and `park` swaps to 0 [Src: HotSpot jdk-25-ga, os_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp) (`Parker::park`, `Parker::unpark`), so the first `park` returns and the second finds no permit and parks. `main` waits until the flag says the first park returned and the worker's state is `WAITING`, prints, then releases it with a third `unpark`. The worker parks in a `while (!released)` loop, the form the Javadoc prescribes, so a spurious return just parks again and cannot change the line.
+3. `main.interrupt()` then `parkNanos`: `park` returns when "some other thread interrupts the current thread", and in HotSpot it also returns at once when the interrupt is already pending, because `Parker::park` checks for it before waiting [Src: HotSpot jdk-25-ga, os_posix.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/os/posix/os_posix.cpp). The Javadoc allows `park` to return "for no reason" at any time, so this early return is HotSpot's behavior, observed here, not a guarantee of the API.
+4. `park` "does *not* report which of these caused the method to return" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html): no `InterruptedException`, and the status stays `true`.
+5. So the next `park` returns at once again, and so would every one after it: in the lab this held three times in a row [Lab: LockSupportTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s02/LockSupportTest.java).
+6. `Thread.interrupted()` returns `true` and clears the status; `isInterrupted()` then reads `false` ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)).
+
+**Follow-ups an interviewer will ask.**
+- *How is line 1 different from `notify()` before `wait()`?* A `notify` with no thread waiting does nothing, so a later `wait` sleeps until the next one ([11 §7](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups)); an `unpark` is remembered. That is why AQS can unpark a thread that has not quite parked yet without losing the wake-up ([Q12.06](#q12-06)).
+- *A hand-written `while (!done) LockSupport.park(this);` loop burns 100% CPU after shutdown. Why?* Shutdown interrupted the thread, and lines 3 to 5 show what follows: every `park` returns at once while the status is set, so the loop spins. Check `Thread.interrupted()` in the loop and exit or restore the status, as the Javadoc's `FIFOMutex` example does ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer), failure modes). And `done` must be `volatile`: the Javadoc requires volatile or atomic variables "to control when to park or unpark" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html).
+- *Should application code call `LockSupport` at all?* No: its methods "are designed to be used as tools for creating higher-level synchronization utilities, and are not in themselves useful for most concurrency control applications" [Doc: Java 25 API, LockSupport](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/LockSupport.html). Use a lock, a condition or a synchronizer. When you do park, use the blocker forms (`park(this)`), which this example skips for brevity, so dumps can say what the thread waits for.
+
+**Trap to avoid.** Expecting the second `park` after two `unpark`s to return (permits do not add up), or expecting `park` on an interrupted thread to throw `InterruptedException` like `sleep`. It returns silently and leaves the status set, which is exactly what makes a careless park loop spin.
+
+</details>
+
 <a id="q12-08"></a>
 ### Q12.08 · Difference · `ReentrantReadWriteLock` vs `StampedLock`: reentrancy, downgrade, writer starvation and optimistic reads
+<!-- ledger: data-storage-md-01-12 -->
+
+An interviewer asks: "A map is read thousands of times per second and changed a few times a minute. Someone suggests a `ReentrantReadWriteLock`, someone else a `StampedLock` with optimistic reads. Compare the two: what each allows, what each forbids, how they treat waiting writers, and when you would use neither."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Both let many readers in at once and a writer alone. `ReentrantReadWriteLock` is a pair of real `Lock`s: reentrant, owned by threads, with conditions on the write lock, downgrade (write → read) allowed and upgrade (read → write) impossible, and an optional fair mode. `StampedLock` is not a `Lock`: not reentrant, no owner, no conditions, no fairness, methods take and return `long` stamps; it can convert a sole reader to a writer, and it adds the optimistic read, which takes no lock, reads, then `validate`s that no writer came by. Use a read-write lock for long reads of data changed in place, `StampedLock` inside a small class whose reads are a few fields, and neither when the data is replaced as a whole: publish an immutable snapshot through a `volatile` field.
+
+**Full explanation.** The common contract: the read lock "may be held simultaneously by multiple reader threads, so long as there are no writers. The write lock is exclusive" [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html); in the lab two threads held the read lock at once while a writer waited [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java). The differences:
+
+| | `ReentrantReadWriteLock` | `StampedLock` |
+|---|---|---|
+| API | two `Lock`s, `readLock()` and `writeLock()` | stamp methods; `Lock` views via `asReadLock()`, `asWriteLock()`, `asReadWriteLock()` |
+| Reentrant | yes, both locks | no: the write-stamp holder waits for itself |
+| Owner | yes; another thread's `unlock()` throws | none; any thread holding the stamp may release it |
+| Conditions | write lock only | none |
+| Downgrade write → read | yes: take the read lock, then release the write lock | `tryConvertToReadLock` |
+| Upgrade read → write | never; the attempt waits forever | `tryConvertToWriteLock`, only for a sole reader, else 0 |
+| Optimistic read | no | `tryOptimisticRead` + `validate` |
+| Fairness | optional fair mode | no policy |
+
+The table is backed by both Javadocs [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html) [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html) and by the lab: a reader's `writeLock().tryLock()` returned `false` with no other thread holding anything, and a downgrade kept other writers out [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java); the write-stamp holder got 0 from its own `tryWriteLock()`, another thread released its write stamp, a sole reader converted to a writer while the same call with two readers returned 0, and the `Lock` views threw on `newCondition()` [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java).
+
+**Waiting writers.** `ReentrantReadWriteLock` "does not impose a reader or writer preference ordering". In non-fair mode a new reader queues when a writer is at the head of the queue, a heuristic "to avoid indefinite writer starvation" that the source calls "only a probabilistic effect"; fair mode uses "an approximately arrival-order policy" and makes new readers wait behind any waiting writer [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html) [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java). In the lab, a new reader queued behind a waiting writer, although `readLock().tryLock()` still barged [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java). `StampedLock` has no policy and its `readLock`/`writeLock` may barge [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java). With optimistic reads the question mostly disappears: they do not hold anything, so they never make a writer wait.
+
+**The optimistic read** is a sequence lock: `tryOptimisticRead` returns a stamp if no writer holds the lock, the code copies fields into locals, and `validate(stamp)` "returns true if the lock has not been acquired in write mode since obtaining a given stamp"; only then do the copies count, because "fields read while in optimistic read mode may be wildly inconsistent" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html). On failure the code falls back to `readLock()`. In the lab, an optimistic reader with validate-and-retry always returned a consistent point while writers moved it, and with no writer its reads never took the lock [Lab: StampedPointTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedPointTest.java). Readers that write no shared memory are the reason to choose it: every `ReentrantReadWriteLock` read acquire and release is a CAS on the one state word all readers share [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java), and for short reads that shared counter can cost more than it saves; the interface itself says "only profiling and measurement will establish whether the use of a read-write lock is suitable" [Doc: Java 25 API, ReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReadWriteLock.html).
+
+**When neither.** The interviewer's map is "changed a few times a minute": if each change can build a new immutable map, publish it through a `volatile` field and let readers read the field, with no lock at all; the `volatile` write and read make the whole map visible ([§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads), [11 §10](11-concurrency-threads-and-jmm.md#10-safe-publication-final-fields-and-double-checked-locking)). If entries change one at a time, a `ConcurrentHashMap` is usually the answer ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)). A read-write lock earns its place when reads are long (a scan, a report) over data that is updated in place and too big to copy.
+
+**Follow-ups an interviewer will ask.**
+- *What happens if a thread holding the read lock calls `writeLock().lock()`?* It waits forever for all readers to leave, itself included, and `lock()` ignores interrupts; later writers and, in non-fair mode, new readers queue behind it. [Q12.09](#q12-09) works through this and the optimistic read that races a write as an Output question.
+- *Why is `StampedLock`'s lack of reentrancy dangerous in practice?* A locked body that calls a listener, a logger with a callback or another public method of the same class that locks again deadlocks its own thread, with no owner for a dump to name [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java). The Javadoc's answer is to keep it inside "internal utilities in the development of thread-safe components" whose bodies "should not call other unknown methods that may try to re-acquire locks" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html).
+- *Is there still a limit of 65535 read holds?* Not on Java 25: through JDK 24 the read and write counts were 16-bit halves of AQS's `int` state; JDK 25's `Sync` extends `AbstractQueuedLongSynchronizer` with 32-bit halves, so each limit is `Integer.MAX_VALUE` [Src: JDK 24, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java).
+
+**Trap to avoid.** Calling `StampedLock` "a faster drop-in `ReentrantReadWriteLock`", or a read-write lock "always faster for read-heavy code". The first changes the calling code and its failure modes (no reentrancy, no owner, no conditions); the second depends on read length and contention, and for whole-value replacement both lose to a `volatile` snapshot.
+
+</details>
 
 <!-- /TASK: QB-M12-01 -->
 
