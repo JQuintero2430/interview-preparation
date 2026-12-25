@@ -4229,26 +4229,497 @@ The table is backed by both Javadocs [Doc: Java 25 API, ReentrantReadWriteLock](
 <a id="q12-09"></a>
 ### Q12.09 · Output · A thread holding the read lock asks for the write lock, and a `StampedLock` optimistic read races a write: what happens?
 
+This class runs in a fresh JVM. `x` and `y` start at `1` and are guarded by the `StampedLock` `POSITION`; `moveTo(2, 2)` sets both under the write lock and `readLocked()` formats both under the read lock. `awaitQueued` waits until the `upgrader` thread is queued on the lock and `WAITING`. What does it print?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_09.java
+    public static void main(String[] args) throws InterruptedException {
+        ReentrantReadWriteLock rwl = new ReentrantReadWriteLock();
+
+        rwl.readLock().lock();
+        System.out.println("reader's writeLock().tryLock(): " + rwl.writeLock().tryLock());
+        System.out.println(
+                "reader's writeLock().tryLock(100 ms): " + rwl.writeLock().tryLock(100, TimeUnit.MILLISECONDS));
+        rwl.readLock().unlock();
+
+        AtomicReference<String> upgraderEnded = new AtomicReference<>("still waiting");
+        Thread upgrader = new Thread(() -> readThenAskForWrite(rwl, upgraderEnded), "upgrader");
+        upgrader.start();
+        awaitQueued(rwl, upgrader);
+        System.out.println("upgrader is " + upgrader.getState() + ", read holds " + rwl.getReadLockCount()
+                + ", queued for the write lock: " + rwl.hasQueuedThread(upgrader));
+        upgrader.interrupt(); // the only way out: nobody else can make the read count reach zero
+        upgrader.join();
+        System.out.println("upgrader ended with " + upgraderEnded.get() + ", read holds " + rwl.getReadLockCount());
+        System.out.println(
+                "no reader left, writeLock().tryLock(): " + rwl.writeLock().tryLock());
+        rwl.writeLock().unlock();
+
+        long stamp = POSITION.tryOptimisticRead();
+        double seenX = x; // copied, not used before validate
+        double seenY = y;
+        Thread writer = new Thread(() -> moveTo(2, 2), "writer");
+        writer.start();
+        writer.join(); // the write lands between the copies and validate
+        System.out.println("optimistic copies (" + seenX + ", " + seenY + "), validate after the write: "
+                + POSITION.validate(stamp));
+        System.out.println("fallback under readLock(): " + readLocked());
+
+        long writeStamp = POSITION.writeLock();
+        System.out.println("tryOptimisticRead() while a writer holds the lock: " + POSITION.tryOptimisticRead());
+        POSITION.unlockWrite(writeStamp);
+    }
+
+    private static void readThenAskForWrite(ReentrantReadWriteLock rwl, AtomicReference<String> ended) {
+        rwl.readLock().lock();
+        try {
+            rwl.writeLock().lockInterruptibly(); // waits for every reader to leave, itself included
+            ended.set("the write lock");
+            rwl.writeLock().unlock();
+        } catch (InterruptedException e) {
+            ended.set(e.getClass().getSimpleName());
+        } finally {
+            rwl.readLock().unlock();
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It prints these eight lines, and the JVM exits with status 0:
+
+```text
+reader's writeLock().tryLock(): false
+reader's writeLock().tryLock(100 ms): false
+upgrader is WAITING, read holds 1, queued for the write lock: true
+upgrader ended with InterruptedException, read holds 0
+no reader left, writeLock().tryLock(): true
+optimistic copies (1.0, 1.0), validate after the write: false
+fallback under readLock(): (2.0, 2.0)
+tryOptimisticRead() while a writer holds the lock: 0
+```
+
+A `ReentrantReadWriteLock` never upgrades: while any read hold exists, its own included, the write lock is refused, so a reader that waits for it waits for itself until something interrupts it. A `StampedLock` optimistic stamp is invalidated by any write that lands after it, so `validate` returns `false` and the reader falls back to a real read lock; while a writer holds the lock, `tryOptimisticRead()` returns 0.
+
+**Full explanation.** The lab runs this exact class in a child JVM and asserts the eight lines and the exit status [Lab: Q12OutputsTest.q12_09](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java). Line by line:
+
+1. `main` holds the read lock and calls the write lock's untimed `tryLock()`. The class Javadoc is categorical: "upgrading from a read lock to the write lock is **not** possible" [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html). The JDK 25 source shows why the answer is `false` even with no other thread around: the write `tryAcquire` and `tryWriteLock` fail as soon as the state is non-zero and the write count is zero, with the comment "(Note: if c != 0 and w == 0 then shared count != 0)" [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) (`Sync.tryAcquire`, `Sync.tryWriteLock`). The check counts read holds, not who holds them.
+2. The timed `tryLock(100, MILLISECONDS)` queues, waits, and "if the specified waiting time elapses then the value `false` is returned" [Doc: Java 25 API, ReentrantReadWriteLock.WriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.WriteLock.html). Nothing could make it succeed: the read hold it waits for belongs to the waiting thread. [§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)'s lab saw the same two `false`s and `true` once the read hold was gone [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java).
+3. `upgrader` takes the read lock and calls `writeLock().lockInterruptibly()`: it parks in the lock's queue (`WAITING`, `hasQueuedThread` is `true`) while the read count is 1, its own hold. "If a reader tries to acquire the write lock it will never succeed" [Doc: Java 25 API, ReentrantReadWriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html).
+4. `interrupt()` is the only way out, and only because the wait is `lockInterruptibly`: the thread leaves with `InterruptedException`, and the `finally` releases its read hold, so the count is 0 after `join()`.
+5. With no reader left, `tryLock()` succeeds at once; the write lock is then released.
+6. `tryOptimisticRead()` returns a non-zero stamp because no writer holds the lock, and `main` copies `x` and `y` (both `1.0`). The `writer` thread then takes the write lock, moves the point and releases it; `join()` makes sure all of that happens before `validate`. `validate` "returns true if the lock has not been acquired in write mode since obtaining a given stamp" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html), and it has been, so the answer is `false`. In the source it compares the stamp's version bits with the current state's after a load fence, and a write-lock release adds the write bit once more, which carries into the version bits [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java) (`validate`, `unlockWrite`). Here the copies happen to be consistent, because they were read before the writer started; `validate` cannot know that, and it is not asked to: it answers "did a writer come by", not "are your copies wrong".
+7. So the code falls back to `readLock()`, which sees the writer's values, `(2.0, 2.0)`: "methods with the effect of successfully locking in any mode have the same memory synchronization effects as a *Lock* action", and unlocking in write mode those of an *Unlock* action [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html), so the writer's unlock happens-before the reader's lock [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+8. "`tryOptimisticRead` returns a non-zero stamp only if the lock is not currently held in write mode" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html); the source returns `0L` when the write bit is set [Src: JDK 25, java.util.concurrent.locks.StampedLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/StampedLock.java) (`tryOptimisticRead`), and `validate(0)` is always `false`, so code that ignores the 0 still falls back correctly.
+
+**Follow-ups an interviewer will ask.**
+- *What if `upgrader` had called `writeLock().lock()`?* It would wait forever: `lock()` ignores interrupts, so only a restart ends it. Worse, in the default non-fair mode a new reader queues when a writer is at the head of the queue, so every later reader and writer piles up behind the stuck upgrader, and `findDeadlockedThreads()` reports nothing, because a read hold has no owner to follow ([§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads), failure modes) [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java).
+- *The `WriteLock.tryLock()` Javadoc says it succeeds "if neither the read nor write lock are held by another thread". Then why `false` on line 1?* That sentence describes the common case; the class Javadoc and the code are the authority: upgrading is never possible, and `tryWriteLock` fails on any read hold [Doc: Java 25 API, ReentrantReadWriteLock.WriteLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.WriteLock.html) [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java). The correct shape is release the read lock, take the write lock, check again, as [§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)'s `RoutingTable` does.
+- *Could the optimistic copies ever be `(1.0, 2.0)`?* Not in this program, where the write starts after both copies. With a writer running concurrently, yes: unvalidated reads "may be wildly inconsistent" [Doc: Java 25 API, StampedLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/StampedLock.html), which is why the copies are only kept in locals and thrown away when `validate` fails. The lab asserts the invariant of the correct pattern, never the race: readers using validate-and-fall-back never saw a point off the line x = y [Lab: StampedPointTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedPointTest.java).
+- *How would a `StampedLock` reader upgrade?* With `tryConvertToWriteLock(stamp)`, which succeeds for a sole reader and returns 0 otherwise; on 0, release and take the write lock [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java) ([Q12.08](#q12-08)).
+
+**Trap to avoid.** Answering `true` on line 1 ("no other thread holds anything") or expecting `validate` to return `true` because the copies look consistent. The read-write lock counts read holds, not their owners, and `validate` answers only whether a write happened since the stamp.
+
+</details>
+
 <a id="q12-10"></a>
 ### Q12.10 · Concept · Deadlock: the four necessary conditions, and which one each prevention technique breaks
+<!-- ledger: data-storage-md-01-07, architect-md-01-27 -->
+
+An interviewer asks: "What conditions must hold for a deadlock to happen? For each, give a technique that removes it in Java code, and tell me which one you would use first."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Four conditions must all hold at once: mutual exclusion (a resource has one holder), hold and wait (a thread keeps what it has while it waits for more), no preemption (nobody can take a resource away from its holder) and circular wait (the waits form a loop). Removing any one makes deadlock impossible. In Java: avoid the lock (immutable snapshots, confinement, one atomic variable) for mutual exclusion; take everything or nothing (`tryLock` the second lock and release the first on failure, or one coarse lock) for hold and wait; let the waiter give up (timed `tryLock`, `lockInterruptibly`) for no preemption; and a global lock order for circular wait. A global order is the usual first choice: it costs nothing at run time.
+
+**Full explanation.** The four conditions come from Coffman, Elphick and Shoshani's 1971 survey, which showed that all four are necessary, so every prevention technique works by removing one [Doc: Coffman, Elphick and Shoshani, "System Deadlocks", ACM Computing Surveys 3(2), 67–78, 1971](https://doi.org/10.1145/356586.356588). Java adds nothing on top: "The Java programming language neither prevents nor requires detection of deadlock conditions" [Doc: JLS 25 §17.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.1), so the techniques are the programmer's.
+
+| Condition | Technique that removes it | In [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s lab | What it costs |
+|---|---|---|---|
+| Mutual exclusion | Do not lock: immutable snapshots, confinement, atomics ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)) | (design choice) | Works only where the state fits one atomic variable or can be copied |
+| Hold and wait | Take all locks or none: `tryLock` the second, release the first on failure, back off at random | `StockTransfers.tryMove` | Retries, and every caller must handle "did not get them" |
+| No preemption | Let the waiter give up: timed `tryLock`, `lockInterruptibly` and a caller that cancels | `lockInterruptibly` in `move`; interrupting the deadlocked pair freed both locks | A timeout or cancel path in the caller |
+| Circular wait | A global lock order by a stable unique key, in one method every path calls | `StockTransfers.move` (lower id first) | Every code path, including future ones, must follow it |
+
+The lab backs the rows it names: two threads that took two `ReentrantLock`s in opposite order, aligned by a barrier, deadlocked on every run, `findDeadlockedThreads()` named both, and interrupting them ended both waits [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java); with the lower id locked first, 8 threads moving stock in every direction finished within the bound and conserved the stock in 20 of 20 repetitions in each of 3 runs, and `tryMove` never waited holding a lock [Lab: StockTransfersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/StockTransfersTest.java). The cost column is design reasoning, not measurement.
+
+Why the order comes first: it removes the cause once, in one method, and adds no retry, no timeout and no failure path. It needs a key that is total, stable and unique (an account number, a database id); `System.identityHashCode` is not unique, because unequal objects need not produce distinct hash codes [Src: JDK 25, java.lang.Object](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Object.java), so a tie needs a third, global lock taken first. `tryLock` with a random back-off is the answer when no order can be imposed: the locks belong to different modules, or the set is discovered while running. Removing mutual exclusion is the strongest fix when it fits, because a thread that never holds a lock can never be in a cycle, but it fits only state that one atomic variable or one immutable snapshot can carry.
+
+The conditions are about resources, not only locks, which is where the cycles that tools miss come from: a lock held while waiting on a latch whose counter needs that lock [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java), pool tasks waiting for tasks queued in the same full pool ([Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18), [13](13-concurrency-executors-and-completablefuture.md)), and two transactions waiting for each other's rows. Database deadlocks are a different animal: the database detects them and aborts a victim that the application can retry ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks); JPA and PostgreSQL detail in [24](24-jpa-performance-and-locking.md) and [26](26-postgresql-internals.md)), while the JVM detects nothing on its own and breaks nothing.
+
+**Follow-ups an interviewer will ask.**
+- *Can one thread deadlock with itself?* Yes, whenever the lock is not reentrant for the request it makes. A thread holding a `StampedLock` write stamp that asks for the write lock again parks waiting for itself, and a `ReentrantReadWriteLock` reader that asks for the write lock waits for its own read hold [Lab: StampedLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/StampedLockBasicsTest.java) [Lab: ReadWriteLockBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s03/ReadWriteLockBasicsTest.java) ([Q12.09](#q12-09)). The cycle has one node.
+- *How do you find a deadlock in a running service?* A thread dump runs the cycle search and prints a "Found one Java-level deadlock" section ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention), read in [Q10.17](10-jvm-performance-and-troubleshooting.md#q10-17)); in-process, `ThreadMXBean.findDeadlockedThreads()` finds cycles of platform threads over monitors and ownable synchronizers, "designed for troubleshooting use, but not for synchronization control" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). Neither sees latches, read locks or virtual threads.
+- *Is `tryLock` with retry always safer than an order?* It cannot wait forever, but a retry loop with a fixed delay can livelock, and an unbounded one hangs while burning CPU ([Q12.12](#q12-12)). Randomize the back-off and bound the total time, as `tryMove` does.
+
+**Trap to avoid.** Naming the four conditions without saying that all four are *necessary*, so that breaking any one is enough, or listing "use `tryLock`" as the fix for everything. Each technique removes one specific condition and has its own cost; the order removes the circular wait for free.
+
+</details>
 
 <a id="q12-11"></a>
 ### Q12.11 · Production scenario · After a release, money transfers hang and CPU is idle: two code paths take account locks in opposite order
+<!-- ledger: honeywell-optum-md-01-26 -->
+
+*As the interviewer frames it:* "Our payment service moves money between accounts in memory before writing the ledger; each `Account` has its own `ReentrantLock`. Tuesday's release added merchant refunds. Since Wednesday, two or three times a day, one pod stops completing payments: requests time out at the gateway after 30 seconds, the request pool fills up within minutes, CPU is near zero, the heap is flat, nothing is logged, and a restart fixes it for a few hours. Payments still work on the other pods. Walk me through it."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Idle CPU with a full pool means threads are waiting, not working, and a hang that started with the refund release and needs a restart points at a lock cycle. The refund reuses the transfer code, which locks the account the money leaves first: a payment locks customer then merchant, the refund of a payment between the same two accounts locks merchant then customer, and when both run at the same moment each holds one lock and waits forever for the other. Every later request touching either account queues behind them. Confirm with a thread dump taken before the restart ("Found one Java-level deadlock", or `findDeadlockedThreads()`), fix with a global order by account id inside one transfer method, and prevent it with a test that forces the interleaving and a watchdog that dumps on a cycle.
+
+**Full explanation.**
+
+*What the symptoms say.* Near-zero CPU with a pool that is full rules out a hot loop, a CPU-bound regression and GC (the heap is flat): threads are parked or blocked. No exception and no log line means nobody is failing, everybody is waiting. One pod at a time, a few times a day, and only since the release that added a new code path, says rare timing between two paths rather than load. A restart that fixes it says the waits never end by themselves: that rules out a slow dependency, whose calls would time out ([Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18) covers that case).
+
+*Hypotheses, ranked.*
+1. **A lock-order deadlock between the payment path and the new refund path.** It fits every symptom: it needs both paths on the same two accounts at the same moment (hence rare and per pod), it holds forever (`lock()` ignores interrupts), and it spreads to every request that touches either account.
+2. **A non-lock cycle**: a thread holding an account lock while waiting on a latch, a future or a full pool that needs that lock ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s latch case). Same symptoms, invisible to the detector.
+3. **Pool starvation behind a slow downstream** ([Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18)): ranked last, because threads would be `RUNNABLE` in socket reads and would recover when calls time out.
+
+*The evidence.* Take two or three thread dumps a few seconds apart on the stuck pod *before* restarting it (`jcmd <pid> Thread.print -l`; [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). For hypothesis 1, the dump ends with "Found one Java-level deadlock" naming two request threads; each is `WAITING (parking)` in `ReentrantLock.lockInterruptibly` or `lock`, "parking to wait for" a `ReentrantLock$NonfairSync` that the other lists under "Locked ownable synchronizers" (which needs `-l`), and their stacks show `pay` in one and `refund` in the other. Reading that section is [Q10.17](10-jvm-performance-and-troubleshooting.md#q10-17). The lab reproduces the release's code and reads the same facts through `ThreadMXBean`: with a barrier making each path hold its first lock before asking for the second, `findDeadlockedThreads()` returned exactly the payment and the refund threads; each was `WAITING` on `java.util.concurrent.locks.ReentrantLock$NonfairSync`, held one locked synchronizer, and named the other as the lock owner [Lab: Q12OutputsTest.q12_11](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) (`q12_11_releasedPathsDeadlock`). Hundreds of other request threads in the dumps park on the same two `NonfairSync` objects, which is the queue that filled the pool. If instead the dump finds no deadlock but the threads still park on account locks whose owners park somewhere else (a latch, a future), it is hypothesis 2: follow each owner by hand, because the detector only sees cycles of owned locks [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html).
+
+*Why the release caused it.* Before Tuesday all money moved customer → merchant, so every thread took a customer lock and then a merchant lock: an order nobody had written down, but an order. A refund moves money merchant → customer through the same "lock the source first" code, which inverts it. Each method is correct alone; the cycle exists only between them, and only when a refund and a payment for the same pair overlap, which is why it passed every test and took a day to appear.
+
+*The fix.* Lock by a stable unique key, the account id, whatever the direction, in the one transfer method both paths call; refuse a transfer whose two accounts share an id, which has no order. Keep `lockInterruptibly` (or a timed `tryLock`) so a stuck request can at least be cancelled. In the lab, 8 threads each running 2,000 payment-and-refund pairs between the same two accounts, the worst case for the old code, finished within the bound with both balances back at their starting value and both locks free, in 20 of 20 repetitions in each of 3 runs [Lab: Q12OutputsTest.q12_11](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) (`q12_11_orderedPathsFinish`). The general form, with `tryLock` and back-off as the alternative, is [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s `StockTransfers` and [Exercise 12.1](#ex12-1).
+
+*Prevention and monitoring.* A test that forces the interleaving with a barrier between the first and the second lock, as the lab does, instead of hoping a stress test hits it; a review rule that multi-lock code lives in one method and documents its order; a watchdog that calls `findDeadlockedThreads()` about once a minute (it "might be an expensive operation" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html)), logs the `ThreadInfo` of any cycle and fails the liveness check, so the orchestrator restarts the pod *after* the evidence is saved; and a metric on lock wait time or on requests in flight per pod, which rises before the gateway's timeouts do.
+
+**Code.** The approach: pick the account with the lower id as `first`, whatever the direction, take both locks with `lockInterruptibly`, and release them in reverse order in nested `finally` blocks.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_11.java
+        private static void transfer(Account from, Account to, long cents) throws InterruptedException {
+            if (from.id() == to.id()) {
+                throw new IllegalArgumentException("a transfer needs two accounts: " + from.id());
+            }
+            Account first = from.id() < to.id() ? from : to;
+            Account second = first == from ? to : from;
+            first.lock().lockInterruptibly();
+            try {
+                second.lock().lockInterruptibly();
+                try {
+                    from.add(-cents);
+                    to.add(cents);
+                } finally {
+                    second.lock().unlock();
+                }
+            } finally {
+                first.lock().unlock();
+            }
+        }
+```
+
+`OrderedPayments.transfer` above is the fix; the release's `ReleasedPayments.transfer`, in the same file, is identical except that it locks `from` first and then `to`.
+
+**Follow-ups an interviewer will ask.**
+- *Why not just make `transfer` `synchronized` on the service?* One service-wide lock removes the cycle (one lock, no order to get wrong) but serializes every payment of the pod, so throughput is that of one thread; the per-account order keeps transfers on different accounts parallel ([Q11.29](11-concurrency-threads-and-jmm.md#q11-29) is the scaling side).
+- *The ledger write after the in-memory move goes to PostgreSQL. Can that deadlock too?* Yes, two transactions updating the same two rows in opposite order; there the database detects the cycle and aborts one transaction with an error the code can retry ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks), [24](24-jpa-performance-and-locking.md)). Updating rows in id order prevents it for the same reason as here.
+- *Why does only one pod hang if all run the same code?* Each pod has its own locks: the cycle needs a payment and a refund for the same pair to overlap *on the same JVM*. And with two pods, the in-memory lock protects nothing across them; correctness across instances needs the database or a distributed lock ([27](27-redis.md)).
+
+**Trap to avoid.** Restarting the pod first and then looking for the cause, or "fixing" it with a timeout on the gateway. The restart destroys the only evidence, and a timeout hides the hang while the two threads, and every thread behind them, stay stuck until the next restart.
+
+</details>
 
 <a id="q12-12"></a>
 ### Q12.12 · Difference · Deadlock vs livelock vs starvation vs lock convoy: symptoms, evidence and fixes
+<!-- ledger: data-storage-md-01-07 -->
+
+An interviewer asks: "From outside, all of these look like 'requests hang or crawl'. Tell me how deadlock, livelock, starvation and a lock convoy differ, what each looks like in a thread dump and in metrics, and how you fix each."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** In a deadlock a group of threads wait for each other in a cycle and none can ever proceed: no CPU, a cycle in the dump. In a livelock threads keep running and reacting to each other without progress: busy CPU, no cycle, nothing completes. In starvation the system progresses but one thread, or one kind of work, is always overtaken: its wait grows while others finish. In a lock convoy many threads queue on one hot lock and every hand-off wakes a parked thread, so the lock is often owned by nobody and throughput collapses while CPU stays low. Fixes: a lock order (deadlock), a random bounded back-off (livelock), fairness or shorter holds (starvation), less work under the lock or fewer threads needing it (convoy).
+
+**Full explanation.** The Java Tutorials give the first three definitions: deadlock is "two or more threads are blocked forever, waiting for each other" [Doc: The Java Tutorials, Deadlock](https://docs.oracle.com/javase/tutorial/essential/concurrency/deadlock.html); livelocked threads "are unable to make further progress. However, the threads are not blocked — they are simply too busy responding to each other to resume work"; starvation is "a situation where a thread is unable to gain regular access to shared resources and is unable to make progress" [Doc: The Java Tutorials, Starvation and Livelock](https://docs.oracle.com/javase/tutorial/essential/concurrency/starvelive.html). The convoy is not in the Tutorial; it is a throughput failure of a hot lock, explained below.
+
+| | Deadlock | Livelock | Starvation | Lock convoy |
+|---|---|---|---|---|
+| Who progresses | nobody in the cycle, ever | nobody, though everyone runs | everyone except the starved | everyone, slowly |
+| CPU | idle | busy | normal | low, with many context switches |
+| Thread states | `BLOCKED` or `WAITING` on locks, unchanged across dumps | `RUNNABLE` or short `TIMED_WAITING` (back-off), stacks change | the starved thread waits in every dump, others come and go | many `WAITING` on one lock's `Sync`, a different owner in each dump |
+| Detector | `findDeadlockedThreads()` and "Found one Java-level deadlock" (owned locks only) | nothing | nothing | nothing |
+| Metric | throughput of the affected path drops to 0 | attempts or retries rise, completions do not | one class of request has a growing p99 or no completions | lock wait time and park events rise with thread count |
+| Fix | global lock order, or waits that can give up | random back-off, bounded attempts, or an order so one side always wins | fair lock, shorter holds, separate queues or pools | shorter critical sections, striping ([§7](#7-contention-longadder-striping-and-false-sharing-contended)), fewer threads on the lock, non-fair lock |
+
+How each row is backed:
+
+- **Deadlock.** Built on purpose in [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s lab, where it formed on every run and the detector named both threads; a cycle through a latch was not reported (`null`) although both threads were stuck [Lab: DeadlockDetectionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/DeadlockDetectionTest.java). The detector covers "cycles of platform threads that are in deadlock waiting to acquire object monitors or ownable synchronizers", and "cycles that include virtual threads are not found" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html). [Q12.10](#q12-10) and [Q12.11](#q12-11) are its prevention and its incident.
+- **Livelock.** The backend form is two `tryLock` retry loops that collide, both release, both wait the *same* fixed time and collide again, or two services retrying each other on the same schedule. A random back-off breaks the symmetry; that is why `StockTransfers.tryMove` parks for a random 10 µs to 1 ms and gives up after its budget, which the lab checked returns `false` with nothing moved while the other lock stays held [Lab: StockTransfersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s04/StockTransfersTest.java). The lab never asserts that a livelock happens: it is a timing outcome (STYLE-GUIDE §7.5).
+- **Starvation.** Its usual lock source is barging. A non-fair `ReentrantLock` "does not guarantee any particular access order"; a fair one favors "the longest-waiting thread" and guarantees "lack of starvation", but may be "often much slower" [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html) ([Q12.04](#q12-04)). The lab asserts only the deterministic half: queued threads come off a fair lock in arrival order [Lab: FairnessTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s01/FairnessTest.java). The other forms are writers behind a stream of readers ([§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)) and one kind of task filling a shared pool ([13](13-concurrency-executors-and-completablefuture.md)).
+- **Lock convoy.** Every release of an AQS lock unparks the head of the queue (`release` calls `signalNext`) [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java), and the woken thread must be scheduled before it can run. If every hand-off goes to a parked thread, as fairness enforces, the lock sits owned by nobody for part of each hand-off and the queue never drains, so throughput can fall below what one thread alone would reach. Barging shortens it, because a running thread can take the free lock at once. The evidence is in JFR rather than in the dump: many `jdk.ThreadPark` events on one lock class, for a `ReentrantLock` ([10 §6](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control)), or `jdk.JavaMonitorEnter` for a monitor; [Q11.29](11-concurrency-threads-and-jmm.md#q11-29) is the scaling incident.
+
+**Follow-ups an interviewer will ask.**
+- *Can a fix for one create another?* Yes. Replacing a deadlock-prone `lock()` with a `tryLock` loop and a fixed sleep turns the deadlock into a livelock; making a hot lock fair to cure starvation makes every hand-off go to a parked thread, which is the convoy [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). Each fix moves the problem unless it removes its cause (the cycle, the symmetry, the barging, the hot lock).
+- *Three dumps 10 seconds apart show the same 40 threads `WAITING` on one `ReentrantLock$NonfairSync`, with a different owner each time. Which one is it?* Not a deadlock: the owner changes, so the lock is being handed on. Many waiters and moving ownership is contention, a convoy if throughput is far below the single-thread rate; look at what the owner does while it holds the lock ([§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code)).
+- *Does a fair lock prevent all starvation?* Only at that lock: "fairness of locks does not guarantee fairness of thread scheduling", and a thread may get a fair lock several times in a row [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). A pool or queue that one kind of task floods starves the others whatever the lock does.
+
+**Trap to avoid.** Treating "the dump shows no deadlock" as "nothing is stuck", or calling every hang a deadlock. The detector sees only cycles of owned locks; livelock, starvation, convoys and latch cycles all pass it, and each has its own evidence and its own fix.
+
+</details>
 
 <a id="q12-13"></a>
 ### Q12.13 · Concept · Compare-and-set: how `AtomicInteger.incrementAndGet` works without a lock, and when a CAS loop spins
+<!-- ledger: data-storage-md-01-05 -->
+
+An interviewer asks: "[Q11.22](11-concurrency-threads-and-jmm.md#q11-22) showed that `volatile count++` loses updates. `AtomicInteger.incrementAndGet()` does not. What does it actually do, with no lock, and under what conditions does a thread end up retrying in a loop?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Atomics rest on compare-and-set: "write *new* only if the variable still holds *expected*", done by the processor as one indivisible step and reporting whether it wrote. A CAS loop reads the value, computes the next one and CASes it in; if another thread wrote first, the CAS fails, writes nothing, and the loop re-reads and tries again. `incrementAndGet` in JDK 25 is `getAndAddInt(...) + 1`, whose Java body is such a loop and which HotSpot's JIT turns into a single `lock xadd` on x86-64, with no retry at all. Loops spin when many threads update the same variable at once (each failure means someone else succeeded), when the update function is slow, and with weak CAS or load/store-exclusive pairs that can fail spuriously. It is lock-free (someone always progresses), not wait-free (one thread can lose many rounds).
+
+**Full explanation.** The contract: `compareAndSet(expectedValue, newValue)` "atomically sets the value to `newValue` if the current value `== expectedValue`", and a `false` return "indicates that the actual value was not equal to the expected value"; reads and writes of the atomic have volatile memory effects [Doc: Java 25 API, AtomicInteger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html). That is the difference from `volatile count++`: the `volatile` makes the read and the write visible but leaves a gap between them where another thread's write is lost; the CAS closes the gap, because the write fails if the value moved ([Q11.22](11-concurrency-threads-and-jmm.md#q11-22)).
+
+From the call down to the instruction, in JDK 25 and HotSpot:
+
+1. `incrementAndGet()` is `return U.getAndAddInt(this, VALUE, 1) + 1;`, where `U` is the JDK-internal `jdk.internal.misc.Unsafe` and `VALUE` the offset of the `volatile int value` field [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java).
+2. `getAndAddInt` has a Java body that *is* a CAS loop: `do { v = getIntVolatile(o, offset); } while (!weakCompareAndSetInt(o, offset, v, v + delta)); return v;`, and it is `@IntrinsicCandidate` [Src: JDK 25, jdk.internal.misc.Unsafe](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/jdk/internal/misc/Unsafe.java).
+3. C2 replaces it on x86-64 with `lock xaddl`, one fetch-and-add, and compiles a CAS to `lock cmpxchgl` [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad) (`xaddI`, `compareAndSwapI`). The `lock` prefix makes one instruction atomic in hardware; no Java thread is queued or parked, which is why a dump never shows anyone `BLOCKED` on an atomic ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)).
+4. On AArch64, HotSpot uses the single `cas` instruction when `UseLSE` is on, and otherwise a load-exclusive/store-exclusive pair whose store can fail, so the strong CAS retries inside the instruction sequence [Src: HotSpot jdk-25-ga, macroAssembler_aarch64.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/macroAssembler_aarch64.cpp) (`MacroAssembler::cmpxchg`).
+
+The result is exact either way: 4 threads × 25,000 `incrementAndGet` calls, released together by a barrier, always ended at 100,000 in 20 of 20 repetitions in each of 3 runs [Lab: AtomicCountersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AtomicCountersTest.java).
+
+**When a loop spins.** A CAS fails only because another thread's update to the same variable landed between the read and the CAS. So the loop retries in proportion to how many threads update the *same* variable at the *same* time and how long the gap between read and CAS is:
+
+- *Many writers on one variable.* Every CAS needs the cache line holding the variable exclusively, so the hardware serializes the updates, and in a read-compute-CAS loop the losers repeat their work: threads stay `RUNNABLE` and burn CPU, and throughput can stop rising as cores are added ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem), failure modes; [§7](#7-contention-longadder-striping-and-false-sharing-contended) explains the cache line and `LongAdder`, the fix for counters).
+- *A slow update function.* `updateAndGet` and `accumulateAndGet` run the loop for you and call the function again whenever the value changed in between; the longer the function, the more often it loses ([Q12.15](#q12-15)).
+- *Spurious failure.* The weak CAS forms "may fail spuriously", so they belong inside a loop [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html); JDK 25's `updateAndGet` repeats only the CAS, not the function, after such a failure (`haveNext = (prev == (prev = get()))`) [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java).
+
+A failed CAS means some other CAS succeeded, so the group always progresses: the loop is *lock-free*. It is not *wait-free*: nothing bounds how many rounds one particular thread loses.
+
+**Follow-ups an interviewer will ask.**
+- *Was it always one instruction?* No. Java 7's `incrementAndGet` was a CAS loop written in Java (`for (;;) { int current = get(); int next = current + 1; if (compareAndSet(current, next)) return next; }`); Java 8 changed it to `getAndAddInt`, which HotSpot compiles to `lock xadd` on x86-64 [Src: jdk7u, AtomicInteger](https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/concurrent/atomic/AtomicInteger.java) [Src: jdk8u, AtomicInteger](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/atomic/AtomicInteger.java). Callers did not change: the contract is the same.
+- *A failed CAS needs the current value for the retry. Why `compareAndExchange`?* It returns the *witness*, the value it found, in the same atomic step, so the loop needs no separate `get()`, which could already read a newer value [Lab: CompareAndSetTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/CompareAndSetTest.java).
+- *Is an atomic always faster than a lock?* No: uncontended, a CAS is far cheaper than parking a thread, but with many threads on one variable the retries and the cache-line traffic can cost more CPU than a lock that parks the losers; for counters the JDK answer is `LongAdder` ([Q12.17](#q12-17)).
+- *Does `AtomicInteger` make `if (count.get() < limit) count.incrementAndGet();` safe?* No: that is two atomic calls with a gap between them, the check-then-act race of [11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write). Put the check inside one `updateAndGet` or one `compareAndSet` loop.
+
+**Trap to avoid.** Saying that `incrementAndGet` "uses a lock internally", or that "lock-free means threads never wait". It takes no Java lock, and under contention its losers do wait, busy on the CPU instead of parked.
+
+</details>
 
 <a id="q12-14"></a>
 ### Q12.14 · Bug hunt · The ABA problem: a lock-free stack with recycled nodes pops a node that is no longer on the stack
 
+A team wrote a lock-free stack for a high-rate message path, and to avoid garbage it recycles popped nodes through a free list. Under load it occasionally hands the same message to two consumers, loses messages, and once hung a consumer in an endless loop. Every single-threaded test passes. The top pointer is a small strategy object; this is the one in use, and below it the stack's code (the `pop` loop is split into `readTop` and `tryComplete`). Find the bug and fix it.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/PlainTop.java
+final class PlainTop<T> implements Top<T> {
+
+    private final AtomicReference<RecyclingStack.Node<T>> top = new AtomicReference<>();
+
+    @Override
+    public Seen<T> read() {
+        return new Seen<>(top.get(), 0);
+    }
+
+    @Override
+    public boolean compareAndSet(Seen<T> expected, RecyclingStack.Node<T> newTop) {
+        return top.compareAndSet(expected.node(), newTop);
+    }
+}
+```
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/RecyclingStack.java
+    public void push(T value) {
+        Node<T> node = reuseOrCreate();
+        node.value = value;
+        Top.Seen<T> seen;
+        do {
+            seen = top.read();
+            node.next = seen.node();
+        } while (!top.compareAndSet(seen, node));
+    }
+
+    // Returns null when the stack is empty.
+    public T pop() {
+        while (true) {
+            PendingPop<T> pending = readTop();
+            if (pending == null) {
+                return null;
+            }
+            if (tryComplete(pending)) {
+                return pending.value();
+            }
+        }
+    }
+
+    // Step 1 of pop: read the top, the node below it and the top's value. Returns null when the stack is empty.
+    PendingPop<T> readTop() {
+        Top.Seen<T> seen = top.read();
+        Node<T> node = seen.node();
+        return node == null ? null : new PendingPop<>(seen, node.next, node.value);
+    }
+
+    // Step 2 of pop: swing the top from what step 1 saw to the node below it; on success the node goes to the pool.
+    boolean tryComplete(PendingPop<T> pending) {
+        if (!top.compareAndSet(pending.seen(), pending.below())) {
+            return false;
+        }
+        free.addLast(pending.seen().node());
+        return true;
+    }
+
+    private Node<T> reuseOrCreate() {
+        Node<T> recycled = free.pollFirst();
+        return recycled != null ? recycled : new Node<>();
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It is the ABA problem. `pop` reads the top node A and the node below it, B, then CASes the top from A to B. If, between the read and the CAS, other threads pop A, pop B and push a new value that reuses node A from the free list, the top is node A again, the CAS compares identities, succeeds, and installs B, a node that was already popped: A's old value is handed out twice, the new value is lost, and B's recycled `next` can even point to itself. The CAS cannot tell "still A" from "A again". Fix it with a stamped top (`AtomicStampedReference`, the stamp incremented on every change), or stop recycling nodes.
+
+**Full explanation.** The stack is a Treiber stack: the only shared variable is the top pointer, `push` links the new node to the current top and CASes the top to it, and `pop` CASes the top from the node it saw to the node below it. With fresh nodes this is correct. The bug is the combination of a single-reference CAS and the free list (`reuseOrCreate` takes a node that a previous `pop` released). Each step in the lab's replay is one call, played in order on one thread, so the bad interleaving happens on every run and no race is needed [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java):
+
+1. The stack holds A, B, C. A slow `pop` runs `readTop()`: it sees node A on top, node B below it and the value `"A"`, and is paused before its CAS.
+2. Other threads pop `"A"` and `"B"`; both nodes go to the free list. They push `"D"`, which reuses node A: the stack is D, C, and its top is node A again.
+3. The slow `pop` runs `tryComplete`: `PlainTop.compareAndSet` asks only whether the top is still node A (`AtomicReference.compareAndSet` compares with `==`), so it succeeds and sets the top to node B. It returns `"A"`, which was already handed out; the stack now reads B, C: `"B"` is back, `"D"` is gone.
+4. The next push reuses node B, which is also the current top, so its `next` is set to itself: the stack becomes an endless cycle of the new value. That is the hung consumer.
+
+In the lab every assertion of that sequence held: the stale CAS returned `true`, the pop returned `"A"`, the contents read `B, C`, and after one more push `E, E, E, E, E` [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java). Nothing throws at the moment of the bug, which is why it shows up as duplicates, losses or a cycle long after the race, and only under concurrency.
+
+Garbage collection usually prevents this: while the slow thread's local variable refers to node A, A stays reachable, so no `new Node` can be `==` to it [Doc: JLS 25 §12.6.1](https://docs.oracle.com/javase/specs/jls/se25/html/jls-12.html#jls-12.6.1). The free list defeats that protection by handing the same object out again. So do object pools, ring buffers indexed by `int`, off-heap memory and boxed values in the cached range ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)).
+
+The fix: compare a version along with the reference. `AtomicStampedReference` compares and sets a reference and an `int` stamp together; the implementation keeps both in an immutable internal `Pair` and swaps the whole pair [Src: JDK 25, java.util.concurrent.atomic.AtomicStampedReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicStampedReference.java). With the stamp incremented on every successful change, node A that left and came back carries a higher stamp, and the stale CAS fails.
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/s05/StampedTop.java
+// M12 §5: a top pointer that carries a version stamp, incremented by every successful change. A compare-and-set
+// succeeds only if both the node and the stamp are unchanged, so a node that left and came back is rejected.
+final class StampedTop<T> implements Top<T> {
+
+    private final AtomicStampedReference<RecyclingStack.Node<T>> top = new AtomicStampedReference<>(null, 0);
+
+    @Override
+    public Seen<T> read() {
+        int[] stamp = new int[1];
+        RecyclingStack.Node<T> node = top.get(stamp); // reads node and stamp together, from one internal pair
+        return new Seen<>(node, stamp[0]);
+    }
+
+    @Override
+    public boolean compareAndSet(Seen<T> expected, RecyclingStack.Node<T> newTop) {
+        return top.compareAndSet(expected.node(), newTop, expected.stamp(), expected.stamp() + 1);
+    }
+}
+
+```
+
+With this top the same replay fails the slow pop's CAS (node A matched, but the stamp was 6 instead of 3), the stack still reads D, C, and a fresh pop succeeds; and 4 threads each pushing and popping 2,000 values on the stamped, recycling stack never lost or duplicated a value, in 20 of 20 repetitions in each of 3 runs [Lab: AbaReplayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AbaReplayTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Is the stamp a complete fix?* For this stack, in practice: the stamp is an `int` that would have to wrap around through 2³² changes while one thread sits between its read and its CAS for the same node and stamp to repeat. The price is one `Pair` allocation per successful change [Src: JDK 25, java.util.concurrent.atomic.AtomicStampedReference](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicStampedReference.java), which is the garbage the free list was meant to avoid.
+- *So what should the team have done?* Not written the stack: `ConcurrentLinkedQueue` or `ConcurrentLinkedDeque` allocate a new node per element and need no stamps [Src: JDK 25, java.util.concurrent.ConcurrentLinkedQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentLinkedQueue.java), and a bounded `ArrayBlockingQueue` gives back-pressure too ([§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues), [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)). Young-generation garbage from short-lived nodes is cheap ([09](09-jvm-garbage-collection.md)); measure before pooling.
+- *Can ABA hit code that holds no references at all?* Yes: an `int` state machine that can return to an earlier state, or a slot index that is reused, is "A again" with no way to tell. A CAS on a counter is the harmless case, because 5 is 5 whatever happened in between.
+- *What about `AtomicMarkableReference`?* It pairs the reference with a `boolean`, used to mark a node "logically deleted" in linked structures [Doc: Java 25 API, AtomicMarkableReference](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicMarkableReference.html); one bit cannot count changes, so it does not fix ABA.
+
+**Trap to avoid.** Answering "ABA cannot happen in Java because of garbage collection", or "make `top` `volatile`". GC protects only references to objects that are never reused, and `volatile` adds visibility, which the `AtomicReference` already has; the CAS needs a version, not more visibility.
+
+</details>
+
 <a id="q12-15"></a>
 ### Q12.15 · Output · `updateAndGet` with a function that logs: how many log lines for 4 threads × 1,000 updates?
 
+This `main` runs in a fresh JVM on a machine with several cores. `runTogether` starts 4 threads behind one `CyclicBarrier`, each runs the given update 1,000 times, and it returns when all 4 have finished. What does each line print? Give exact values where the program guarantees them, and the set of possible values where it does not.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_15.java
+    public static void main(String[] args) throws InterruptedException {
+        AtomicInteger counter = new AtomicInteger();
+        Queue<String> log = new ConcurrentLinkedQueue<>();
+        runTogether(() -> counter.updateAndGet(current -> {
+            log.add("incrementing " + current); // a side effect inside the update function
+            return current + 1;
+        }));
+        System.out.println("inside the function: value " + counter.get() + ", log lines " + log.size());
+
+        AtomicInteger fixedCounter = new AtomicInteger();
+        Queue<String> fixedLog = new ConcurrentLinkedQueue<>();
+        runTogether(() -> {
+            int updated = fixedCounter.updateAndGet(current -> current + 1); // pure function
+            fixedLog.add("incremented to " + updated); // the side effect, once, after the update
+        });
+        System.out.println("after the call: value " + fixedCounter.get() + ", log lines " + fixedLog.size());
+    }
+
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The values are exact and the first count is not:
+
+```text
+inside the function: value 4000, log lines N    (N ≥ 4000; any such N is permitted)
+after the call: value 4000, log lines 4000
+```
+
+`updateAndGet` is a CAS loop that calls the function again whenever another thread changed the value first, so every one of the 4,000 updates is applied exactly once, but the function, and the log line inside it, can run more than once per update. How many extra lines appear depends on how the threads interleave in that run. Logging the returned value after the call gives exactly one line per update.
+
+**Full explanation.** The lab runs this class in a child JVM and asserts both values, the second count, and only "at least 4,000" for the first [Lab: Q12OutputsTest.q12_15](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java). The two halves of the answer come from the same loop.
+
+*Why the value is exactly 4,000.* Each `updateAndGet` returns only after one CAS from the value its function saw to that value plus one succeeded, and a CAS succeeds only if no other update landed in between ([Q12.13](#q12-13)). So the 4,000 calls install 4,000 increments, one each, in some order; no update is lost and none is applied twice. [§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)'s lab asserts the same invariant over 20 repetitions in each of 3 runs [Lab: AtomicCountersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/AtomicCountersTest.java).
+
+*Why the line count is only bounded below.* The Javadoc: "The function should be side-effect-free, since it may be re-applied when attempted updates fail due to contention among threads" [Doc: Java 25 API, AtomicInteger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html). The JDK 25 loop reads `prev`, computes `next = f(prev)`, tries `weakCompareAndSetVolatile(prev, next)`, and if the value has changed meanwhile, computes again from the new value [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java) (`updateAndGet`). Every successful update ran the function at least once, so N ≥ 4,000. Every lost round adds one more line, and nothing bounds the number of lost rounds, so the specification gives no upper limit. 4,000 itself is permitted (a run in which the threads never collide, for example on one CPU), and the program cannot promise any particular number. In three plain manual runs on 2026-12-25 (JDK 25.0.5.1, 4 CPUs) the first line said 7,291, 8,910 and 8,576 log lines; the `add` to the log inside the function widens the window between the read and the CAS, so more rounds are lost than with a bare `x -> x + 1` (§5 observed 4,000 to 5,363 calls for that function). Those numbers are an observation, not part of the answer (STYLE-GUIDE §7.5).
+
+*Why the second count is exact.* There the function is pure, and the side effect runs once per call, after `updateAndGet` has returned the value it installed. Re-applied functions cost nothing visible when they have no effects, which is what the Javadoc asks for.
+
+**Follow-ups an interviewer will ask.**
+- *Could a log line show a value that the counter never had?* No, every line shows a value the function was given, which the variable held at that moment; but the same `"incrementing 17"` can appear several times, and a line does not mean that its increment was the one installed. That is what makes such logs misleading in an incident.
+- *What if the function sends an e-mail or calls a payment API?* The same multiplication: under contention, some updates send two or more. Keep the decision in the function and the action after the call, keyed by the returned value, as in the second half; or, if the action must happen exactly once per state change, use a CAS from "not done" to "done" and let only the winner act ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)'s `Lease`) [Lab: FieldUpdaterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s05/FieldUpdaterTest.java).
+- *Does a single-threaded unit test catch this?* Never: with one thread no CAS fails, so the function runs exactly once per update and the test sees 4,000. Only concurrent callers create retries, which is why the lab starts its threads behind a barrier.
+- *Is `ConcurrentHashMap.compute` the same?* No: "the entire method invocation is performed atomically. The supplied function is invoked exactly once per invocation of this method", and other updates "may be blocked while computation is in progress" [Doc: Java 25 API, ConcurrentHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html) (`compute`), because it locks the bin while the function runs ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes), [Q12.21](#q12-21)). The atomic classes retry instead of locking, which is why their function may run again.
+
+**Trap to avoid.** Answering "4,000 lines", or "fewer than 4,000 because some updates are lost". The updates are never lost and the lines are never fewer; it is the function that may run more often than the updates.
+
+</details>
+
 <a id="q12-16"></a>
 ### Q12.16 · Concept · `VarHandle` access modes: plain, opaque, acquire/release and volatile, and why application code rarely needs them
+
+An interviewer asks: "A `VarHandle` lets you read and write a field in plain, opaque, acquire/release or volatile mode. What does each mode guarantee, where does the JDK use the weak ones, and should a service team ever write `setRelease` or `getOpaque`?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The modes add guarantees in steps. Plain is an ordinary field access: atomic only for references and values up to 32 bits, with no ordering seen by other threads. Opaque is atomic for every type and coherent for that one variable, but orders nothing around it. Release/acquire adds one-way publication: a reader whose `getAcquire` sees a `setRelease` also sees everything the writer did before it. Volatile adds one total order over all volatile accesses, exactly what a `volatile` field gives. The weak modes exist for library code (queues, futures, the atomic classes' `lazySet`) that has proved it needs less than volatile. Application code should use `volatile`, the atomic classes and locks: the JLS's happens-before rules cover only those, the weak modes are defined only in the Javadoc, and a mode that is too weak can pass every test on x86 and fail on ARM.
+
+**Full explanation.** The `VarHandle` Javadoc defines the ladder in one paragraph [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java) [Doc: Java 25 API, VarHandle](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/invoke/VarHandle.html):
+
+| Mode | Methods | The Javadoc's guarantee | Who uses it |
+|---|---|---|---|
+| Plain | `get`, `set` | "bitwise atomic only for references and for primitive values of at most 32 bits", "no observable ordering constraints with respect to threads other than the executing thread" | data confined to one thread, or ordered by a later release or a lock |
+| Opaque | `getOpaque`, `setOpaque` | "bitwise atomic and coherently ordered with respect to accesses to the same variable"; a write carries "no assurance of memory ordering effects with respect to other threads" | a progress or statistics value that no other variable depends on |
+| Release / acquire | `setRelease`, `getAcquire` | "*Acquire* mode reads and their subsequent accesses are ordered after matching *Release* mode writes and their previous accesses" | one-way publication of an object or a slot (queues, futures) |
+| Volatile | `getVolatile`, `setVolatile`, `compareAndSet` | "all *Volatile* operations are totally ordered with respect to each other" | the default; the same as a `volatile` field |
+
+Three properties of the ladder matter in an interview.
+
+*The modes are a library contract, not part of the JLS.* Chapter 17 of the JLS defines plain and `volatile` accesses, locks and `final` fields and nothing between them [Doc: JLS 25 chapter 17](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html); JEP 193 designed the modes "to be compatible with C/C++11 atomics without depending on a revised update to the Java Memory Model" [Doc: JEP 193](https://openjdk.org/jeps/193). So happens-before reasoning, the tool [11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before) teaches, applies to volatile and locks; for the weaker modes the Javadoc's sentences are all there is.
+
+*The mode is chosen per access, not per field.* Access modes "override any memory ordering effects specified at the declaration site": `get` on a `volatile` field is a plain read [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). The atomic classes expose the same ladder, documented "with memory effects as specified by" each `VarHandle` mode: `getPlain`, `getOpaque`, `getAcquire`, `setRelease`, and the older `lazySet` (Java 6), which today is `setRelease` [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java).
+
+*A too-weak mode fails on some hardware only.* In C2-compiled code on x86-64 the acquire and release barriers are "(empty encoding)", size 0, because the processor already keeps those orders; on AArch64 they emit `dmb` barrier instructions [Src: HotSpot jdk-25-ga, x86_64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/x86_64.ad) [Src: HotSpot jdk-25-ga, aarch64.ad](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/aarch64.ad). An opaque read where an acquire was needed is a bug the JMM allows, x86 hides and ARM can show; [§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)'s Production scenario is that incident. The lab can only assert the guarantee of the correct pair: in 50 repetitions a reader that saw a `PriceList` through `getAcquire` always saw the three plain fields the writer set before `setRelease` [Lab: ReleaseAcquireTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/ReleaseAcquireTest.java). No test can show that a weaker mode is safe (STYLE-GUIDE §7.5).
+
+Why application code rarely needs them: the saving is real only on a hot path of infrastructure code, it is invisible on x86, the proof is informal, and the handle API is easy to misuse (a call with the wrong static types compiles and fails at run time [Lab: CallSiteTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/CallSiteTypesTest.java)). Where a service needs atomic access to a field of many small objects, a `VarHandle` in volatile modes (`getAndAdd`, `compareAndSet`) is the legitimate use, as [§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)'s `CacheEntry` shows [Lab: FieldHandleTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/FieldHandleTest.java); the weak modes are a further step that needs a written ordering argument.
+
+**Follow-ups an interviewer will ask.**
+- *Where does the JDK itself rely on these modes?* The atomic classes, `FutureTask` and `ConcurrentLinkedQueue` keep `static final VarHandle` fields or call the internal `Unsafe` for their CAS and ordered writes [Lab: JdkUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s06/JdkUsageTest.java); `lazySet` (`@since 1.6`), specified today "with memory effects as specified by `VarHandle#setRelease`" [Src: JDK 25, java.util.concurrent.atomic.AtomicInteger](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicInteger.java), is that release write in the atomic classes' API, for a producer that publishes a value it no longer touches.
+- *What does `setRelease` promise about timing?* Nothing: release is about order ("prior loads and stores are not reordered after this access"), and only a reader that later acquires the value gets that order [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java). No mode, volatile included, promises "visible immediately" ([11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)).
+- *And the fences?* `VarHandle.fullFence`, `acquireFence`, `releaseFence`, `loadLoadFence` and `storeStoreFence` order accesses around a point instead of on one variable [Src: JDK 25, java.lang.invoke.VarHandle](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/VarHandle.java); they are even further from application code than the modes.
+- *Is a `VarHandle` faster than `AtomicInteger`?* No: both end in the same internal `Unsafe` CAS intrinsic, so one operation costs the same; the saving is the separate `AtomicInteger` object per field [Src: JDK 25, java.lang.invoke.VarHandleInts, generated from X-VarHandle.java.template](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/invoke/X-VarHandle.java.template) ([§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)).
+
+**Trap to avoid.** Calling opaque "a cheaper volatile", or reading `VarHandle.get` as safe because the field is declared `volatile`. Opaque orders nothing but its own variable, and the access mode, not the declaration, decides what a handle access guarantees.
+
+</details>
 
 <!-- /TASK: QB-M12-02 -->
 
