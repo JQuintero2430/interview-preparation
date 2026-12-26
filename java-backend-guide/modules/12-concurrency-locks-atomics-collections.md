@@ -4726,27 +4726,425 @@ Why application code rarely needs them: the saving is real only on a hot path of
 <!-- TASK: QB-M12-03 -->
 <a id="q12-17"></a>
 ### Q12.17 · Difference · `AtomicLong` vs `LongAdder` vs `LongAccumulator`: contention, `sum()` consistency and memory
+<!-- ledger: data-storage-md-01-05 -->
+
+An interviewer asks: "All three classes let many threads update one number without a lock. When would you pick each, what does `LongAdder.sum()` actually return while threads are still adding, and what do you pay for the adder's speed?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `AtomicLong` is one `volatile long` updated by CAS or fetch-and-add: exact reads, a result for every update (`incrementAndGet`), `compareAndSet`, but every writer contends for the same eight bytes. `LongAdder` is a base value plus a lazily grown array of padded cells: under contention each thread adds to its own cell, so writes scale, but `sum()` adds the cells one by one and "is NOT an atomic snapshot", an update gets no result back, and a contended adder keeps up to one padded cell per CPU. `LongAccumulator` is the same structure with any associative, commutative, side-effect-free function instead of `+` (a running maximum is `Long::max`). Use the adder or accumulator for statistics that many threads write and few read, and `AtomicLong` for sequence numbers, limits and any logic that needs the value of its own update.
+
+**Full explanation.** The three differ in where the bits live, and everything else follows from that.
+
+| | `AtomicLong` | `LongAdder` | `LongAccumulator` |
+|---|---|---|---|
+| State | one `volatile long` | `base` plus `Cell[]`, each cell `@Contended` | the same as `LongAdder`, plus the function and identity |
+| A write under contention | every thread updates the same variable | a failed CAS on `base` moves the thread to a cell chosen by its probe | the same, with the function applied |
+| A read | `get()`: exact | `sum()`: `base` plus each cell, not a snapshot | `get()`: the same caveat |
+| Per-update result, CAS | `incrementAndGet`, `getAndAdd`, `compareAndSet`, `updateAndGet` | none (`void increment()`, `void add(long)`) | none (`void accumulate(long)`) |
+| Memory | one object | grows to the power of two at or above the CPU count, padded cells, never shrinks | the same |
+| Right for | sequence numbers, CAS logic, limits | counters and sums for metrics | maximum, minimum, any commutative fold |
+
+How each row is backed:
+- *Writes.* `LongAdder.add` tries one CAS on `base`; only if cells exist or that CAS failed does it use a cell, and the table "is initialized to size 2" on first contention and doubles "until reaching the nearest power of two greater than or equal to the number of CPUS" [Src: JDK 25, java.util.concurrent.atomic.Striped64](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java). So an uncontended adder costs one CAS, like the atomic. `AtomicLong.incrementAndGet` is a fetch-and-add that every thread runs on the same cache line ([Q12.13](#q12-13)). In [§7](#7-contention-longadder-striping-and-false-sharing-contended)'s one manual timing run (4 CPUs), 4 threads × 20 million increments took 2.2–2.5 s on one `AtomicLong` and 0.23–0.27 s on one `LongAdder`: an observation of one machine, not a number to quote.
+- *Reads.* The Javadoc: "The returned value is NOT an atomic snapshot; invocation in the absence of concurrent updates returns an accurate result, but concurrent updates that occur while the sum is being calculated might not be incorporated" [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html). After the writers are joined it is exact: 8 threads × 10,000 increments read 80,000 in 20 of 20 repetitions [Lab: LongAdderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/LongAdderTest.java). `sumThenReset()` on a live adder can lose or double-count updates at the boundary [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java).
+- *Results.* An adder's methods return `void`, so a thread cannot learn which value its own increment produced; two threads that each "take the next number" from an adder can read the same `sum()`. That is why `AtomicLong` stays right for sequence numbers and for compare-and-set logic.
+- *The function.* `LongAccumulator`'s function "should be side-effect-free, since it may be re-applied when attempted updates fail due to contention", and the order of accumulation "is not guaranteed", so only an associative, commutative function gives a predictable result; `new LongAdder()` "is equivalent to `new LongAccumulator((x, y) -> x + y, 0L)`" [Doc: Java 25 API, LongAccumulator](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAccumulator.html). The lab's `RequestStats` uses adders for count and total and `LongAccumulator(Long::max, 0L)` for the maximum; 8 threads recording 1 to 8,000 always leave 8,000, 32,004,000 and 8,000 [Lab: RequestStatsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/RequestStatsTest.java).
+- *Memory.* Each cell is padded so that its `value` sat 144 bytes into the object on a default JVM [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java), and cells are never removed [Src: JDK 25, java.util.concurrent.atomic.Striped64](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java). One adder per metric is cheap; one per map key with unbounded keys is a heap problem ([§7](#7-contention-longadder-striping-and-false-sharing-contended), failure modes).
+
+The Javadoc's own rule of thumb: an adder "is usually preferable to `AtomicLong` when multiple threads update a common sum that is used for purposes such as collecting statistics, not for fine-grained synchronization control" [Doc: Java 25 API, LongAdder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAdder.html).
+
+**Follow-ups an interviewer will ask.**
+- *Is a `LongAdder` slower than an `AtomicLong` when there is no contention?* Not meaningfully: with no failed CAS it never creates cells and does one CAS on `base` [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java). Its costs are the reads and the memory once contended, so the choice is about how the value is used, not about speed alone.
+- *Can I enforce "at most 1,000 requests in flight" with a `LongAdder`?* No: `if (adder.sum() < 1000) adder.increment()` reads a non-snapshot and then acts on it, so under load the limit is exceeded by about the number of threads in that gap ([§7](#7-contention-longadder-striping-and-false-sharing-contended), "An adder used for control"). A `Semaphore` ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)) or an `AtomicLong` with a `compareAndSet` loop gives an exact limit.
+- *What happens with `new LongAccumulator((x, y) -> x - y, 0)`?* The result depends on how updates were grouped into cells and the order `get()` combined them, which the Javadoc leaves unspecified; subtraction is neither associative nor commutative, so the value is not predictable [Doc: Java 25 API, LongAccumulator](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/atomic/LongAccumulator.html).
+- *In a Spring Boot service, do I write adders myself?* Usually not: request counts and timings belong in Micrometer meters, which are [44](44-observability-logging-metrics-slos.md)'s. Adders remain the tool for an in-process hot counter that is not a published metric.
+
+**Trap to avoid.** Saying "`LongAdder` is a faster `AtomicLong`, always use it". It is a different contract: no exact read while writers run, no per-update result and no compare-and-set, bought with memory. And the opposite trap: "`sum()` may return garbage". It returns a value built only from real updates, and it is exact once writes have stopped.
+
+</details>
 
 <a id="q12-18"></a>
 ### Q12.18 · Concept · False sharing: cache lines, padding, `@Contended`, and why the annotation does nothing in your code by default
+<!-- ledger: data-storage-md-01-14 -->
+
+An interviewer asks: "Each worker thread increments only its own slot of a shared `long[]`. Nothing is shared, yet adding threads makes it slower. Explain what is happening, how you would confirm it, and whether `@Contended` would fix it in your service."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** That is false sharing. Caches move whole lines (64 bytes in HotSpot's x86-64 and AArch64 definitions), and a core must own a line exclusively to write it. Neighbouring `long`s share a line, so threads writing "their own" slots still pass the line back and forth on every write, exactly as if they wrote one variable. It costs only time, never correctness: the JLS forbids one element's update from interfering with another's. The fix is to put each hot value on its own line: separate objects per thread, slots spaced at least 128 bytes apart, or padding. `@Contended` is the JDK's padding directive, but it is the JDK-internal `jdk.internal.vm.annotation.Contended`, which `java.base` does not export, and HotSpot ignores it on application classes unless the JVM runs with `-XX:-RestrictContended`, silently. Hand padding with seven dummy `long`s is fragile too, because HotSpot chooses the field order.
+
+**Full explanation.** *The mechanism.* A coherence protocol lets many cores hold a copy of a line for reading but only one hold it for writing; a write by another core first invalidates the other copies. JEP 142 states the effect: "Memory contention occurs when two memory locations that are in use by two different cores end up on the same cache line and at least one of the cores is performing writes" [Doc: JEP 142](https://openjdk.org/jeps/142). HotSpot defines `DEFAULT_CACHE_LINE_SIZE` as 64 on x86 and AArch64 and pads by twice that by default, because "adjacent cache line prefetchers on some hardware may pull two cache lines on access" [Src: HotSpot jdk-25-ga, globalDefinitions_x86.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/globalDefinitions_x86.hpp) [Src: HotSpot jdk-25-ga, globalDefinitions_aarch64.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/aarch64/globalDefinitions_aarch64.hpp). In [§7](#7-contention-longadder-striping-and-false-sharing-contended)'s one manual timing run (4 CPUs, 4 threads × 20 million increments), four adjacent elements of an `AtomicLongArray` took 2.9–3.5 s and four elements 128 bytes apart 0.55–0.61 s: the direction is the point, not the numbers. The Java language guarantees that "updates to one field or element must not interact with reads or updates of any other field or element" [Doc: JLS §17.6](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.6), so false sharing is a performance question only.
+
+*How to confirm it.* No Java tool names it: there is no lock and no failed CAS, and a CPU profile shows time in plain stores that look trivial. On Linux, `perf c2c` ("Cache To Cache") exists to "track down the cacheline contentions" from hardware load and store events [Doc: Linux perf-c2c(1)](https://github.com/torvalds/linux/blob/master/tools/perf/Documentation/perf-c2c.txt); it needs the host's performance counters, which containers often do not expose. The practical confirmation is a JMH benchmark at the production core count that compares the current layout with a spaced one ([10 §4](10-jvm-performance-and-troubleshooting.md#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)).
+
+*Why `@Contended` does nothing in your code by default.* Three facts, each checked in the lab:
+1. The annotation lives in `jdk.internal.vm.annotation`, which `java.base` does not export, so compiling against it needs `--add-exports java.base/jdk.internal.vm.annotation=ALL-UNNAMED` [Lab: JdkContendedUsageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/JdkContendedUsageTest.java). Java 8 had it as `sun.misc.Contended`.
+2. HotSpot's class file parser honours it only for privileged classes (boot or platform loader) unless `RestrictContended` ("Restrict @Contended to trusted classes", default `true`) is turned off [Src: HotSpot jdk-25-ga, classFileParser.cpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/classfile/classFileParser.cpp) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp).
+3. Ignored means ignored without a message: a probe class with `@Contended("g") long a, b`, `@Contended long c` and a plain `long d` had four fields 8 bytes apart on a default JVM, and with `-XX:-RestrictContended` `a` and `b` stayed adjacent (same group) while `c` and `d` were at least 128 bytes away [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java).
+
+The JDK's own classes are trusted, which is why `LongAdder`'s `Striped64.Cell` and `ConcurrentHashMap`'s `CounterCell` are padded: a cell's `value` sat at offset 144 on a default JVM [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java) [Src: JDK 25, java.util.concurrent.atomic.Striped64](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/Striped64.java).
+
+*Why hand padding is fragile.* The JVM decides the field layout. In the lab, a class declaring `volatile int a`, then `long p1` to `p7`, then `volatile int b` had `a` placed at offset 12, in the gap after the header and *before* the longs, and `b` at 72: the two hot fields ended 60 bytes apart, inside one 64-byte line [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java). Padding also protects only the fields inside one object, not the object's neighbours in the heap.
+
+So, for the interviewer's `long[]`: give each worker its own object holding its counter (separate allocations are rarely adjacent, though nothing guarantees it), or space the slots at least 16 `long`s (128 bytes) apart, or, if the slots are really one total, use a `LongAdder`, whose cells are already padded ([Q12.17](#q12-17)).
+
+**Follow-ups an interviewer will ask.**
+- *Why 128 bytes and not 64?* Because of adjacent-line prefetching, as HotSpot's own comment says; `ContendedPaddingWidth` defaults to 128 for that reason [Src: HotSpot jdk-25-ga, globalDefinitions_x86.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/cpu/x86/globalDefinitions_x86.hpp) [Src: HotSpot jdk-25-ga, globals.hpp](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/hotspot/share/runtime/globals.hpp).
+- *Should we run production with `-XX:-RestrictContended`?* Only with a measured gain and a test that checks the layout, because the flag must be in every launch configuration and nothing warns when it is missing; the padding also costs memory per instance ([§7](#7-contention-longadder-striping-and-false-sharing-contended), "Padding that is silently not there"). Most services never need it: per-thread objects or the JDK's padded classes solve the common cases.
+- *Does `-XX:-EnableContended` remove the padding from `LongAdder`?* Not on a default JVM in the lab: `Striped64$Cell` came from the CDS archive with its padded layout, and only with `-Xshare:off` did its `value` move to offset 16 [Lab: ContendedLayoutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s07/ContendedLayoutTest.java).
+- *Is the `AtomicLong` counter of the same service false sharing too?* No, that is true sharing: all threads write the same variable. The cure is different (spread the variable, `LongAdder`), and padding would not help it.
+
+**Trap to avoid.** Recommending `@Contended` as the fix without saying that it is internal, unexported and ignored for application classes by default, or calling false sharing a race. It never changes a result; it only makes independent writes as slow as shared ones.
+
+</details>
 
 <a id="q12-19"></a>
 ### Q12.19 · Concept · How `ConcurrentHashMap` works since Java 8: CAS into empty bins, locking the first node, tree bins, cooperative resize and counter cells
+<!-- ledger: core-java-240-08-09, honeywell-optum-md-01-19 -->
+
+An interviewer asks: "Walk me through how `ConcurrentHashMap` handles a `get` and a `put` in Java 8 and later. Where does it lock, where does it not, and what happens when the table has to grow?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It is a `volatile` power-of-two array of bins, like `HashMap`'s, built so that reads never lock and a write locks at most one bin. `get` spreads the hash, reads the bin with acquire semantics and walks it, with no lock at all. `put` into an empty bin is one CAS; into an occupied bin it takes the `synchronized` monitor of the bin's first node, checks that the node is still first, and appends or replaces. A bin that reaches 8 nodes becomes a red-black `TreeBin` once the table has at least 64 bins. When the count passes three quarters of the table, threads move bins to a table twice as large in strides, leave a `ForwardingNode` in each moved bin, and any writer that meets one helps. The count is a `baseCount` plus `@Contended` counter cells, like a `LongAdder`. It is not "a synchronized `HashMap`", it forbids `null` keys and values, and it has atomic per-key `compute` and `merge`. The Java 5–7 design with locked segments is gone.
+
+**Full explanation.** The source's design notes and the lab back each step [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java):
+
+1. **Hashing.** `spread(h)` is `(h ^ (h >>> 16)) & HASH_BITS`: the high bits are folded into the low ones, as in `HashMap` ([04 §3](04-java-collections-internals.md#3-hashmap-internals)), and the sign bit is cleared, because negative hashes mark special nodes: `MOVED` (−1) for forwarding nodes, `TREEBIN` (−2) for tree roots, `RESERVED` (−3) for the placeholders of `computeIfAbsent` and `compute`.
+2. **`get`.** The table is `transient volatile Node<K,V>[]`, a bin is read with `getReferenceAcquire`, and `Node.val` and `Node.next` are `volatile`. `get` walks the bin, and a special node's `find` continues the search (into the new table, or the tree). While a slow `compute` on key `a` was running, `get(a)` returned the old value at once [Lab: BinLockTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/BinLockTest.java). The guarantee: an update "bears a *happens-before* relation with any (non-null) retrieval for that key reporting the updated value" [Doc: Java 25 API, ConcurrentHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html).
+3. **`put` into an empty bin.** "Insertion (via put or its variants) of the first node in an empty bin is performed by just CASing it to the bin. This is by far the most common case for put operations under most key/hash distributions." A lost CAS just retries the loop.
+4. **`put` into an occupied bin.** "We do not want to waste the space required to associate a distinct lock object with each bin, so instead use the first node of a bin list itself as a lock. Locking support for these locks relies on builtin 'synchronized' monitors." After locking, the writer must "validate that it is still the first node after locking it, and retry if not". In the lab, with keys `a` and `b` forced into one bin, a `put(b)` during a slow `compute(a)` was `BLOCKED` on a monitor named `java.util.concurrent.ConcurrentHashMap$Node@…`, while a `put` to another bin completed [Lab: BinLockTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/BinLockTest.java). The notes estimate the "Lock contention probability for two threads accessing distinct elements" at "roughly 1 / (8 * #elements)" under random hashes.
+5. **Tree bins.** At `TREEIFY_THRESHOLD` (8) nodes a bin becomes a `TreeBin`, unless the table has fewer than `MIN_TREEIFY_CAPACITY` (64) bins, when the table is doubled instead. Writers to the tree hold the bin monitor and also wait for readers through the `TreeBin`'s own `lockState`; readers "need never block", because while a writer holds the tree they walk the `next` links as a list.
+6. **Resize.** When the count reaches `sizeCtl` (three quarters of the length), a thread starts `transfer` into a table twice as large. Threads claim strides of bins (at least 16) through `transferIndex`, from the top down; each moved bin gets a `ForwardingNode` with hash `MOVED`. A writer that meets one calls `helpTransfer` and moves bins itself; a reader follows it to the new table. Nodes whose `next` does not change are reused, so a reader still walking an old bin sees a whole list. While 20,000 keys were inserted (several resizes), an iterator over the first 1,000 returned each exactly once and never threw [Lab: WeaklyConsistentIterationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/WeaklyConsistentIterationTest.java).
+7. **Counting.** `addCount` CASes `baseCount`, and once threads collide uses an array of `@Contended` `CounterCell`s, a padded cell "Adapted from LongAdder and Striped64"; `size()` and `mappingCount()` sum them ([Q12.23](#q12-23) is what that means for callers). The same call checks the resize threshold, so the thread whose insert crosses it starts the resize.
+
+The atomic per-key operations sit on the same bin lock: `compute`, `computeIfAbsent`, `computeIfPresent` and `merge` run their function while holding the bin, so "The entire method invocation is performed atomically" [Doc: Java 25 API, ConcurrentHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html); 8 threads × 10,000 `merge` increments over 16 keys always totalled 80,000 [Lab: AtomicUpdatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/AtomicUpdatesTest.java). Two ideas that interview material from the Java 6 years still repeats are wrong today. Java 5 to 7 divided the table among `Segment`s, each a `ReentrantLock`, with `concurrencyLevel` (default 16) choosing how many [Src: jdk7u, ConcurrentHashMap](https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentHashMap.java); since Java 8, `concurrencyLevel` is only a sizing hint and the `Segment` class survives for serialization compatibility. And "a synchronized `HashMap`" describes `Collections.synchronizedMap`, one lock for every call, which is the opposite design ([Q12.20](#q12-20)). `null` keys and values throw `NullPointerException` [Lab: NullsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/NullsTest.java), for the reason [Q12.23](#q12-23) gives.
+
+**Follow-ups an interviewer will ask.**
+- *Why `synchronized` on a node rather than a `ReentrantLock` per bin?* The source says it: a lock object per bin would cost space, and the first node already exists. Bin locks are held briefly and rarely contended, which is the case monitors handle well; the price is that a thread waiting for a bin is `BLOCKED` and cannot be interrupted or time out ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)), which matters when a `compute` function is slow ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes), failure modes).
+- *Can a `get` ever wait?* Not for a lock. During a resize it may follow a `ForwardingNode` into the new table, and in a `TreeBin` that a writer holds it walks the list instead of the tree, slower but never blocked [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java).
+- *What does a thread dump of a contended `ConcurrentHashMap` look like?* Threads `BLOCKED` "waiting to lock" a `java.util.concurrent.ConcurrentHashMap$Node` (or a `ReservationNode` when the key was absent), owned by a thread whose stack is inside your `compute` function ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) [Lab: BinLockTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/BinLockTest.java).
+- *What makes it degrade?* Many keys with one hash code: one bin, one lock, and tree searches that stay short only for `Comparable` keys. That is a key-design bug, and with keys taken from requests, a denial-of-service risk ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes), best practices).
+
+**Trap to avoid.** Describing segments and `concurrencyLevel` as the current design, or saying "it locks on every write". Since Java 8 the commonest write, into an empty bin, takes no lock at all, and the others lock one bin's first node.
+
+</details>
 
 <a id="q12-20"></a>
 ### Q12.20 · Difference · Design · `ConcurrentHashMap` vs `Collections.synchronizedMap` vs `Hashtable` for a shared cache: lock granularity, compound actions and iteration
+<!-- ledger: core-java-240-08-10, core-java-240-08-05, core-java-240-08-06 -->
+
+An interviewer asks: "You need an in-process cache that every request thread reads and that misses fill. A colleague proposes `Collections.synchronizedMap(new HashMap<>())`, another `Hashtable`, a third `ConcurrentHashMap`. Compare them for this job, and tell me when the single-lock maps are actually the right choice."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `Hashtable` and `synchronizedMap` are the same design: one monitor for the whole map, taken by every `get`, every `put` and every other call, so request threads take turns even to read; compound actions (`get` then `put`) and iteration are safe only if the caller holds that same monitor around them. `ConcurrentHashMap` never locks on reads, locks at most one bin per write, has atomic per-key operations (`computeIfAbsent`, `merge`, `putIfAbsent`) and weakly consistent iterators that never throw. For a shared cache that is the right base, with the miss written as one `computeIfAbsent` and a bound on its size. A single lock wins only when several keys must change together, or a reader must see the whole map in one consistent state: that is the one thing `ConcurrentHashMap` cannot do, because it has no lock over the whole table.
+
+**Full explanation.** The basic comparison of the three (nulls, legacy status, iterator kinds) is [Q04.12](04-java-collections-internals.md#q04-12); this answer is about using them from many threads.
+
+| For a shared cache | `Hashtable` | `Collections.synchronizedMap(m)` | `ConcurrentHashMap` |
+|---|---|---|---|
+| Lock granularity | the table's own monitor, on every access and update method | the wrapper's monitor (`mutex` is the wrapper), on every method | none for reads; a CAS into an empty bin, otherwise one bin's first node |
+| Readers while a writer runs | wait | wait | proceed, and see the last completed update |
+| A miss: check, load, store | atomic only inside `synchronized (table)` | atomic only inside `synchronized (wrapper)` | `computeIfAbsent`: atomic per key, loader runs once per miss |
+| Iteration | must hold the monitor (its `Enumeration` and iterators are not locked) | "imperative" to hold `synchronized (wrapper)` | weakly consistent, never `ConcurrentModificationException`, no lock |
+| Change several keys as one step | yes, under the one monitor | yes, under the one monitor | no: no whole-table lock exists |
+| `null` keys or values | no | whatever the wrapped map allows (a `HashMap` allows them) | no |
+
+How each row is backed. `Hashtable`'s methods are declared `synchronized` [Src: JDK 25, java.util.Hashtable](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Hashtable.java), and `SynchronizedMap` wraps every delegated call in `synchronized (mutex)`, with `mutex = this` unless one is passed in [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java). For iteration the Javadoc says: "It is imperative that the user manually synchronize on the returned map when traversing any of its collection views", inside `synchronized (m)`, with the reminder "Synchronizing on m, not s!" [Doc: Java 25 API, Collections.synchronizedMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Collections.html#synchronizedMap(java.util.Map)); [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)'s lab shows the same rule for the list wrapper: an iterator between two `next()` calls holds no lock, another thread's `add` completes, and the next `next()` throws `ConcurrentModificationException` [Lab: SynchronizedListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SynchronizedListTest.java). `ConcurrentHashMap`'s side is [Q12.19](#q12-19): a `get` is never blocked, a `put` to another bin completes during a slow `compute` [Lab: BinLockTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/BinLockTest.java), 16 threads missing on one key run the loader once [Lab: AtomicUpdatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/AtomicUpdatesTest.java), and iteration during 20,000 inserts never throws [Lab: WeaklyConsistentIterationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/WeaklyConsistentIterationTest.java). The map has "*not* any support for locking the entire table in a way that prevents all access" [Doc: Java 25 API, ConcurrentHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html).
+
+Two corrections to what is often said. "`ConcurrentHashMap` uses lock striping over 16 segments" describes Java 5 to 7; since Java 8 the unit is the bin ([Q12.19](#q12-19)) [Src: jdk7u, ConcurrentHashMap](https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentHashMap.java). And a synchronized map is not "safe to iterate because it is synchronized": only its single calls are.
+
+*The design for the cache.*
+1. A `ConcurrentHashMap` whose miss is `cache.computeIfAbsent(id, source::load)`, so concurrent misses for one key cause one load, and a `null` or an exception from the loader caches nothing ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)'s `ProductCache`) [Lab: AtomicUpdatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/AtomicUpdatesTest.java).
+2. The loader runs under the bin lock, so only a short, bounded load belongs there; a remote call that can take seconds goes outside the map behind a placeholder future per key ([Exercise 12.3](#ex12-3)).
+3. A bound: the map never evicts, so a cache keyed by request data needs a size or time limit, which a cache library provides; Spring's caching abstraction over such a library is [21](21-spring-boot-actuator-and-operations.md)'s.
+
+*When one lock is right.* An invariant across keys, for example "a reservation and the matching seat count change together", or a reader that needs a consistent view of the whole map (an audit, a checksum). Then a `synchronizedMap`, or better a private lock object and a plain `HashMap` that nothing else can reach, with every multi-key action inside the lock and slow work done on a copy. `Hashtable` adds nothing over that and is a legacy class ([Q04.12](04-java-collections-internals.md#q04-12)).
+
+**Follow-ups an interviewer will ask.**
+- *Can I write `synchronized (chm) { … }` to update two keys of a `ConcurrentHashMap` together?* It compiles and excludes nothing: the map's own methods never lock the map object, so other threads' `put`s run straight through ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)) [Doc: Java 25 API, ConcurrentHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html). Either keep both values under one key (an immutable record replaced with `compute`), or use a map with one lock.
+- *Is `Collections.synchronizedMap(new ConcurrentHashMap<>())` the best of both?* No: the wrapper's monitor serializes every call again, so reads wait as with any synchronized map, and multi-key atomicity still requires callers to hold the wrapper's lock.
+- *Which one when contention is low?* Any of them is correct, and the difference in speed may not matter; `ConcurrentHashMap` still wins on its atomic per-key methods and its iteration, which remove two classes of bugs regardless of load.
+
+**Trap to avoid.** Treating "thread-safe" as one property. All three are thread-safe per call; they differ in what is atomic beyond one call, whether readers wait, and whether iteration needs your lock. Choosing by "it is synchronized, so it is safe" leaves the check-then-act and the unlocked iteration in place.
+
+</details>
 
 <a id="q12-21"></a>
 ### Q12.21 · Output · `computeIfAbsent` whose loader puts into the same map: what happens in Java 25?
+<!-- ledger: data-storage-md-01-06 -->
+
+A memoized Fibonacci caches every value in a map, and the loader of key `n` calls `fib(n - 1)` and `fib(n - 2)`, which call `computeIfAbsent` on the same map. `run` calls `fib(n)` and returns the result or the exception's `toString()`, followed by `", cached "` and the map's `size()`; each line uses a new, default-sized map. `OutsideMemo` (in the Code part) computes outside the map and stores with `putIfAbsent`. This `main` runs single-threaded on JDK 25. What does it print?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_21.java
+    public static void main(String[] args) {
+        System.out.println("ConcurrentHashMap fib(13): " + run(new Memo(new ConcurrentHashMap<>()), 13));
+        System.out.println("ConcurrentHashMap fib(14): " + run(new Memo(new ConcurrentHashMap<>()), 14));
+        System.out.println("ConcurrentHashMap fib(20): " + run(new Memo(new ConcurrentHashMap<>()), 20));
+        System.out.println("HashMap fib(20): " + run(new Memo(new HashMap<>()), 20));
+        System.out.println("loaded outside the map fib(20): " + run(new OutsideMemo(new ConcurrentHashMap<>()), 20));
+    }
+
+    // The loader of key n calls fib(n - 1) and fib(n - 2), which call computeIfAbsent on the same map.
+    static final class Memo implements Fibonacci {
+
+        private final Map<Integer, Long> cache;
+
+        Memo(Map<Integer, Long> cache) {
+            this.cache = cache;
+        }
+
+        @Override
+        public long fib(int n) {
+            if (n < 2) {
+                return n;
+            }
+            return cache.computeIfAbsent(n, k -> fib(k - 1) + fib(k - 2));
+        }
+
+        @Override
+        public int cached() {
+            return cache.size();
+        }
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).**
+
+```text
+ConcurrentHashMap fib(13): 233, cached 12
+ConcurrentHashMap fib(14): java.lang.IllegalStateException: Recursive update, cached 12
+ConcurrentHashMap fib(20): java.lang.IllegalStateException: Recursive update, cached 0
+HashMap fib(20): java.util.ConcurrentModificationException, cached 1
+loaded outside the map fib(20): 6765, cached 19
+```
+
+Every `Memo` call breaks the Javadoc rule that the function "must not modify this map during computation", but `ConcurrentHashMap` notices only when a nested call, or a resize, reaches the bin the outer call has reserved: never for `fib(13)`, at the resize for `fib(14)`, and at once for `fib(20)`, whose keys 20 and 4 share a bin. `HashMap` checks after each function returns that the map did not change, so its second-innermost call already throws. Loading outside the map is always correct.
+
+**Full explanation.** The lab runs this class in a child JVM and asserts the five lines [Lab: Q12OutputsTest.q12_21](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java). The program is single-threaded, so the output is deterministic; it depends on JDK 25's implementation (a default table of 16 bins, `Integer` keys whose hash is their value), which is exactly the problem with relying on it.
+
+How `computeIfAbsent` handles an absent key, from the JDK 25 source [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java): if the bin is empty, it creates a `ReservationNode`, locks it, CASes it into the bin, runs the function while holding it, and finally replaces it with the real node (or with nothing, if the function threw or returned `null`); only after that does `addCount` count the mapping and, past the threshold (12 of 16), start a resize. A nested call from the same thread can enter the reserved bin, because monitors are reentrant, and when it finds a `ReservationNode` at the head it throws `IllegalStateException("Recursive update")`. The resize, `transfer`, throws the same exception when it meets a `ReservationNode`.
+
+Line by line:
+1. **`fib(13)`.** The outer call reserves bin 13, its function calls into key 12, which reserves bin 12, and so on down to key 2. Keys 2 to 13 fall into 12 different bins, so no nested call meets a reservation. The innermost loader finishes first and each mapping is added as its call returns; the 12th addition reaches the threshold of 12 only when the last reservation, key 13, has just been replaced by its node, so the resize meets no reservation. Result 233 with 12 entries, and nothing reported that the rule was broken.
+2. **`fib(14)`.** The same nesting, one level deeper. When the call for key 13 adds the 12th mapping, the reservation for key 14 is still in bin 14, because its function has not returned. The resize starts, walks the old table from the top, puts a forwarding node into the empty bin 15, meets the reservation in bin 14 and throws. The exception passes through the outer function, so key 14 is not stored; keys 2 to 13 were already stored and stay: 12 entries.
+3. **`fib(20)`.** The calls reserve bins 20 & 15 = 4, then 3, 2, 1, 0, 15, … down to bin 5 for key 5. Then the call for key 4 lands in bin 4, which holds key 20's reservation: "Recursive update", before any loader has finished, so every reservation is removed and the map is empty.
+4. **`HashMap`.** Since Java 9, `HashMap.computeIfAbsent` saves `modCount`, runs the function, and throws `ConcurrentModificationException` (no message) if the count changed [Src: JDK 25, java.util.HashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HashMap.java) [Src: JDK 9, HashMap](https://github.com/openjdk/jdk/blob/jdk-9%2B181/jdk/src/java.base/share/classes/java/util/HashMap.java). The innermost call, for key 2, modifies nothing inside its function (`fib(1) + fib(0)` touch no map) and stores 1; its caller, for key 3, sees that the map changed during its function and throws. One entry remains.
+5. **`OutsideMemo`.** It calls `get`, and on a miss computes `fib(n - 1) + fib(n - 2)` *before* touching the map, then stores with `putIfAbsent`: no map method runs a function that modifies the map, so keys 2 to 20 are all stored.
+
+The [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes) lab pins down the same detection with keys forced into chosen bins: the same key, or another key in the same empty bin, throws; another key in a non-empty bin is inserted and then the outer call throws; another bin is not detected at all [Lab: RecursiveUpdateTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/RecursiveUpdateTest.java). The table size changes where the keys land, so it changes the outcome without making the code correct: with `new ConcurrentHashMap<>(64)` (128 bins, threshold 96), the same `Memo` computes `fib(90)` without any exception [Lab: Q12OutputsTest.q12_21_largerTableHidesTheRecursion](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java).
+
+Java 8 behaved differently. Its update loops had no branch for a `ReservationNode`, so a nested call that found one retried forever: the thread hung at 100% CPU instead of throwing [Src: jdk8u, ConcurrentHashMap](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentHashMap.java). The exception exists since Java 9 [Src: JDK 9, ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-9%2B181/jdk/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java), and so does `HashMap`'s check; Java 8's `HashMap.computeIfAbsent` had none [Src: jdk8u, HashMap](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/HashMap.java). The Javadoc documents the exception as a possibility ("may throw"), not a guarantee [Doc: Java 25 API, ConcurrentHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html).
+
+The fix: never modify the map from inside one of its own functions. Compute first, then store.
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_21.java
+    // The fix: compute outside any map call, then store with putIfAbsent. Two threads may both compute a value, but
+    // the map is never modified from inside one of its own functions.
+    static final class OutsideMemo implements Fibonacci {
+
+        private final ConcurrentHashMap<Integer, Long> cache;
+
+        OutsideMemo(ConcurrentHashMap<Integer, Long> cache) {
+            this.cache = cache;
+        }
+
+        @Override
+        public long fib(int n) {
+            if (n < 2) {
+                return n;
+            }
+            Long known = cache.get(n);
+            if (known != null) {
+                return known;
+            }
+            long value = fib(n - 1) + fib(n - 2);
+            Long raced = cache.putIfAbsent(n, value);
+            return raced != null ? raced : value;
+        }
+
+        @Override
+        public int cached() {
+            return cache.size();
+        }
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Why not just give the map a bigger initial capacity, since that made `fib(90)` work?* Because the rule is still broken and the failure has only moved: any `n` whose keys reach the resize threshold or share a bin with a reserved key fails again, and on Java 8 that failure is a hang. A correct design must not depend on the table size.
+- *With several threads, is the `Memo` version worse?* Yes, by the same mechanism: each nested call holds one bin's lock while it waits for another, so two threads whose recursions take bins in opposite orders can block each other, the lock-ordering problem of [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection); and any other thread writing to a reserved bin waits for the whole recursion [Lab: BinLockTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/BinLockTest.java).
+- *`OutsideMemo` can compute the same value twice under contention. Is that a bug?* Not here: `putIfAbsent` keeps the first value and every caller returns the stored one, and a pure computation done twice costs only time. When a load is expensive or must run once, store a placeholder future per key, which [Exercise 12.3](#ex12-3) builds.
+- *Is recursion through `compute` or `merge` different?* No: both run their function under the bin lock, and `compute` has the same "Recursive update" checks in JDK 25 [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java).
+
+**Trap to avoid.** Answering "it always throws `IllegalStateException`" or "it works, it is a concurrent map". The detection is a best-effort safety net that fires only when the nested call meets the locked bin; the same code returns a correct result, throws, or (on Java 8) hangs, depending on the key set and the table size.
+
+</details>
 
 <a id="q12-22"></a>
 ### Q12.22 · Output · Four threads `put` 10,000 distinct keys each into a shared `HashMap`: what can `size()` and the lookups show, and what changes with `ConcurrentHashMap`?
+<!-- ledger: data-storage-md-01-06, honeywell-optum-md-01-19 -->
+
+`fill` starts 4 daemon threads behind one `CyclicBarrier`; thread *t* puts the keys *t* × 10,000 to *t* × 10,000 + 9,999 (no key is shared). After joining them it counts with `get` how many of the 40,000 keys are present, and returns `size=… found=…`, or `exception <class>` if a writer threw, or `unfinished` if a thread did not end within 10 seconds. The program runs in a fresh JVM on a machine with several cores. What can each line print?
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_22.java
+    public static void main(String[] args) throws InterruptedException {
+        System.out.println("HashMap: " + fill(new HashMap<>()));
+        System.out.println("ConcurrentHashMap: " + fill(new ConcurrentHashMap<>()));
+    }
+
+    // Returns "size=<size()> found=<keys get() finds>", "exception <class>" or "unfinished".
+    private static String fill(Map<Integer, Integer> map) throws InterruptedException {
+        CyclicBarrier start = new CyclicBarrier(THREADS);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread[] writers = new Thread[THREADS];
+        for (int t = 0; t < THREADS; t++) {
+            int first = t * KEYS_PER_THREAD;
+            writers[t] = daemon(() -> {
+                try {
+                    start.await();
+                    for (int key = first; key < first + KEYS_PER_THREAD; key++) {
+                        map.put(key, key);
+                    }
+                } catch (Throwable e) {
+                    failure.compareAndSet(null, e);
+                }
+            });
+        }
+        if (!finished(writers)) {
+            return "unfinished";
+        }
+        if (failure.get() != null) {
+            return "exception " + failure.get().getClass().getName();
+        }
+        AtomicInteger found = new AtomicInteger();
+        Thread reader = daemon(() -> {
+            for (int key = 0; key < THREADS * KEYS_PER_THREAD; key++) {
+                if (map.get(key) != null) {
+                    found.incrementAndGet();
+                }
+            }
+        });
+        return finished(reader) ? "size=" + map.size() + " found=" + found.get() : "unfinished";
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Only the second line is fixed:
+
+```text
+HashMap: size=S found=F    (permitted: any S and F from 0 to 40,000, not necessarily equal; or "exception <class>"; or "unfinished")
+ConcurrentHashMap: size=40000 found=40000
+```
+
+The `HashMap` writers race on plain fields with no happens-before between them, so the JLS promises nothing: entries can be lost, `size` (a separately raced counter) can disagree with what `get` finds in either direction, and an exception or a stuck thread is not excluded. A result of exactly 40,000 is also permitted. `ConcurrentHashMap` makes every `put` atomic and visible, so all 40,000 keys are present and counted.
+
+**Full explanation.** The lab runs the class in a child JVM and asserts the second line exactly and the first only against the permitted set [Lab: Q12OutputsTest.q12_22](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java); [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)'s probe asserts the same pair [Lab: HashMapRaceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/HashMapRaceTest.java).
+
+*Why the `HashMap` line is only a set.* `HashMap.put` reads a bin, links a node, runs `++size` and may `resize()`, all on plain fields ([04 §3](04-java-collections-internals.md#3-hashmap-internals)). The writers have no happens-before edge between them, so this is a data race, and the JLS gives sequentially consistent behavior only to programs free of data races [Doc: JLS 25 §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5). Concretely, from the source: two threads adding to the same empty bin both read `null` and the second store overwrites the first (an entry lost); `++size` is a read-modify-write, so the count loses increments on its own ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)); and during a resize one thread can install the new table while another still links into the old one [Src: JDK 25, java.util.HashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HashMap.java). Distinct keys do not help: keys of different threads still meet in bins and in the shared `size` and `table` fields. Because entries and the counter are lost independently, `size` can be above or below `found`. The `HashMap` Javadoc says what is required instead: if several threads use one map and at least one changes its structure, it "*must* be synchronized externally" [Doc: Java 25 API, HashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/HashMap.html).
+
+*What it did in the lab.* Five manual runs on a 4-CPU container (JDK 25.0.5.1, 2026-12-26) printed `size=31886 found=31725`, `size=39539 found=23406`, `size=32388 found=35094`, `size=22616 found=36683` and `size=37454 found=29088`, so `found` was larger than `size` in two of them; §8's 10 runs (2026-12-24) all finished without an exception or a hang and lost entries every time. That is an observation, not part of the answer: another machine or JIT decision can produce 40,000 or something worse (STYLE-GUIDE §7.5).
+
+*The classic worse outcome.* On Java 7 and earlier, `resize` moved each node to the head of its new bin, reversing every list; two threads reversing the same list could leave a cycle, and a `get` that entered it never returned: the "`HashMap` infinite loop at 100% CPU" [Src: jdk7u, HashMap](https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/HashMap.java). Since Java 8 the split keeps order ("preserve order"), which removes that particular cycle [Src: JDK 25, java.util.HashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/HashMap.java), but the map is still unsynchronized, which is why `unfinished` stays in the permitted set and every thread is a daemon.
+
+*Why the `ConcurrentHashMap` line is exact.* Each `put` is a CAS into an empty bin or an update under the bin's monitor, and the count is kept in `baseCount` and counter cells updated atomically ([Q12.19](#q12-19)). Once the writers are joined, their updates happen-before the reader's `get`s (`Thread.join`, [11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)) and before `size()`, so all 40,000 keys are found and the count is exact: `size()` is an estimate only while updates are running ([Q12.23](#q12-23)).
+
+**Follow-ups an interviewer will ask.**
+- *Would `Collections.synchronizedMap(new HashMap<>())` also print 40,000?* Yes: every `put` and `get` runs under the wrapper's one monitor, which gives mutual exclusion and the happens-before edges that the plain map lacks [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java). It is correct, just serialized ([Q12.20](#q12-20)).
+- *What if the map is filled by one thread at start-up and only read afterwards?* Then there is no race, provided the map is published safely: built before the threads start, or held in a `final` field of an object that is safely published, or wrapped once as an unmodifiable copy ([11 §10](11-concurrency-threads-and-jmm.md#10-safe-publication-final-fields-and-double-checked-locking)). The bug in this question needs concurrent writes.
+- *Why does the program print no exception in most runs?* Nothing in `HashMap.put` checks for concurrent use; `ConcurrentModificationException` comes from iterators and from the `compute`-family checks, not from `put`. Lost entries are silent, which is what makes this bug survive tests.
+
+**Trap to avoid.** Answering "it prints 40,000 because the keys are distinct", or predicting one specific wrong number. Distinct keys still share bins, the counter and the table, and a racy program has a set of outcomes, not an answer.
+
+</details>
 
 <a id="q12-23"></a>
 ### Q12.23 · Concept · No `null`s, `size()` vs `mappingCount()`, weakly consistent iteration: what a concurrent map promises while it is being updated
 
+An interviewer asks: "Other threads are writing to a `ConcurrentHashMap` while your code reads it. What exactly can you rely on from `get`, from `size()` and `mappingCount()`, and from iterating it? And why will it not let you store `null`?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Per key, a lot: a `get` reflects the most recently *completed* update of that key, and seeing a value means seeing everything the writer did before storing it. Across the map, little: `size()`, `mappingCount()` and `isEmpty()` are sums of counter cells, "estimates" while updates run, useful for monitoring and never for decisions; `size()` also caps at `Integer.MAX_VALUE`, which is why `mappingCount()` returns a `long`. Iteration is weakly consistent: no `ConcurrentModificationException`, every element present when the iterator was created is returned exactly once (unless removed meanwhile), later changes may or may not appear, and no iteration is a snapshot. `null` is banned so that `get` returning `null` always means "absent": in a map that other threads change, a second call to `containsKey` could see a different state from the first.
+
+**Full explanation.** The Javadoc and the JDK 25 source give four promises and their limits [Doc: Java 25 API, ConcurrentHashMap](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html) [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java).
+
+*1. Per-key reads are current and publish what they show.* "Retrievals reflect the results of the most recently *completed* update operations holding upon their onset", and an update "bears a *happens-before* relation with any (non-null) retrieval for that key reporting the updated value". So a thread that reads an object out of the map also sees the fields its writer set before `put` ([11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)). An update still in progress is not visible: while a slow `compute` on key `a` ran, `get(a)` returned the old value at once [Lab: BinLockTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/BinLockTest.java). Nothing more holds across keys: two `get`s of two keys can see one key's new value and the other's old one.
+
+*2. `null` means absent, always.* "Like `Hashtable` but unlike `HashMap`, this class does *not* allow `null` to be used as a key or value". In a `HashMap`, `get(k) == null` is ambiguous (absent, or a stored `null`), and the second call that would tell them apart, `containsKey`, is a separate step; in a concurrent map another thread can change the key between the two calls, so the pair would answer about two different states. Without `null`s one `get` answers alone, and the Javadoc relies on it: "null serves as a reliable atomic indicator of the current lack of any result". The lab shows both sides: `put`, `get`, `containsKey`, `merge` and `computeIfAbsent` throw `NullPointerException` for a `null` key or value; a `HashMap` with a stored `null` answers `get` with `null` and `containsKey` with `true`; a `computeIfAbsent` whose function returns `null` stores nothing [Lab: NullsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/NullsTest.java). A cache that must remember "not found" stores an explicit marker value instead.
+
+*3. Counts are estimates while writes run.* The count lives in `baseCount` plus `CounterCell`s ([Q12.19](#q12-19)). `mappingCount()` returns their sum as a `long`, with negative sums turned into 0 ("ignore transient negative values"); `size()` is the same sum clamped to `0..Integer.MAX_VALUE`, and `isEmpty()` is `sumCount() <= 0`. The Javadoc's words: `mappingCount()` "should be used instead of `size`" because a map may hold more than `Integer.MAX_VALUE` mappings, "The value returned is an estimate; the actual count may differ if there are concurrent insertions or removals", and in general `size`, `isEmpty` and `containsValue` are "typically useful only when a map is not undergoing concurrent updates", "adequate for monitoring or estimation purposes, but not for program control". Once updates stop, the count is exact: after four writers were joined, `size()` read exactly 40,000 [Lab: Q12OutputsTest.q12_22](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java).
+
+*4. Iteration is weakly consistent.* The package summary defines it: such iterators "will never throw `ConcurrentModificationException`", "are guaranteed to traverse elements as they existed upon construction exactly once, and may (but are not guaranteed to) reflect any modifications subsequent to construction" [Doc: Java 25 API, java.util.concurrent package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html). An iterator created over 1,000 keys while another thread inserted 20,000 more returned each of the 1,000 exactly once and never threw, in 20 of 20 repetitions [Lab: WeaklyConsistentIterationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s08/WeaklyConsistentIterationTest.java). The iterator's `remove` works (it calls the map's own removal for the last key returned), and one iterator is meant for one thread at a time. Bulk operations (`forEach`, `search`, `reduce`) and copies built from an iteration share the caveat: they are "not necessarily atomic with respect to the map as a whole unless it is somehow known to be quiescent". [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)'s `PageViews.snapshot()` documents exactly that: each count in the copy is a value the map held at some moment during the copy. The three iterator kinds side by side are [Q04.25](04-java-collections-internals.md#q04-25).
+
+**Follow-ups an interviewer will ask.**
+- *How do I get a consistent snapshot of a live `ConcurrentHashMap`?* You cannot without stopping its writers: there is no whole-table lock ([Q12.20](#q12-20)). If readers need consistent views, change the design: keep an immutable map behind a `volatile` reference and replace it on each change (copy-on-write, [§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads) and [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)), or guard a plain map with one lock.
+- *How can the sum be negative, even briefly?* The cells are added one by one without a lock, so a reader can count a removal from one cell and miss the matching insertion in a cell it already passed; the source ignores such "transient negative values" rather than report them [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java).
+- *Is `getOrDefault(k, d)` atomic?* It is one lookup, so it is as consistent as `get`; it returns `d` when the key is absent, which a concurrent map can state reliably precisely because no value is ever `null`.
+- *Can I rely on `containsKey(k)` followed by `get(k)`?* Each call is consistent on its own; the pair is check-then-act, and the key may vanish between them. Call `get` once and test the result ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)).
+
+**Trap to avoid.** Saying "the iterator works on a copy" or "`size()` is exact because the map is thread-safe". Only the copy-on-write collections iterate a snapshot; `ConcurrentHashMap` walks the live table, and its counts describe no single moment while writers run.
+
+</details>
+
 <a id="q12-24"></a>
 ### Q12.24 · Trade-off · `CopyOnWriteArrayList` vs a synchronized list vs `ConcurrentLinkedQueue` vs a lock around an `ArrayList` for shared listeners and work lists
+<!-- ledger: core-java-240-08-11, honeywell-optum-md-01-21, core-java-240-08-13 -->
+
+An interviewer asks: "A service has two shared lists. One holds event listeners: every request iterates it, and it changes when a feature is toggled. The other collects work items: request threads add to it, and a background job takes them out. For each, would you use `CopyOnWriteArrayList`, `Collections.synchronizedList`, `ConcurrentLinkedQueue`, or an `ArrayList` behind your own lock? Argue both sides."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** There is no single winner; the access pattern decides. For the listeners, `CopyOnWriteArrayList`: readers loop over a snapshot with no lock and can never get `ConcurrentModificationException`, and the cost, a full array copy under one lock on every change, is paid rarely and on a small list. It loses as soon as the list is large or changes often. For the work items, `ConcurrentLinkedQueue`: adds and removals are CASes on the ends, nobody waits, and the background job drains whatever is there; it loses when consumers must sleep until work arrives or producers must be slowed down, which needs a bounded `BlockingQueue`. `Collections.synchronizedList` and a private lock around an `ArrayList` are the single-lock designs: right when several operations must be atomic together, wrong when many threads read at once. Between them, the private lock is the better form, because nobody else can hold it and iteration under it is explicit.
+
+**Full explanation.** The two lists stress different things: the listener list is read on every request and written rarely; the work list is written on every request and read by one consumer.
+
+| | `CopyOnWriteArrayList` | `Collections.synchronizedList(new ArrayList<>())` | `ArrayList` behind a private lock | `ConcurrentLinkedQueue` |
+|---|---|---|---|---|
+| Read or iterate | no lock, one volatile read; iterates a snapshot | each call locks; iteration only inside `synchronized (list)` | only inside your lock | `poll`/`peek` by CAS; weakly consistent iteration |
+| Write | one global lock plus a copy of the whole array | one global lock, cheap | one lock, cheap | CAS at the tail, never blocks |
+| Change during a loop | never breaks the loop; the loop does not see it | `ConcurrentModificationException` unless the loop holds the lock | impossible while you hold the lock | allowed; may or may not be seen |
+| Atomic multi-step actions | single calls only (`addIfAbsent`) | under `synchronized (list)` | under your lock | single calls only |
+| Garbage per write | an `n`-element array | none beyond growth | none beyond growth | one node |
+| Wins for | listeners, interceptors, small config lists | low contention, legacy APIs that take a `List` | compound invariants, copy-then-work | hand-off where nobody waits |
+
+The table is qualitative on purpose: which design is faster depends on the read/write ratio, the size and the core count, and is a JMH question ([10 §4](10-jvm-performance-and-troubleshooting.md#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)). What the lab and the sources pin down:
+
+- *Copy-on-write.* Every mutator copies the array inside `synchronized (lock)` and publishes it with a volatile write; one `add` to a 100,000-element list allocated at least 400,004 bytes, an `ArrayList` `add` with spare capacity none [Src: JDK 25, java.util.concurrent.CopyOnWriteArrayList](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArrayList.java) [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java). The iterator is a snapshot that "will not reflect additions, removals, or changes to the list since the iterator was created", and its `remove`, `set` and `add` throw `UnsupportedOperationException` [Doc: Java 25 API, CopyOnWriteArrayList](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CopyOnWriteArrayList.html). In [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)'s `EventBus`, a listener that subscribes another during an event does not break the loop, and two publishing threads with four subscribing threads ended with all 401 listeners and no exception, in 20 of 20 repetitions [Lab: EventBusTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/EventBusTest.java). The package summary gives the rule: it "is preferable to a synchronized `ArrayList` when the expected number of reads and traversals greatly outnumber the number of updates to a list" [Doc: Java 25 API, java.util.concurrent package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html).
+- *The synchronized wrapper.* The factory is `Collections.synchronizedList(list)`. Every method locks the wrapper, but `iterator()`, `spliterator()` and `stream()` are "Must be manually synched by user!" [Src: JDK 25, java.util.Collections](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Collections.java). In the lab, a loop inside `synchronized (list)` saw exactly its elements while another thread's `add` waited `BLOCKED`; without the lock, an `add` between two `next()` calls completed and the next `next()` threw `ConcurrentModificationException` [Lab: SynchronizedListTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/SynchronizedListTest.java).
+- *A private lock around an `ArrayList`.* The same one-lock design, with two differences that matter in review: the lock object is private, so no other code (a logging helper, a framework) can hold it or forget to; and the class decides which compound actions exist, for example "add unless full" or "copy under the lock, work on the copy" ([§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues), "Iterating a synchronized list correctly"). It is the confinement-by-encapsulation strategy of [11 §12](11-concurrency-threads-and-jmm.md#12-thread-safety-strategies-confinement-immutability-and-synchronization).
+- *`ConcurrentLinkedQueue`.* `offer` CASes a node onto the tail and `poll` CASes the head item to `null`; it is unbounded, `poll` returns `null` at once when it is empty, and `size()` is an `O(n)` walk [Doc: Java 25 API, ConcurrentLinkedQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ConcurrentLinkedQueue.html). In the lab a flusher draining while four producers added 5,000 records each received all 20,000 exactly once, in 20 of 20 repetitions [Lab: PendingWritesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/PendingWritesTest.java).
+
+*The listener list, both sides.* For `CopyOnWriteArrayList`: the read path has no lock and cannot fail, and a change made during an event (even by a listener) applies from the next event. Against it: every change copies the whole list, so at tens of thousands of entries changed many times a second it turns into allocation pressure and writers queued on one monitor, the incident in [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)'s Production scenario, where `ConcurrentHashMap.newKeySet()` is the fix; and a removed listener can still be called by a loop that started before the removal. A private lock wins only if publishing must exclude changes entirely, at the price of every event waiting for the lock and one slow listener stalling all publishers.
+
+*The work list, both sides.* For `ConcurrentLinkedQueue`: request threads never wait and the consumer takes everything on its tick. Against it: nothing limits the queue, so a stalled consumer means growth until `OutOfMemoryError`, and a consumer that must wake when work arrives has to poll. When either matters, a bounded `BlockingQueue` with `put`/`take` or a timed `offer` is the answer ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer), [Q12.26](#q12-26)). `CopyOnWriteArrayList` is the worst choice here, because every request would copy the list; the synchronized list works but makes producers and the draining consumer take turns.
+
+**Follow-ups an interviewer will ask.**
+- *Are copy-on-write iterators "fail-safe"?* They are snapshot iterators; "fail-safe" is a blog term the JDK documentation does not use, and it wrongly lumps snapshot iterators together with the weakly consistent ones of `ConcurrentHashMap` and `ConcurrentLinkedQueue`, which walk the live structure ([Q04.25](04-java-collections-internals.md#q04-25)).
+- *Why not `CopyOnWriteArraySet` for the listeners, to avoid duplicates?* It is fine for a small set: it is built on the list, and its `add` is `addIfAbsent`, a linear search, which suits sets that "stay small" and are read far more than changed [Src: JDK 25, java.util.concurrent.CopyOnWriteArraySet](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CopyOnWriteArraySet.java). Eight threads adding the same 100 values left exactly 100 [Lab: CopyOnWriteSnapshotTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s09/CopyOnWriteSnapshotTest.java).
+- *A listener throws. What happens to the others?* [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)'s `EventBus.publish` has no `try` around `listener.accept`, so the exception leaves the loop and the listeners after it miss that event, whatever the list type; catching and logging per listener is a design decision of the bus, not of the collection.
+- *Would `Vector` do for the work list?* It is the legacy one-lock list, with the same iteration rules as the wrapper ([Q04.08](04-java-collections-internals.md#q04-08)); it brings nothing a synchronized wrapper or a private lock does not.
+
+**Trap to avoid.** Answering with one class for both lists, or "`CopyOnWriteArrayList`, because it is thread-safe and never throws". Copy-on-write fits only data that is small and changes rarely; a list written on every request needs a queue, and a decision that spans several operations needs one lock.
+
+</details>
 
 <!-- /TASK: QB-M12-03 -->
 

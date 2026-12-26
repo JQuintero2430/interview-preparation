@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -276,6 +277,53 @@ class Q12OutputsTest {
         } catch (BrokenBarrierException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    @Test
+    @DisplayName("Q12.21 · a memoizing loader that calls the same map: the outcome depends on where the keys land")
+    void q12_21() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(Q12_21.class);
+
+        assertThat(result.exitCode()).isZero();
+        assertThat(result.lines())
+                .containsExactly(
+                        "ConcurrentHashMap fib(13): 233, cached 12",
+                        "ConcurrentHashMap fib(14): java.lang.IllegalStateException: Recursive update, cached 12",
+                        "ConcurrentHashMap fib(20): java.lang.IllegalStateException: Recursive update, cached 0",
+                        "HashMap fib(20): java.util.ConcurrentModificationException, cached 1",
+                        "loaded outside the map fib(20): 6765, cached 19");
+    }
+
+    @Test
+    @DisplayName("Q12.21 · with initial capacity 64 (128 bins) the same loader computes fib(90) without an exception")
+    void q12_21_largerTableHidesTheRecursion() {
+        Q12_21.Memo memo = new Q12_21.Memo(new ConcurrentHashMap<>(64));
+
+        // Keys 2..90 land in 89 distinct bins and stay below the resize threshold of 96, so no nested call ever
+        // meets a reserved bin: the Javadoc rule is broken just the same, and nothing reports it.
+        assertThat(memo.fib(90)).isEqualTo(2_880_067_194_370_816_120L);
+        assertThat(memo.cached()).isEqualTo(89);
+    }
+
+    @Test
+    @DisplayName(
+            "Q12.22 · concurrent puts: HashMap ends in a permitted outcome, ConcurrentHashMap keeps all 40,000 keys")
+    void q12_22() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(Q12_22.class);
+
+        assertThat(result.exitCode()).isZero();
+        assertThat(result.lines()).hasSize(2);
+        // Permitted for HashMap: any size and any number of keys found up to 40,000, an exception, or not finished
+        // within the bound. Which one happens is not asserted: the program has a data race.
+        Matcher hashMap = Pattern.compile(
+                        "HashMap: (?:size=(?<size>\\d+) found=(?<found>\\d+)|exception \\S+|unfinished)")
+                .matcher(result.lines().getFirst());
+        assertThat(hashMap.matches()).as(result.lines().getFirst()).isTrue();
+        if (hashMap.group("size") != null) {
+            assertThat(Integer.parseInt(hashMap.group("size"))).isBetween(0, 40_000);
+            assertThat(Integer.parseInt(hashMap.group("found"))).isBetween(0, 40_000);
+        }
+        assertThat(result.lines().getLast()).isEqualTo("ConcurrentHashMap: size=40000 found=40000");
     }
 
     // Polls findDeadlockedThreads (troubleshooting only, never per request) until a cycle appears, within a bound.
