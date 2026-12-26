@@ -5152,20 +5152,333 @@ The table is qualitative on purpose: which design is faster depends on the read/
 <a id="q12-25"></a>
 ### Q12.25 · Difference · The `BlockingQueue` family: throw, special value, block or time out, and choosing `ArrayBlockingQueue`, `LinkedBlockingQueue`, `SynchronousQueue`, `PriorityBlockingQueue` or `DelayQueue`
 
+An interviewer asks: "`BlockingQueue` has `add`, `offer`, `put` and a timed `offer`, and the same four shapes for removing. What does each one do when the queue cannot satisfy it right now? And given five implementations, how do you pick one for a hand-off between request threads and a background worker?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Every operation comes in four forms that differ only in what happens when it cannot succeed at once: `add`/`remove`/`element` throw, `offer`/`poll`/`peek` return `false` or `null`, `put`/`take` block until they can succeed, and `offer(e, t, u)`/`poll(t, u)` block for at most a timeout and then return `false` or `null`. No implementation accepts `null`, because `null` is the "nothing there" answer of `poll`. Choose by three questions: does the queue need a bound (almost always: `ArrayBlockingQueue`, or `LinkedBlockingQueue` *with* a capacity), must the consumer see a different order (`PriorityBlockingQueue` by priority, `DelayQueue` by due time, both unbounded), and should the producer wait until a consumer has the element (`SynchronousQueue`, which holds nothing at all)? The trap is `new LinkedBlockingQueue<>()`, whose capacity is `Integer.MAX_VALUE`.
+
+**Full explanation.** The interface defines the forms and their table [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java):
+
+| When it cannot succeed now | Throws exception | Special value | Blocks | Times out |
+|---|---|---|---|---|
+| Insert | `add(e)`: `IllegalStateException` | `offer(e)` → `false` | `put(e)` | `offer(e, time, unit)` → `false` |
+| Remove | `remove()`: `NoSuchElementException` | `poll()` → `null` | `take()` | `poll(time, unit)` → `null` |
+| Examine | `element()`: `NoSuchElementException` | `peek()` → `null` | not applicable | not applicable |
+
+[§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s lab pins each cell down on an `ArrayBlockingQueue` of capacity 1: `add` on the full queue throws `IllegalStateException("Queue full")` while `offer` returns `false`; `remove()` and `element()` on the empty one throw `NoSuchElementException` while `poll()` and `peek()` return `null`; a `put` on the full queue and a `take` on the empty one both leave their thread `WAITING`; and `offer(e, 100 ms)` returns `false` after at least 100 ms and well within 2 s [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java). The blocking and timed forms throw `InterruptedException`, which is how a waiting thread is cancelled ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)). Which form a caller uses is a decision about the caller, not the queue: a batch importer may `put` and wait; a request thread with a deadline uses the timed `offer`; a thread that must never wait (an event loop, a logging call) uses `offer` and has a policy for `false`.
+
+The implementations differ in three properties, which are the questions to ask, in this order:
+
+1. **Bound.** `ArrayBlockingQueue(capacity)` has a fixed capacity set at construction. `LinkedBlockingQueue` and `LinkedBlockingDeque` are "optionally-bounded": with no argument their capacity is `Integer.MAX_VALUE`. `PriorityBlockingQueue` and `DelayQueue` are unbounded by design, and a `SynchronousQueue` has no capacity at all. In the lab, `new LinkedBlockingQueue<>()` reports `Integer.MAX_VALUE − 3` remaining after three offers, while `new LinkedBlockingQueue<>(2)` refuses the third `offer` [Lab: BlockingQueueFormsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/BlockingQueueFormsTest.java). A queue between a fast producer and a slower consumer needs a bound, because the bound is the only thing that slows the producer down ([Q12.26](#q12-26)).
+2. **Order.** The array and linked queues are FIFO. `PriorityBlockingQueue` hands out the smallest element by its `Comparable` or `Comparator`, with no promised order among equals; five values put as 5, 1, 4, 2, 3 came out of `take` as 1 to 5, and `put` never blocks [Lab: PriorityAndDelayQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PriorityAndDelayQueueTest.java). `DelayQueue` releases an element only once its `getDelay` reaches zero, earliest first, and `peek` and `size` still count elements that are not due [Lab: PriorityAndDelayQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PriorityAndDelayQueueTest.java).
+3. **Hand-off.** In a `SynchronousQueue` each insert "must wait for a corresponding remove operation by another thread": `offer` with no taker waiting returns `false`, and a producer in `put` stays `WAITING` while `size()` is 0 and `peek()` is `null`, until a consumer takes the element from its hand [Lab: HandOffQueuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/HandOffQueuesTest.java). `LinkedTransferQueue` lets each producer choose per call: `put` and move on, or `transfer` and wait for a consumer.
+
+Inside, the two bounded FIFO queues make a different trade: `ArrayBlockingQueue` uses one `ReentrantLock` with two conditions over a preallocated array, so it allocates nothing per element; `LinkedBlockingQueue` uses a put lock and a take lock and allocates a node per element, so a producer and a consumer never wait for each other's lock [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java) [Src: JDK 25, java.util.concurrent.LinkedBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/LinkedBlockingQueue.java). The Javadoc's own summary of that trade is "Linked queues typically have higher throughput than array-based queues but less predictable performance in most concurrent applications" [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html); which is faster for a given service is a measurement, not a rule ([10 §4](10-jvm-performance-and-troubleshooting.md#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)).
+
+For the interviewer's hand-off, then: `new ArrayBlockingQueue<>(n)` (or `new LinkedBlockingQueue<>(n)`), a timed `offer` on the request side with a refusal the client sees, and `take` or `poll(timeout)` plus `drainTo` on the worker side. The full choice table, with `LinkedBlockingDeque` and `LinkedTransferQueue`, is [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s "Choosing a blocking queue".
+
+**Follow-ups an interviewer will ask.**
+- *What is the difference between a `SynchronousQueue` and an `ArrayBlockingQueue` of capacity 1?* The array queue lets the producer leave the element on its one slot and go on, even if no consumer exists yet; the synchronous queue makes the producer wait until a consumer has taken it, and `offer` fails if no consumer is waiting at that instant [Doc: Java 25 API, SynchronousQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/SynchronousQueue.html) [Lab: HandOffQueuesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/HandOffQueuesTest.java). That is why a producer that reads `false` from a synchronous queue's `offer` as "overloaded" rejects work on an idle system.
+- *Which queues do the `Executors` factories use, and why does it matter?* `newFixedThreadPool` and `newSingleThreadExecutor` use the unbounded `new LinkedBlockingQueue<Runnable>()`, and `newCachedThreadPool` a `SynchronousQueue` with up to `Integer.MAX_VALUE` threads [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java): under overload the first grows its queue and the second its thread count, without limit. Sizing pools and their queues is [13](13-concurrency-executors-and-completablefuture.md)'s.
+- *Why can a blocking queue not hold `null`?* Because `poll` and the timed `poll` use `null` to say "no element"; `add`, `put` and `offer` throw `NullPointerException` for a `null` element [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java), the same reasoning as `ConcurrentHashMap`'s ban ([Q12.23](#q12-23)).
+- *Is `DelayQueue` a scheduler?* No: it only makes elements available after their delay, and some thread must `take` them; `ScheduledThreadPoolExecutor` pairs a delay queue of its own with the threads that run what comes out ([13](13-concurrency-executors-and-completablefuture.md)).
+
+**Trap to avoid.** Saying "it is a *blocking* queue, so producers block when it is full" about `new LinkedBlockingQueue<>()`, or "a `SynchronousQueue` holds one element". The first has a bound no heap reaches, so its `put` effectively never waits; the second holds nothing, and its `size()` is always 0.
+
+</details>
+
 <a id="q12-26"></a>
 ### Q12.26 · Production scenario · An order-ingest service runs out of memory during a downstream outage: a producer feeds an unbounded `LinkedBlockingQueue`
+<!-- ledger: data-storage-md-01-09 -->
+
+*As the interviewer frames it:* "Our order-ingest service answers `202 Accepted` as soon as an order is validated; a writer thread stores accepted orders in the orders database in the background. Last Friday the database failed over and was unavailable for 40 minutes. Twenty minutes in, the ingest pods started dying with `OutOfMemoryError: Java heap space`, came back, and died again. When the database returned, about 30,000 orders that customers had confirmation for were not in it. Nothing like it happened in a year of normal traffic. What happened, how do you prove it, and how do you change the design so that an outage can delay orders but never lose one?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The hand-off between the request threads and the writer is almost certainly `new LinkedBlockingQueue<>()`, whose capacity is `Integer.MAX_VALUE`: when the writer stopped storing, every validated order was still "accepted" into the heap, the heap filled at the order rate, and each crash threw away every order that was acknowledged but only in memory. Prove it with a heap dump whose dominator is one `LinkedBlockingQueue` with hundreds of thousands of `Node`s holding orders, a GC log whose old generation rises in a straight line from the start of the outage, and a thread dump with the writer stuck in its database retry loop. Fix it in two layers: bound the queue and make a request wait a short time for space, then refuse with `503` so the client retries; and, for orders, never acknowledge before the order is durable. Unlike a log line, an order may not be dropped, so the answer is back-pressure or refusal, never "drop and count".
+
+**Full explanation.**
+
+*What the symptoms say.* A year without trouble and a crash only during an outage means the memory grows with something the outage causes, not with traffic or time: a slow leak would have shown up on a normal week ([Q10.22](10-jvm-performance-and-troubleshooting.md#q10-22) hunts that kind). Twenty minutes before the first crash, and repeated crashes after restarts, means the growth rate is steady and restarts the moment the pod does. And the lost orders say where the memory went: orders that had been acknowledged existed only in that process.
+
+*Hypotheses, ranked.*
+1. **An unbounded in-process queue absorbing the backlog.** The writer cannot store, the request threads keep enqueueing, and nothing pushes back. It explains the timing, the slope (the order rate), the repeat after restart and the lost orders.
+2. **Something else that grows during an outage:** retry state per order (a list of attempts, a scheduled retry per order), or a connection pool's waiting threads. Possible, but the retry state would still be per queued order, which is hypothesis 1 under another name.
+3. **A genuine leak that the outage only made visible.** Ranked last: it would have shown a rising post-collection baseline on normal days ([Q10.21](10-jvm-performance-and-troubleshooting.md#q10-21) is how to tell a leak from a large working set).
+
+*The evidence.*
+- **The heap dump.** With `-XX:+HeapDumpOnOutOfMemoryError` set (a standard flag, off by default), the dump of a dying pod has a dominator tree topped by one `java.util.concurrent.LinkedBlockingQueue`, retaining a chain of `LinkedBlockingQueue$Node` objects, each holding an order and its strings ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)). The path to the GC root leads to the ingest component's queue field. Divide the retained size by the size of one order and the order count matches the orders received since the outage began.
+- **The GC log** ([09](09-jvm-garbage-collection.md)): old-generation occupancy after each collection rises in a straight line from the failover, with no plateau, then back-to-back full collections before the error.
+- **A thread dump** ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)): the writer thread is not `WAITING` in `take`; it is inside the JDBC driver or the retry loop, so it is alive but not consuming. Request threads are not waiting anywhere: they return at once.
+- **The code and a test.** The queue is created without a capacity; the lab reproduces it: with the writer stalled, `UnboundedIngest` accepted all 100,000 orders, its backlog was 100,000, and `remainingCapacity()` was `Integer.MAX_VALUE − 100,000`. The queue "pushes back" only at a size no heap can hold [Lab: Q12OutputsTest.q12_26](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) (`q12_26_unboundedQueueAcceptsEveryOrder`) [Doc: Java 25 API, LinkedBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/LinkedBlockingQueue.html).
+
+*Why orders were lost, not only delayed.* `202 Accepted` was sent when the order entered the queue, so for the client the order was done. A process that dies takes its heap with it, and the queue was the only copy. An unbounded queue makes this worse in two ways: it accepts far more orders before the crash, and it removes the signal (refusals, rising latency) that would have told clients to hold on.
+
+*The fix.* Two layers, because they solve two different problems.
+1. **Back-pressure in the process.** A bounded queue sized to what the heap can spare and to the wait a request may add, with a timed `offer` shorter than the request's deadline; if no space frees up in time, the order is refused with `503` and `Retry-After`, so the client still owns it and retries. The overload then shows up where it starts, as a refusal count, instead of as heap. In the lab, `BoundedIngest` of capacity 100 queued 100 orders and refused the 101st after at least 100 ms and within 2 s, leaving the backlog at 100 and the refused counter at 1; a request arriving at a full queue with a 5 s wait was `TIMED_WAITING` (the producer slowed down) and was queued as soon as the writer took one order [Lab: Q12OutputsTest.q12_26](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) (`q12_26_boundedQueueRefusesWithinItsBound`, `q12_26_boundedQueueMakesTheRequestWait`). Dropping and counting, the right policy for [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s log shipper, is wrong here: a dropped order is a lost sale.
+2. **Durability before acknowledgment.** A bound only limits how many acknowledged orders a crash can lose; to lose none, acknowledge after the order is stored somewhere that survives the process: written to the database in the request (and refuse while the database is down), or published to a durable broker or an outbox table that a relay forwards ([30](30-kafka-fundamentals.md), [43](43-distributed-transactions-and-data-patterns.md)). The in-memory queue then carries only work that can be rebuilt from that store.
+
+*Prevention and monitoring.* A rule that every in-process queue has a capacity, a size gauge, an "age of the oldest item" gauge and a refused or dropped counter on the dashboard; an alert on backlog age, which rises within seconds of a stalled consumer, long before the heap; `-XX:+HeapDumpOnOutOfMemoryError` with a dump path on every service, so the first crash leaves its evidence, and possibly `-XX:+ExitOnOutOfMemoryError` so a pod that ran out of heap restarts at once instead of limping ([10 §9](10-jvm-performance-and-troubleshooting.md#9-outofmemoryerror-kinds-and-what-each-one-means)); and a game-day test that stops the database for longer than the queue can absorb and checks that every acknowledged order arrives.
+
+**Code.** The approach: replace the unbounded `put` with a timed `offer` on a bounded queue, and turn a full queue into an explicit refusal that the request handler maps to `503`.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_26.java
+        public Admission accept(Order order) throws InterruptedException {
+            if (queue.offer(order, maxWait.toNanos(), TimeUnit.NANOSECONDS)) {
+                return Admission.QUEUED;
+            }
+            refused.increment(); // exported as a metric: the overload is visible where it starts
+            return Admission.REFUSED;
+        }
+```
+
+The incident version, `UnboundedIngest` in the same file, calls `queue.put(order)` on a `new LinkedBlockingQueue<>()` and always returns `QUEUED`.
+
+**Follow-ups an interviewer will ask.**
+- *How big should the bound be?* Work it out from two numbers you choose: the longest extra wait a request may absorb and the memory you can spare. Little's law says the number of items in a queue equals their arrival rate times the time each one spends there, so at 500 orders per second, a writer outage that requests may absorb for 2 s needs room for about 1,000 orders; beyond that, refusing is better than waiting. Check the memory side with the heap dump's size per order.
+- *Why not just `put` without a timeout, which never loses anything?* A request thread waiting with no timeout holds a server thread; when the writer stalls, every server thread ends up parked in `put`, the service stops answering health checks, and clients time out without knowing whether their order counted. A bounded wait turns that into a clear refusal.
+- *How is back-pressure different from rate limiting?* Rate limiting caps how fast clients may send, whatever the consumer's health; back-pressure reacts to the consumer falling behind, through a full queue, a refused call or a slowed producer. A service usually needs both; back-pressure in thread pools and across services is [13](13-concurrency-executors-and-completablefuture.md)'s.
+- *Would a fixed thread pool instead of a hand-written writer have avoided it?* No: `Executors.newFixedThreadPool` uses the same unbounded `LinkedBlockingQueue` [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java), so tasks would pile up the same way ([Q12.25](#q12-25)).
+
+**Trap to avoid.** "Increase the heap" or "make the queue bigger". Either one only moves the crash later into the outage and raises the number of acknowledged orders that die with the pod; the fix is a bound, a refusal the client sees, and acknowledging only what is durable.
+
+</details>
 
 <a id="q12-27"></a>
 ### Q12.27 · Design · Producer–consumer with a clean shutdown: bounded hand-off, poison pills or interruption, and draining what is left
+<!-- ledger: honeywell-optum-md-01-94, data-storage-md-01-09 -->
+
+An interviewer asks: "Implement producer–consumer in Java: several producers, several consumers, and a `shutdown` that the service calls when it is stopping. Nothing that was handed over before shutdown may be silently lost, a bad item must not stop the consumers, and the shutdown must finish within a bound. Walk me through the design and the code."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Put a bounded `BlockingQueue` between the two sides, so `put` is the back-pressure; carry a small sealed message type, `Work(item)` or `Stop()`, so the end marker can never be confused with data; have each consumer loop on `take()` until it receives a `Stop`, catching per item so one failure does not kill it. Offer two shutdowns: *graceful*, which puts one `Stop` per consumer behind the queued work and joins the consumers within a bound, and *immediate*, which interrupts the consumers and drains what is left with `drainTo`. In both, anything still in the queue after the consumers end is returned to the caller, never dropped. `ExecutorService` already packages most of this ([13](13-concurrency-executors-and-completablefuture.md)), and knowing why each piece is there is what the question tests.
+
+**Full explanation.** The design has five decisions, each of which closes one way of losing items or hanging.
+
+1. **A bounded queue.** `new ArrayBlockingQueue<>(capacity)`: producers `put` and wait while it is full, which slows them to the consumers' pace instead of moving the backlog into the heap ([Q12.26](#q12-26)). Producers that must not wait use a timed `offer` and handle "no". An unbounded queue is the one choice that makes every other decision irrelevant during an overload.
+2. **An end marker that is a type, not a value.** A blocking queue does "*not* intrinsically support any kind of 'close' or 'shutdown' operation", and the interface's own suggestion is for producers to insert "special *end-of-stream* or *poison* objects" [Src: JDK 25, java.util.concurrent.BlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/BlockingQueue.java). A `sealed` message type with a `Stop` record makes the pill impossible to send by accident: a magic string can arrive as real data, and `null` is rejected by every blocking queue.
+3. **One pill per consumer, behind the work.** The queue is FIFO, so a consumer that takes its `Stop` has already taken every item queued before it; with K consumers, K pills end all of them. In the lab, four producers putting 2,500 items each through a queue of 16 to three consumers, followed by three pills, processed every item exactly once and ended all consumers within 5 s, in 20 of 20 repetitions; with two pills for three consumers, the third consumer stayed `WAITING` in `take` until the test interrupted it [Lab: PoisonPillWorkersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PoisonPillWorkersTest.java). The pills are sent by whoever knows that all producers are done: the coordinator that joins the producer threads, or one that waits on a `CountDownLatch` or `Phaser` they count down ([Q12.28](#q12-28)).
+4. **Failures caught per item.** A consumer that lets an exception escape dies, and when the last one dies, producers wait on a full queue forever. In the lab, a lone consumer that died on an exception left the producer `WAITING` after three `put`s on a queue of capacity 2 (one item went to the dead consumer, two filled the queue); the fixed consumer, with a handler that threw on every tenth of 100 items, counted 10 failures, processed 90 and still ended on its pill [Lab: PoisonPillWorkersTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/PoisonPillWorkersTest.java). A failed item is recorded (a counter, a dead-letter list), not swallowed.
+5. **Bounded shutdown, and nothing left behind.** Graceful shutdown joins the consumers within one shared deadline; if the deadline passes, it falls back to the immediate path. Immediate shutdown interrupts the consumers: `take` throws `InterruptedException` at once ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)), the consumer restores the flag and ends, and the queued items stay where they are. Either way, after the consumers have ended, `drainTo(leftovers)` takes whatever is still queued, without blocking, and `shutdown` returns it so the caller can persist, retry or report it. That last drain also catches the one race a flag cannot close by itself: a producer that passed the "still open?" check just before shutdown and put its item behind the pills.
+
+`ExecutorService` is the same design behind an API: `shutdown()` is the graceful path ("previously submitted tasks are executed, but no new tasks will be accepted"), and `shutdownNow()` "attempts to stop all actively executing tasks, halts the processing of waiting tasks, and returns a list of the tasks that were awaiting execution", typically by interrupting the workers [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java). Writing the queue and the consumers by hand is right when the consumers hold state of their own (a batch, a connection, an ordering guarantee per key); otherwise an executor with a bounded queue is the shorter answer, and its rejection policies are [13](13-concurrency-executors-and-completablefuture.md)'s.
+
+**Code.** The approach: [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s `PoisonPillWorkers` covers decisions 1 to 4 and the graceful half of 5. `finish` queues one `Stop` per started consumer, from the same list that started them, and joins all of them within one deadline; each consumer's loop unpacks `Work` with a record pattern and ends on anything else.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/PoisonPillWorkers.java
+    public boolean finish(Duration bound) throws InterruptedException {
+        for (int i = 0; i < consumers.size(); i++) {
+            queue.put(new Stop<>());
+        }
+        long deadline = System.nanoTime() + bound.toNanos();
+        for (Thread consumer : consumers) {
+            consumer.join(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
+        }
+        return consumers.stream().noneMatch(Thread::isAlive);
+    }
+```
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/PoisonPillWorkers.java
+    private void consume() {
+        try {
+            while (queue.take() instanceof Work<T>(T item)) {
+                process(item);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // stopping on interrupt, without draining, is Ex12.4's shutdownNow
+        }
+    }
+```
+
+What it leaves out on purpose, and [Exercise 12.4](#ex12-4) adds with tests: refusing `submit` after shutdown, the immediate path by interruption, and returning the drained leftovers from both paths.
+
+**Follow-ups an interviewer will ask.**
+- *Poison pills or interruption: which one by default?* Pills, when queued work must finish (an import, a batch of payments), because they let each consumer complete what was queued before the stop; interruption when the service must stop now (a deploy with a short grace period), because it ends the waits at once, and then the leftovers are drained and saved. A good `shutdown` does the first with a deadline and falls back to the second.
+- *Could consumers poll with a timeout and check a `volatile` flag instead of using pills?* Yes, and [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s `LogShipper` does: it needs no pill count and works for any number of consumers, at the cost of a shutdown that may take up to one poll timeout and of consumers waking up periodically while idle [Lab: LogShipperTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/LogShipperTest.java).
+- *What changes with a `PriorityBlockingQueue`?* The pill no longer travels behind the work, because the queue orders by priority, not arrival: it must compare as the lowest priority of all (or the consumers must use the flag-and-poll approach), otherwise consumers stop before the work queued ahead of them.
+- *How do you start the consumers and know they are all running before producers start?* A `CountDownLatch` counted down by each consumer as it starts, awaited with a timeout by the coordinator; never a `sleep` ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)).
+
+**Trap to avoid.** Writing one pill for "the consumers", using `null` as the pill, or calling `shutdownNow` and ignoring its return value. Each one ends in the same place: a consumer parked forever, or items that were handed over and silently disappear.
+
+</details>
 
 <a id="q12-28"></a>
 ### Q12.28 · Difference · `CountDownLatch` vs `CyclicBarrier` vs `Phaser` vs `Exchanger`: one-shot or reusable, fixed or dynamic parties
 
+An interviewer asks: "Four coordination tools in `java.util.concurrent`. For each: what does it wait for, can it be reused, and who decides how many threads take part? Give me a real use for each, and tell me which one you would reach for first in service code."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** A `CountDownLatch` waits for N *events*: any threads count down, waiters pass once the count hits zero, and it is one-shot. A `CyclicBarrier` makes a fixed number of *threads* wait for each other at the end of every round, runs an optional action in the last one to arrive, and resets itself. A `Phaser` is a reusable barrier whose parties can register and deregister between phases, and that can terminate itself. An `Exchanger` pairs two threads that swap objects. In service code the latch is the common one (start-up gates, "wait for these N things"), and often `CompletableFuture.allOf` is better still, because it carries results and failures; barriers and phasers belong to staged parallel computations; `Exchanger` is rare.
+
+**Full explanation.** The four differ in what they count, whether they reset, and who waits; the comparison, with each row tested in [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)'s lab:
+
+| | `CountDownLatch` | `CyclicBarrier` | `Phaser` | `Exchanger<V>` |
+|---|---|---|---|---|
+| Waits for | the count to reach 0 | all N parties to arrive | all *registered* parties to arrive | one partner |
+| Who counts | any thread, any number of `countDown` calls | the parties themselves, by arriving | the parties, by `arrive*` | the two threads |
+| Who waits | only `await` callers | every party | parties that call an await method; `arrive` does not wait | the first of each pair |
+| Reuse | never: "the count cannot be reset" | resets after each trip; `reset()` after a breakage | phases 0, 1, 2…; terminates when `onAdvance` says so | every exchange |
+| Parties | events, not threads | fixed at construction | dynamic: `register`, `arriveAndDeregister` | two at a time |
+| Action at the point | none | barrier action, in the last arriving thread | `onAdvance`, in the party that completes the phase | none |
+| On interrupt or timeout | that waiter throws; others keep waiting | breaks the barrier: the others get `BrokenBarrierException` | `awaitAdvance` keeps waiting; interruptible and timed forms exist | that thread throws |
+| Built on | AQS, shared mode | `ReentrantLock` + `Condition` | its own CAS state + Treiber stacks | a CAS slot + elimination arena |
+
+The behaviors in the table, as the lab shows them:
+- **Latch.** A waiter stayed `WAITING` after the first of two `countDown`s and passed after the second; later `await` calls returned at once; three `countDown`s on a latch of one left the count at 0 [Lab: CountDownLatchTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CountDownLatchTest.java). The Javadoc names its two uses: a count of one as an on/off gate, and a count of N to wait "until N threads have completed some action" [Doc: Java 25 API, CountDownLatch](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CountDownLatch.html).
+- **Barrier.** Three threads making two trips ran the action exactly twice, each time in the party whose `await` returned 0; interrupting one of two waiting parties gave it `InterruptedException` and the other `BrokenBarrierException`, and the barrier stayed broken until `reset()` [Lab: CyclicBarrierTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/CyclicBarrierTest.java). Its use: [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)'s `StagedTotals`, shards that must all finish a stage before the stage total is computed and any shard starts the next one [Lab: StagedTotalsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/StagedTotalsTest.java).
+- **Phaser.** With three parties the third `arrive` advanced phase 0 to 1, and after one `arriveAndDeregister` two arrivals advanced the next; a party registered mid-phase also had to arrive; an `onAdvance` returning `true` from phase 2 ran a loop of four workers exactly three rounds; and a thread interrupted in `awaitAdvance` went back to waiting [Lab: PhaserTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/PhaserTest.java). Its use: rounds of work where workers join or finish at different times, such as a crawler whose tasks spawn more tasks per level.
+- **Exchanger.** A filler and a drainer swapping 8-element buffers delivered 1,000 items exactly once and in order, in 20 of 20 repetitions [Lab: ExchangerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/ExchangerTest.java). Its use: double buffering, the Javadoc's own example [Doc: Java 25 API, Exchanger](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Exchanger.html); in service code a bounded queue is the usual hand-off.
+
+All four give a happens-before edge from the actions before the signal to the actions after the wait (count-down to `await`, `await` to the barrier action to the other parties, arrival to advance, and each side of an exchange) [Doc: Java 25 API, java.util.concurrent package summary](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/package-summary.html), so plain fields written before the signal are visible after it ([11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)). `Semaphore`, the fifth synchronizer, counts capacity rather than progress; it is [Q12.29](#q12-29)'s.
+
+**Follow-ups an interviewer will ask.**
+- *Why not `Thread.join` instead of a latch?* `join` waits for a thread to *end*, so it fits only when you own the threads; a latch waits for an event, which works with pool threads that never end, with several events per thread, and with a timeout per wait.
+- *Can a `CountDownLatch` of N stand in for a `CyclicBarrier` of N?* For one round only, and differently: with a latch the workers count down and go on while someone else waits; with a barrier the workers themselves wait for each other, and the barrier resets for the next round. A second round needs a new latch.
+- *What happens when a party never arrives?* For a barrier, nothing breaks: the others wait until one of them times out or is interrupted, which then breaks the barrier for all [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java). For a phaser, a party that ended without `arriveAndDeregister` is waited for in every later phase. That is why every wait in service code has a timeout and every deregistration sits in `finally`.
+- *Which one would you use for "start these five calls and wait for all of them"?* None of the four: `CompletableFuture.allOf` over the five futures completes when all do, completes exceptionally if any fails, and keeps each result [Doc: Java 25 API, CompletableFuture](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletableFuture.html) ([13](13-concurrency-executors-and-completablefuture.md)).
+
+**Trap to avoid.** Saying the barrier action runs "in a separate thread after everyone is released", or that a latch "can be reset". The action runs in the last arriving party before anyone is released, which is why its result is visible to all parties; and a latch is one-shot by design, so a reusable gate needs a barrier, a phaser or a new latch.
+
+</details>
+
 <a id="q12-29"></a>
 ### Q12.29 · Production scenario · A `Semaphore` guards calls to a partner API and, a few hours after a deploy, every request times out waiting for a permit
+<!-- ledger: honeywell-optum-md-01-32, microservices-pdf-02-01 -->
+
+*As the interviewer frames it:* "Our pricing service calls a partner's quote API, which allows at most 10 concurrent calls per client, so the client wraps each call in a `Semaphore(10)` with a 2-second `tryAcquire`. On Tuesday we deployed a change that parses the partner's price into cents. Between three and six hours after each pod starts, it fails every quote request with our own `no permit within PT2S` error. CPU is idle, the partner says it has received nothing from that pod since the failures began, and a restart fixes the pod for a few more hours. Other pods fail at different times. What is going on?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The pod is not overloaded: it has run out of permits while nobody is using them. Some path between `tryAcquire` and `release` throws without reaching the `release`, so each such error costs one permit for the life of the process; after the tenth, `availablePermits()` is 0 and every caller waits 2 s and fails. The deploy added that path: parsing a price can throw `NumberFormatException`, and the client releases only after success and in its `IOException` handler. Confirm it with a thread dump in which request threads park on the semaphore while no thread is inside the partner call, and an `availablePermits()` gauge that steps down with each parse error and never recovers. Fix it with acquire, then `try`/`finally` release on the acquired path only; prevent it with a test that throws an unchecked exception through the guarded region and a gauge with an alert.
+
+**Full explanation.**
+
+*What the symptoms say.* Idle CPU and a partner that receives nothing mean the requests are waiting before the call, not in it. Failure hours after start, at a different time per pod, means something is used up gradually and at a rate that varies between pods, not a load peak. A restart that fixes it means the thing used up lives in the process. A semaphore is exactly such a thing: it "just keeps a count of the number available" and "there is no requirement that a thread that releases a permit must have acquired that permit by calling `acquire`. Correct usage of a semaphore is established by programming convention in the application" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html). Nothing in the class notices a permit that was never returned.
+
+*Hypotheses, ranked.*
+1. **Permits leaked on an exception path added by the deploy.** Gradual, per pod, cured by restart, starting after a deploy, with nobody calling the partner: all of it fits.
+2. **Calls stuck inside the partner call, holding permits.** A partner that accepts connections and never answers would hold all 10 permits; but then 10 threads would sit in socket reads inside the HTTP client, and the partner would see 10 open connections. The partner sees none.
+3. **Over-acquisition**: a code path that takes a second permit while holding one (a retry or a nested call through the same client), so 10 concurrent callers can wait for each other. Possible, but it would follow load, not hours since start, and it would show threads inside the guarded region.
+
+*The evidence.*
+- **A thread dump of a failing pod** ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)): request threads `TIMED_WAITING (parking)` in `Semaphore.tryAcquire`, "parking to wait for" a `java.util.concurrent.Semaphore$NonfairSync`, and *no* thread anywhere inside the partner client. A semaphore has no owner, so unlike a lock the dump cannot point at a holder: the absence of any thread in the guarded region is the finding. The lab reproduces it with the release's client: after two parse errors on a semaphore of 2, a caller was `TIMED_WAITING`, `getLockName()` began with `java.util.concurrent.Semaphore$NonfairSync@`, `getLockOwnerName()` was `null`, and the number of calls in flight to the partner was 0 [Lab: Q12OutputsTest.q12_29](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) (`q12_29_waitersParkWithNoOwner`).
+- **Logs and a gauge.** Count the exceptions from the quote path since the pod started: the tenth `NumberFormatException` (for a price such as `12.50` where cents were expected) is the moment the failures begin. If `availablePermits()` is exported, it steps from 10 down by one per parse error and never comes back up; pods fail at different times because they see the malformed product at different rates.
+- **The code, read against the exception types.** The release's client releases on two paths, success and `IOException`, which are the two its tests exercised. The parse sits between them and the success `release`, outside any `finally`. In the lab, ten `IOException`s left all 3 permits in place, while three parse errors took a semaphore of 3 to 2, 1 and 0, after which a good request failed with `TimeoutException("no permit within PT0.1S")` within 2 s [Lab: Q12OutputsTest.q12_29](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) (`q12_29_ioErrorsReturnTheirPermits`, `q12_29_parseErrorsLeakPermits`).
+
+*The fix.* One `release` in `finally`, entered only after `tryAcquire` returned `true`, around everything that runs under the permit: the call *and* the parse. [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)'s `PartnerApiLimiter` is that shape, and the fixed client simply runs fetch-and-parse inside it. In the lab, five parse errors through the fixed client still failed their calls, all 3 permits were back, and the next good call returned its quote [Lab: Q12OutputsTest.q12_29](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/outputs/Q12OutputsTest.java) (`q12_29_fixedClientKeepsItsPermits`). Put the release only on the acquired path: a `release` in a `finally` that also runs after a failed `tryAcquire` raises the count above 10, and the partner's limit is then exceeded instead [Lab: SemaphoreTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/SemaphoreTest.java). Separately, fix or tolerate the price format, which is a parsing bug, not a concurrency one.
+
+*Prevention and monitoring.* A unit test per guarded region that makes the protected call throw an *unchecked* exception and asserts that `availablePermits()` is back to the limit; a review rule that `acquire`/`tryAcquire` is followed directly by `try`, with `release` in its `finally` (the same rule as for `lock()`, [Q12.03](#q12-03)); an `availablePermits()` gauge with an alert when it stays below the limit while no calls are in flight; and a timed `tryAcquire` shorter than the request deadline, as here, so that even a leak degrades into fast errors rather than parked request threads. [Exercise 12.2](#ex12-2) builds a limiter with a guard against double release and those metrics.
+
+**Code.** The approach: the release's client releases on the two paths it knew about; the fix moves everything under the permit inside the limiter, whose `release` is in `finally`.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_29.java
+        public Quote quote(String sku, Duration maxWait) throws Exception {
+            if (!permits.tryAcquire(maxWait.toNanos(), TimeUnit.NANOSECONDS)) {
+                throw new TimeoutException("no permit within " + maxWait);
+            }
+            String body;
+            try {
+                body = api.fetch(sku);
+            } catch (IOException e) {
+                permits.release();
+                throw e;
+            }
+            Quote quote = parse(body); // new in the release: NumberFormatException skips the release below
+            permits.release();
+            return quote;
+        }
+```
+
+The fix, `FixedClient` in the same file:
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/outputs/Q12_29.java
+        public Quote quote(String sku, Duration maxWait) throws Exception {
+            return limiter.call(() -> parse(api.fetch(sku)), maxWait);
+        }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Could a `Semaphore` be the connection pool for the partner calls?* No: a semaphore limits how many callers proceed, and it holds, hands out and reuses nothing; the Javadoc's own pool example keeps the items in a separate, separately synchronized structure and uses the semaphore only to guarantee "that an item is available for use" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html). The HTTP client's connection pool, or HikariCP for a database ([22](22-jdbc-and-connection-pooling.md)), does the pooling; the semaphore caps concurrency in front of it.
+- *Is this a bulkhead?* Yes, a semaphore bulkhead: it caps how many request threads one dependency can occupy, so a slow partner cannot take the whole server. Comparing it with a thread-pool bulkhead, which also isolates the calling threads and adds a timeout on the call itself, is [42](42-resilience-patterns.md)'s.
+- *Why `tryAcquire` with a timeout instead of `acquire`?* With `acquire`, a leak, or a partner that slows down, parks request threads without limit until the server has none left; the timed form returns `false` after the wait, which here turned a hidden leak into a visible error [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html).
+- *Should the semaphore be fair?* For guarding a resource, the Javadoc recommends it, "to ensure that no thread is starved out from accessing a resource" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html); fairness would not have prevented this leak, only changed which callers waited.
+
+**Trap to avoid.** Raising the permit count, or restarting pods on a schedule. Both only stretch the time until the permits run out again, and a higher count breaks the partner's limit on the pods that have not leaked yet; the leak is in the code path, and the fix is `try`/`finally`.
+
+</details>
 
 <a id="q12-30"></a>
 ### Q12.30 · Production scenario · Monthly totals are occasionally off by a few cents, no exception anywhere, nothing reproduces locally: finding the race
+<!-- ledger: architect-md-05-16, architect-md-05-21 -->
+
+*As the interviewer frames it:* "Our settlement service credits merchants for every card payment and pays out monthly. Finance reports that each month a handful of merchant statements are a few cents to a few euros *too low*; a different handful every month, mostly our busiest merchants. No exception in any log, the nightly job reports success, and when we replay a merchant's postings on a laptop the total is right every time. Where do you start, how do you prove what it is, and how do you make sure it never comes back unnoticed?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Intermittent, load-dependent, silent, and only ever in one direction is the signature of a lost update: two concurrent postings to the same account read the same old balance, and the second write overwrites the first. First locate the shared state: inside one JVM (an in-memory balance map) or across instances (a database row updated by read-modify-write), and rule out look-alikes such as a stale cache or replica lag, which would change when the report is re-run. Then prove it with evidence built for races: a reconciliation of each balance against an independent, append-only journal of postings, ordered logs with a sequence number and the thread name, and a barrier-aligned stress test with more threads than cores, which turns a monthly event into one that happens in seconds. The fix is one atomic action per update (`merge` in memory, `balance = balance + ?` or a version check in the database); the prevention is a reconciliation that runs every day.
+
+**Full explanation.**
+
+*What the symptoms say.* A sequential bug, such as rounding or a wrong currency conversion, would reproduce on the laptop with the same postings; this one does not, so the result depends on timing. "Too low" for credits means postings are lost, not double-counted. The busiest merchants are the accounts most likely to receive two postings within the same few microseconds. No exception is expected: a lost update is two legal writes, one of which hides the other, and nothing in the JVM objects to that ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)). [Q11.12](11-concurrency-threads-and-jmm.md#q11-12) works the arithmetic of lost increments on a plain `int`.
+
+*Hypotheses, ranked.*
+1. **A compound action on shared state inside one JVM:** `get` then `put` on a `ConcurrentHashMap` of balances, or `balance += amount` on an object shared by request threads. Fits intermittent, load-dependent, silent and one-directional.
+2. **The same lost update across instances:** two pods each read a merchant's balance row, add, and write it back, with no row lock and no version column. Same symptoms; it belongs to the database ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks), [24](24-jpa-performance-and-locking.md)), and it survives any fix inside the JVM.
+3. **A look-alike:** the statement job reads a cache or a lagging replica and misses the last postings ([40](40-distributed-systems-fundamentals.md)). It produces "sometimes too low" as well, but the numbers change when the statement is regenerated an hour later, which a race's do not.
+
+*The evidence, in the order to collect it.*
+- **Regenerate the statement later, from the primary.** If the total is now right, it was lag or caching (hypothesis 3), and a trace of which replica served the read confirms it ([44](44-observability-logging-metrics-slos.md)). If it is still wrong by the same amount, postings were really lost.
+- **Find where the balance is computed.** If each balance lives in one pod's memory (hypothesis 1), look there; if pods share a database row and the code does `SELECT` then `UPDATE balance = ?` (hypothesis 2), look at the transaction code. The question "where does the shared state live" decides which code to read ([§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code)'s triage diagram).
+- **Reconcile against an independent journal.** An append-only journal of every posting, written through its own thread-safe path before the balance is touched, lets a job compare each balance with the sum of its entries and report the account, the expected and the actual amount. In the lab, one posting recorded but not applied produced exactly one mismatch, `acct-2` expected 345 and actual 300, and none for the other account [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java). If the service has no such journal, the card network's settlement file or the payment table is the independent record to reconcile against.
+- **Order the postings of one bad account.** With a sequence number from one shared `AtomicLong` and the thread name on every journal entry, sorting an account's entries by sequence shows two postings from different threads close together where the balance reflects only one; in the lab the journal's sequence numbers were exactly 1 to 16,000 in 20 of 20 runs of 8 threads × 2,000 postings, so the order is complete [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java).
+- **Review the update path for the three shapes:** check-then-act, a compound action over thread-safe calls, and a field shared without a lock, `volatile` or atomic ([§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code)). The usual finding is the middle one: every call on the map is thread-safe, and the posting is still lost.
+- **Reproduce under stress before fixing.** More threads than cores, released together through one `CyclicBarrier`, many postings to a few accounts. The laptop replay was sequential, which is why it never failed. In the lab on 2026-12-25 (JDK 25.0.5.1, 4 CPUs, three manual runs of 20 stress runs each), the `get`-then-`put` ledger lost postings in 60 of 60 runs and the `merge` ledger reconciled in every run; that is an observation of one machine, so the test asserts only the permitted range for the broken ledger and the exact total for the fixed one [Lab: LedgerReconciliationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/LedgerReconciliationTest.java).
+
+*The fix.* Make the read, the addition and the write one atomic action. In memory: `ConcurrentHashMap.merge(account, cents, Long::sum)`, whose "entire method invocation is performed atomically" for that key [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java), or a `LongAdder` per account if only sums are needed ([§7](#7-contention-longadder-striping-and-false-sharing-contended)). In the database: an `UPDATE … SET balance = balance + ?` in one statement, or optimistic locking with a version column and a retry ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks)). Then correct the past months from the journal, which is why the journal must be independent of the code that lost the postings.
+
+*Prevention and monitoring.* Keep the reconciliation as a daily job with an alert on any persistent mismatch, run when writers are quiet or up to a confirmed journal sequence, because a check that races with the writers reports noise and gets ignored; keep the barrier-aligned stress test of the ledger in CI, sized from `availableProcessors()`; add the three shapes to the review checklist for shared state; and for questions about the memory model itself (can this read see a stale value), use the specialist harness jcstress, which this guide describes but does not run ([§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code), [VERSIONS](../VERSIONS.md)).
+
+**Code.** The approach: the two ledgers differ in one method. The broken one reads with `get` and writes with `put`, two thread-safe calls; the fixed one does both in one `merge`.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/CheckThenActLedger.java
+    public void post(Posting posting) {
+        Long old = balances.get(posting.account());
+        long updated = (old == null ? 0 : old) + posting.cents();
+        balances.put(posting.account(), updated);
+    }
+```
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/MergingLedger.java
+    public void post(Posting posting) {
+        balances.merge(posting.account(), posting.cents(), Long::sum);
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Why did the laptop replay never fail?* It posted one entry at a time on one thread, so there was never a second posting inside the window between `get` and `put`. A race needs overlap, which comes from concurrency and cores, not from the data; that is why the reproduction uses more threads than cores and a barrier.
+- *We added a log line in `post` and the problem disappeared in staging. Fixed?* No. The log call changes the timing and, through `PrintStream`'s monitor, adds synchronization, so the window shrinks or moves; the compound action is still there and returns when the log level changes [Src: JDK 25, java.io.PrintStream](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/io/PrintStream.java).
+- *Would `synchronized` on `post` be an acceptable fix?* It is correct, but it serializes every posting of every merchant through one lock; `merge` locks only the bin of the key being updated, so postings to different merchants proceed in parallel. On a hot path, one lock is the scaling limit of [Q11.29](11-concurrency-threads-and-jmm.md#q11-29).
+- *If the stress test passes 10,000 times after the fix, is the code proven correct?* No: a passing run shows only that the interleavings it got were harmless. Correctness comes from every update being one atomic action, which a reviewer verifies by reading the code; the test guards against regressions [Doc: JLS §17.4.5](https://docs.oracle.com/javase/specs/jls/se25/html/jls-17.html#jls-17.4.5).
+
+**Trap to avoid.** Starting with a debugger, or trying to reproduce on a laptop until it happens. A race found by luck is not found; the evidence that works is an invariant that should hold and does not (the reconciliation), the order of events (sequence numbers and thread names), and a stress test that makes the overlap certain.
+
+</details>
 
 <!-- /TASK: QB-M12-04 -->
 

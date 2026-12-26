@@ -3,13 +3,17 @@ package dev.interview.concurrency.m12.outputs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import dev.interview.concurrency.m11.support.ThreadStates;
 import dev.interview.concurrency.m12.support.Threads;
 import dev.interview.testsupport.ChildJvm;
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -18,7 +22,9 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
@@ -324,6 +330,155 @@ class Q12OutputsTest {
             assertThat(Integer.parseInt(hashMap.group("found"))).isBetween(0, 40_000);
         }
         assertThat(result.lines().getLast()).isEqualTo("ConcurrentHashMap: size=40000 found=40000");
+    }
+
+    @Test
+    @DisplayName(
+            "Q12.26 · with the writer stalled, the unbounded queue accepts all 100,000 orders and never pushes back")
+    void q12_26_unboundedQueueAcceptsEveryOrder() throws InterruptedException {
+        Q12_26.OrderIngest ingest = new Q12_26.UnboundedIngest();
+
+        for (int id = 1; id <= 100_000; id++) {
+            assertThat(ingest.accept(new Q12_26.Order(id, 1_999))).isEqualTo(Q12_26.Admission.QUEUED);
+        }
+
+        assertThat(ingest.backlog()).isEqualTo(100_000); // all of it in the heap, none of it stored
+        assertThat(ingest.remainingCapacity()).isEqualTo(Integer.MAX_VALUE - 100_000);
+    }
+
+    @Test
+    @DisplayName("Q12.26 · fixed: a full bounded queue refuses the next order within its wait and keeps the backlog")
+    void q12_26_boundedQueueRefusesWithinItsBound() throws InterruptedException {
+        Q12_26.BoundedIngest ingest = new Q12_26.BoundedIngest(100, Duration.ofMillis(100));
+        for (int id = 1; id <= 100; id++) {
+            assertThat(ingest.accept(new Q12_26.Order(id, 1_999))).isEqualTo(Q12_26.Admission.QUEUED);
+        }
+
+        long start = System.nanoTime();
+        Q12_26.Admission admission = ingest.accept(new Q12_26.Order(101, 1_999));
+        Duration waited = Duration.ofNanos(System.nanoTime() - start);
+
+        assertThat(admission).isEqualTo(Q12_26.Admission.REFUSED);
+        assertThat(waited).isGreaterThanOrEqualTo(Duration.ofMillis(100)).isLessThan(Duration.ofSeconds(2));
+        assertThat(ingest.backlog()).isEqualTo(100);
+        assertThat(ingest.remainingCapacity()).isZero();
+        assertThat(ingest.refusedCount()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("Q12.26 · fixed: a request waits TIMED_WAITING on the full queue and is queued once the writer takes")
+    void q12_26_boundedQueueMakesTheRequestWait() throws InterruptedException {
+        Q12_26.BoundedIngest ingest = new Q12_26.BoundedIngest(2, Duration.ofSeconds(5));
+        ingest.accept(new Q12_26.Order(1, 1_999));
+        ingest.accept(new Q12_26.Order(2, 1_999));
+        AtomicReference<Object> outcome = new AtomicReference<>();
+        Thread request = Threads.startDaemon(
+                "request-3", () -> outcome.set(call(() -> ingest.accept(new Q12_26.Order(3, 1_999)))));
+
+        ThreadStates.awaitState(request, Thread.State.TIMED_WAITING); // the back-pressure: the producer slows down
+        assertThat(ingest.next().id()).isEqualTo(1); // the writer recovers and takes one
+
+        assertThat(request.join(Duration.ofSeconds(5))).isTrue();
+        assertThat(outcome.get()).isEqualTo(Q12_26.Admission.QUEUED);
+        assertThat(ingest.next().id()).isEqualTo(2);
+        assertThat(ingest.next().id()).isEqualTo(3);
+        assertThat(ingest.refusedCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("Q12.29 · the released client returns its permit when the partner call fails with IOException")
+    void q12_29_ioErrorsReturnTheirPermits() {
+        Q12_29.PricingClient client = new Q12_29.ReleasedClient(3, sku -> {
+            throw new IOException("connection reset");
+        });
+
+        for (int i = 0; i < 10; i++) {
+            assertThatThrownBy(() -> client.quote("A-1", Duration.ofMillis(100)))
+                    .isInstanceOf(IOException.class);
+        }
+
+        assertThat(client.availablePermits()).isEqualTo(3); // the path the tests covered
+    }
+
+    @Test
+    @DisplayName("Q12.29 · each price the parser rejects leaks one permit; at zero, every call times out")
+    void q12_29_parseErrorsLeakPermits() {
+        Q12_29.PricingClient client = new Q12_29.ReleasedClient(3, PRICES::fetch);
+
+        for (int leaked = 1; leaked <= 3; leaked++) {
+            assertThatThrownBy(() -> client.quote("B-2", Duration.ofMillis(100)))
+                    .isInstanceOf(NumberFormatException.class);
+            assertThat(client.availablePermits()).isEqualTo(3 - leaked);
+        }
+
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> client.quote("A-1", Duration.ofMillis(100)))
+                .isExactlyInstanceOf(TimeoutException.class)
+                .hasMessage("no permit within PT0.1S");
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(2));
+        assertThat(client.availablePermits()).isZero(); // and it stays at zero until a restart
+    }
+
+    @Test
+    @DisplayName("Q12.29 · after the leak, a caller parks on Semaphore$NonfairSync with no owner and no call in flight")
+    void q12_29_waitersParkWithNoOwner() throws InterruptedException {
+        AtomicInteger inFlight = new AtomicInteger();
+        Q12_29.PricingClient client = new Q12_29.ReleasedClient(2, sku -> {
+            inFlight.incrementAndGet();
+            try {
+                return PRICES.fetch(sku);
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        });
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> client.quote("B-2", Duration.ofMillis(100)))
+                    .isInstanceOf(NumberFormatException.class);
+        }
+        AtomicReference<Object> outcome = new AtomicReference<>();
+        Thread request = Threads.startDaemon(
+                "request-7", () -> outcome.set(call(() -> client.quote("A-1", Duration.ofSeconds(30)))));
+        try {
+            ThreadStates.awaitState(request, Thread.State.TIMED_WAITING);
+            ThreadInfo info = THREADS.getThreadInfo(request.threadId());
+            assertThat(info.getLockName()).startsWith("java.util.concurrent.Semaphore$NonfairSync@");
+            assertThat(info.getLockOwnerName()).isNull(); // a semaphore has no owner to blame
+            assertThat(inFlight.get()).isZero(); // nobody is calling the partner: the permits are simply gone
+        } finally {
+            request.interrupt();
+        }
+        assertThat(request.join(Duration.ofSeconds(5))).isTrue();
+        assertThat(outcome.get()).isInstanceOf(InterruptedException.class);
+    }
+
+    @Test
+    @DisplayName("Q12.29 · fixed: parse errors still fail the call, every permit comes back, and good calls succeed")
+    void q12_29_fixedClientKeepsItsPermits() throws Exception {
+        Q12_29.PricingClient client = new Q12_29.FixedClient(3, PRICES::fetch);
+
+        for (int i = 0; i < 5; i++) {
+            assertThatThrownBy(() -> client.quote("B-2", Duration.ofMillis(100)))
+                    .isInstanceOf(NumberFormatException.class);
+        }
+
+        assertThat(client.availablePermits()).isEqualTo(3);
+        assertThat(client.quote("A-1", Duration.ofMillis(100))).isEqualTo(new Q12_29.Quote("A-1", 1_250));
+    }
+
+    // The partner after its change: one product's price now arrives with a decimal point.
+    private static final Q12_29.PartnerApi PRICES = sku -> switch (sku) {
+        case "A-1" -> "A-1:1250";
+        case "B-2" -> "B-2:12.50";
+        default -> throw new IOException("unknown sku " + sku);
+    };
+
+    // Runs a call and returns its result, or the exception it threw, so a test thread can hand either back.
+    private static Object call(Callable<?> action) {
+        try {
+            return action.call();
+        } catch (Exception e) {
+            return e;
+        }
     }
 
     // Polls findDeadlockedThreads (troubleshooting only, never per request) until a cycle appears, within a bound.

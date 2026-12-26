@@ -2904,11 +2904,11 @@ Appended by PLAN-M12 (S20261222-0601-claudecode-cloud). Plan: [M12](modules/M12.
 - Done by: S20261226-0001-claudecode-cloud (main session)
 
 ### QB-M12-04 · M · Q12.25–Q12.30
-- Status: `todo` · Deps: SEC-M12-10, SEC-M12-11, SEC-M12-12 · needs: none
+- Status: `done` · Deps: SEC-M12-10, SEC-M12-11, SEC-M12-12 · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (region `QB-M12-04`), lab `m12/outputs/**` (one `Q12_mm` main per Output question in the range; tests appended to `m12/outputs/Q12OutputsTest`, created by the first QB task that needs it), `SOURCES.md`
 - Inputs: [M12](modules/M12.md) §3 (ledger rows and their Notes) and §5 (rows Q12.25–Q12.30); the sections the questions drill; STYLE-GUIDE §5, §7.4, §7.5; [QUALITY-BAR](QUALITY-BAR.md) D; the `### Q` headings of the linked modules (04, 10, 11) so nothing is repeated.
 - Acceptance: each question has Short answer → Full explanation → Code (optional) → Follow-ups (≥ 2, answered) → Trap to avoid; Output short answers give the exact output or the permitted set plus 1–2 sentences of reasoning, each asserted by a `Q12.mm · …` test; `Production scenario` answers follow symptoms → ranked hypotheses → evidence → fix → prevention and name the concrete evidence; `<!-- ledger: … -->` lines list the rows of M12 §3 for each question, and the source errors in their Notes are corrected, not repeated; questions that cite section tests cite them, not re-prove them; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: (pending)
+- Done by: S20261226-0601-claudecode-cloud (main session)
 
 ### EX-M12-01 · M · Ex12.1 · Transfers between accounts without deadlock
 - Status: `todo` · Deps: the SEC tasks of §1, §4 · needs: none
