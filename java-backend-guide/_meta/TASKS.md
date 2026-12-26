@@ -2918,11 +2918,11 @@ Appended by PLAN-M12 (S20261222-0601-claudecode-cloud). Plan: [M12](modules/M12.
 - Done by: S20261226-1201-claudecode-cloud (main session)
 
 ### EX-M12-02 · M · Ex12.2 · A permit-limited client with no leaked permits
-- Status: `todo` · Deps: the SEC tasks of §11, §1, §5 · needs: none
+- Status: `done` · Deps: the SEC tasks of §11, §1, §5 · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (region `EX-M12-02`), lab `m12/ex2/**` (main solution and tests), `SOURCES.md`
 - Inputs: [M12](modules/M12.md) §6 row Ex12.2 (acceptance criteria), §1 (lab design); STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it drills.
 - Acceptance: Problem → Constraints → Acceptance criteria → 1–2 hints → Worked solution (approach → code → criterion-by-criterion account) → Alternative approach + Trade-offs → Interviewer follow-ups (2–4, answered) → Tests link; every criterion has at least one `Ex12.2 · (k) …` test and every such test belongs to a criterion; the solution follows STYLE-GUIDE §7.1 (low cyclomatic complexity, ≤ 4 injected dependencies, patterns over long classes); invariant tests green in 3 of 3 runs; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: (pending)
+- Done by: S20261226-1801-claudecode-cloud (main session)
 
 ### EX-M12-03 · M · Ex12.3 · A memoizing loader on `ConcurrentHashMap`
 - Status: `todo` · Deps: the SEC tasks of §8, §5, §7 · needs: none

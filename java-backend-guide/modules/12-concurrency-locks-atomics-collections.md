@@ -5881,6 +5881,313 @@ The class (18 test runs with the repetitions and parameters) was green in 3 of 3
 <!-- TASK: EX-M12-02 -->
 <a id="ex12-2"></a>
 ### Exercise 12.2 · A permit-limited client with no leaked permits
+
+**Problem.** A pricing service calls a partner's quote API, which accepts at most 4 concurrent calls per client and answers the fifth with an error. Dozens of request threads may want a quote at the same moment, and each request has its own deadline. Write `LimitedClient<T>`, a wrapper around the slow call that lets at most N calls run at once, makes a caller wait for a free slot no longer than the timeout it passes, and then rejects it with an exception that says how long it waited. No exit path may cost a permit: not a failing call, not an interrupt while waiting, not an interrupt during the call. No exit path may add one either, even when a caller that holds a permit across several steps releases it in its own `finally` and the client releases it again. Count every attempt as succeeded, failed or rejected, and let the constructor choose whether waiting callers are served in arrival order.
+
+The downstream is given as a functional interface, so tests can make it fast, slow, failing or blocked on a latch:
+
+```java
+package dev.interview.concurrency.m12.ex2;
+
+// Exercise 12.2: the slow call that LimitedClient protects, such as an HTTP request to a partner API that allows only
+// a few concurrent calls per client. Any exception it throws is the downstream's failure, not the limiter's.
+@FunctionalInterface
+public interface Downstream<T> {
+
+    T send(String request) throws Exception;
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/Downstream.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/Downstream.java)</sub>
+
+**Constraints.**
+- A `java.util.concurrent.Semaphore` does the limiting; no `synchronized`, no lock of your own around the call, no `Thread.sleep`.
+- `call(request, timeout)` never waits longer than `timeout` for a permit, and a timeout of zero or less does not wait at all. There is no untimed wait anywhere on the call path.
+- The limit, the downstream and the fairness choice come in through the constructor; the classes follow STYLE-GUIDE §7.1: small methods, at most 4 injected dependencies, a named pattern instead of one long class.
+
+**Acceptance criteria.**
+- [ ] (1) With 32 callers making 50 calls each through a limit of 4, the number of calls inside the downstream, tracked with an `AtomicInteger` high-water mark, never exceeds 4, every call succeeds and all 4 permits are free at the end, in each of 20 repetitions; and the limit is reachable: 4 calls held inside the downstream are all there at once, with 0 permits left.
+- [ ] (2) With every permit busy, `call(request, 100 ms)` fails after at least 100 ms and less than 2 s with `RejectedCallException`, which carries the timeout and the time actually waited; the downstream is not called and nothing is released. A timeout of zero is rejected at once.
+- [ ] (3) A downstream exception, checked or unchecked, or an interrupt never leaks a permit: after 1,000 calls from 8 threads, a fifth of them succeeding, three fifths failing inside the downstream (`IOException`, `IllegalStateException`, `InterruptedException`) and a fifth made by an already interrupted caller, `availablePermits()` equals 4, in each of 10 repetitions. A caller interrupted while it waits in the queue, and a call interrupted inside the downstream, both end with `InterruptedException`, and the permit count is back to the limit.
+- [ ] (4) A permit is released exactly once even if the caller's own `finally` and the client's both run: closing it twice returns one permit (a bare `Semaphore` released twice shows the over-release), and with 8 callers × 100 permits, each closed by two threads at the same moment, a gauge thread never sees `availablePermits()` above 4.
+- [ ] (5) Metrics with `LongAdder`: after the callers join, succeeded + failed + rejected equals the number of attempts (16 callers × 100 calls with a timeout short enough that some are rejected), and each counter equals what the callers themselves saw, in each of 20 repetitions.
+- [ ] (6) Fairness is a constructor option: `FIFO` builds a fair semaphore and `BARGING` a non-fair one; with `FIFO`, a permit released while a caller is queued goes to that caller and never to a newcomer that asks at the same moment (20 of 20 repetitions); with `BARGING` the newcomer may win, and either way the queued caller is served and no permit is lost. The written answer says what fairness changes and what it costs.
+
+<details><summary>Hint 1</summary>
+
+Go back to the three ways out of [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)'s `PartnerApiLimiter`: the permit was taken and the call returned, the permit was taken and the call threw, or no permit was taken at all. The `release` belongs to the first two and never to the third, and the timed `tryAcquire` has two ways of not taking a permit: it returns `false`, or it throws `InterruptedException`. Now list what the semaphore cannot tell you: who holds a permit, and whether a given permit was already returned. Criterion 4 asks you to know the second, so something other than the semaphore has to remember it.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Turn a taken permit into an object. If `acquire` returns a `Permit` that is `AutoCloseable`, `call` becomes one try-with-resources block, and a caller that needs the permit for longer gets the same object. "Released exactly once" is then a property of that object: a flag that only the first `close()` can flip, set with one compare-and-set ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)) so that two threads closing at the same moment cannot both win. For criterion 6, a newcomer can only beat the queued caller in the short window between the release and the moment the queued caller takes the permit; make sure the queued caller stays inside once it has the permit, or a newcomer that finds the permit free may simply be arriving after the queued call has finished.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Keep the semaphore, and put the bookkeeping that it does not do into two small classes around it. `LimitedClient` is a semaphore bulkhead: it takes a permit with a timed `tryAcquire`, runs the downstream, and counts the outcome. `Permit` is a taken permit as an object, a handle whose `close()` gives it back once. `CallMetrics` holds the three counters. The steps:
+
+1. **Wait with a bound, and tell the two ways of not getting a permit apart.** `tryAcquire(timeout, NANOSECONDS)` returns `true` with a permit, returns `false` when "the specified waiting time elapses", does "not wait at all" when the time is zero or less, and throws `InterruptedException` if the thread "has its interrupted status set on entry to this method" or is interrupted while waiting, clearing the interrupt status [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java). On `false`, `acquire` throws `RejectedCallException` with the timeout and the time measured with `System.nanoTime()` around the wait; on `InterruptedException` it rethrows. Both count a rejection and release nothing, because nothing was taken.
+2. **One object per permit taken.** Only after `tryAcquire` returned `true` does `acquire` create a `Permit`; `call` opens it in a try-with-resources block, so `close()` runs whether the downstream returns, throws a checked exception, throws an unchecked one or is interrupted. That is [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)'s rule (release in `finally`, only on the acquired path) made structural, the way [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)'s rule puts `unlock()` in a `finally` right after `lock()`.
+3. **Exactly once, from any thread.** A semaphore "just keeps a count", and "there is no requirement that a thread that releases a permit must have acquired that permit" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html), so every extra `release()` raises the limit. `Permit.close()` first flips an `AtomicBoolean` from `false` to `true` with `compareAndSet`, which succeeds only "if the current value `== expectedValue`" [Src: JDK 25, java.util.concurrent.atomic.AtomicBoolean](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/AtomicBoolean.java), and calls `release()` only if it won. A second close, from the caller's `finally`, from try-with-resources or from another thread at the same moment, loses the CAS and does nothing. Ownership is still not checked, on purpose: a permit handed to another thread may be closed there, as a semaphore allows.
+4. **Count each attempt once.** `acquire` counts the rejections; `call` counts a success after the downstream returns and a failure in each `catch`. The downstream's `InterruptedException` is rethrown as it is, so the caller sees the interrupt; any other `Exception` is wrapped in `DownstreamException` with the request. An `Error` is neither caught nor counted, and its permit still comes back through `close()`, which try-with-resources runs however the block ends. The counters are `LongAdder`s, because every caller writes them and only a metrics scrape reads them ([§7](#7-contention-longadder-striping-and-false-sharing-contended)); `sum()` "is NOT an atomic snapshot" while updates run [Src: JDK 25, java.util.concurrent.atomic.LongAdder](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/atomic/LongAdder.java), so the three add up exactly only once the callers have finished, which is when criterion 5 reads them.
+5. **Fairness is the semaphore's.** The `Fairness` enum maps to `new Semaphore(n, fair)`. The timed `tryAcquire` goes through `tryAcquireSharedNanos` to the semaphore's `tryAcquireShared`, and the fair version of that method returns failure while `hasQueuedPredecessors()` is `true`, so the timeout path honors the setting; only the untimed `tryAcquire()` would ignore it [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java). That is why `LimitedClient` has no untimed `tryAcquire()` at all.
+
+The permit:
+
+```java
+package dev.interview.concurrency.m12.ex2;
+
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+// Exercise 12.2: one permit taken from a LimitedClient. close() gives it back exactly once, however many times it is
+// called and from however many threads: the first caller wins the compare-and-set, every later call does nothing. A
+// Semaphore cannot do that by itself, because it only counts and every release() adds a permit (M12 §11).
+public final class Permit implements AutoCloseable {
+
+    private final Semaphore permits;
+    private final AtomicBoolean released = new AtomicBoolean();
+
+    Permit(Semaphore permits) {
+        this.permits = permits;
+    }
+
+    @Override
+    public void close() {
+        if (released.compareAndSet(false, true)) {
+            permits.release();
+        }
+    }
+
+    public boolean isReleased() {
+        return released.get();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/Permit.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/Permit.java)</sub>
+
+The counters:
+
+```java
+package dev.interview.concurrency.m12.ex2;
+
+import java.util.concurrent.atomic.LongAdder;
+
+// Exercise 12.2: what happened to every call through a LimitedClient. Each attempt ends in exactly one of the three
+// counters. They are LongAdders because every caller updates them and nobody reads them on the hot path (M12 §7);
+// sum() is not an atomic snapshot while updates run, so the totals add up exactly only once the callers have finished.
+public final class CallMetrics {
+
+    private final LongAdder succeeded = new LongAdder();
+    private final LongAdder failed = new LongAdder();
+    private final LongAdder rejected = new LongAdder();
+
+    void succeeded() {
+        succeeded.increment();
+    }
+
+    void failed() {
+        failed.increment();
+    }
+
+    void rejected() {
+        rejected.increment();
+    }
+
+    public Snapshot snapshot() {
+        return new Snapshot(succeeded.sum(), failed.sum(), rejected.sum());
+    }
+
+    // succeeded: the downstream returned; failed: it was called and threw; rejected: it was never called.
+    public record Snapshot(long succeeded, long failed, long rejected) {
+
+        public long attempts() {
+            return succeeded + failed + rejected;
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/CallMetrics.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/CallMetrics.java)</sub>
+
+The client:
+
+```java
+package dev.interview.concurrency.m12.ex2;
+
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+
+import java.time.Duration;
+import java.util.concurrent.Semaphore;
+
+// Exercise 12.2's solution: at most maxInFlight calls to the downstream run at once (a semaphore bulkhead, M12 §11).
+// A caller waits at most its timeout for a permit and is then rejected without calling anything. The permit is a
+// Permit object closed by try-with-resources, so every exit after a successful acquire returns it, and a second close,
+// from the caller or from another thread, returns nothing more. Each attempt is counted once in CallMetrics.
+public final class LimitedClient<T> {
+
+    private final Downstream<T> downstream;
+    private final Semaphore permits;
+    private final int maxInFlight;
+    private final CallMetrics metrics = new CallMetrics();
+
+    public LimitedClient(Downstream<T> downstream, int maxInFlight, Fairness fairness) {
+        if (maxInFlight <= 0) {
+            throw new IllegalArgumentException("maxInFlight must be positive: " + maxInFlight);
+        }
+        this.downstream = downstream;
+        this.maxInFlight = maxInFlight;
+        this.permits = new Semaphore(maxInFlight, fairness.fair());
+    }
+
+    // Calls the downstream under a permit. RejectedCallException: no permit within the timeout, nothing was called.
+    // DownstreamException: the downstream threw. InterruptedException: interrupted while waiting (nothing was called)
+    // or the downstream itself was interrupted. In every case no permit is kept.
+    public T call(String request, Duration timeout)
+            throws RejectedCallException, DownstreamException, InterruptedException {
+        try (Permit permit = acquire(timeout)) {
+            return send(request);
+        }
+    }
+
+    // For a caller that must hold the permit across several steps (a call and then reading a streamed body). The
+    // caller closes the permit; closing it more than once is harmless. Only the rejections are counted here.
+    public Permit acquire(Duration timeout) throws RejectedCallException, InterruptedException {
+        long start = System.nanoTime();
+        boolean acquired;
+        try {
+            acquired = permits.tryAcquire(timeout.toNanos(), NANOSECONDS);
+        } catch (InterruptedException e) {
+            metrics.rejected(); // interrupted while waiting: never called, and no permit to give back
+            throw e;
+        }
+        if (!acquired) {
+            metrics.rejected();
+            throw new RejectedCallException(timeout, Duration.ofNanos(System.nanoTime() - start));
+        }
+        return new Permit(permits);
+    }
+
+    public int availablePermits() {
+        return permits.availablePermits();
+    }
+
+    public int maxInFlight() {
+        return maxInFlight;
+    }
+
+    public boolean isFair() {
+        return permits.isFair();
+    }
+
+    public CallMetrics metrics() {
+        return metrics;
+    }
+
+    private T send(String request) throws DownstreamException, InterruptedException {
+        try {
+            T response = downstream.send(request);
+            metrics.succeeded();
+            return response;
+        } catch (InterruptedException e) {
+            metrics.failed();
+            throw e;
+        } catch (Exception e) {
+            metrics.failed();
+            throw new DownstreamException(request, e);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/LimitedClient.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/LimitedClient.java)</sub>
+
+`Fairness` is an enum with `FIFO` and `BARGING` and a package-private `fair()`; `RejectedCallException` (checked) stores the timeout and the wait and builds the message `no permit within PT0.1S (waited 100 ms)`; `DownstreamException` (checked) wraps the downstream's exception with the request in its message. All three are in the same package [Lab: m12/ex2](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex2/).
+
+Criterion 4's caller holds the permit across two steps and releases it in its own `finally`, inside a try-with-resources block that closes it again:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java
+    @Test
+    @DisplayName("Ex12.2 · (4) a permit closed by the caller and again by try-with-resources is returned once;"
+            + " a bare Semaphore released twice goes above its limit")
+    void doubleCloseReturnsOnePermit() throws RejectedCallException, InterruptedException {
+        LimitedClient<String> client = new LimitedClient<>(request -> "ok", 2, Fairness.FIFO);
+        try (Permit permit = client.acquire(BOUND)) {
+            try {
+                assertThat(client.availablePermits()).isEqualTo(1);
+            } finally {
+                permit.close(); // the caller's own finally
+            }
+            assertThat(permit.isReleased()).isTrue();
+            assertThat(client.availablePermits()).isEqualTo(2);
+        } // try-with-resources closes it again: nothing more is returned
+        assertThat(client.availablePermits()).isEqualTo(2);
+
+        Semaphore bare = new Semaphore(2);
+        bare.acquire();
+        bare.release();
+        bare.release(); // the same double release without the guard
+        assertThat(bare.availablePermits()).isEqualTo(3);
+    }
+```
+
+Criterion 6 needs the newcomer to ask in the window between the release and the queued caller taking the permit. The helper holds the only permit, starts a caller and waits (with a bounded poll) until it is `TIMED_WAITING` in `tryAcquire`, then releases and asks with a timeout of zero. The queued caller's downstream stays inside until the test opens a gate, so a newcomer can get the permit only by barging, not because the queued call has already finished:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java
+    // Holds the only permit, queues a caller, then releases and at once asks for a permit without waiting. The queued
+    // caller stays inside the downstream once it gets the permit, so a newcomer can only win by barging, never because
+    // the queued call had already finished. Returns whether the newcomer got the permit; in both cases the queued
+    // caller is served afterwards and the permit comes back.
+    private static boolean newcomerAfterRelease(Fairness fairness) throws Exception {
+        Held inside = new Held(1);
+        LimitedClient<String> client = new LimitedClient<>(inside::send, 1, fairness);
+        AtomicReference<Throwable> waiterEnded = new AtomicReference<>();
+        Thread waiter;
+        boolean newcomerServed;
+        try {
+            try (Permit held = client.acquire(BOUND)) {
+                waiter = startCalling(client, "queued", waiterEnded);
+                ThreadStates.awaitState(waiter, Thread.State.TIMED_WAITING); // queued in tryAcquire
+                held.close();
+                newcomerServed = tryNewcomer(client);
+            }
+            assertThat(inside.entered.await(BOUND.toMillis(), TimeUnit.MILLISECONDS))
+                    .isTrue();
+        } finally {
+            inside.gate.countDown();
+        }
+        joinWithin(BOUND, waiter);
+        assertThat(waiterEnded.get()).isNull(); // the queued caller's call returned normally
+        assertThat(client.availablePermits()).isEqualTo(1);
+        return newcomerServed;
+    }
+```
+
+**How each criterion is met.**
+- (1) `neverMoreThanTheLimitInFlight` (20 repetitions) starts 32 callers together at one barrier; the downstream raises an `AtomicInteger`, records its maximum with `accumulateAndGet(…, Math::max)`, yields 20 times so the calls overlap, and lowers it in `finally`. After the join the high-water mark is between 1 and 4, every call returned its own response, all 4 permits are free and the metrics read 1,600 succeeded, 0 failed, 0 rejected. `fourCallsRunTogether` holds 4 calls inside a downstream that waits on a gate: the latch of arrivals reaches zero, so all 4 are inside at once, and `availablePermits()` is 0 [Lab: LimitedClientTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java).
+- (2) `rejectsAfterItsTimeout` keeps the only permit busy with a held call. `call("late", 100 ms)` throws `RejectedCallException` after at least 100 ms and less than 2 s; `timeout()` is 100 ms, `waited()` is between 100 ms and the time the test measured, the message starts with `no permit within PT0.1S (waited `, the downstream ran once (the holder's call) and the permit count stayed 0. A timeout of zero is rejected at once. After the holder finishes, the count is 1 and the metrics read 1 succeeded, 0 failed, 2 rejected [Lab: LimitedClientTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java).
+- (3) `mixedFailuresLeakNoPermit` (10 repetitions) makes 1,000 numbered calls from 8 threads; the number decides the outcome: success, `IOException`, `IllegalStateException`, an `InterruptedException` thrown by the downstream, or a caller that interrupts itself before calling. Each caller checks it got exactly the expected exception type and that its interrupt status is clear afterwards; at the end all 4 permits are free and the metrics read 200 succeeded, 600 failed, 200 rejected. `anErrorStillReturnsThePermit` throws a `StackOverflowError` from the downstream: it reaches the caller unwrapped, nothing is counted, and the permit is free. `interruptWhileWaitingTakesNothing` interrupts a caller parked in `tryAcquire` behind a held call: `InterruptedException`, the permit still the holder's, then 1 free. `interruptInsideTheDownstreamReturnsThePermit` interrupts the holder itself, which waits on the gate interruptibly: `InterruptedException`, 1 permit free, 1 failure counted [Lab: LimitedClientTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java).
+- (4) `doubleCloseReturnsOnePermit` (above) ends with 2 permits after two closes of one of them, and the bare `Semaphore(2)` acquired once and released twice shows 3. `concurrentClosesNeverOverRelease` (20 repetitions) runs 8 callers that each take 100 permits and close every one from two threads released by one barrier, while a gauge thread reads `availablePermits()` in a loop: the highest value it saw is at most 4 and the final count is 4 [Lab: LimitedClientTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java).
+- (5) `metricsAddUpToTheAttempts` (20 repetitions) makes 1,600 calls from 16 callers through a limit of 2 with a 50 µs timeout and a downstream that fails about a third of the requests; each caller tallies its own outcomes in `AtomicLong`s by the exception it caught. After the join, `attempts()` is 1,600 and the snapshot equals the callers' tallies, counter by counter; 2 permits are free [Lab: LimitedClientTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java).
+- (6) `fairnessIsAConstructorOption` checks `isFair()` for both values and the refusal of a limit of 0. `fifoServesTheQueuedCallerFirst` (20 repetitions) asserts the newcomer is rejected every time; `bargingMayServeTheNewcomer` (20 repetitions) asserts only the permitted set, either result, and in both tests the queued caller's call returns normally and the permit count is back to 1 (the helper above) [Lab: LimitedClientTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java).
+
+The class (118 test runs with the repetitions and parameters) was green in 3 of 3 runs (2026-12-26, JDK 25.0.5.1, linux-x64 container, 4 CPUs).
+
+**What fairness changes and what it costs.** With `BARGING`, a thread that arrives just as a permit is released "can be allocated a permit ahead of a thread that has been waiting - logically the new thread places itself at the head of the queue of waiting threads"; with `FIFO`, threads "are selected to obtain permits in the order in which their invocation of those methods was processed" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html). The window is real: in a manual run of criterion 6's scenario, 1,000 times per setting, three times (2026-12-26, JDK 25.0.5.1, 4 CPUs), the newcomer won 855, 827 and 832 times with `BARGING` and 0 times with `FIFO`. The cost is the reverse of the same window: under `FIFO` a released permit waits, unused, until the queued thread has been woken and scheduled, while `BARGING` gives it to whichever thread is already running. The Javadoc's guidance follows from that: "semaphores used to control resource access should be initialized as fair, to ensure that no thread is starved out from accessing a resource", while for other synchronization "the throughput advantages of non-fair ordering often outweigh fairness considerations" (same source). For a request path with per-caller timeouts, starvation means a caller rejected after its full timeout while newcomers are served, so `FIFO` is the better default here; this guide gives no throughput figure, because it was not measured.
+
+**Alternative approach:** a thread-pool bulkhead. Submit each call to a `ThreadPoolExecutor` with N threads and a small bounded queue, and wait for the result with `Future.get(timeout)`; when the pool and the queue are full, the default handler "throws a `RejectedExecutionException`" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). **Trade-offs:** the pool isolates the calling threads, so a caller can stop waiting for a slow call (`Future.get` times out) while the call itself keeps a pool thread until it ends or is cancelled; the semaphore runs the call on the caller's own thread, adds no hand-off and no extra threads, but the caller waits for the call as long as the call takes, so the call needs its own timeout (the HTTP client's). With virtual threads the pool version is the wrong tool: JEP 444 says "do not be tempted to pool virtual threads in order to limit concurrency. Instead use constructs specifically designed for that purpose, such as semaphores" [Doc: JEP 444](https://openjdk.org/jeps/444). Choosing between the two, and adding a time limiter and a rate limiter, is [42](42-resilience-patterns.md)'s.
+
+**Interviewer follow-ups.**
+- *"Our request handlers now run on virtual threads. Does the client still work, and is it still needed?"* It works unchanged: `Semaphore` parks through `LockSupport`, and JEP 444 made `LockSupport` park a virtual thread by releasing its carrier, which "enables all APIs that use it (Locks, Semaphores, blocking queues, etc.) to park gracefully when invoked in virtual threads" [Doc: JEP 444](https://openjdk.org/jeps/444). It is needed more, not less: with a thread per request there is no longer a pool size that happens to cap the calls to the partner, so the semaphore is the only limit ([14](14-concurrency-virtual-threads.md)).
+- *"We run 6 pods, and the partner's limit of 24 is for our whole account."* A `Semaphore` limits one JVM, so 6 pods with 4 permits each are within 24 only while the pod count stays at 6; autoscaling to 8 breaks it. Either derive each pod's limit from the account limit and the current pod count, accepting that it is approximate during scaling, or move the limit to something all pods share (a gateway in front of the partner, or a distributed limiter), and still treat the partner's "too many requests" response as a signal to back off ([42](42-resilience-patterns.md)).
+- *"The partner also says at most 100 calls per second. Is that the same limit?"* No: a semaphore caps calls in flight, not calls per unit of time. With 4 permits and calls of 50 ms, the client can make up to 80 calls a second; if the partner speeds up to 10 ms, the same 4 permits allow up to 400. A rate limit needs a rate limiter (a token bucket, for example) in addition to the bulkhead ([42](42-resilience-patterns.md)).
+- *"What would you put on the dashboard?"* The three counters as rates, `availablePermits()` against the limit (a value that stays low while few calls are in flight is [Q12.29](#q12-29)'s leak), and `getQueueLength()` for callers waiting, which the Javadoc calls "an estimate", "designed for use in monitoring system state, not for synchronization control" [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java). Alert on rejections, which say the partner's capacity, not your code, is now the bottleneck ([44](44-observability-logging-metrics-slos.md)).
+
+**Tests:** [LimitedClientTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java) (criteria 1 to 6), with the test-side caller launcher [Callers](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/Callers.java).
+
+</details>
 <!-- /TASK: EX-M12-02 -->
 
 <!-- TASK: EX-M12-03 -->
