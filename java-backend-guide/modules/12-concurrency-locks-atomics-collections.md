@@ -5487,6 +5487,395 @@ The fix, `FixedClient` in the same file:
 <!-- TASK: EX-M12-01 -->
 <a id="ex12-1"></a>
 ### Exercise 12.1 · Transfers between accounts without deadlock
+
+**Problem.** A wallet service keeps each customer's balance in memory, in cents, and moves money between wallets thousands of times a second: payments, refunds, top-ups from a promotions account. One service-wide lock would be correct but would let only one transfer run at a time, so every `Account` is guarded by its own `ReentrantLock`, and a transfer holds the locks of exactly its two accounts. Write `AccountService` with `transfer(from, to, amountCents)` and `tryTransfer(from, to, amountCents, timeout)` so that no mix of concurrent transfers can deadlock, a transfer that waits can be cancelled or given a time limit, and no exit path, normal or exceptional, leaves a lock held or half a transfer done. Then prove the deadlock you avoided is real: show the naive "lock the source, then the destination" version deadlocking on every run, not only under bad luck.
+
+The account is given. Its balance changes only through `withdraw` and `deposit`, which refuse to run unless the caller holds the account's lock:
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/Account.java
+public final class Account {
+
+    private final long id;
+    private final ReentrantLock lock;
+    private long balanceCents; // guarded by lock
+
+    void withdraw(long amountCents) {
+        requireHeld();
+        if (amountCents > balanceCents) {
+            throw new InsufficientFundsException(id, balanceCents, amountCents);
+        }
+        balanceCents -= amountCents;
+    }
+
+    void deposit(long amountCents) {
+        requireHeld();
+        balanceCents = Math.addExact(balanceCents, amountCents);
+    }
+
+    // Throws ArithmeticException if a deposit of this amount would overflow, without changing anything.
+    void requireRoomFor(long amountCents) {
+        requireHeld();
+        Math.addExact(balanceCents, amountCents);
+    }
+
+    private void requireHeld() {
+        if (!lock.isHeldByCurrentThread()) {
+            throw new IllegalStateException("account " + id + " changed without holding its lock");
+        }
+    }
+}
+```
+
+The omitted members are the constructors (a public one that creates a non-fair `ReentrantLock`, and a package-private one that accepts the lock, for tests), `id()`, `balanceCents()` (which reads under the lock) and the package-private `lock()`. `isHeldByCurrentThread()` is the check the `ReentrantLock` Javadoc itself recommends for "a method that should only be called while a lock is held"; it is meant for debugging and testing, and here it turns a forgotten lock into an exception instead of a silent race [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java). `InsufficientFundsException` is an unchecked domain exception that carries the account id, its balance and the amount requested.
+
+**Constraints.**
+- One `ReentrantLock` per account and no lock that covers all accounts: transfers between disjoint pairs must run in parallel. No `synchronized`, no `Thread.sleep`.
+- Account ids are unique and never change; amounts are positive `long` cents.
+- `transfer` waits as long as it takes but responds to interruption; `tryTransfer` waits at most `timeout` *in total* for both locks.
+- The classes follow STYLE-GUIDE §7.1: small methods, at most 4 injected dependencies, a named pattern instead of one long class.
+
+**Acceptance criteria.**
+- [ ] (1) `transfer` conserves the total and cannot deadlock: 8 threads making 10,000 random transfers each among 10 accounts, in every direction at once, finish within 10 s, every balance equals its opening balance plus what the transfers brought it, no lock is left held and `findDeadlockedThreads()` reports nothing, in each of 10 repetitions.
+- [ ] (2) A transfer to the same account moves nothing and takes that account's lock once (hold count 1, never 2), so it cannot wait for itself.
+- [ ] (3) While another thread holds either account's lock, `tryTransfer` with a 100 ms timeout returns `false` in at least 100 ms and less than 2 s, leaves both balances unchanged and holds no lock; once the lock is free, the same call succeeds.
+- [ ] (4) A thread waiting inside `transfer`, for its first lock or for its second, can be cancelled: interrupting it ends the call with `InterruptedException` within 2 s, nothing has moved, and it holds no lock.
+- [ ] (5) Insufficient funds throws `InsufficientFundsException` with the account id, balance and amount, whichever of the two accounts is locked first; nothing moves and both locks end up released (`isLocked()` is `false`). A deposit that would overflow the destination is refused the same way.
+- [ ] (6) A contrast test shows the naive version (lock `from`, then `to`) deadlocking when two threads transfer in opposite directions, every run: `ThreadMXBean.findDeadlockedThreads()` reports exactly those two threads, both `WAITING`, and interrupting them releases both locks with nothing moved.
+
+<details><summary>Hint 1</summary>
+
+Go back to the four conditions of [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection) and pick the one you can remove at no run-time cost. A transfer knows both its accounts before it takes any lock, and every account has a unique id: what does that let every thread agree on, whatever the direction of the money? Then look at the two degenerate pairs that rule needs an answer for: a transfer from an account to itself, and two different `Account` objects that claim the same id.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Count the exits of a transfer: it moves the money, it finds insufficient funds, it is interrupted while waiting for its first lock, it is interrupted (or times out) while holding the first and waiting for the second. Each must leave holding nothing. Two tools make that mechanical: an object that owns the locks taken and releases them in `close()`, so a try-with-resources block cannot forget one; and, for the timed version, a deadline computed once so the second `tryLock(time, unit)` only gets what is left of the budget. For criterion 6 the problem is the opposite: you want the deadlock to happen *every* time, so each thread must be held between its two acquisitions until the other has its first lock. Since the account accepts its lock in a constructor, the test can hand it a `ReentrantLock` that does exactly that.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Remove the circular wait with a global lock order by account id, and keep the code that takes and releases locks apart from the code that moves money. A `PairLocking` strategy takes the two locks and returns them in a `HeldLocks` holder; `AccountService` runs the money movement inside a try-with-resources block on that holder. The naive order is a second `PairLocking`, used only by the contrast test, so the same service can be run both ways (Strategy).
+
+1. **Order by id, whatever the direction.** `GlobalOrderLocking` locks the account with the lower id first. Every thread then asks for locks in increasing id order, so a thread waiting for a lock holds only lower-numbered ones, every arrow of the wait-for graph points up, and no cycle can close ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)). Two different accounts with the same id have no order, so they are refused with `IllegalArgumentException` before any lock is taken.
+2. **Waiting with the first lock held is safe here.** With a global order, a thread that holds the lower lock and waits for the higher one cannot be part of a cycle, so the second acquisition may block. That is the difference from [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s `tryMove`, which takes the locks in the caller's order and therefore must never wait while holding one.
+3. **Every wait is cancellable.** `lockBoth` uses `lockInterruptibly()` for both locks: if the thread "is interrupted while acquiring the lock", it gets `InterruptedException` and its interrupt status is cleared [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java). If that happens while it waits for the second lock, a `finally` guarded by a `both` flag releases the first before the exception leaves, so the method either returns with both locks held or throws holding none. `lock()` would ignore the interrupt, and a deadlock built on it lasts until the process ends ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)).
+4. **One budget for both locks.** `tryLockBoth` computes the deadline once. The first `tryLock(time, unit)` gets the whole timeout, the second gets `deadline - System.nanoTime()`; if that is zero or less, "the method will not wait at all" [Src: JDK 25, java.util.concurrent.locks.ReentrantLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java). On a failure the first lock is released and the result is empty. Unlike the untimed `tryLock()`, the timed form honors a fair lock's queue: "an available lock *will not* be acquired if any other threads are waiting for the lock" (same source), so a fair account lock would stay fair through `tryTransfer`.
+5. **The same account is locked once.** `from == to` takes one lock and returns a holder of one lock. The naive "lock `from`, then `to`" takes the same `ReentrantLock` twice: reentrancy only raises the hold count to 2, but with a non-reentrant lock (a `Semaphore(1)`, a `StampedLock` write lock, [§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)) that thread would wait for itself forever.
+6. **Release in reverse order, on every path.** `HeldLocks.close()` releases the second lock, then the first in a `finally`, so one failed `unlock()` cannot strand the other. `AccountService` never calls `unlock()` itself: try-with-resources calls `close()` however the block ends.
+7. **Check before changing.** With both locks held, `move` asks the destination whether the deposit fits (`Math.addExact` throws `ArithmeticException` on overflow) and lets `withdraw` check the funds; both checks happen before either balance changes, so a refused transfer moves nothing, and the exception leaves through `close()`.
+
+The strategy and the holder:
+
+```java
+package dev.interview.concurrency.m12.ex1;
+
+import java.time.Duration;
+import java.util.Optional;
+
+// Exercise 12.1: how a transfer takes the locks of its two accounts (a Strategy, so the deadlock-prone order and the
+// safe one can run the same AccountService). Both methods either return with every lock they took held, or throw or
+// return empty with none of them held.
+public interface PairLocking {
+
+    // Waits as long as it takes, but can be cancelled: an interrupt ends the wait with InterruptedException.
+    HeldLocks lockBoth(Account from, Account to) throws InterruptedException;
+
+    // Waits at most the timeout, in total, for both locks; empty when it could not take them in time.
+    Optional<HeldLocks> tryLockBoth(Account from, Account to, Duration timeout) throws InterruptedException;
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/PairLocking.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/PairLocking.java)</sub>
+
+```java
+package dev.interview.concurrency.m12.ex1;
+
+import java.util.concurrent.locks.Lock;
+
+// Exercise 12.1: the locks a PairLocking acquired, released by close() in the reverse order of acquisition, so a
+// try-with-resources block cannot forget one or release them in the wrong order. One lock when both accounts are the
+// same account. The holder is used by the thread that acquired the locks, and closed once.
+public final class HeldLocks implements AutoCloseable {
+
+    private final Lock first;
+    private final Lock second; // null when only one lock was taken
+
+    private HeldLocks(Lock first, Lock second) {
+        this.first = first;
+        this.second = second;
+    }
+
+    static HeldLocks of(Lock only) {
+        return new HeldLocks(only, null);
+    }
+
+    static HeldLocks of(Lock first, Lock second) {
+        return new HeldLocks(first, second);
+    }
+
+    @Override
+    public void close() {
+        try {
+            if (second != null) {
+                second.unlock();
+            }
+        } finally {
+            first.unlock();
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/HeldLocks.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/HeldLocks.java)</sub>
+
+The global order. `Ordered` is the one place that decides which lock comes first:
+
+```java
+package dev.interview.concurrency.m12.ex1;
+
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+
+import java.time.Duration;
+import java.util.Optional;
+import java.util.concurrent.locks.ReentrantLock;
+
+// Exercise 12.1's lock order: whatever the direction of the transfer, the account with the lower id is locked first.
+// Every thread climbs the same staircase, so no cycle of waiting threads can form (M12 §4), and a thread may wait for
+// its second lock while holding the first. A transfer to the same account takes that account's lock once.
+public final class GlobalOrderLocking implements PairLocking {
+
+    @Override
+    public HeldLocks lockBoth(Account from, Account to) throws InterruptedException {
+        if (from == to) {
+            from.lock().lockInterruptibly();
+            return HeldLocks.of(from.lock());
+        }
+        Ordered pair = Ordered.of(from, to);
+        pair.first().lockInterruptibly();
+        boolean both = false;
+        try {
+            pair.second().lockInterruptibly();
+            both = true;
+        } finally {
+            if (!both) {
+                pair.first().unlock(); // interrupted while waiting for the second: leave holding nothing
+            }
+        }
+        return HeldLocks.of(pair.first(), pair.second());
+    }
+
+    @Override
+    public Optional<HeldLocks> tryLockBoth(Account from, Account to, Duration timeout) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        if (from == to) {
+            return from.lock().tryLock(timeout.toNanos(), NANOSECONDS)
+                    ? Optional.of(HeldLocks.of(from.lock()))
+                    : Optional.empty();
+        }
+        Ordered pair = Ordered.of(from, to);
+        if (!pair.first().tryLock(timeout.toNanos(), NANOSECONDS)) {
+            return Optional.empty();
+        }
+        boolean both = false;
+        try {
+            // What is left of the budget; zero or less means "do not wait at all".
+            both = pair.second().tryLock(deadline - System.nanoTime(), NANOSECONDS);
+        } finally {
+            if (!both) {
+                pair.first().unlock();
+            }
+        }
+        return both ? Optional.of(HeldLocks.of(pair.first(), pair.second())) : Optional.empty();
+    }
+
+    // The two locks of a transfer between different accounts, lower id first.
+    private record Ordered(ReentrantLock first, ReentrantLock second) {
+
+        static Ordered of(Account a, Account b) {
+            if (a.id() == b.id()) {
+                throw new IllegalArgumentException("two accounts share id " + a.id() + ": no lock order between them");
+            }
+            return a.id() < b.id() ? new Ordered(a.lock(), b.lock()) : new Ordered(b.lock(), a.lock());
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/GlobalOrderLocking.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/GlobalOrderLocking.java)</sub>
+
+The service, which knows nothing about lock order:
+
+```java
+package dev.interview.concurrency.m12.ex1;
+
+import java.time.Duration;
+import java.util.Optional;
+
+// Exercise 12.1's solution: moves money between two accounts while holding both accounts' locks, so no other
+// transfer can see or change either balance halfway. How the locks are taken is the PairLocking's job (a Strategy);
+// with GlobalOrderLocking no set of concurrent transfers can deadlock. Every exit, normal or exceptional, releases
+// both locks through the try-with-resources block.
+public final class AccountService {
+
+    private final PairLocking locking;
+
+    public AccountService(PairLocking locking) {
+        this.locking = locking;
+    }
+
+    // Waits for both locks as long as it takes; an interrupt ends the wait with InterruptedException, nothing moved.
+    public void transfer(Account from, Account to, long amountCents) throws InterruptedException {
+        requirePositive(amountCents);
+        try (HeldLocks held = locking.lockBoth(from, to)) {
+            move(from, to, amountCents);
+        }
+    }
+
+    // false when both locks could not be taken within the timeout; nothing has moved then.
+    public boolean tryTransfer(Account from, Account to, long amountCents, Duration timeout)
+            throws InterruptedException {
+        requirePositive(amountCents);
+        Optional<HeldLocks> locks = locking.tryLockBoth(from, to, timeout);
+        if (locks.isEmpty()) {
+            return false;
+        }
+        try (HeldLocks held = locks.get()) {
+            move(from, to, amountCents);
+        }
+        return true;
+    }
+
+    // Called with both locks held. Both checks run before anything changes, so an InsufficientFundsException (or an
+    // overflow of the destination) leaves both balances as they were. A transfer to the same account moves nothing.
+    private static void move(Account from, Account to, long amountCents) {
+        if (from == to) {
+            return;
+        }
+        to.requireRoomFor(amountCents);
+        from.withdraw(amountCents);
+        to.deposit(amountCents);
+    }
+
+    private static void requirePositive(long amountCents) {
+        if (amountCents <= 0) {
+            throw new IllegalArgumentException("amount must be positive: " + amountCents);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/AccountService.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex1/AccountService.java)</sub>
+
+The contrast of criterion 6 needs the deadlock to form on every run. `NaiveLocking` (test side) locks `from` and then `to`. Each account gets an `AligningLock`, a `ReentrantLock` whose first `lockInterruptibly()` waits at a shared `CyclicBarrier` *after* acquiring, so each thread holds its first lock before either asks for its second, the timing that production needs bad luck for:
+
+```java
+package dev.interview.concurrency.m12.ex1;
+
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+
+import dev.interview.concurrency.m12.support.Threads;
+import java.io.Serial;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
+
+// Test side: a ReentrantLock that, the first time it is acquired through lockInterruptibly, waits at a shared barrier
+// until the other AligningLock has been acquired too. Two opposite naive transfers then each hold one lock before
+// either asks for its second, so the deadlock forms on every run instead of by bad luck (M12 §4).
+final class AligningLock extends ReentrantLock {
+
+    @Serial
+    private static final long serialVersionUID = 1L;
+
+    private final transient CyclicBarrier bothHoldOne;
+    private final AtomicBoolean aligned = new AtomicBoolean();
+
+    AligningLock(CyclicBarrier bothHoldOne) {
+        this.bothHoldOne = bothHoldOne;
+    }
+
+    @Override
+    public void lockInterruptibly() throws InterruptedException {
+        super.lockInterruptibly();
+        if (aligned.compareAndSet(false, true)) {
+            waitForTheOther();
+        }
+    }
+
+    // Holding this lock, waits for the other thread to hold its own; on any failure leaves holding nothing.
+    private void waitForTheOther() throws InterruptedException {
+        try {
+            bothHoldOne.await(Threads.DEFAULT_BOUND.toNanos(), NANOSECONDS);
+        } catch (BrokenBarrierException | TimeoutException e) {
+            unlock();
+            throw new IllegalStateException("the other lock was never taken", e);
+        } catch (InterruptedException e) {
+            unlock();
+            throw e;
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AligningLock.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AligningLock.java)</sub>
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java
+    @Test
+    @DisplayName("Ex12.1 · (6) the naive order deadlocks two opposite transfers; ThreadMXBean finds the cycle and"
+            + " interrupting both threads releases it")
+    void naiveOrderDeadlocks() throws InterruptedException {
+        CyclicBarrier bothHoldOne = new CyclicBarrier(2);
+        Account a = new Account(1, 5_000, new AligningLock(bothHoldOne));
+        Account b = new Account(2, 5_000, new AligningLock(bothHoldOne));
+        AccountService naive = new AccountService(new NaiveLocking());
+        AtomicReference<Throwable> endedAtoB = new AtomicReference<>();
+        AtomicReference<Throwable> endedBtoA = new AtomicReference<>();
+        Thread aToB = Threads.startDaemon("a-to-b", () -> transferCatching(naive, a, b, endedAtoB));
+        Thread bToA = Threads.startDaemon("b-to-a", () -> transferCatching(naive, b, a, endedBtoA));
+        try {
+            long[] cycle = awaitCycle();
+            assertThat(cycle).containsExactlyInAnyOrder(aToB.threadId(), bToA.threadId());
+            assertThat(aToB.getState()).isEqualTo(Thread.State.WAITING);
+            assertThat(bToA.getState()).isEqualTo(Thread.State.WAITING);
+        } finally {
+            aToB.interrupt(); // lockInterruptibly is the way out of the cycle
+            bToA.interrupt();
+        }
+        Threads.joinAll(BOUND, aToB, bToA);
+        assertThat(endedAtoB.get()).isInstanceOf(InterruptedException.class);
+        assertThat(endedBtoA.get()).isInstanceOf(InterruptedException.class);
+        assertThat(a.lock().isLocked()).isFalse();
+        assertThat(b.lock().isLocked()).isFalse();
+        assertThat(a.balanceCents()).isEqualTo(5_000);
+        assertThat(b.balanceCents()).isEqualTo(5_000);
+        assertThat(THREADS.findDeadlockedThreads()).isNull();
+    }
+```
+
+`findDeadlockedThreads()` finds the cycle because `ReentrantLock` is an ownable synchronizer: its AQS records the exclusive owner, which the JVM can follow from each waiting thread to the next ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer); [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html)). The subclass changes when the thread waits at the barrier, not how the lock is owned.
+
+**How each criterion is met.**
+- (1) `randomTransfersConserveTheTotal` (10 repetitions) releases 8 threads through one barrier ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)); each makes 10,000 transfers between random accounts, sometimes the same one, of 1 to 100 cents, and records every delta in an `AtomicLongArray`. The opening balance is 10,000,000 cents, more than can ever leave one account, so no transfer is refused. `Threads.runConcurrently` fails the test if any thread is still alive after 10 s; then every balance must equal its opening balance plus its delta, the total must equal 10 × 10,000,000, no lock may be held and `findDeadlockedThreads()` must return `null` [Lab: AccountServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java).
+- (2) `selfTransferTakesTheLockOnce` asserts a hold count of 1 inside `lockBoth(a, a)` and an unlocked account after `close()`; `transfer(a, a, …)` and `tryTransfer(a, a, …)` leave the balance at 5,000 and the lock free. The same test shows the contrast: `NaiveLocking.lockBoth(a, a)` reaches a hold count of 2 [Lab: AccountServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java).
+- (3) `tryTransferGivesUpWithinItsBound` runs twice, with a holder thread on the source and then on the destination. `tryTransfer(…, 100 ms)` returns `false` after at least 100 ms and less than 2 s, the other account's lock is free (when the holder has the destination, the source's lock was taken and given back), both balances are 5,000, and after the holder releases, the same call returns `true` and moves the money [Lab: AccountServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java).
+- (4) `waitingTransferCanBeCancelled` runs twice: the holder owns the lower-id account (the transferrer waits for its first lock, holding nothing) or the higher-id one (it holds the first and waits for the second). The test waits, with a bound, until the transferrer is `WAITING` and queued on the held lock, interrupts it, and asserts it ended with `InterruptedException` within 2 s, that the other lock is free, and after the holder releases that both locks are free and both balances unchanged. The transfer runs from the higher id to the lower, to show the order does not follow the direction [Lab: AccountServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java).
+- (5) `insufficientFundsMovesNothing` asserts the exception's account id, balance and amount for a transfer whose source is locked first, and the exact message `account 2 holds 300 cents, 301 requested` for a `tryTransfer` whose source is locked second; balances 500 and 300 and both locks free afterwards. `overflowingDepositMovesNothing` sends 1 cent to an account at `Long.MAX_VALUE`: `ArithmeticException`, the source still at 500, both locks free [Lab: AccountServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java).
+- (6) `naiveOrderDeadlocks` (above) asserts that the cycle contains exactly the two transfer threads, both `WAITING`; after the interrupts, both calls ended with `InterruptedException`, both locks are free, both balances are 5,000 and `findDeadlockedThreads()` returns `null` [Lab: AccountServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java).
+
+The class (18 test runs with the repetitions and parameters) was green in 3 of 3 runs (2026-12-26, JDK 25.0.5.1, linux-x64 container).
+
+**Alternative approach:** remove hold-and-wait instead of the circular wait, the way [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s `tryMove` does: take the source with the untimed `tryLock()`, then the destination, and if either fails release everything, back off for a random time and retry until a budget runs out. It needs no order at all, so it works when the locks are discovered while running or belong to code you cannot change. **Trade-offs:** the ordered version never retries and never wastes work, but every path in the code base must use the one method that knows the order; the back-off version works without an order but turns contention into retries, can livelock if the back-off is not random, and makes every caller handle "did not get the locks" even when nothing was wrong. A single service-wide lock is the third option: it cannot deadlock and is the simplest to get right, at the price of running one transfer at a time per JVM.
+
+**Interviewer follow-ups.**
+- *"Now each transfer also credits a fee to one shared fee account."* Sort all the locks of a transfer by id and take them in that order; `HeldLocks` becomes a list released in reverse. The new problem is not deadlock but contention: every transfer now queues on the fee account's lock, which turns parallel transfers back into a single line ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s lock convoy). Keep the fee out of the lock: add it to a `LongAdder` and settle it to the account in batches ([§7](#7-contention-longadder-striping-and-false-sharing-contended)).
+- *"Why not order by `System.identityHashCode` and skip the ids?"* Identity hashes are not unique, so two accounts can tie and then have no order; the fix [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection) gives is a tie-breaker lock taken first only on a tie. A real, unique key is simpler and costs nothing ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)).
+- *"We run three pods and the balances live in PostgreSQL."* These locks exist only inside one JVM, so they protect nothing across pods. Move the guarantee to the database: one transaction that locks both rows with `SELECT … FOR UPDATE` in id order (the same ordering argument, applied to row locks), or an optimistic version column with retries. PostgreSQL, unlike the JVM, detects a deadlock and aborts one transaction, which the application retries ([17 §10](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks); [24](24-jpa-performance-and-locking.md)).
+- *"Would the naive version deadlock on virtual threads too, and would the test still see it?"* The cycle forms the same way: two threads, each holding one lock and waiting for the other, whatever kind of thread they are. Detection is what changes: `findDeadlockedThreads()` states that cycles that include virtual threads are not found [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html), so the evidence moves to a thread dump of the virtual threads' stacks ([14](14-concurrency-virtual-threads.md)). The prevention, the global order, does not depend on the kind of thread.
+
+**Tests:** [AccountServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java) (criteria 1 to 6), with the test-side contrast [NaiveLocking](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/NaiveLocking.java) and [AligningLock](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AligningLock.java).
+
+</details>
 <!-- /TASK: EX-M12-01 -->
 
 <!-- TASK: EX-M12-02 -->
