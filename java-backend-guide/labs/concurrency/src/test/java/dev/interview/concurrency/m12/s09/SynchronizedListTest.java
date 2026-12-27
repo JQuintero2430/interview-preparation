@@ -102,6 +102,22 @@ class SynchronizedListTest {
         assertThat(shared).hasSize(20_000);
     }
 
+    @Test
+    @DisplayName("M12 §9 · holding the list's lock does not stop the loop body itself: a reentrant add throws CME")
+    void reentrantAddInsideTheLockedLoop() {
+        assertThatThrownBy(() -> {
+                    synchronized (list) { // the monitor is reentrant, so the same thread may still add
+                        for (Integer value : list) {
+                            if (value == 1) {
+                                list.add(4); // a listener that subscribes during dispatch
+                            }
+                        }
+                    }
+                })
+                .isInstanceOf(ConcurrentModificationException.class);
+        assertThat(list).containsExactly(1, 2, 3, 4);
+    }
+
     private static void awaitQuietly(CountDownLatch latch) {
         try {
             latch.await();

@@ -3,6 +3,7 @@ package dev.interview.concurrency.m12.s08;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -68,5 +69,27 @@ class RecursiveUpdateTest {
 
         assertThat(result).isEqualTo(3);
         assertThat(map).containsEntry(a, 3).containsEntry(b, 2);
+    }
+
+    @Test
+    @DisplayName("M12 §8 · a nested merge or compute of a key that is present is not detected: the outer result wins")
+    void nestedUpdateOfAPresentKeyIsLost() {
+        ConcurrentHashMap<String, Integer> merged = new ConcurrentHashMap<>();
+        merged.put("a", 0);
+        Integer outer = merged.merge("a", 1, (old, given) -> {
+            merged.merge("a", 10, Integer::sum); // the inner update runs and stores 10
+            return old + given;
+        });
+        // No exception: the outer function's result (0 + 1) overwrites the inner update.
+        assertThat(outer).isEqualTo(1);
+        assertThat(merged).containsExactly(Map.entry("a", 1));
+
+        ConcurrentHashMap<String, Integer> computed = new ConcurrentHashMap<>();
+        computed.put("b", 0);
+        computed.compute("b", (k, v) -> {
+            computed.compute("b", (k2, v2) -> 5);
+            return 1;
+        });
+        assertThat(computed).containsExactly(Map.entry("b", 1));
     }
 }
