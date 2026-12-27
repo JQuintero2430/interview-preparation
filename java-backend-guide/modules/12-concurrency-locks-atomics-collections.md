@@ -6473,6 +6473,466 @@ The class (82 test runs with the repetitions) was green in 3 of 3 runs (2026-12-
 <!-- TASK: EX-M12-04 -->
 <a id="ex12-4"></a>
 ### Exercise 12.4 · An ingest pipeline with back-pressure and a clean shutdown
+
+**Problem.** A search service keeps a product index up to date. Change events reach it from three places: an HTTP endpoint the catalog team calls, a nightly bulk import and a message listener. Writing one document to the index takes a few milliseconds, and seconds while the index is busy merging. The team wants the three sources to hand events to K indexer threads through an in-memory pipeline, and three past incidents set the rules. Memory must stay bounded when the index is slow: [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s log shipper died of an unbounded queue. An event the pipeline accepted must never vanish: it is indexed, or reported to a dead-letter store, or handed back at shutdown so that its source can deliver it again (the listener does not acknowledge it, the import resumes from its checkpoint). And a deploy must stop the pipeline within the platform's grace period, even when the index hangs. [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s `PoisonPillWorkers` and [Q12.27](#q12-27) built the graceful half and left the rest out on purpose: refusing items after shutdown, stopping at once by interruption, and handing back what was left. Write `Pipeline<T>`, with P producer threads (the callers), one bounded queue of capacity C and K consumer threads, and the lifecycle of an `ExecutorService`: `submit`, `offer` with a timeout, `shutdown`, `shutdownNow`, `awaitTermination`.
+
+The work and the failure path are given as functional interfaces, so tests can make a handler fast, failing, or held on a latch:
+
+```java
+package dev.interview.concurrency.m12.ex4;
+
+// Exercise 12.4: what a consumer thread does with one item, such as writing a document to a search index. It runs on
+// one of the pipeline's consumer threads. An exception fails only this item: the pipeline counts it, hands it to the
+// FailureReporter and takes the next item. During shutdownNow the consumer is interrupted, so a handler that waits
+// should let InterruptedException out (or restore the interrupt status).
+@FunctionalInterface
+public interface ItemHandler<T> {
+
+    void handle(T item) throws Exception;
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/ItemHandler.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/ItemHandler.java)</sub>
+
+```java
+package dev.interview.concurrency.m12.ex4;
+
+// Exercise 12.4: where an item goes when its handler threw, such as a dead-letter table or a retry topic. Called on
+// the consumer thread that failed the item, so it should be quick; if it throws, the consumer ignores that and lives
+// on.
+@FunctionalInterface
+public interface FailureReporter<T> {
+
+    void report(T item, Exception cause);
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/FailureReporter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/FailureReporter.java)</sub>
+
+**Constraints.**
+- `java.util.concurrent` and its locks only: no `ExecutorService` (this exercise builds what one hides; [13](13-concurrency-executors-and-completablefuture.md) does the same with a pool), no `synchronized`, no `Thread.sleep`.
+- The pipeline starts its K consumers itself, as platform daemon threads named `<name>-consumer-<i>`, so a thread dump shows whose they are.
+- `submit` waits for space and `offer(item, timeout)` waits at most its timeout; after shutdown neither accepts. `shutdown` and `shutdownNow` do not wait for the consumers; `awaitTermination(timeout)` does. These are `ExecutorService`'s meanings ([Q12.27](#q12-27)).
+- Handler and reporter come in through a static factory; the classes follow STYLE-GUIDE §7.1: small methods, at most 4 injected dependencies, a named pattern instead of one long class.
+
+**Acceptance criteria.**
+- [ ] (1) 4 producers putting 2,500 items each through a capacity of 16 to 3 consumers: every item is handled exactly once (the handled items, sorted, equal the produced ones) and the metrics read 10,000 accepted and 10,000 processed, in each of 20 repetitions.
+- [ ] (2) Back-pressure: with the only consumer held on an item, 4 more items fill a capacity of 4 without waiting, and 3 more producers then wait (`WAITING`, seen with `ThreadStates`) while exactly 4 items are queued; they finish once the consumer continues. On the full pipeline, `offer(item, 100 ms)` returns `false` after at least 100 ms and within 2 s, leaves the queue as it was and counts one rejection.
+- [ ] (3) `shutdown()` refuses new items at once (`submit` throws `PipelineClosedException`, `offer` returns `false`), including a producer that was already waiting for space; the consumers handle every queued item and then each ends on its own stop message; `awaitTermination(5 s)` reports `true` and no consumer thread is alive. With 4 producers submitting as fast as they can while `shutdown` runs, every accepted item is handled exactly once and each producer is refused exactly once (20 repetitions). A graceful `stop(grace)` that finishes in time returns nothing.
+- [ ] (4) `shutdownNow()` interrupts the consumers and returns the queued items no consumer took, in queue order; the items that were being handled are reported as failed with an `InterruptedException`; a producer waiting for space is refused; a handler that swallows the interrupt still lets its consumer end; `awaitTermination(5 s)` reports `true` and no consumer is alive. Called while 4 producers are submitting, handled + failed + returned equals accepted, as multisets (20 repetitions). `stop(grace)` whose grace runs out falls back to `shutdownNow` and returns the leftovers.
+- [ ] (5) A handler that throws fails only its item: the item and its exception go to the `FailureReporter` and to the failure count, and the consumer goes on with the next item, even when the reporter itself throws. With 1,000 items and every tenth failing across 3 consumers, 900 are handled and 100 reported (20 repetitions).
+- [ ] (6) `awaitStarted(timeout)` returns `true` once all K consumers run, so a producer can start without sleeping, and each consumer is then `WAITING`, parked on the queue's condition ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)). The written answer compares poison pills with interruption.
+
+<details><summary>Hint 1</summary>
+
+Start with `shutdown` and ask two questions about the stop messages. Where do they go when the queue is full? A `put` of a stop would wait for a free slot, and if the consumers are stuck in a slow handler, `shutdown` would hang with them. And can an item ever land *behind* a stop? A producer that checked "still open?" a moment before `shutdown` ran, and enqueues a moment after, puts its item behind every stop, where no consumer will ever take it. Both problems go away if closing never has to wait for space, and if "check that the pipeline is open, then enqueue" can never interleave with "close, then enqueue the stops". [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) has a class that can keep some of the queue's slots in reserve.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+For `shutdownNow`, list every thread that may be waiting at that moment and what would wake it: a consumer parked in `take`, a consumer inside a slow handler (which may or may not answer an interrupt), and a producer waiting for space that no consumer will ever free again. Each needs its own wake-up: an interrupt, a flag the consumer reads before it takes again, and space given back when the queue is drained ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)).
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Two classes, one job each. `Inbox<T>` is where accepted items wait: the queue, the admission rule and the back-pressure. `Pipeline<T>` is who handles them and how they stop: the consumer threads, the lifecycle and the metrics. `Pipeline` is a Facade with the lifecycle of an `ExecutorService`, and the handler and the reporter are Strategies. The steps:
+
+1. **Bound the items, and keep room for the stops.** The queue is an `ArrayBlockingQueue` of C + K slots, and a `Semaphore` of C permits hands out the first C of them. A producer acquires a permit before it enqueues an item, and a consumer's `take` of an item releases one, so at most C items are ever queued and K slots always stay free for the K stop messages. `submit` therefore waits in `acquire` ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)), and `offer` in `tryAcquire(timeout)`, which returns `false` "if the waiting time elapsed before a permit was acquired"; a permit may be released by a thread that did not acquire it ("There is no requirement that a thread that releases a permit must have acquired that permit"), which is what lets the consumer give the producer's permit back [Src: JDK 25, java.util.concurrent.Semaphore](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Semaphore.java). The enqueue itself is `add`, which on `ArrayBlockingQueue` is an `offer` that takes the lock with `lock()` and returns at once, never waiting for space [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java); the permit guarantees that a slot is free, so the `add` cannot fail. Why not simply `put` into a queue of C? Because then the stops would need a free slot too, and `shutdown` would wait for one, behind a consumer that may be stuck.
+2. **Make admission and closing exclusive.** A `ReentrantLock` guards two short actions ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)): "if open, add the item" and "set closed, add K stops". Neither waits while it holds the lock, because by step 1 neither `add` can find the queue full. So every item that is ever enqueued is ahead of every stop, and since the queue is FIFO, each consumer takes every item it will ever get before it takes its stop. A producer that got its permit while the pipeline was open but reaches the lock after `close` gives the permit back and is refused. The `open` flag is `volatile` and written only under the lock, so `put` and `offer` can refuse at once, without locking, once the pipeline is closed ([11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity)).
+3. **Consume until a stop, a flag or an interrupt.** Each consumer first counts down the `started` latch, which `awaitStarted` waits on: actions before `countDown()` happen-before the return from the matching `await()` [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java). Then it loops `while (!stopping && inbox.take() instanceof Work<T>(T item))`: a record pattern unpacks an item, and anything else, a `Stop`, ends the loop. An idle consumer is parked in `take`, which is `lockInterruptibly()` and `notEmpty.await()` [Src: JDK 25, java.util.concurrent.ArrayBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ArrayBlockingQueue.java), so it is `WAITING` on a condition of the queue's lock ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)) and an interrupt ends the wait with `InterruptedException`.
+4. **Fail one item, never the consumer.** `process` catches `Exception` from the handler, counts the failure and hands the item and the exception to the reporter, whose own exceptions are caught too, so a broken dead-letter store cannot kill the consumer either. An `InterruptedException` from the handler also restores the interrupt status ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)), so the next `take` ends the consumer at once.
+5. **`shutdown` closes; `shutdownNow` closes, flags, interrupts and drains.** `shutdown` is step 2's `close`: from then on the consumers work through what is queued and end on their stops. `shutdownNow` closes too, sets the `volatile` `stopping` flag, interrupts every consumer, and calls `drainItems`, which moves everything still queued out with `drainTo`, keeps the items in queue order, drops the stops, and releases one permit per item it removed. Each waiting thread gets its wake-up: a consumer parked in `take` gets an `InterruptedException`; a consumer inside a handler that waits interruptibly fails that item with the `InterruptedException` (step 4) and ends at the next `take`; a consumer whose handler swallowed the interrupt sees `stopping` before it takes again, which is why the flag is set *before* the interrupts; and a producer waiting in `acquire` gets one of the released permits, reaches the lock, finds the pipeline closed and is refused.
+6. **Wait with one deadline, and fall back.** `awaitTermination` joins each consumer with what is left of one shared deadline and uses the result of `join(Duration)`, which is "`true` if the thread has terminated" (Java 19) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). `stop(grace)` is the shutdown a deploy needs: `shutdown`, then `awaitTermination(grace)`, then `shutdownNow` if the consumers are still running, returning what that handed back.
+
+The inbox:
+
+```java
+package dev.interview.concurrency.m12.ex4;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+
+// Exercise 12.4: where accepted items wait for a consumer. The queue has capacity + consumers slots, and a Semaphore
+// hands out only the first capacity of them, one per item: a producer waits for a permit (the back-pressure), and the
+// last consumers slots stay free for the stop messages, so close() never waits. A short lock makes "check that the
+// inbox is open, then enqueue an item" and "close, then enqueue the stops" exclusive, so no item can ever land behind
+// a stop; nothing blocks while it is held. A consumer's take releases the item's permit.
+final class Inbox<T> {
+
+    sealed interface Message<T> permits Work, Stop {}
+
+    record Work<T>(T item) implements Message<T> {}
+
+    record Stop<T>() implements Message<T> {}
+
+    enum Admission {
+        ACCEPTED,
+        FULL,
+        CLOSED
+    }
+
+    private final BlockingQueue<Message<T>> queue;
+    private final Semaphore freeSlots;
+    private final ReentrantLock admission = new ReentrantLock();
+    private final int stops;
+    private volatile boolean open = true; // written only while holding admission
+
+    Inbox(int capacity, int consumers) {
+        this.queue = new ArrayBlockingQueue<>(capacity + consumers);
+        this.freeSlots = new Semaphore(capacity);
+        this.stops = consumers;
+    }
+
+    // Waits for a free slot. A producer that is still waiting when the inbox closes gets CLOSED once a slot frees up:
+    // consumers free slots as they drain, and drainItems frees the slots of everything it removes.
+    Admission put(T item) throws InterruptedException {
+        if (!open) {
+            return Admission.CLOSED;
+        }
+        freeSlots.acquire();
+        return enqueue(item);
+    }
+
+    Admission offer(T item, Duration timeout) throws InterruptedException {
+        if (!open) {
+            return Admission.CLOSED;
+        }
+        if (!freeSlots.tryAcquire(timeout.toNanos(), TimeUnit.NANOSECONDS)) {
+            return Admission.FULL;
+        }
+        return enqueue(item);
+    }
+
+    Message<T> take() throws InterruptedException {
+        Message<T> message = queue.take();
+        if (message instanceof Work) {
+            freeSlots.release();
+        }
+        return message;
+    }
+
+    // Enqueues one stop per consumer behind every accepted item. Returns false if the inbox was already closed.
+    boolean close() {
+        admission.lock();
+        try {
+            if (!open) {
+                return false;
+            }
+            open = false;
+            for (int i = 0; i < stops; i++) {
+                queue.add(new Stop<>()); // one of the reserved slots: never full
+            }
+            return true;
+        } finally {
+            admission.unlock();
+        }
+    }
+
+    // Removes everything still queued, without waiting, and returns the items in queue order; the stops are dropped.
+    List<T> drainItems() {
+        List<Message<T>> drained = new ArrayList<>();
+        queue.drainTo(drained);
+        List<T> items = new ArrayList<>(drained.size());
+        for (Message<T> message : drained) {
+            if (message instanceof Work<T>(T item)) {
+                items.add(item);
+            }
+        }
+        freeSlots.release(items.size()); // wakes producers still waiting for a slot, so they see CLOSED
+        return items;
+    }
+
+    boolean isOpen() {
+        return open;
+    }
+
+    // Messages waiting in the queue: the accepted items not yet taken, plus the stops after close.
+    int size() {
+        return queue.size();
+    }
+
+    private Admission enqueue(T item) {
+        admission.lock();
+        try {
+            if (!open) {
+                freeSlots.release(); // closed while this producer waited: give the slot back
+                return Admission.CLOSED;
+            }
+            queue.add(new Work<>(item)); // this producer holds a permit, so a work slot is free
+            return Admission.ACCEPTED;
+        } finally {
+            admission.unlock();
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/Inbox.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/Inbox.java)</sub>
+
+The pipeline:
+
+```java
+package dev.interview.concurrency.m12.ex4;
+
+import dev.interview.concurrency.m12.ex4.Inbox.Admission;
+import dev.interview.concurrency.m12.ex4.Inbox.Work;
+import java.time.Duration;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
+
+// Exercise 12.4's solution: P producers hand items to K consumer threads through a bounded Inbox. submit waits for
+// space (back-pressure) and offer waits at most its timeout. shutdown stops accepting and queues one stop per consumer
+// behind the accepted items, so every accepted item is handled before the consumers end; shutdownNow stops accepting,
+// interrupts the consumers and returns the items that no consumer took. A handler that throws fails only its item.
+// The lifecycle mirrors ExecutorService (shutdown, shutdownNow, awaitTermination), with the queue and the consumers
+// visible instead of hidden in a pool.
+public final class Pipeline<T> {
+
+    private final PipelineSpec spec;
+    private final Inbox<T> inbox;
+    private final ItemHandler<? super T> handler;
+    private final FailureReporter<? super T> reporter;
+    private final PipelineMetrics metrics = new PipelineMetrics();
+    private final CountDownLatch started;
+    private final List<Thread> consumers;
+    private volatile boolean stopping; // set by shutdownNow: consumers end without taking more
+
+    private Pipeline(PipelineSpec spec, ItemHandler<? super T> handler, FailureReporter<? super T> reporter) {
+        this.spec = spec;
+        this.inbox = new Inbox<>(spec.capacity(), spec.consumers());
+        this.handler = Objects.requireNonNull(handler, "handler");
+        this.reporter = Objects.requireNonNull(reporter, "reporter");
+        this.started = new CountDownLatch(spec.consumers());
+        this.consumers = IntStream.range(0, spec.consumers())
+                .mapToObj(i -> Thread.ofPlatform()
+                        .name(spec.name() + "-consumer-" + i)
+                        .daemon()
+                        .unstarted(this::consume))
+                .toList();
+    }
+
+    // Builds the pipeline, then starts its consumers: no thread starts inside the constructor, so none can see a
+    // partly constructed pipeline.
+    public static <T> Pipeline<T> start(
+            PipelineSpec spec, ItemHandler<? super T> handler, FailureReporter<? super T> reporter) {
+        Pipeline<T> pipeline = new Pipeline<>(spec, handler, reporter);
+        pipeline.consumers.forEach(Thread::start);
+        return pipeline;
+    }
+
+    // Waits while the inbox is full. PipelineClosedException: the pipeline was shut down before or during the wait,
+    // and the item was not accepted.
+    public void submit(T item) throws InterruptedException {
+        if (!admitted(inbox.put(item))) {
+            throw new PipelineClosedException(spec.name());
+        }
+    }
+
+    // Waits at most timeout for space. false: not accepted, because the inbox stayed full or the pipeline is shut down.
+    public boolean offer(T item, Duration timeout) throws InterruptedException {
+        return admitted(inbox.offer(item, timeout));
+    }
+
+    // true once every consumer thread is running, so a caller can start producing without sleeping first.
+    public boolean awaitStarted(Duration timeout) throws InterruptedException {
+        return started.await(timeout.toNanos(), TimeUnit.NANOSECONDS);
+    }
+
+    // Stops accepting; the consumers handle every accepted item, then each ends on its stop. Does not wait.
+    public void shutdown() {
+        inbox.close();
+    }
+
+    // Stops accepting, interrupts the consumers and returns the accepted items no consumer had taken, in queue order.
+    // An item a consumer was handling at that moment is processed or, if its handler fails, reported as failed.
+    public List<T> shutdownNow() {
+        inbox.close();
+        stopping = true;
+        consumers.forEach(Thread::interrupt);
+        return inbox.drainItems();
+    }
+
+    // Graceful first, then immediate: shutdown, wait up to grace for the consumers, and if they are still running,
+    // shutdownNow. Returns what shutdownNow handed back, or an empty list if the graceful path finished.
+    public List<T> stop(Duration grace) throws InterruptedException {
+        shutdown();
+        return awaitTermination(grace) ? List.of() : shutdownNow();
+    }
+
+    // true if every consumer thread has ended within the timeout, which is shared by all of them.
+    public boolean awaitTermination(Duration timeout) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        boolean allEnded = true;
+        for (Thread consumer : consumers) {
+            allEnded &= consumer.join(Duration.ofNanos(Math.max(0, deadline - System.nanoTime())));
+        }
+        return allEnded;
+    }
+
+    public boolean isShutdown() {
+        return !inbox.isOpen();
+    }
+
+    // Accepted items waiting for a consumer (plus one stop per consumer still queued after shutdown).
+    public int queued() {
+        return inbox.size();
+    }
+
+    public PipelineMetrics.Snapshot metrics() {
+        return metrics.snapshot();
+    }
+
+    private boolean admitted(Admission admission) {
+        if (admission == Admission.ACCEPTED) {
+            metrics.accepted();
+            return true;
+        }
+        metrics.rejected();
+        return false;
+    }
+
+    private void consume() {
+        started.countDown();
+        try {
+            while (!stopping && inbox.take() instanceof Work<T>(T item)) {
+                process(item);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt(); // shutdownNow: end now; shutdownNow drains what is left
+        }
+    }
+
+    private void process(T item) {
+        try {
+            handler.handle(item);
+            metrics.processed();
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt(); // keep it, so the next take ends this consumer
+            }
+            metrics.failed();
+            report(item, e);
+        }
+    }
+
+    private void report(T item, Exception cause) {
+        try {
+            reporter.report(item, cause);
+        } catch (RuntimeException reporterFailed) {
+            // The failure is still counted; a reporter that throws must not end the consumer as well.
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/Pipeline.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/Pipeline.java)</sub>
+
+`PipelineSpec` is a record of the name, the capacity and the consumer count that rejects values below 1; `PipelineMetrics` holds four `LongAdder`s (accepted, rejected, processed, failed) behind a `Snapshot` record, the counters of [§7](#7-contention-longadder-striping-and-false-sharing-contended); `PipelineClosedException` extends `IllegalStateException` with the message `<name> is shut down and accepts no more items` [Lab: m12/ex4](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/).
+
+Criterion 3's race test runs four producers that submit as fast as they can, calls `shutdown` once 200 items are in, and then checks that what the consumers handled is exactly what the producers were told was accepted:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java
+    @RepeatedTest(20)
+    @DisplayName("Ex12.4 · (3) producers racing shutdown: every accepted item is handled once, the rest are refused")
+    void producersRacingShutdown() throws InterruptedException {
+        Pipeline<Integer> pipeline = Pipeline.start(new PipelineSpec(name, 8, 3), handled::add, this::record);
+        CountDownLatch someAccepted = new CountDownLatch(200);
+        List<Producer> producers = IntStream.range(0, 4)
+                .mapToObj(p -> Producer.start("producer-" + p, accepted -> {
+                    for (int n = p * 1_000_000; ; n++) {
+                        pipeline.submit(n); // until PipelineClosedException
+                        accepted.add(n);
+                        someAccepted.countDown();
+                    }
+                }))
+                .toList();
+        assertThat(someAccepted.await(BOUND.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+
+        pipeline.shutdown();
+
+        List<Integer> accepted = new ArrayList<>();
+        for (Producer producer : producers) {
+            Producer.Outcome outcome = producer.join(BOUND);
+            assertThat(outcome.failure()).isInstanceOf(PipelineClosedException.class);
+            accepted.addAll(outcome.accepted());
+        }
+        assertThat(pipeline.awaitTermination(BOUND)).isTrue();
+        assertThat(sorted(handled)).isEqualTo(sorted(accepted));
+        assertThat(pipeline.metrics().accepted()).isEqualTo(accepted.size());
+        assertThat(pipeline.metrics().rejected()).isEqualTo(4);
+    }
+```
+
+Criterion 4's main test holds both consumers inside the handler, so that five items are still queued when `shutdownNow` runs:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java
+    @Test
+    @DisplayName("Ex12.4 · (4) shutdownNow interrupts the consumers, returns the queued items and leaves no thread")
+    void shutdownNowReturnsTheUndrainedItems() throws InterruptedException {
+        CountDownLatch inside = new CountDownLatch(2);
+        Pipeline<Integer> pipeline = Pipeline.start(new PipelineSpec(name, 8, 2), stalled(inside), this::record);
+        for (int n = 0; n < 7; n++) {
+            pipeline.submit(n);
+        }
+        assertThat(inside.await(BOUND.toMillis(), TimeUnit.MILLISECONDS)).isTrue(); // 0 and 1 being handled
+
+        List<Integer> undrained = pipeline.shutdownNow();
+
+        assertThat(undrained).containsExactly(2, 3, 4, 5, 6);
+        assertThat(pipeline.awaitTermination(BOUND)).isTrue();
+        assertThat(liveConsumers()).isEmpty();
+        assertThat(failures).extracting(Failure::item).containsExactlyInAnyOrder(0, 1);
+        assertThat(failures).extracting(Failure::cause).allMatch(InterruptedException.class::isInstance);
+        assertThat(handled).isEmpty();
+        assertThat(pipeline.metrics()).isEqualTo(new PipelineMetrics.Snapshot(7, 0, 0, 2));
+    }
+```
+
+**How each criterion is met.**
+- (1) `everyItemIsConsumedExactlyOnce` (20 repetitions) waits for the consumers to start, runs 4 producers of 2,500 items each through a capacity of 16 to 3 consumers, shuts down after the producers have finished and gets `true` from `awaitTermination(5 s)`; the handled items, sorted, are exactly 0 to 9,999, and the metrics read 10,000 accepted, 0 rejected, 10,000 processed, 0 failed [Lab: PipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java).
+- (2) `producersWaitWhenFullAndResume` holds item 0 inside the only consumer, submits items 1 to 4 without waiting, and starts 3 producers: all three reach `WAITING` while `queued()` is 4 and the metrics show 5 accepted; after the release, all three return and items 0 to 7 are handled. `offerReturnsFalseWithinItsBound` fills the same pipeline and calls `offer(99, 100 ms)`: `false`, after at least 100 ms and less than 2 s, 4 still queued, metrics 5 accepted and 1 rejected, and item 99 is never handled [Lab: PipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java).
+- (3) `shutdownDrainsTheQueueThenEnds` holds 2 items inside 2 consumers with 8 queued, calls `shutdown`, and gets `PipelineClosedException` with its message from `submit`, `false` from `offer`, and `false` from a 50 ms `awaitTermination` while the consumers are still held; after the release, `awaitTermination(5 s)` is `true`, items 0 to 9 are all handled, and no thread named `<name>-consumer-` is alive. `producersRacingShutdown` (above, 20 repetitions): each producer ends with exactly one `PipelineClosedException`, the handled items equal the accepted ones, and the metrics count 4 rejections. `aWaitingProducerIsRefusedAfterShutdown` has a producer `WAITING` for space when `shutdown` runs: it gets `PipelineClosedException` once the consumer frees a slot, and only items 0 to 2 are handled. `stopOnAHealthyPipelineReturnsNothing`: `stop(5 s)` after 100 items returns an empty list, all 100 handled [Lab: PipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java).
+- (4) `shutdownNowReturnsTheUndrainedItems` (above): `shutdownNow` returns 2, 3, 4, 5, 6 in that order, both consumers end, items 0 and 1 are reported with `InterruptedException` causes, nothing is handled, and the metrics read 7 accepted, 2 failed. `aWaitingProducerIsRefusedAfterShutdownNow`: the queued item comes back and the producer waiting for space gets `PipelineClosedException` instead of waiting forever. `aHandlerThatSwallowsTheInterruptStillEnds`: a handler that catches the `InterruptedException` and returns normally counts as processed, and its consumer still ends, on the `stopping` flag. `shutdownNowLosesNothing` (20 repetitions) calls `shutdownNow` after 500 items from 4 producers: the handled, reported and returned items together equal the accepted ones. `stopFallsBackToShutdownNow`: with the handler held, `stop(200 ms)` returns items 1 to 3 and item 0 is reported as failed [Lab: PipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java).
+- (5) `aFailedItemIsReportedAndTheConsumerContinues`: the handler throws an `IOException` on item 3 of 10; the reporter receives item 3 with that same exception, items 0 to 2 and 4 to 9 are handled in order by the one consumer, and the metrics read 10 accepted, 9 processed, 1 failed. `failuresAcrossConsumersAddUp` (20 repetitions): 900 handled, none a multiple of ten, 100 reported, all multiples of ten. `aThrowingReporterDoesNotEndTheConsumer`: a reporter that throws on item 0 does not stop the consumer from handling items 1 to 4 [Lab: PipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java).
+- (6) `producersCanWaitForTheConsumersToStart`: `awaitStarted(5 s)` is `true` for 4 consumers, all 4 are found by name, each reaches `WAITING`, and `LockSupport.getBlocker` returns an `AbstractQueuedSynchronizer.ConditionObject` for each, the queue's `notEmpty` condition; 100 items are then handled. The comparison follows below [Lab: PipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java).
+
+The class (92 test runs with the repetitions) was green in 3 of 3 runs (2026-12-27, JDK 25.0.5.1, linux-x64 container, 4 CPUs).
+
+**What the admission lock is for, and what the tests catch.** Without the second `open` check under the lock, a producer that was waiting for a permit when `shutdown` ran would get one as soon as a consumer took an item, and would add its item behind the stops, where no consumer takes it. With that check removed from `enqueue`, `producersRacingShutdown` failed in 20 of 20 repetitions in each of 3 runs, and both "waiting producer is refused" tests failed (manual mutation, 2026-12-27, then reverted). With one stop fewer than consumers (`stops = consumers - 1`), every test that relies on the stops to end the consumers failed, 68 of the 92 runs in one run, because one consumer never ended ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s fewer-pills failure); the `shutdownNow` tests passed, because interruption does not need the stops (same date, reverted).
+
+**Poison pills or interruption.** The two ways this pipeline stops differ in what they cost and what they can lose:
+
+| | Poison pills (`shutdown`) | Interruption (`shutdownNow`) |
+|---|---|---|
+| What ends a consumer | taking its stop message, which arrives after every item queued ahead of it | an `InterruptedException` in `take`, or the `stopping` flag before the next `take` |
+| Items still queued | handled first | returned to the caller, in queue order |
+| The item in progress | finishes | interrupted if the handler waits interruptibly, then reported as failed; a handler that ignores interrupts finishes it |
+| How long it takes | as long as the backlog: unbounded if a handler hangs | about as long as the slowest handler takes to answer an interrupt |
+| What it relies on | one stop per consumer, and FIFO order (a `PriorityBlockingQueue` would hand out the stop too early, [Q12.27](#q12-27)) | handlers that answer interrupts: a read on a classic `java.net.Socket` on a platform thread does not ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)) |
+| Fits | "finish what you accepted": an import, a deploy with a long grace period | "stop now": the grace period is ending, or the consumers are stuck |
+
+Neither is enough on its own for a deploy: pills can hang, and interruption alone would throw away a backlog that could have finished. `stop(grace)` does the first within a bound and falls back to the second, and because `shutdownNow` hands back what it did not handle, the caller decides what happens to it instead of losing it.
+
+**Alternative approach:** a `ThreadPoolExecutor` with K threads and a bounded `ArrayBlockingQueue`, where each item becomes a task. `ExecutorService` already has `shutdown`, `awaitTermination`, and a `shutdownNow` that "returns a list of the tasks that were awaiting execution" [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java). **Trade-offs:** much less code, and the pool replaces a worker that "exited due to user task exception" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). In exchange, back-pressure is not a wait but a rejection: a pool with "finite bounds for both maximum threads and work queue capacity" that "is saturated" rejects the task in `execute` instead of waiting for space [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java), so making producers wait needs a policy of your own or a `Semaphore` in front ([13](13-concurrency-executors-and-completablefuture.md) covers the policies); `shutdownNow` returns `Runnable`s, not items, so handing the leftovers back means unwrapping your own task type; and a consumer that holds state across items (a batch, a connection, an order per key) does not map onto independent tasks. With virtual threads, a thread per item behind a `Semaphore` of K permits is a third option, with no queue to size at all ([14](14-concurrency-virtual-threads.md)).
+
+**Interviewer follow-ups.**
+- *"Two updates of the same product must be indexed in order."* K consumers on one queue break that: two events for one product can be taken by two consumers and finish in either order. Partition instead: K inboxes with one consumer each, and route an item to inbox `Math.floorMod(key.hashCode(), K)`, so all events of a key go through one FIFO queue and one thread. It is the same idea as a Kafka topic's partitions ([30](30-kafka-fundamentals.md)); the cost is that one hot key can keep one consumer busy while the others idle.
+- *"What do you do with the list `shutdownNow` returns?"* Give the items back to whoever can deliver them again: leave the listener's messages unacknowledged so the broker re-delivers them, write the import's checkpoint before the first leftover, or persist the list locally and replay it at startup. Re-delivery means an item can be handled twice (once before a crash, once after), so the handler must be idempotent, which is the at-least-once trade-off of [43](43-distributed-transactions-and-data-patterns.md). Dropping the list is the one wrong answer.
+- *"How does this fit the deploy?"* Call `stop(grace)` from the application's shutdown callback (Spring's lifecycle callbacks and Boot's graceful shutdown are [21](21-spring-boot-actuator-and-operations.md)'s), with a grace shorter than the platform's termination grace period ([49](49-containers-kubernetes-and-aws.md)), so `shutdownNow` and the hand-back still run before the process is killed. Stop the sources first, so that producers are not refused in the middle of a request.
+- *"A consumer thread died anyway. How would you know?"* Export the number of live consumers and the queue size as gauges ([44](44-observability-logging-metrics-slos.md)): a steady queue size with fewer consumers than K is the signal, and a thread dump shows which `<name>-consumer-<i>` is missing ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). This pipeline lets only an `Error` escape `process`; a supervisor that restarts a consumer, or a pool, is what replaces it.
+
+**Tests:** [PipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java) (criteria 1 to 6), with the test-side helper [Producer](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/Producer.java) (one producer on its own daemon thread, joined with a bound).
+
+</details>
 <!-- /TASK: EX-M12-04 -->
 
 ## Check your understanding

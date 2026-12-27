@@ -2932,11 +2932,11 @@ Appended by PLAN-M12 (S20261222-0601-claudecode-cloud). Plan: [M12](modules/M12.
 - Done by: S20261227-0001-claudecode-cloud (main session)
 
 ### EX-M12-04 · M · Ex12.4 · An ingest pipeline with back-pressure and a clean shutdown
-- Status: `todo` · Deps: the SEC tasks of §10, §11, §2 · needs: none
+- Status: `done` · Deps: the SEC tasks of §10, §11, §2 · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (region `EX-M12-04`), lab `m12/ex4/**` (main solution and tests), `SOURCES.md`
 - Inputs: [M12](modules/M12.md) §6 row Ex12.4 (acceptance criteria), §1 (lab design); STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it drills.
 - Acceptance: Problem → Constraints → Acceptance criteria → 1–2 hints → Worked solution (approach → code → criterion-by-criterion account) → Alternative approach + Trade-offs → Interviewer follow-ups (2–4, answered) → Tests link; every criterion has at least one `Ex12.4 · (k) …` test and every such test belongs to a criterion; the solution follows STYLE-GUIDE §7.1 (low cyclomatic complexity, ≤ 4 injected dependencies, patterns over long classes); invariant tests green in 3 of 3 runs; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: (pending)
+- Done by: S20261227-0601-claudecode-cloud (main session)
 
 ### CLOSE-M12 · M
 - Status: `todo` · Deps: every SEC, QB and EX task of M12 · needs: none
