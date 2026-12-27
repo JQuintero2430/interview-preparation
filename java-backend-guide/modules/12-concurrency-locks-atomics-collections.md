@@ -6193,6 +6193,281 @@ The class (118 test runs with the repetitions and parameters) was green in 3 of 
 <!-- TASK: EX-M12-03 -->
 <a id="ex12-3"></a>
 ### Exercise 12.3 · A memoizing loader on `ConcurrentHashMap`
+
+**Problem.** A pricing service reads exchange rates, product records and tax rules from slow sources: a database query takes tens of milliseconds, a partner call can take seconds. Each value is read far more often than it changes, so the service keeps what it loaded in memory. [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)'s `ProductCache` does that with one `computeIfAbsent` call, and its Production scenario showed why the call is better than `get`-then-`put`: concurrent misses for one key cause one load. It also showed the price. The loader runs while the key's bin is locked, so a load that takes seconds holds up every caller of that key with no timeout, and every writer of any other key that happens to share the bin. A loader that reads another key through the same map breaks the Javadoc rule and may fail with "Recursive update" ([Q12.21](#q12-21)). Write `Memoizer<K, V>`: it loads each key at most once at a time, makes concurrent callers of that key share the one load, runs the load outside every map method, never caches a failure, lets an invalidation win over a load that was already running, and counts hits, misses and failed loads.
+
+The load is given as a functional interface, so tests can make it fast, slow, failing, held on a latch or recursive:
+
+```java
+package dev.interview.concurrency.m12.ex3;
+
+// Exercise 12.3: the slow work that Memoizer runs at most once per key at a time, such as a database query or a remote
+// call. It runs on the thread of the caller that missed, outside any ConcurrentHashMap method, so it may take seconds
+// and may ask the same Memoizer for other keys. Returning null counts as a failed load: nothing is cached.
+@FunctionalInterface
+public interface Loader<K, V> {
+
+    V load(K key) throws Exception;
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex3/Loader.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex3/Loader.java)</sub>
+
+**Constraints.**
+- One `ConcurrentHashMap` holds the entries; no `synchronized`, no lock of your own, no `Thread.sleep`, no executor: the load runs on the thread of the caller that missed.
+- The loader is never called from inside `compute`, `computeIfAbsent`, `computeIfPresent` or `merge`.
+- `null` cannot be stored in a `ConcurrentHashMap` ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)); a loader that returns `null` has failed.
+- The loader comes in through the constructor; the classes follow STYLE-GUIDE §7.1: small methods, at most 4 injected dependencies, a named pattern instead of one long class.
+
+**Acceptance criteria.**
+- [ ] (1) 16 threads released by one `CyclicBarrier` that ask for the same key cause exactly one load and all get the same instance, in each of 20 repetitions; callers that arrive while a load runs wait for it instead of loading again.
+- [ ] (2) Loads of different keys run in parallel: while the load of key A is held on a latch, key B is loaded and returned, even when A and B have the same `hashCode` and so share a bin. A contrast test shows that the same slow function inside `computeIfAbsent` leaves B's thread `BLOCKED`.
+- [ ] (3) A failed load is not cached: its caller gets the cause, every caller that waited for that load gets the same cause, the entry is gone, and the next call loads again, including a waiter that calls `get` again at once (20 repetitions). A `null` result is a failure with a `NullPointerException` cause. An `Error` reaches its own caller unwrapped and still releases the waiters, and a loader interrupted inside the load leaves its caller's interrupt status set.
+- [ ] (4) A loader may ask the memoizer for other keys: a recursive `fib(90)` whose loader calls `get(k - 1)` and `get(k - 2)` returns the right value with 91 loads; 8 threads computing `fib(60)` together get the same value with 61 loads, in each of 10 repetitions; a nested load of another key in the *same* bin works, where the same nesting through `computeIfAbsent` throws `IllegalStateException: Recursive update`.
+- [ ] (5) `invalidate(key)` during a load does not resurrect the stale value: the old load's own caller gets its result, the next `get` loads a fresh value, and the old load, finishing afterwards, neither overwrites the fresh entry nor, if it fails, removes it.
+- [ ] (6) Hits, misses and failed loads are `LongAdder`s, and after 16 callers × 200 calls over 10 keys, with invalidations and first loads that fail, they add up: hits + misses equal the calls, misses equal the loader's runs, failed loads equal the loader's failures, in each of 20 repetitions.
+
+<details><summary>Hint 1</summary>
+
+Separate *deciding who loads* from *loading*. Deciding must be atomic, one map operation per key; loading must not happen inside a map operation. So what goes into the map on a miss cannot be the value, which does not exist yet. It has to be something that stands for "the value, once somebody has loaded it", which other callers can find and wait on. The JDK has that type: a `CompletableFuture` that nobody has completed yet, which some thread later completes by hand ([13](13-concurrency-executors-and-completablefuture.md) covers the rest of the API; here it is only a placeholder). Then ask which single-key operation from [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes) tells you whether *your* placeholder went in, or someone else's was already there.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Write down every way an entry leaves the map: a failed load, and an `invalidate`. Now imagine the slow interleaving for each. A load starts, the key is invalidated, a second caller installs a new placeholder and loads a fresh value, and only then does the first load finish or fail. What may the first load still do to the map? A `put` would bring the stale value back; a plain `remove(key)` would delete the fresh entry. [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)'s conditional updates are the map's compare-and-set ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)), and a future has no `equals` of its own.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** The map holds one placeholder future per key. The first caller to miss installs its own future and becomes the loader of that key; every other caller finds the future and waits on it. The pattern is a read-through cache (a Proxy in front of the loader) whose entries are promises of a value rather than values. Three small classes: `Memoizer` decides who loads, loads and waits; `LoadMetrics` holds the counters; `LoadException` carries a failure to every caller of a load. The steps:
+
+1. **Decide who loads with one atomic step.** `get` first reads the map, which takes no lock ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)), and a hit returns the existing future's result. On a miss it creates a new, uncompleted `CompletableFuture` and calls `putIfAbsent(key, mine)`, which "if the specified key is not already associated with a value, associates it with the given value", like a `get` followed by a `put`, "except that the action is performed atomically" [Src: JDK 25, java.util.concurrent.ConcurrentMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentMap.java). A `null` result means `mine` went in, so this caller loads; anything else is a future another caller installed a moment earlier, and this caller waits on that one. Of 16 callers that miss together, exactly one gets `null`.
+2. **Load outside the map.** The loading caller runs `loader.load(key)` after `putIfAbsent` has returned, so no bin lock is held while it runs. A slow load delays only the callers of its own key; a loader can call `get` for other keys, which is just another `get`, with no lock taken and nothing to detect.
+3. **Publish the result through the future, not the map.** A successful load calls `mine.complete(value)` and returns. It writes nothing to the map, because the future is already there. The waiters are parked in `get()`, which "waits if necessary for this future to complete, and then returns its result" [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java); completing the future wakes them, and they all return the same instance.
+4. **Fail by removing exactly your own future.** On an exception the loader calls `remove(key, mine)`, which removes the entry "only if currently mapped to a given value", compared with `Objects.equals`, atomically [Src: JDK 25, java.util.concurrent.ConcurrentMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentMap.java). `CompletableFuture` does not override `equals`, so the comparison is identity [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). If the key was invalidated and another caller installed a newer future in the meantime, the remove does not match and the newer entry stays. Only then does it call `completeExceptionally(cause)`: a waiter that sees the failure and calls `get` again then finds no entry and starts a new load. The waiters' `get()` throws `ExecutionException` "if this future completed exceptionally", and in JDK 25 its cause is the exception the loader threw (`reportGet` unwraps only a `CompletionException`) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java); `await` turns it into a `LoadException` with that cause, so the loading caller and the waiters see one exception type with the same cause. A `null` result fails through `Objects.requireNonNull` inside the same `try`. An `Error` gets the same clean-up and is rethrown as it is: a future that nobody completes would park its waiters forever. A loader's `InterruptedException` is wrapped and the interrupt status is set again, so the caller still sees that its thread was interrupted ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)).
+5. **Invalidate with a plain `remove(key)`.** It removes whatever future is there, finished or still loading. The callers already waiting on that future keep it and get its result, because they asked before the invalidation; the next `get` misses and loads a fresh value. Steps 3 and 4 are what make this safe: a finishing load never writes to the map, and a failing one removes only its own future.
+6. **Count with `LongAdder`s.** `get` counts a hit when it found a future (finished or still loading) and a miss when it installed its own; a miss whose load fails also counts a failed load. Every caller writes the counters and only a metrics scrape reads them, the case [§7](#7-contention-longadder-striping-and-false-sharing-contended) recommends `LongAdder` for, and `sum()` is exact only once the callers have finished, which is when criterion 6 reads them.
+
+The memoizer:
+
+```java
+package dev.interview.concurrency.m12.ex3;
+
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+
+// Exercise 12.3's solution: a read-through memoizer that loads each key at most once at a time. The map holds one
+// placeholder future per key. The first caller to miss installs its future with putIfAbsent and runs the loader on
+// its own thread, outside every map method, so no bin lock is held while the load runs (M12 §8); every other caller
+// for that key waits on the same future. A failed load removes exactly its own future (remove(key, future)), so it is
+// never cached and never removes a newer entry; a successful load writes nothing to the map at all, so a load that
+// was invalidated while it ran cannot put its stale value back.
+public final class Memoizer<K, V> {
+
+    private final ConcurrentHashMap<K, CompletableFuture<V>> entries = new ConcurrentHashMap<>();
+    private final Loader<K, V> loader;
+    private final LoadMetrics metrics = new LoadMetrics();
+
+    public Memoizer(Loader<K, V> loader) {
+        this.loader = Objects.requireNonNull(loader, "loader");
+    }
+
+    // Returns the value for key, loading it on this thread if no entry exists. LoadException: the load this call ran
+    // or waited for failed (cause attached). InterruptedException: interrupted while waiting for another caller's load.
+    public V get(K key) throws LoadException, InterruptedException {
+        CompletableFuture<V> existing = entries.get(key);
+        if (existing != null) {
+            metrics.hit();
+            return await(key, existing);
+        }
+        CompletableFuture<V> mine = new CompletableFuture<>();
+        CompletableFuture<V> raced = entries.putIfAbsent(key, mine);
+        if (raced != null) {
+            metrics.hit();
+            return await(key, raced);
+        }
+        metrics.miss();
+        return load(key, mine);
+    }
+
+    // Drops the entry, finished or still loading. Callers already waiting keep the old load's result; the next get
+    // loads again. The old load, when it finishes, does not touch the map.
+    public void invalidate(K key) {
+        entries.remove(key);
+    }
+
+    public boolean contains(K key) {
+        return entries.containsKey(key);
+    }
+
+    public LoadMetrics metrics() {
+        return metrics;
+    }
+
+    private V load(K key, CompletableFuture<V> mine) throws LoadException {
+        try {
+            V value = Objects.requireNonNull(loader.load(key), "the loader returned null");
+            mine.complete(value);
+            return value;
+        } catch (Exception e) {
+            fail(key, mine, e);
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt(); // the loader was interrupted: keep the status for the caller
+            }
+            throw new LoadException(key, e);
+        } catch (Error e) {
+            fail(key, mine, e); // waiters must not wait forever for a future nobody will complete
+            throw e;
+        }
+    }
+
+    // Remove before completing: a waiter that sees the failure and calls get again starts a new load instead of
+    // finding the failed future still in the map.
+    private void fail(K key, CompletableFuture<V> mine, Throwable cause) {
+        entries.remove(key, mine);
+        metrics.loadFailed();
+        mine.completeExceptionally(cause);
+    }
+
+    private V await(K key, CompletableFuture<V> future) throws LoadException, InterruptedException {
+        try {
+            return future.get();
+        } catch (ExecutionException e) {
+            throw new LoadException(key, e.getCause());
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex3/Memoizer.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex3/Memoizer.java)</sub>
+
+The counters:
+
+```java
+package dev.interview.concurrency.m12.ex3;
+
+import java.util.concurrent.atomic.LongAdder;
+
+// Exercise 12.3: what happened to every call to Memoizer.get. Each call is either a hit (served by an entry that was
+// already there, finished or still loading) or a miss (this caller ran the loader); a miss whose loader threw or
+// returned null is also a load failure. LongAdders, because every caller writes them and only a metrics scrape reads
+// them (M12 §7); sum() is not an atomic snapshot while calls run, so the totals add up once the callers have finished.
+public final class LoadMetrics {
+
+    private final LongAdder hits = new LongAdder();
+    private final LongAdder misses = new LongAdder();
+    private final LongAdder loadFailures = new LongAdder();
+
+    void hit() {
+        hits.increment();
+    }
+
+    void miss() {
+        misses.increment();
+    }
+
+    void loadFailed() {
+        loadFailures.increment();
+    }
+
+    public Snapshot snapshot() {
+        return new Snapshot(hits.sum(), misses.sum(), loadFailures.sum());
+    }
+
+    // misses is the number of loader runs; loadFailures is how many of them failed.
+    public record Snapshot(long hits, long misses, long loadFailures) {
+
+        public long calls() {
+            return hits + misses;
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex3/LoadMetrics.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex3/LoadMetrics.java)</sub>
+
+`LoadException` (checked) stores the key and the cause and builds the message `loading sku-1 failed: java.io.IOException: database unavailable` [Lab: m12/ex3](../labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex3/).
+
+Criterion 2 holds key A's load on a latch and asks for key B, which has the same hash code and so the same bin. B must come back within a bound while A is still loading; the contrast test runs the same slow function inside `computeIfAbsent` and finds B's thread `BLOCKED` on A's bin:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java
+    @Test
+    @DisplayName("Ex12.3 · (2) a slow load of key A does not delay key B, even when A and B share a bin")
+    void slowLoadDoesNotDelayAnotherKeyInTheSameBin() throws InterruptedException {
+        CollidingKey a = new CollidingKey("a", 7);
+        CollidingKey b = new CollidingKey("b", 7);
+        CountDownLatch insideA = new CountDownLatch(1);
+        CountDownLatch releaseA = new CountDownLatch(1);
+        Memoizer<CollidingKey, String> memo = new Memoizer<>(key -> {
+            if (key.equals(a)) {
+                insideA.countDown();
+                releaseA.await();
+            }
+            return "value of " + key.name();
+        });
+
+        Attempt<String> loadingA = Attempt.start("loading-a", () -> memo.get(a));
+        try {
+            assertThat(insideA.await(BOUND.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+            assertThat(a.hashCode()).isEqualTo(b.hashCode());
+            // A is still loading; B is loaded and returned without waiting for it.
+            assertThat(assertTimeoutPreemptively(QUICK, () -> memo.get(b))).isEqualTo("value of b");
+            assertThat(memo.contains(a)).isTrue();
+        } finally {
+            releaseA.countDown();
+        }
+        assertThat(loadingA.result(BOUND)).isEqualTo("value of a");
+    }
+```
+
+Criterion 5 holds the first load, invalidates the key while it runs, loads a fresh value, and only then lets the old load finish:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java
+    @Test
+    @DisplayName("Ex12.3 · (5) invalidate during a load: the old load finishes for its caller and is not put back")
+    void invalidateDuringALoadDoesNotResurrectIt() throws Exception {
+        HeldLoader loader = new HeldLoader("price");
+        Memoizer<String, Loaded> memo = new Memoizer<>(loader);
+        Attempt<Loaded> oldLoad = Attempt.start("old-load", () -> memo.get("price"));
+        loader.awaitEntered();
+
+        memo.invalidate("price"); // the price changed while version 1 was being read
+        assertThat(memo.contains("price")).isFalse();
+        Loaded fresh = memo.get("price"); // a new load, not held
+        assertThat(fresh.version()).isEqualTo(2);
+
+        loader.gate.countDown(); // only now does the old load finish
+        assertThat(oldLoad.result(BOUND).version()).isEqualTo(1); // its own caller still gets its own result
+        assertThat(memo.get("price")).isSameAs(fresh); // the finished old load did not overwrite the newer entry
+        assertThat(loader.loads.get()).isEqualTo(2);
+    }
+```
+
+**How each criterion is met.**
+- (1) `sixteenCallersOneLoad` (20 repetitions) releases 16 callers at one barrier against a loader that counts its runs and yields 50 times, so callers arrive during the load: 1 load, 16 results that are all the same instance, metrics 15 hits, 1 miss, 0 failed loads. `callersJoinTheLoadInFlight` holds the load on a latch, starts 4 more callers and waits until each is `WAITING` in the future's `get()`; the metrics then already read 4 hits and 1 miss, and after the release all 5 callers have the same instance from 1 load [Lab: MemoizerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java).
+- (2) `slowLoadDoesNotDelayAnotherKeyInTheSameBin` (above) gets B's value within 2 s while A's load is held, with both keys at hash 7. `computeIfAbsentBlocksTheSameBin` runs A's slow function inside `computeIfAbsent`: a `computeIfAbsent` for B goes `BLOCKED`, and finishes only after A's function returns, [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)'s per-bin lock seen from the cache's side [Lab: MemoizerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java).
+- (3) `failedLoadIsNotCached`: the first load throws an `IOException`; the caller gets a `LoadException` whose cause is that same instance, `contains` is false, the second call loads and returns the value, metrics 0 hits, 2 misses, 1 failed load. `waitersOfAFailedLoadGetTheCause` holds a failing load until 4 waiters are `WAITING`: all 5 callers get the same cause, nothing stays cached, and the next call loads again. `aWaiterRetryingAfterTheFailureLoadsAgain` (20 repetitions) has one waiter call `get` again as soon as it sees the failure: it gets the value from a second load. `nullIsAFailedLoad` gets a `NullPointerException` cause with the message `the loader returned null`. `anErrorReleasesTheWaiters` throws a `StackOverflowError`: the loading caller gets the `Error` itself, the waiter a `LoadException` with it as the cause, and the entry is gone. `anInterruptedLoadKeepsTheStatus` has the loader throw `InterruptedException`: a `LoadException` with that cause, the thread's interrupt status set afterwards, nothing cached [Lab: MemoizerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java).
+- (4) `loaderMayAskForOtherKeys` computes `fib(90)` = 2,880,067,194,370,816,120 through a loader that calls `get(k - 1)` and `get(k - 2)`: 91 loads, one per key from 0 to 90, and no exception, where [Q12.21](#q12-21)'s `computeIfAbsent` version already failed at `fib(14)` on a default-sized map. `recursiveLoadsFromManyThreads` (10 repetitions) starts 8 threads on `fib(60)` at one barrier: 8 equal results, 61 loads. No deadlock is possible there, because a loader of key k waits only for smaller keys. `nestedLoadInTheSameBin` loads key `order`, whose loader reads `customer` at the same hash: the value is `order of alice` and both keys are cached; the same nesting through `computeIfAbsent` throws `IllegalStateException` with the message `Recursive update` [Lab: MemoizerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java).
+- (5) `invalidateDuringALoadDoesNotResurrectIt` (above): the old caller gets version 1, the fresh `get` version 2, and after the old load has finished the memoizer still returns the version-2 instance, with 2 loads in all. `failingOldLoadKeepsTheNewEntry` lets the invalidated load fail after the fresh one has finished: its caller gets a `LoadException`, and the fresh entry is still there, with no third load [Lab: MemoizerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java). With `remove(key)` in place of `remove(key, mine)`, this test fails (checked once on 2026-12-27, then reverted).
+- (6) `metricsAddUp` (20 repetitions): 16 callers make 200 calls each over 10 keys, each caller invalidates a key every 50 calls, and every odd key's first load throws. Each caller counts the values it got and the `LoadException`s it caught. After the join, `calls()` is 3,200 and equals the callers' two counts added up, misses equal the loader's runs, failed loads equal the loader's failures (5), and the callers saw at least as many failures as there were failed loads, because the waiters of a failed load see it too [Lab: MemoizerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java).
+
+The class (82 test runs with the repetitions) was green in 3 of 3 runs (2026-12-27, JDK 25.0.5.1, linux-x64 container, 4 CPUs).
+
+**Why the order in `fail` matters, and what the test can show.** If `fail` completed the future before removing it, a waiter could wake, see the failure, call `get` again and find the failed future still in the map: the failure would be served once more, cached for a moment. Removing first closes that window, because by the time any waiter can see the failure, the entry is gone. The window is short, so a test cannot prove the order: with the two lines swapped, `aWaiterRetryingAfterTheFailureLoadsAgain` failed in 1 of 60 runs (3 manual runs of 20 repetitions, 2026-12-27). The argument above is the proof; the test catches the mistake only sometimes.
+
+**Alternative approach:** an asynchronous loader. `computeIfAbsent(key, k -> CompletableFuture.supplyAsync(() -> load(k), executor))` keeps the function passed to the map short, because it only creates a future and submits the load; the load runs on the executor, and every caller waits on the future. **Trade-offs:** the calling threads are free to stop waiting at their own deadline while the load continues, and the load's cost is paid by a pool you size and monitor. In exchange there is an executor to own and shut down, a hand-off per load, and failure clean-up moves into a callback (remove the entry, only if it is still the failed future, when the future completes exceptionally). A loader that asks for other keys from a pool thread and then waits for them can use up a bounded pool with threads waiting on loads that have no thread left to run on, the thread-starvation problem of [13](13-concurrency-executors-and-completablefuture.md). The synchronous `Memoizer` has none of that, and when loads are short and never nested, [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)'s plain `computeIfAbsent` is simpler still.
+
+**Interviewer follow-ups.**
+- *"A load hangs for 30 seconds. Can the waiting callers give up?"* Yes, each on its own: wait with `get(timeout, unit)`, which throws `TimeoutException` "if the wait timed out" [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java), and map it to the caller's own deadline. The load keeps running for the callers that are still waiting and for the cache. To bound the load itself, give the loader its own timeout (the JDBC query timeout, the HTTP client's), not the future: `orTimeout` (Java 9) "exceptionally completes this CompletableFuture with a `TimeoutException`" [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java), which would fail every waiter at once and still leave the load running. With this `Memoizer`, the loader would then complete a future that is already completed: `complete` would have no effect, and the timed-out future would stay in the map, because only `fail` removes an entry.
+- *"What if a loader asks for its own key, or A's loader asks for B and B's for A?"* With `computeIfAbsent`, a nested call that reaches the reserved bin throws "Recursive update" ([Q12.21](#q12-21)). Here the nested `get` is a hit on the caller's own uncompleted future, and `get()` parks until somebody completes it, which only the parked thread itself would do: the thread waits forever, with no exception, and every later caller of the key waits behind it. Across two threads, A→B→A is a deadlock with futures in place of locks ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)). The design rule is that the key graph has no cycles, as in `fib`, where a key depends only on smaller keys. To fail fast instead, record the keys the current thread is loading (a thread-local set) and throw when `get` finds one of them, and wait with a timeout so a cross-thread cycle ends in a `TimeoutException`.
+- *"This is going to production as our product cache. What is missing?"* A bound and an expiry: a `ConcurrentHashMap` never evicts, so a memoizer keyed by request data grows until the heap is full ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)), and a value loaded once is served until somebody invalidates it. Production code uses a cache library that bounds size and time and coalesces loads the same way, behind Spring's caching abstraction, whose `@Cacheable(sync = true)` asks the provider for this per-key loading ([21](21-spring-boot-actuator-and-operations.md)). And it is per JVM: 20 pods restarted together still send 20 loads of each hot key to the database, which a shared cache or refresh-ahead before a deploy addresses ([27](27-redis.md)).
+
+**Tests:** [MemoizerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java) (criteria 1 to 6), with the test-side helpers [Attempt](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/Attempt.java) (one call on its own daemon thread), [Callers](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/Callers.java) and [CollidingKey](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/CollidingKey.java).
+
+</details>
 <!-- /TASK: EX-M12-03 -->
 
 <!-- TASK: EX-M12-04 -->
