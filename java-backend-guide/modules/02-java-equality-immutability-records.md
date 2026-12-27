@@ -1348,7 +1348,7 @@ public final class KeyedLocks<K> {
 ```
 <sub>Source: [labs/java-language/src/main/java/dev/interview/javalanguage/m02/s08/KeyedLocks.java](../labs/java-language/src/main/java/dev/interview/javalanguage/m02/s08/KeyedLocks.java)</sub>
 
-Callers write `synchronized (locks.lockFor(accountId)) { … }`: equal ids share one monitor, and no code outside the class can take it [Lab: ValueBasedClassesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m02/s08/ValueBasedClassesTest.java). The map keeps one lock per id forever; for an unbounded key space, a fixed array of lock stripes indexed by `hashCode` bounds the memory (locks and striping are [12](12-concurrency-locks-atomics-collections.md)).
+Callers write `synchronized (locks.lockFor(accountId)) { … }`: equal ids share one monitor, and no code outside the class can take it [Lab: ValueBasedClassesTest](../labs/java-language/src/test/java/dev/interview/javalanguage/m02/s08/ValueBasedClassesTest.java). The map keeps one lock per id forever; for an unbounded key space, a fixed array of lock stripes indexed by `hashCode` bounds the memory (locks and striping are [12 § 7](12-concurrency-locks-atomics-collections.md#7-contention-longadder-striping-and-false-sharing-contended)).
 
 **What javac catches.** The compile tests feed javac two versions of the bad lock and check the diagnostic key.
 1. `synchronized (id)` with `id` typed `Integer` compiles, with the warning.

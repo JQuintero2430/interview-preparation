@@ -671,7 +671,6 @@ void signalMovesTheWaiterToTheLockQueue() throws InterruptedException {
 Drilled in [Q12.05](#q12-05), [Q12.06](#q12-06) and [Q12.07](#q12-07).
 
 ## 3. `ReadWriteLock` and `StampedLock`: shared reads and optimistic reads
-<!-- TASK: SEC-M12-03 -->
 ### The problem it solves
 
 An API gateway sends every request to a backend chosen by tenant: a routing table of a few thousand entries, read on every request (several thousand reads per second across 200 request threads) and replaced about once a minute, when the configuration service publishes a change. The first version guards the table with one `ReentrantLock` ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)). That is correct, and it makes every lookup wait for every other lookup, although none of them changes anything: two reads never conflict, yet a mutual-exclusion lock lets only one thread in at a time. When a refresh is slow, because it parses a large document while holding the lock, every request thread queues behind it, and the gateway's latency jumps once a minute.
@@ -959,10 +958,8 @@ void newReaderQueuesBehindWaitingWriter() throws InterruptedException {
 - **"A `ReentrantReadWriteLock` holds at most 65535 read locks."** Correction: that was the limit through Java 24; since Java 25 each count is 32 bits, so the limit is `Integer.MAX_VALUE` [Src: JDK 24, ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java) [Src: JDK 25, java.util.concurrent.locks.ReentrantReadWriteLock](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/ReentrantReadWriteLock.java). Why it exists: it was true for twenty years, and articles about the 16-bit split of AQS's `int` state still describe the old code.
 
 Drilled in [Q12.08](#q12-08) and [Q12.09](#q12-09).
-<!-- /TASK: SEC-M12-03 -->
 
 ## 4. Deadlock, livelock and starvation: conditions, lock ordering and detection
-<!-- TASK: SEC-M12-04 -->
 <!-- ledger: data-storage-md-01-07, honeywell-optum-md-01-26 -->
 ### The problem it solves
 
@@ -1230,10 +1227,8 @@ private static void lockBoth(
 - **"A fair lock makes every thread progress equally."** Correction: it orders the lock's queue, not the CPU: "fairness of locks does not guarantee fairness of thread scheduling", so one thread may still get the lock several times in a row [Doc: Java 25 API, ReentrantLock](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/locks/ReentrantLock.html). Why it exists: "fair" reads as a promise about the whole system.
 
 Drilled in [Q12.10](#q12-10), [Q12.11](#q12-11) and [Q12.12](#q12-12); built hands-on in [Exercise 12.1](#ex12-1).
-<!-- /TASK: SEC-M12-04 -->
 
 ## 5. Atomics and compare-and-set: `AtomicInteger`, `AtomicReference` and the ABA problem
-<!-- TASK: SEC-M12-05 -->
 ### The problem it solves
 
 An order service shows "orders placed today" on its operations dashboard. The first version kept the number in a `volatile long` field and ran `ordersToday++` on every request thread. During the first sale the dashboard reported a few thousand orders fewer than the database held. `volatile` made every write visible, but `++` is three steps (read, add, write), and two threads that read the same value both wrote the same result, so one increment disappeared ([11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write), [11 §9](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity), [Q11.22](11-concurrency-threads-and-jmm.md#q11-22)). The fix in review was a `synchronized` method around the increment. It was correct, but now every request thread queued on one monitor to perform one addition, and under load the profile showed threads `BLOCKED` on a lock whose whole critical section was a single instruction's worth of work.
@@ -1513,7 +1508,6 @@ private static RecyclingStack<String> filledWithAbc(RecyclingStack<String> stack
 - **"`volatile` plus `AtomicInteger` methods is redundant; `volatile` alone is enough for a counter."** Correction: `volatile` gives visibility and ordering, not atomicity of `++` ([Q11.22](11-concurrency-threads-and-jmm.md#q11-22)); the atomic classes add the atomic read-modify-write on top of volatile semantics. Why it exists: both are described as "thread-safe" in passing, and a `volatile` counter seems to work in light testing because lost updates need real overlap.
 
 Drilled in [Q12.13](#q12-13), [Q12.14](#q12-14) and [Q12.15](#q12-15); [§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes) continues with the access modes underneath, and [Exercise 12.2](#ex12-2) and [Exercise 12.3](#ex12-3) use atomics as building blocks.
-<!-- /TASK: SEC-M12-05 -->
 
 ## 6. `VarHandle`: atomic access to fields and arrays, and memory-ordering modes
 ### The problem it solves
@@ -2887,7 +2881,6 @@ Bases: [Doc: Java 25 API, ArrayBlockingQueue](https://docs.oracle.com/en/java/ja
 Drilled in [Q12.25](#q12-25) (the family and the choice), [Q12.26](#q12-26) (an unbounded queue in an outage where nothing may be dropped) and [Q12.27](#q12-27) (a clean shutdown); [Ex12.4](#ex12-4) builds the full pipeline. [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) continues with the synchronizers that coordinate threads without passing data.
 
 ## 11. Synchronizers: `CountDownLatch`, `CyclicBarrier`, `Semaphore`, `Phaser` and `Exchanger`
-<!-- TASK: SEC-M12-11 -->
 ### The problem it solves
 
 Three requests from one team's backlog, all in the same week. A pricing service must not take traffic until four warm-up steps have finished: load the rate tables, prime the currency cache, check the database, compile the rules. A nightly reconciliation job splits each day's transactions across four shard threads, and the day's total can be computed only when all four have finished their part of that day, before any of them starts the next. And a partner's API allows at most ten concurrent calls per client; the eleventh gets HTTP 429 and counts against a quota. None of the three passes data from one thread to another, so the queues of [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) do not fit. Each can be built with a lock, a counter and a condition ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)), and each hand-built version has the same bugs waiting: a signal sent before anyone waits, a counter not decremented on the exception path, a waiter that never wakes because the last worker died.
@@ -3212,10 +3205,9 @@ Bases: [Src: JDK 25, java.util.concurrent.CountDownLatch](https://github.com/ope
 - **"A thread that dies before reaching a `CyclicBarrier` breaks it."** Correction: only a party that leaves the barrier (interrupt, timeout, failed action, `reset`) breaks it; a party that never arrives just leaves the others waiting, untimed forever [Src: JDK 25, java.util.concurrent.CyclicBarrier](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java). Why it exists: the "all-or-none breakage model" reads as if any failure anywhere breaks the barrier.
 
 Drilled in [Q12.28](#q12-28) (the four coordination tools compared) and [Q12.29](#q12-29) (a leaked-permit incident); [Ex12.2](#ex12-2) builds a permit-limited client and [Ex12.4](#ex12-4) uses a latch or phaser to start a pipeline without sleeps. [§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code) turns to finding contention and races in production.
-<!-- /TASK: SEC-M12-11 -->
 
 ## 12. Finding contention and races in production, and testing concurrent code
-<!-- TASK: SEC-M12-12 -->
+<!-- ledger: architect-md-02-16 -->
 ### The problem it solves
 
 Two tickets reach the same team in one month. The first comes from finance: the monthly statement of a few merchant accounts is off by a few cents, a different few each month, always too low. No log line shows an exception, the nightly job reports success, and replaying the same postings on a laptop gives the right totals every time. The second comes from capacity planning: a pricing service was moved to instances with twice the cores, and its throughput did not move; CPU sits at 35%. Both are concurrency bugs, and neither will be found by reading a stack trace, because there is none. The first is a *race* (a result that depends on how threads interleaved, [11 §5](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write)); the second is *contention* (threads waiting for each other on a shared lock).
@@ -3711,15 +3703,16 @@ Bases: [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/2
 - **"Contention monitoring is always on, and its numbers cover the whole JVM."** Correction: it is disabled by default (times read `-1`), and the bean covers platform threads only, not virtual threads [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html) [Lab: ThreadContentionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/s12/ThreadContentionTest.java). Why it exists: the counts are always kept, so the API looks fully populated until someone reads the times.
 
 Drilled in [Q12.30](#q12-30) (finding the month-end race), with [Q11.12](11-concurrency-threads-and-jmm.md#q11-12) for the lost-update arithmetic and [Q11.29](11-concurrency-threads-and-jmm.md#q11-29) for the hot lock and Amdahl's Law.
-<!-- /TASK: SEC-M12-12 -->
 
 ## Summary
-<!-- TASK: CLOSE-M12 -->
-<!-- /TASK: CLOSE-M12 -->
+`synchronized` has no way to try, to give up or to be called off; a `ReentrantLock` is an object with methods that can. The untimed `tryLock()` never queues, the timed `tryLock` gives up after its bound, `lockInterruptibly()` ends with `InterruptedException`, and only `lock()` waits the way monitor entry does, keeping the interrupt for later. The price is that nothing releases it but `unlock()`: `lock()` goes immediately before `try` and `unlock()` first in `finally`, and a thread that ends while holding it leaves it locked for good. Neither lock is faster in general, since uncontended both cost one CAS in HotSpot 25. The non-fair default lets a newcomer barge ahead of the queue for throughput; a fair lock orders the grant, not the scheduling, and the untimed `tryLock()` ignores fairness altogether ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)). A `Condition` is a named wait set of one lock, so producers and consumers wait apart, but `await` still sits in a `while` loop: `signal()` moves a waiter to the lock's queue and does not hand it the lock. Under every explicit lock, semaphore and latch sits the `AbstractQueuedSynchronizer`, a queue of parked threads and one `int` state whose meaning each class supplies, built on `LockSupport`'s one-permit `park`/`unpark`, where an `unpark` before the `park` is remembered and an interrupted `park` returns without throwing. Parked threads are `WAITING` or `TIMED_WAITING`, never `BLOCKED` ([§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)). A read-write lock lets readers share and pays for it with a shared reader count, so it wins only when read sections are long; a `ReentrantReadWriteLock` read lock can never be upgraded, because the reader would wait for itself. `StampedLock`'s optimistic read takes nothing and blocks no writer, so what it read is used only after `validate` returns `true`; it is not a `Lock`, not reentrant and has no conditions ([§3](#3-readwritelock-and-stampedlock-shared-reads-and-optimistic-reads)). A deadlock is a loop in the wait-for graph, and it needs all four of Coffman's conditions at once, so each prevention technique removes one; a global lock order, which costs nothing at run time, removes the loop. The JVM never breaks a deadlock, and `findDeadlockedThreads()` sees only cycles of platform threads over monitors and ownable synchronizers. Livelock burns CPU without progress and starvation leaves one thread waiting while others progress: each has its own evidence and its own fix, and `tryLock` without random back-off trades the deadlock for a livelock ([§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)).
+
+A compare-and-set writes only if the variable still holds the value read, so an atomic update is a read, a computation and a conditional write retried until it wins. Nobody parks, the group always progresses, and under heavy contention single threads can spin. `updateAndGet` may run its function more than once, so the function must be free of side effects, and a `get` followed by a `set` is still check-then-act. CAS compares values (with `==` for references), not history, so a node recycled from A to B and back to A fools it: the ABA problem, which garbage collection prevents only for objects that are never reused, and a stamp or version fixes ([§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)). A `VarHandle` gives the same atomic operations on a field or an array element without an extra object, with explicit ordering modes from plain through opaque and release/acquire to volatile. The access mode, not the field's declaration, decides the strength, the types are checked only at run time, and `sun.misc.Unsafe`'s memory-access methods are deprecated for removal and warn on Java 25 ([§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)). One hot variable serializes every core that writes it. `LongAdder` spreads contending writers over cells after a CAS on its base fails, so it matches `AtomicLong` uncontended and wins under contention, at the cost of a `sum()` that is not an atomic snapshot and of having no `compareAndSet`. False sharing slows threads that write different variables in one cache line; it costs time, never correctness. `@Contended` pads JDK classes, but HotSpot ignores it in application code unless the JVM runs with `-XX:-RestrictContended`, and hand-written padding depends on a field layout that is the JVM's choice ([§7](#7-contention-longadder-striping-and-false-sharing-contended)).
+
+Since Java 8 `ConcurrentHashMap` has no segments: reads take no lock, the first node in an empty bin goes in with a CAS, every other update locks only that bin's first node, a resize is shared by the threads that run into it, and the size is a base count plus counter cells. Each method is atomic for one key, so `compute` and `merge` make an update atomic while `get` then `put` still races. `null`s are forbidden so that a `null` from `get` always means "absent", `size()` is an estimate while updates run, and a nested update fails with `Recursive update` only when it lands in the bin being updated. A plain `HashMap` written by several threads fails silently: lost entries, a `size()` that disagrees with the lookups, and no exception ([§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)). Copy-on-write lists make reads and snapshot iteration free by copying the whole array on every write, which suits read-mostly data such as listener lists. A synchronized wrapper locks each call but not an iteration, so the caller holds the wrapper's lock for the whole traversal. Skip lists are the sorted concurrent maps and sets, and the non-blocking `ConcurrentLinkedQueue` never waits, which is exactly why it cannot carry producer–consumer. Only copy-on-write iterators work on a copy; the others are weakly consistent ([§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues)). A `BlockingQueue` is producer–consumer: `put` and `take` wait, `offer` and `poll` with a timeout bound the wait, and the bound is what slows producers to the consumers' speed. `new LinkedBlockingQueue<>()` has capacity `Integer.MAX_VALUE` and moves an overload onto the heap, `SynchronousQueue` holds nothing, `PriorityBlockingQueue` never blocks a producer, and `DelayQueue` only makes elements available. One poison pill per consumer, sent through the same queue, ends consumers after the work submitted before it ([§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)). `CountDownLatch` is a one-shot gate that cannot be reset, and `CyclicBarrier` regroups a fixed party at every stage, running its action in the last thread to arrive before anyone is released. `Semaphore` counts permits with no owner, so any thread can release and an extra release raises the count; it limits callers and pools nothing. `Phaser` lets parties register and leave, and its waits ignore interruption, while `Exchanger` swaps objects between two threads ([§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger)). Contention shows while it happens, as threads waiting on a lock and the time they wait, read from dumps in series, JFR's `JavaMonitorEnter` and `ThreadPark` events and `ThreadMXBean`, whose contention times are off by default. A race shows only afterwards, as an invariant that fails with no exception, so the evidence that finds it is a reconciliation, ordered logs and a barrier-aligned stress test. A green test run never proves a race absent: correct synchronization is established by reading the code ([§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code)).
 
 ## Question bank
 
-<!-- TASK: QB-M12-01 -->
 <a id="q12-01"></a>
 ### Q12.01 · Difference · `ReentrantLock` vs `synchronized`: what the explicit lock adds, what it costs, and which to choose
 <!-- ledger: data-storage-md-01-12 -->
@@ -4223,9 +4216,7 @@ The table is backed by both Javadocs [Doc: Java 25 API, ReentrantReadWriteLock](
 
 </details>
 
-<!-- /TASK: QB-M12-01 -->
 
-<!-- TASK: QB-M12-02 -->
 <a id="q12-09"></a>
 ### Q12.09 · Output · A thread holding the read lock asks for the write lock, and a `StampedLock` optimistic read races a write: what happens?
 
@@ -4721,9 +4712,7 @@ Why application code rarely needs them: the saving is real only on a hot path of
 
 </details>
 
-<!-- /TASK: QB-M12-02 -->
 
-<!-- TASK: QB-M12-03 -->
 <a id="q12-17"></a>
 ### Q12.17 · Difference · `AtomicLong` vs `LongAdder` vs `LongAccumulator`: contention, `sum()` consistency and memory
 <!-- ledger: data-storage-md-01-05 -->
@@ -5146,9 +5135,7 @@ The table is qualitative on purpose: which design is faster depends on the read/
 
 </details>
 
-<!-- /TASK: QB-M12-03 -->
 
-<!-- TASK: QB-M12-04 -->
 <a id="q12-25"></a>
 ### Q12.25 · Difference · The `BlockingQueue` family: throw, special value, block or time out, and choosing `ArrayBlockingQueue`, `LinkedBlockingQueue`, `SynchronousQueue`, `PriorityBlockingQueue` or `DelayQueue`
 
@@ -5480,11 +5467,9 @@ The fix, `FixedClient` in the same file:
 
 </details>
 
-<!-- /TASK: QB-M12-04 -->
 
 ## Hands-on exercises
 
-<!-- TASK: EX-M12-01 -->
 <a id="ex12-1"></a>
 ### Exercise 12.1 · Transfers between accounts without deadlock
 
@@ -5876,9 +5861,7 @@ The class (18 test runs with the repetitions and parameters) was green in 3 of 3
 **Tests:** [AccountServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AccountServiceTest.java) (criteria 1 to 6), with the test-side contrast [NaiveLocking](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/NaiveLocking.java) and [AligningLock](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1/AligningLock.java).
 
 </details>
-<!-- /TASK: EX-M12-01 -->
 
-<!-- TASK: EX-M12-02 -->
 <a id="ex12-2"></a>
 ### Exercise 12.2 · A permit-limited client with no leaked permits
 
@@ -6188,9 +6171,7 @@ The class (118 test runs with the repetitions and parameters) was green in 3 of 
 **Tests:** [LimitedClientTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/LimitedClientTest.java) (criteria 1 to 6), with the test-side caller launcher [Callers](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex2/Callers.java).
 
 </details>
-<!-- /TASK: EX-M12-02 -->
 
-<!-- TASK: EX-M12-03 -->
 <a id="ex12-3"></a>
 ### Exercise 12.3 · A memoizing loader on `ConcurrentHashMap`
 
@@ -6468,9 +6449,7 @@ The class (82 test runs with the repetitions) was green in 3 of 3 runs (2026-12-
 **Tests:** [MemoizerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/MemoizerTest.java) (criteria 1 to 6), with the test-side helpers [Attempt](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/Attempt.java) (one call on its own daemon thread), [Callers](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/Callers.java) and [CollidingKey](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex3/CollidingKey.java).
 
 </details>
-<!-- /TASK: EX-M12-03 -->
 
-<!-- TASK: EX-M12-04 -->
 <a id="ex12-4"></a>
 ### Exercise 12.4 · An ingest pipeline with back-pressure and a clean shutdown
 
@@ -6933,12 +6912,88 @@ Neither is enough on its own for a deploy: pills can hang, and interruption alon
 **Tests:** [PipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/PipelineTest.java) (criteria 1 to 6), with the test-side helper [Producer](../labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex4/Producer.java) (one producer on its own daemon thread, joined with a bound).
 
 </details>
-<!-- /TASK: EX-M12-04 -->
 
 ## Check your understanding
-<!-- TASK: CLOSE-M12 -->
-<!-- /TASK: CLOSE-M12 -->
+**Explain it back.**
+1. To a teammate whose service froze while a `synchronized` refresh waited 30 seconds on a slow downstream: what `tryLock`, the timed `tryLock` and `lockInterruptibly` give that monitor entry cannot, why `lock()` goes immediately before `try`, what fairness changes and what it does not, and why a thread parked on a `ReentrantLock` shows as `WAITING` in the dump.
+2. To a developer about to replace `wait`/`notify` in a bounded buffer: what a `Condition` adds, why `await` still sits in a `while` loop, what `signal()` actually does to the waiter, and how the `AbstractQueuedSynchronizer`'s state and queue turn into a lock, a semaphore and a latch.
+3. To an on-call engineer whose transfers hang with the CPU idle: how the wait-for graph closes into a loop, the four conditions and the technique that removes each, why a global lock order is the usual fix, what `findDeadlockedThreads()` can and cannot see, and how livelock and starvation look different.
+4. To a reviewer who sees a lock-free stack with recycled nodes and a hot `AtomicLong` counter: how a CAS loop works and when it spins, why the stack can pop a node that is no longer on it, what a stamp fixes, when `LongAdder` beats `AtomicLong` and what its `sum()` gives up, and why `@Contended` does nothing in application code by default.
+5. To a colleague who says "it is a `ConcurrentHashMap`, so the cache is thread-safe": how the map locks since Java 8, which calls are atomic and which sequences are not, why `null`s are forbidden and `size()` is an estimate, what a plain `HashMap` does under concurrent writes, and when a copy-on-write list or a synchronized wrapper is the better shared collection.
+6. To a teammate whose ingest service ran out of memory during a downstream outage and whose partner-API calls later all timed out waiting for permits: what a bounded `BlockingQueue` does that an unbounded one does not, how poison pills end consumers cleanly, why a `Semaphore` permit must be released exactly once, and what evidence tells contention from a race.
+
+**Flashcards.**
+
+<details><summary>A thread calls the untimed <code>tryLock()</code> on a fair <code>ReentrantLock</code> that is free while other threads are queued. Does it get the lock?</summary>
+
+Yes: the untimed `tryLock()` takes a free lock whether or not other threads are waiting; `tryLock(0, TimeUnit.SECONDS)` honors fairness ([Q12.04](#q12-04)).
+
+</details>
+
+<details><summary>A thread waits in <code>lock()</code> and another thread interrupts it. What happens?</summary>
+
+Nothing visible yet: `lock()` keeps waiting, and the thread gets the lock with its interrupt status set. Only `lockInterruptibly()` and the timed `tryLock` throw `InterruptedException` ([§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)).
+
+</details>
+
+<details><summary><code>unpark(t)</code> runs before <code>t</code> calls <code>park()</code>. Does <code>t</code> sleep?</summary>
+
+No: the permit remembers the `unpark`, so the next `park()` returns at once. A second `unpark` adds nothing, because there is at most one permit ([Q12.07](#q12-07)).
+
+</details>
+
+<details><summary>A thread holding a <code>ReentrantReadWriteLock</code> read lock calls <code>writeLock().lock()</code>. What happens?</summary>
+
+It waits for itself, forever with `lock()`: the write lock is refused while any read hold exists, its own included. Downgrading (write, then read, then release the write) is the allowed direction ([Q12.09](#q12-09)).
+
+</details>
+
+<details><summary>Which of the four deadlock conditions does a global lock order remove?</summary>
+
+Circular wait: every thread asks for locks in the same order, so no chain of waits can lead back to its start ([Q12.10](#q12-10)).
+
+</details>
+
+<details><summary>Four threads each run <code>updateAndGet</code> 1,000 times with a function that logs a line. How many lines are logged?</summary>
+
+At least 4,000, possibly more: a thread whose CAS fails runs the function again, so the function must be free of side effects ([Q12.15](#q12-15)).
+
+</details>
+
+<details><summary>Under heavy contention on one counter, why is <code>LongAdder</code> faster than <code>AtomicLong</code>, and what does it give up?</summary>
+
+Contending threads write different cells instead of one variable. It gives up an atomic `sum()`, a result per update and `compareAndSet` ([Q12.17](#q12-17)).
+
+</details>
+
+<details><summary>Does <code>ConcurrentHashMap</code> lock segments?</summary>
+
+Not since Java 8: an insert into an empty bin is a CAS, and other updates lock that bin's first node ([Q12.19](#q12-19)).
+
+</details>
+
+<details><summary>What does <code>new LinkedBlockingQueue&lt;&gt;()</code> do when producers outpace consumers?</summary>
+
+Its capacity is `Integer.MAX_VALUE`, so `put` effectively never blocks and the backlog grows on the heap; give it a capacity to get back-pressure ([Q12.26](#q12-26)).
+
+</details>
+
+<details><summary>A path between <code>tryAcquire</code> and <code>release</code> of a <code>Semaphore</code> can throw an unchecked exception. What happens over the next hours?</summary>
+
+Each such failure keeps one permit for the life of the process, until `availablePermits()` is 0 and every caller times out while nobody is using the downstream. Release in `finally`, on the acquired path only ([Q12.29](#q12-29)).
+
+</details>
 
 ## Connections
-<!-- TASK: CLOSE-M12 -->
-<!-- /TASK: CLOSE-M12 -->
+- **Builds on:**
+  - [11. Threads and the JMM § 6. `synchronized`](11-concurrency-threads-and-jmm.md#6-synchronized-monitors-intrinsic-locks-and-reentrancy) and [§ 7. `wait`, `notify` and `notifyAll`](11-concurrency-threads-and-jmm.md#7-wait-notify-and-notifyall-guarded-blocks-and-spurious-wake-ups), the monitor and guarded blocks that [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized) and [§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer) compare `ReentrantLock` and `Condition` with.
+  - [11. Threads and the JMM § 8. The Java Memory Model](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before) and [§ 9. `volatile`](11-concurrency-threads-and-jmm.md#9-volatile-visibility-and-ordering-without-atomicity), the happens-before edges that a CAS in [§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem) and the access modes in [§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes) give, and [Q11.22](11-concurrency-threads-and-jmm.md#q11-22), the `volatile count++` that the atomic classes fix.
+  - [11. Threads and the JMM § 5. Race conditions and atomicity](11-concurrency-threads-and-jmm.md#5-race-conditions-and-atomicity-check-then-act-and-read-modify-write) and [Q11.13](11-concurrency-threads-and-jmm.md#q11-13), the check-then-act that [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes)'s `compute` and `merge` make atomic and that [§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code) hunts in production.
+  - [11. Threads and the JMM § 4. Interruption](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception), the cancellation that `lockInterruptibly`, the timed waits of [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) and [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) and Ex12.4's `shutdownNow` respond to.
+  - [04. Collections internals § 3. `HashMap` internals](04-java-collections-internals.md#3-hashmap-internals), the bins, spreading, resize and tree bins that [§8](#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes) makes concurrent, and [Q04.12](04-java-collections-internals.md#q04-12), the `HashMap` vs `Hashtable` vs `ConcurrentHashMap` basics that [Q12.20](#q12-20) starts from.
+  - [04. Collections internals § 7. Iterators](04-java-collections-internals.md#7-iterators-fail-fast-weakly-consistent-and-snapshot) and [Q04.25](04-java-collections-internals.md#q04-25), the fail-fast, weakly consistent and snapshot iterators that [§9](#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues) assigns to each concurrent collection.
+  - [08. JVM memory and class loading § 2. Object layout](08-jvm-memory-and-class-loading.md#2-object-layout-headers-compressed-pointers-and-compact-object-headers), the field layout that decides where [§7](#7-contention-longadder-striping-and-false-sharing-contended)'s padding lands, and [§ 7. Reflection and `MethodHandle`s](08-jvm-memory-and-class-loading.md#7-reflection-methodhandles-and-their-cost), the `MethodHandles.Lookup` that creates [§6](#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes)'s `VarHandle`s.
+  - [10. JVM performance and troubleshooting § 7. Thread dumps](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) and [§ 6. JDK Flight Recorder](10-jvm-performance-and-troubleshooting.md#6-profiling-with-jdk-flight-recorder-and-mission-control), where the parked threads of [§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer), the deadlocks of [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection) and the contention events of [§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code) are read, and [§ 4. JMH](10-jvm-performance-and-troubleshooting.md#4-microbenchmarking-with-jmh-and-why-naive-timing-lies), the only fair way to compare [§7](#7-contention-longadder-striping-and-false-sharing-contended)'s counters.
+- **Read next:** [13. Executors and `CompletableFuture`](13-concurrency-executors-and-completablefuture.md), because a thread pool is [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s blocking queue plus worker threads: which queue each standard pool uses, what happens when it is full, `Future` and `CompletableFuture` in place of Ex12.3's placeholder, and back-pressure across a whole service.
+- **Uses these ideas later:** [14. Virtual threads](14-concurrency-virtual-threads.md) (virtual threads park through [§2](#2-condition-locksupport-and-the-abstractqueuedsynchronizer)'s `LockSupport`, and JEP 491 removed the pinning argument for `ReentrantLock` over `synchronized` from [§1](#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized)); [22. JDBC and connection pooling](22-jdbc-and-connection-pooling.md) (the pool that holds the connections a [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) `Semaphore` only counts); [24. JPA performance and locking](24-jpa-performance-and-locking.md) and [17. Spring transactions § 10. Optimistic and pessimistic locking](17-spring-transactions.md#10-optimistic-and-pessimistic-locking-retries-and-deadlocks) (row locks, optimistic versions as [§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)'s CAS on a database row, and deadlocks the database detects and breaks, unlike [§4](#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)'s); [27. Redis](27-redis.md) (distributed locks, for when the state is shared by several JVMs and no `ReentrantLock` reaches it); [42. Resilience patterns](42-resilience-patterns.md) (the bulkhead that [Q12.29](#q12-29)'s permit limit becomes across a service); [44. Observability](44-observability-logging-metrics-slos.md) (the permit and contention gauges that [§11](#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) and [§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code) recommend, and the queue-size gauge of [Ex12.4](#ex12-4)); [46. Testing with JUnit and Mockito](46-testing-junit-and-mockito.md) (the general treatment of the invariant and permitted-outcome tests that [§12](#12-finding-contention-and-races-in-production-and-testing-concurrent-code) uses).
+- **Comparisons:** [React guide, 3.13 Workers and the main thread](../../react-full-stack-interview-guide/03-browser-and-web-platform.md#313-workers-and-the-main-thread), where threads share nothing by default and the only shared memory is the opt-in `SharedArrayBuffer` with `Atomics`, the browser's counterpart of [§5](#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)'s atomic classes; most of this module's locks, queues and synchronizers have no use there, because message passing does the hand-off that [§10](#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)'s blocking queues do.

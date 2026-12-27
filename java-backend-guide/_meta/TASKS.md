@@ -2939,11 +2939,71 @@ Appended by PLAN-M12 (S20261222-0601-claudecode-cloud). Plan: [M12](modules/M12.
 - Done by: S20261227-0601-claudecode-cloud (main session)
 
 ### CLOSE-M12 · M
-- Status: `todo` · Deps: every SEC, QB and EX task of M12 · needs: none
+- Status: `done` · Deps: every SEC, QB and EX task of M12 · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (the three `CLOSE-M12` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 12), `_meta/sources/*.md` (status `written` for the primary rows listed in M12 §3), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the whole module; [M12](modules/M12.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
 - Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/12-concurrency-locks-atomics-collections.md` prints 0; every ledger row of M12 §3 whose primary target is 12 is `written` with its question or section (secondary rows untouched); every incoming promise listed in M12 §2 lands on a section or question of 12 that answers it, or a HOUSE task is queued to narrow or fix those links (as HOUSE-30 and HOUSE-31 did for 11), including the three wrong targets M12 §2 lists (04 ~1201, ~1281; 11 ~6305); the SOURCES.md 12 block holds every URL of the module; Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 12 has no flag.
-- Done by: (pending)
+- Done by: S20261227-1201-claudecode-cloud (main session; incoming-link mapping by one fresh read-only general-purpose subagent, spot-checked by the main session)
+
+### HOUSE-40 · S · Incoming links to 12 from 04 narrowed to their sections, three wrong targets repointed (found by CLOSE-M12)
+- Status: `done` · Deps: CLOSE-M12 · needs: none
+- Files touched: `modules/04-java-collections-internals.md` (link targets and link text only, at the sentences listed below, plus the rewordings named here), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [M12](modules/M12.md) §2 "Incoming promises"; the 12 section headings; the sentences below (line numbers as of 2026-12-27; find each by its words if they moved). Re-read each target section before changing a link: the mapping was made by a read-only subagent of CLOSE-M12 and spot-checked, not proven line by line.
+- Finding: every in-text link into 12 targets the module file without an anchor (148 links on 146 lines in 02, 03, 04, 05, 06, 08, 10, 11). Section anchors (module `12-concurrency-locks-atomics-collections.md`): §1 `#1-lock-and-reentrantlock-explicit-locking-and-how-it-compares-with-synchronized`, §2 `#2-condition-locksupport-and-the-abstractqueuedsynchronizer`, §4 `#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection`, §5 `#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem`, §6 `#6-varhandle-atomic-access-to-fields-and-arrays-and-memory-ordering-modes`, §7 `#7-contention-longadder-striping-and-false-sharing-contended`, §8 `#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes`, §9 `#9-copy-on-write-collections-concurrent-skip-lists-and-non-blocking-queues`, §10 `#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer`, §11 `#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger`.
+  - → §8: 04 l.368, l.485, l.503, l.624, l.632, l.682, l.961, l.1899, l.1924, l.1926, l.1988, l.2050, l.2436, l.2734 (closest answer: 12 has no lock-around-`LinkedHashMap` vs map-plus-expiry comparison; say only that the concurrent map behind that option is 12 §8's).
+  - → §9: 04 l.289, l.963, l.1210, l.1282, l.1669, l.1765, l.1771, l.1776, l.2088, l.2209, l.2365, l.2473, l.2513.
+  - → §10: 04 l.797, l.814, l.857, l.874, l.1772, l.2286.
+  - → §7: 04 l.2935 ("designs that avoid one lock": §7's striped locks are the nearest; 12 has no LRU design, so the sentence must not promise one).
+  - Wrong targets: 04 l.1201 (thread pools) → [13](13-concurrency-executors-and-completablefuture.md) ("thread pools are 13's subject"); 04 l.1281 (the common pool shared with `Arrays.parallelSort` and parallel streams) → `05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool`; 04 l.1152 (visibility of an unsynchronized shared view) → `11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before`.
+  - Unchanged (module-level by design, or a promise spanning §8–§10): 04 header `Leads to` l.5, l.302, l.955, l.1010, l.1020, l.1269, l.1334, l.1351, l.1460, l.1468, l.3383, Read next l.3463.
+- Acceptance: each listed link targets its section anchor (link text `12 § N`); rewordings add no new fact; the remaining bare `12-concurrency-locks-atomics-collections.md)` links in 04 are only the unchanged lines; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0.
+- Done by: S20261227-1201-claudecode-cloud (main session, by script from the listed lines; each line checked to hold exactly the expected bare link before editing)
+
+### HOUSE-41 · S · Incoming links to 12 from 02, 03, 05, 06, 08, 10 narrowed to their sections (found by CLOSE-M12)
+- Status: `done` · Deps: CLOSE-M12 · needs: none
+- Files touched: `modules/02-java-equality-immutability-records.md`, `modules/03-java-generics.md`, `modules/05-java-lambdas-streams-optional.md`, `modules/06-java-exceptions-strings-io.md`, `modules/08-jvm-memory-and-class-loading.md`, `modules/10-jvm-performance-and-troubleshooting.md` (link targets and link text only), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs and finding: as HOUSE-40 (same anchors).
+  - → §1: 06 l.276 (`lock(); try … finally unlock()`).
+  - → §2: 10 l.1341 (`LockSupport.park` under locks, latches and queues).
+  - → §4: 10 l.1563, l.3634 (why cycles form, lock ordering).
+  - → §5: 05 l.1570 ("atomics are 12").
+  - → §6: 08 l.1161 (`VarHandle` memory-ordering modes; HOUSE-31 already sent its 11 link to 11 §8).
+  - → §7: 02 l.1351 (lock striping by `hashCode`); 05 l.2770 (`LongAdder`s and an atomic minimum and maximum).
+  - → §8: 03 l.2149; 05 l.614.
+  - → §10: 05 l.2954 (draining a `BlockingQueue` with a timeout); 10 l.4250 ("12 owns the queues").
+  - Unchanged: 02 Connections l.2712, 03 Connections l.2419, 05 l.314, l.1093, Connections l.3281, 06 Connections l.3180, 10 header l.5, Connections l.5241.
+- Acceptance: as HOUSE-40, for these files.
+- Done by: S20261227-1201-claudecode-cloud (main session, by script from the listed lines; each line checked to hold exactly the expected bare link before editing)
+
+### HOUSE-42 · S · Incoming links to 12 from 11 (lines up to 3000) narrowed to their sections (found by CLOSE-M12)
+- Status: `done` · Deps: CLOSE-M12 · needs: none
+- Files touched: `modules/11-concurrency-threads-and-jmm.md` (link targets and link text only, lines listed here), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs and finding: as HOUSE-40 (same anchors). l.1193 holds two links: (a) `ReentrantLock`, (b) `AtomicInteger` plus `compute`/`merge`.
+  - → §1: l.1193 (a), l.1436, l.1452, l.1795, l.1796. → [Q12.01](12-concurrency-locks-atomics-collections.md#q12-01): l.1785 (which to choose).
+  - → §2: l.531, l.1094, l.1990, l.1998.
+  - → §4: l.1518, l.1765.
+  - → §5: l.270, l.1460, l.2348, l.2374, l.2541.
+  - → §6: l.2108, l.2307, l.2557.
+  - → §7: l.1377, l.1762, l.2545. → [Q12.17](12-concurrency-locks-atomics-collections.md#q12-17): l.2562.
+  - → §8: l.1180, l.1381, l.1675, l.1769, l.2932.
+  - → §10: l.863. → §11: l.1921.
+  - Unchanged (header, or spanning several sections): l.5, l.533, l.549, l.779, l.1130, l.1193 (b), l.1836, l.1864, l.2009, l.2086, l.2106, l.2364.
+- Acceptance: as HOUSE-40, for lines 1–3000 of 11.
+- Done by: S20261227-1201-claudecode-cloud (main session, by script from the listed lines; each line checked to hold exactly the expected bare link before editing)
+
+### HOUSE-43 · S · Incoming links to 12 from 11 (lines after 3000) narrowed, one wrong target repointed (found by CLOSE-M12)
+- Status: `done` · Deps: CLOSE-M12 · needs: none
+- Files touched: as HOUSE-42 (lines listed here).
+- Inputs and finding: as HOUSE-40. l.5991 holds two links: (a) timed, interruptible and fair acquisition, (b) `ArrayBlockingQueue`/`LinkedBlockingQueue`.
+  - → §1: l.3988, l.4261, l.4832, l.5229, l.5991 (a). → [Q12.04](12-concurrency-locks-atomics-collections.md#q12-04): l.5997 (fair-lock throughput).
+  - → §2: l.3940, l.4111. → §4: l.3299, l.3593, l.3808 (starvation on an unfair lock).
+  - → §5: l.3287, l.4343, l.4436, l.4796, l.4827, l.5262, l.6309. → [Q12.13](12-concurrency-locks-atomics-collections.md#q12-13): l.4185.
+  - → §7: l.4192, l.4862. → §8: l.4230, l.5264. → [Q12.20](12-concurrency-locks-atomics-collections.md#q12-20): l.3293.
+  - → §9: l.4349. → §10: l.3285, l.3809, l.4601, l.5991 (b). → §11: l.3945.
+  - Wrong target: l.6307 (`FutureTask`/`CompletableFuture` with `get(timeout)`) → [13](13-concurrency-executors-and-completablefuture.md).
+  - Unchanged: l.4504, l.5225, l.6013, l.6303, Read next l.6688.
+- Acceptance: as HOUSE-40, for lines after 3000 of 11.
+- Done by: S20261227-1201-claudecode-cloud (main session, by script from the listed lines; each line checked to hold exactly the expected bare link before editing)
 
 ### REVIEW-M12 · L
 - Status: `todo` · Deps: CLOSE-M12 · needs: none
