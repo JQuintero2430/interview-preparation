@@ -2,7 +2,7 @@
 
 Human-facing dashboard, one row per module. Updated by `CLOSE`, `SYLLABUS-REVISE` and `DELETE` tasks. The job's working memory is in `_meta/`: [STATE](_meta/STATE.md) (where the job stands), [TASKS](_meta/TASKS.md) (queue), [ROADMAP](_meta/ROADMAP.md) (phases and module order), [GATES](_meta/GATES.md) (decisions for Jorge), [LOG](_meta/LOG.md) (session log).
 
-**Last updated:** 2026-12-28 (HOUSE-44, S20261228-0001-claudecode-cloud: row 12 `closed` → `done` after REVIEW-M12 and FIX-M12-01..07)
+**Last updated:** 2026-12-28 (HOUSE-45, S20261228-0601-claudecode-cloud: row 13 `planned` → `writing` after PLAN-M13)
 
 ## Phases
 
@@ -37,7 +37,7 @@ Status values: `planned`, `planning`, `writing`, `closed`, `reviewed`, `done` (c
 | 10 | [`jvm-performance-and-troubleshooting`](modules/10-jvm-performance-and-troubleshooting.md) | core | done | 30/30 Q · 3/3 Ex |
 | 11 | [`concurrency-threads-and-jmm`](modules/11-concurrency-threads-and-jmm.md) | core | done | 30/30 Q · 4/4 Ex |
 | 12 | [`concurrency-locks-atomics-collections`](modules/12-concurrency-locks-atomics-collections.md) | core | done | 30/30 Q · 4/4 Ex |
-| 13 | [`concurrency-executors-and-completablefuture`](modules/13-concurrency-executors-and-completablefuture.md) | core | planned | 0/28 Q · 0/4 Ex |
+| 13 | [`concurrency-executors-and-completablefuture`](modules/13-concurrency-executors-and-completablefuture.md) | core | writing | 0/28 Q · 0/4 Ex |
 | 14 | [`concurrency-virtual-threads`](modules/14-concurrency-virtual-threads.md) | core | planned | 0/24 Q · 0/3 Ex |
 | 15 | [`spring-ioc-and-bean-lifecycle`](modules/15-spring-ioc-and-bean-lifecycle.md) | core | planned | 0/32 Q · 0/4 Ex |
 | 16 | [`spring-aop-and-proxies`](modules/16-spring-aop-and-proxies.md) | core | planned | 0/24 Q · 0/3 Ex |
