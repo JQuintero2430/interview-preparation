@@ -60,8 +60,7 @@ public final class LogShipper {
     // after the shipper's last look: it is neither shipped nor dropped, and queuedCount() shows it.
     public boolean close(Duration bound) throws InterruptedException {
         closed = true;
-        shipper.join(bound);
-        return !shipper.isAlive();
+        return shipper.join(bound); // join's own result: isAlive() right after it can still read true
     }
 
     private void shipUntilClosed() {

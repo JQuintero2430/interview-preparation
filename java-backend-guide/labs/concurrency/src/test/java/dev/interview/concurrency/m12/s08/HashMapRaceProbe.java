@@ -69,10 +69,7 @@ public final class HashMapRaceProbe {
         long deadline = System.nanoTime() + BOUND.toNanos();
         for (Thread thread : threads) {
             long left = deadline - System.nanoTime();
-            if (left > 0) {
-                thread.join(Duration.ofNanos(left));
-            }
-            if (thread.isAlive()) {
+            if (left <= 0 || !thread.join(Duration.ofNanos(left))) { // join's own result, never isAlive() (HOUSE-39)
                 return false;
             }
         }

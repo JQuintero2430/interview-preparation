@@ -48,13 +48,14 @@ public final class StagedTotals {
         List<Thread> threads = IntStream.range(0, shards)
                 .mapToObj(i -> Thread.ofPlatform().name("shard-" + i).daemon().start(() -> work(i)))
                 .toList();
-        for (Thread thread : threads) {
-            thread.join(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
+        boolean allEnded = true;
+        for (Thread thread : threads) { // join's own result: isAlive() right after it can still read true
+            allEnded &= thread.join(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
         }
         if (failure.get() != null) {
             throw new IllegalStateException("a shard failed", failure.get());
         }
-        if (threads.stream().anyMatch(Thread::isAlive)) {
+        if (!allEnded) {
             throw new IllegalStateException("shards still running when the bound passed");
         }
         return List.copyOf(totals); // join happens-before this read

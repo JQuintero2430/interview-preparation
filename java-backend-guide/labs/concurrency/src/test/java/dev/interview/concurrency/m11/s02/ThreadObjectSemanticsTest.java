@@ -62,7 +62,7 @@ class ThreadObjectSemanticsTest {
         Thread finished = new Thread(() -> {});
         finished.setDaemon(true);
         finished.start();
-        finished.join(Duration.ofSeconds(5));
+        finished.join(Duration.ofSeconds(5).toMillis()); // join(long) waits for isAlive() to be false (HOUSE-39)
         assertThat(finished.isAlive()).isFalse();
 
         finished.setDaemon(false);

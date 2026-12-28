@@ -44,7 +44,7 @@ class PriceRefreshLoopsTest {
             assertThat(awaitUntil(() -> cpu(refresher) - start >= WINDOW_NANOS)).isTrue();
         } finally {
             running.set(false);
-            refresher.join(TIMEOUT);
+            refresher.join(TIMEOUT.toMillis()); // join(long) waits for isAlive() to be false (HOUSE-39)
         }
         assertThat(refresher.isAlive()).isFalse();
     }
@@ -76,7 +76,7 @@ class PriceRefreshLoopsTest {
             assertThat(used).isLessThan(WINDOW_NANOS / 10);
         } finally {
             running.set(false);
-            refresher.join(TIMEOUT);
+            refresher.join(TIMEOUT.toMillis()); // join(long) waits for isAlive() to be false (HOUSE-39)
         }
         assertThat(refresher.isAlive()).isFalse();
     }

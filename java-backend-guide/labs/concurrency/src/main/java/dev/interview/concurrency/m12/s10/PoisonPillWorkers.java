@@ -49,10 +49,11 @@ public final class PoisonPillWorkers<T> {
                 return false;
             }
         }
-        for (Thread consumer : consumers) {
-            consumer.join(Duration.ofNanos(Math.max(1, remaining(deadline))));
+        boolean allEnded = true;
+        for (Thread consumer : consumers) { // join's own result: isAlive() right after it can still read true
+            allEnded &= consumer.join(Duration.ofNanos(Math.max(1, remaining(deadline))));
         }
-        return consumers.stream().noneMatch(Thread::isAlive);
+        return allEnded;
     }
 
     public long failedCount() {

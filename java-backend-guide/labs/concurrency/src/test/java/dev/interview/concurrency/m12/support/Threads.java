@@ -2,6 +2,7 @@ package dev.interview.concurrency.m12.support;
 
 import java.time.Duration;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 // Starts and ends the threads of module 12's tests (M12 plan §1). Every thread is a daemon, so a test that fails
@@ -23,7 +24,10 @@ public final class Threads {
         for (Thread thread : threads) {
             long left = deadline - System.nanoTime();
             if (left > 0) {
-                thread.join(Duration.ofNanos(left));
+                // join(long) waits until isAlive() is false; join(Duration) returns as soon as the state is TERMINATED,
+                // which HotSpot sets before it clears what isAlive() reads (HOUSE-39), so isAlive() after it can be
+                // stale.
+                thread.join(Math.max(1, TimeUnit.NANOSECONDS.toMillis(left)));
             }
             if (thread.isAlive()) {
                 throw new AssertionError(

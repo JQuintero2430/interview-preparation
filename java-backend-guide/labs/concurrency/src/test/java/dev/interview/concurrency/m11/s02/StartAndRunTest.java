@@ -36,7 +36,7 @@ class StartAndRunTest {
             assertThatThrownBy(running::start).isInstanceOf(IllegalThreadStateException.class);
         } finally {
             release.countDown();
-            running.join(Duration.ofSeconds(5));
+            running.join(Duration.ofSeconds(5).toMillis()); // join(long) waits for isAlive() to be false (HOUSE-39)
         }
         assertThat(running.isAlive()).isFalse();
 

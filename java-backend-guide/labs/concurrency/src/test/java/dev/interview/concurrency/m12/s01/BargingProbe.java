@@ -49,8 +49,8 @@ public final class BargingProbe {
 
         stopSpinning = true;
         spinner.join(Duration.ofSeconds(5));
-        waiter.join(Duration.ofSeconds(5));
-        System.out.println("waiter acquired after the barging thread: " + (waiterAcquired[0] && !waiter.isAlive()));
+        boolean waiterEnded = waiter.join(Duration.ofSeconds(5)); // join's own result, not isAlive() (HOUSE-39)
+        System.out.println("waiter acquired after the barging thread: " + (waiterAcquired[0] && waiterEnded));
     }
 
     private static boolean awaitQueued(ReentrantLock lock, Thread waiter) {

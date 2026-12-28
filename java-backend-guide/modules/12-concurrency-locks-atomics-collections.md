@@ -2685,10 +2685,11 @@ public final class PoisonPillWorkers<T> {
                 return false;
             }
         }
-        for (Thread consumer : consumers) {
-            consumer.join(Duration.ofNanos(Math.max(1, remaining(deadline))));
+        boolean allEnded = true;
+        for (Thread consumer : consumers) { // join's own result: isAlive() right after it can still read true
+            allEnded &= consumer.join(Duration.ofNanos(Math.max(1, remaining(deadline))));
         }
-        return consumers.stream().noneMatch(Thread::isAlive);
+        return allEnded;
     }
 
     public long failedCount() {
@@ -2793,8 +2794,7 @@ public final class LogShipper {
     // after the shipper's last look: it is neither shipped nor dropped, and queuedCount() shows it.
     public boolean close(Duration bound) throws InterruptedException {
         closed = true;
-        shipper.join(bound);
-        return !shipper.isAlive();
+        return shipper.join(bound); // join's own result: isAlive() right after it can still read true
     }
 
     private void shipUntilClosed() {
@@ -3114,13 +3114,14 @@ public final class StagedTotals {
         List<Thread> threads = IntStream.range(0, shards)
                 .mapToObj(i -> Thread.ofPlatform().name("shard-" + i).daemon().start(() -> work(i)))
                 .toList();
-        for (Thread thread : threads) {
-            thread.join(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
+        boolean allEnded = true;
+        for (Thread thread : threads) { // join's own result: isAlive() right after it can still read true
+            allEnded &= thread.join(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
         }
         if (failure.get() != null) {
             throw new IllegalStateException("a shard failed", failure.get());
         }
-        if (threads.stream().anyMatch(Thread::isAlive)) {
+        if (!allEnded) {
             throw new IllegalStateException("shards still running when the bound passed");
         }
         return List.copyOf(totals); // join happens-before this read
@@ -5346,10 +5347,11 @@ An interviewer asks: "Implement producer–consumer in Java: several producers, 
                 return false;
             }
         }
-        for (Thread consumer : consumers) {
-            consumer.join(Duration.ofNanos(Math.max(1, remaining(deadline))));
+        boolean allEnded = true;
+        for (Thread consumer : consumers) { // join's own result: isAlive() right after it can still read true
+            allEnded &= consumer.join(Duration.ofNanos(Math.max(1, remaining(deadline))));
         }
-        return consumers.stream().noneMatch(Thread::isAlive);
+        return allEnded;
     }
 ```
 
