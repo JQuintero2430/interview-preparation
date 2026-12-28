@@ -5,6 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
@@ -49,5 +52,39 @@ class StagedTotalsTest {
                 .cause()
                 .hasMessage("corrupt shard file");
         assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(5));
+    }
+
+    @RepeatedTest(5)
+    @DisplayName("M12 §11 · a failing shard leaves the barrier broken, so a slow sibling arriving later stops at once,"
+            + " well within the 2 s bound")
+    void failingShardStopsALateSibling() {
+        CountDownLatch failed = new CountDownLatch(1);
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> StagedTotals.compute(
+                        3,
+                        4,
+                        (day, shard) -> {
+                            if (day == 1 && shard == 2) {
+                                failed.countDown();
+                                throw new IllegalArgumentException("corrupt shard file");
+                            }
+                            if (day == 1 && shard == 3) {
+                                awaitQuietly(failed);
+                                LockSupport.parkNanos(200_000_000L); // arrive after the failure, not order threads
+                            }
+                            return 1;
+                        },
+                        Duration.ofSeconds(2)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("a shard failed");
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(1_500));
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

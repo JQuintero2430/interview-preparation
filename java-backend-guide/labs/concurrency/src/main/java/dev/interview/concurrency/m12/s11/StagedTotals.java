@@ -13,8 +13,8 @@ import java.util.stream.IntStream;
 // M12 §11: a batch job split into shards that must meet at the end of every stage (a day of transactions). Each shard
 // thread writes its partial sum, then waits at a CyclicBarrier; the barrier action, run by the last thread to arrive
 // before any is released, adds the partials into that stage's total. The barrier then resets for the next stage.
-// A shard that fails resets the barrier, which breaks it for the shards already waiting, so nobody waits for a
-// party that will never come; every wait also has a deadline.
+// A shard that fails breaks the barrier and leaves it broken, so the shards already waiting and those still to arrive
+// stop at once instead of waiting for a party that will never come; every wait also has a deadline.
 public final class StagedTotals {
 
     @FunctionalInterface
@@ -70,7 +70,21 @@ public final class StagedTotals {
             // another shard failed first and recorded why; this one just stops
         } catch (Exception e) { // the shard's own work, an interrupt or the deadline
             failure.compareAndSet(null, e);
-            barrier.reset(); // breaks the barrier for the shards already waiting
+            breakBarrier();
+        }
+    }
+
+    // A thread that calls await while interrupted breaks the barrier, and a broken barrier stays broken: every shard
+    // waiting now, and every shard that arrives later, gets BrokenBarrierException at once. reset() would break it only
+    // for the shards already waiting and leave a fresh barrier at which a late shard waits until the deadline.
+    private void breakBarrier() {
+        Thread.currentThread().interrupt();
+        try {
+            barrier.await();
+        } catch (InterruptedException | BrokenBarrierException expected) {
+            // either way the barrier is broken
+        } finally {
+            Thread.interrupted(); // clear the flag if await found the barrier already broken
         }
     }
 

@@ -27,8 +27,9 @@ public final class ContentionSampler {
         return new ContentionSampler(ManagementFactory.getThreadMXBean());
     }
 
-    // Turns monitoring on only if it is off: enabling it again would reset every thread's accumulated times.
-    // Returns whether it was already on, so a caller that turned it on can turn it off again.
+    // Changes the setting only if monitoring is off; calling the setter while it is on changes nothing. Switching it
+    // off and on again resets every thread's accumulated times, so enable once and compare snapshots. Returns whether
+    // it was already on, so a caller that turned it on can turn it off again.
     public boolean enable() {
         boolean wasEnabled = threads.isThreadContentionMonitoringEnabled();
         if (!wasEnabled) {

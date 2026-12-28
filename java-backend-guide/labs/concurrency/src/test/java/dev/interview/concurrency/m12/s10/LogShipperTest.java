@@ -83,6 +83,32 @@ class LogShipperTest {
     }
 
     @Test
+    @DisplayName("M12 §10 · a sink that throws on one batch loses only that batch, counted, and the shipper keeps"
+            + " shipping")
+    void failingSinkLosesOnlyItsBatch() throws InterruptedException {
+        CountDownLatch firstCall = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        ConcurrentLinkedQueue<String> shipped = new ConcurrentLinkedQueue<>();
+        LogShipper shipper = new LogShipper(16, 8, batch -> {
+            if (calls.getAndIncrement() == 0) {
+                firstCall.countDown();
+                throw new IllegalStateException("log store returned 503");
+            }
+            shipped.addAll(batch);
+        });
+        assertThat(shipper.log("lost")).isTrue();
+        assertThat(firstCall.await(5, TimeUnit.SECONDS)).isTrue();
+
+        assertThat(shipper.log("after-1")).isTrue();
+        assertThat(shipper.log("after-2")).isTrue();
+
+        assertThat(shipper.close(Duration.ofSeconds(5))).isTrue();
+        assertThat(new ArrayList<>(shipped)).containsExactly("after-1", "after-2");
+        assertThat(shipper.failedCount()).isEqualTo(1);
+        assertThat(shipper.droppedCount()).isZero();
+    }
+
+    @Test
     @DisplayName("M12 §10 · LogShipper refuses lines after close")
     void refusesAfterClose() throws InterruptedException {
         LogShipper shipper = new LogShipper(8, 4, batch -> {});

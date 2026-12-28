@@ -10,6 +10,8 @@ import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.DisplayName;
@@ -60,6 +62,31 @@ class PoisonPillWorkersTest {
         assertThat(workers.finish(Duration.ofSeconds(5))).isTrue();
         assertThat(workers.failedCount()).isEqualTo(10);
         assertThat(processed).hasSize(90);
+    }
+
+    @Test
+    @DisplayName("M12 §10 · finish with a stuck consumer and a full queue returns false within its bound")
+    void finishIsBoundedWhenTheQueueStaysFull() throws InterruptedException {
+        CountDownLatch handling = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        PoisonPillWorkers<Integer> workers = new PoisonPillWorkers<>(2, 1, item -> {
+            handling.countDown();
+            awaitQuietly(release); // the consumer is stuck on its first item
+        });
+        workers.submit(0);
+        assertThat(handling.await(5, TimeUnit.SECONDS)).isTrue();
+        workers.submit(1);
+        workers.submit(2); // the queue of 2 is full and nobody takes
+
+        long start = System.nanoTime();
+        boolean finished = workers.finish(Duration.ofMillis(200));
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+        assertThat(finished).isFalse();
+        assertThat(elapsedMillis).isBetween(150L, 2_000L);
+
+        release.countDown(); // the consumer recovers; a second finish now has room for its Stop
+        assertThat(workers.finish(Duration.ofSeconds(5))).isTrue();
     }
 
     @Test
@@ -129,6 +156,14 @@ class PoisonPillWorkersTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new AssertionError("producer interrupted", e);
+        }
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

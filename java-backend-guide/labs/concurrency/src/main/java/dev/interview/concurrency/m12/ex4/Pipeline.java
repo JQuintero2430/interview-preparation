@@ -82,10 +82,13 @@ public final class Pipeline<T> {
     }
 
     // Graceful first, then immediate: shutdown, wait up to grace for the consumers, and if they are still running,
-    // shutdownNow. Returns what shutdownNow handed back, or an empty list if the graceful path finished.
+    // shutdownNow. Returns what shutdownNow handed back; after a graceful finish, whatever is still queued, which is
+    // nothing unless consumers died from an Error. It does not wait after shutdownNow: an item a consumer was handling
+    // may be reported after stop returns, so a caller that must see it reported calls awaitTermination with a short
+    // second bound.
     public List<T> stop(Duration grace) throws InterruptedException {
         shutdown();
-        return awaitTermination(grace) ? List.of() : shutdownNow();
+        return awaitTermination(grace) ? inbox.drainItems() : shutdownNow();
     }
 
     // true if every consumer thread has ended within the timeout, which is shared by all of them.
@@ -136,11 +139,14 @@ public final class Pipeline<T> {
             handler.handle(item);
             metrics.processed();
         } catch (Exception e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt(); // keep it, so the next take ends this consumer
-            }
             metrics.failed();
+            // Clear the interrupt while reporting, so a reporter that waits (a put, a database write) is not cut short
+            // and the item reaches it; then restore it, so the next take ends this consumer.
+            boolean interrupted = Thread.interrupted() || e instanceof InterruptedException;
             report(item, e);
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

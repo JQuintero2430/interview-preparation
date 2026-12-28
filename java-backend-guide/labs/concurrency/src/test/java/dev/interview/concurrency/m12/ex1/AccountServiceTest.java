@@ -83,6 +83,21 @@ class AccountServiceTest {
         assertThat(account.lock().isLocked()).isFalse();
     }
 
+    @Test
+    @DisplayName("Ex12.1 · (2) two different accounts that share an id are refused before any lock is taken")
+    void twoAccountsSharingAnIdAreRefused() {
+        Account a = new Account(7, 5_000);
+        Account b = new Account(7, 5_000);
+
+        assertThatThrownBy(() -> service.transfer(a, b, 1_000))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("two accounts share id 7: no lock order between them");
+        assertThat(a.lock().isLocked()).isFalse();
+        assertThat(b.lock().isLocked()).isFalse();
+        assertThat(a.balanceCents()).isEqualTo(5_000);
+        assertThat(b.balanceCents()).isEqualTo(5_000);
+    }
+
     @ParameterizedTest(name = "another thread holds the {0} account")
     @ValueSource(strings = {"source", "destination"})
     @DisplayName("Ex12.1 · (3) tryTransfer returns false within its bound while another thread holds one of the"

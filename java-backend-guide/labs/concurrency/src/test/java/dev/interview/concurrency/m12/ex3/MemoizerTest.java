@@ -10,6 +10,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -231,6 +233,46 @@ class MemoizerTest {
         assertThat(memo.contains("sku-1")).isFalse();
         assertThat(memo.get("sku-1")).isEqualTo("value of sku-1");
         assertThat(memo.metrics().snapshot()).isEqualTo(new LoadMetrics.Snapshot(4, 2, 1));
+    }
+
+    @Test
+    @DisplayName("Ex12.3 · (3) a loader that throws CancellationException: waiters get a LoadException with that same"
+            + " cause, like the loader's caller")
+    void waitersOfACancelledLoadGetTheSameCause() throws Exception {
+        assertWaitersShareTheLoadersCause(new CancellationException("source cancelled the read"));
+    }
+
+    @Test
+    @DisplayName("Ex12.3 · (3) a loader that throws CompletionException: waiters get that same exception as the cause,"
+            + " not its unwrapped cause")
+    void waitersOfACompletionExceptionGetTheSameCause() throws Exception {
+        assertWaitersShareTheLoadersCause(new CompletionException(new IOException("timeout")));
+    }
+
+    private static void assertWaitersShareTheLoadersCause(RuntimeException thrown) throws Exception {
+        CountDownLatch inside = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Memoizer<String, String> memo = new Memoizer<>(key -> {
+            inside.countDown();
+            release.await();
+            throw thrown;
+        });
+
+        Attempt<String> loading = Attempt.start("loading", () -> memo.get("sku-1"));
+        assertThat(inside.await(BOUND.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+        Attempt<String> waiter = Attempt.start("waiter", () -> memo.get("sku-1"));
+        ThreadStates.awaitState(waiter.thread(), Thread.State.WAITING);
+        release.countDown();
+
+        assertThat(loading.thrown(BOUND))
+                .isInstanceOf(LoadException.class)
+                .cause()
+                .isSameAs(thrown);
+        assertThat(waiter.thrown(BOUND))
+                .isInstanceOf(LoadException.class)
+                .cause()
+                .isSameAs(thrown);
+        assertThat(memo.contains("sku-1")).isFalse();
     }
 
     @RepeatedTest(20)

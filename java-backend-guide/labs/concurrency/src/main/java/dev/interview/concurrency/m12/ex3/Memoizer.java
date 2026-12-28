@@ -75,14 +75,25 @@ public final class Memoizer<K, V> {
     private void fail(K key, CompletableFuture<V> mine, Throwable cause) {
         entries.remove(key, mine);
         metrics.loadFailed();
-        mine.completeExceptionally(cause);
+        mine.completeExceptionally(new LoadFailure(cause));
     }
 
     private V await(K key, CompletableFuture<V> future) throws LoadException, InterruptedException {
         try {
             return future.get();
         } catch (ExecutionException e) {
-            throw new LoadException(key, e.getCause());
+            throw new LoadException(key, e.getCause().getCause()); // unwrap the LoadFailure: the loader's own exception
+        }
+    }
+
+    // What a failed future holds instead of the loader's exception. CompletableFuture.get rethrows a stored
+    // CancellationException as it is and unwraps a CompletionException, so storing the loader's exception directly
+    // would
+    // give waiters a different exception from the one the loader's caller gets. This private type reaches await
+    // unchanged, inside the ExecutionException.
+    private static final class LoadFailure extends RuntimeException {
+        LoadFailure(Throwable cause) {
+            super(null, cause, false, false);
         }
     }
 }

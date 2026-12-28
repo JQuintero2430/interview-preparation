@@ -3034,39 +3034,39 @@ Appended by PLAN-M12 (S20261222-0601-claudecode-cloud). Plan: [M12](modules/M12.
 - Done by: S20261227-1801-claudecode-cloud (main session)
 
 ### FIX-M12-04 · M · §10 labs and Q12.25–Q12.27: `LogShipper` survives a failing sink, `PoisonPillWorkers.finish` bounded, `LinkedBlockingQueue` two-lock claim, Q12.26 numbers, Q12.27 drain race (REVIEW-M12 findings 39, 40, 43, 44, 45, 54, 55, 56 first item, 71, 72, 75, 76, 78, 79, 83)
-- Status: `todo` · Deps: REVIEW-M12 · needs: none
+- Status: `done` · Deps: REVIEW-M12 · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (§10, Q12.25–Q12.27 only), `labs/concurrency/src/main/java/dev/interview/concurrency/m12/s10/{LogShipper,PoisonPillWorkers}.java`, `labs/concurrency/src/test/java/dev/interview/concurrency/m12/s10/{LogShipperTest,PoisonPillWorkersTest}.java`, `_meta/reviews/REVIEW-M12.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: REVIEW-M12 findings 39, 40, 43, 44, 45, 54, 55, 56, 71, 72, 75, 76, 78, 79, 83; `LinkedBlockingQueue`, `PriorityBlockingQueue`, `DelayQueue` source and Javadoc; JDK 25 `/opt/jdk-25/lib/src.zip`.
 - Acceptance: each finding is corrected as its Fix says (or better, with the reason logged), every changed claim has a basis tag (a lab test for any new behavioral claim), no new fact without a basis; Complete snippets re-copied byte-identical after any lab change; row 5 `check-links.mjs --planned` exits 0; row 6 row 12 flags none; Standard checks rows 3 and 4 for `concurrency` exit 0 (Java changed); new tests: a sink that throws once leaves the shipper running; `finish` with a stuck consumer and a full queue returns `false` within its bound.
-- Done by: (pending)
+- Done by: S20261228-0001-claudecode-cloud (main session)
 
 ### FIX-M12-05 · M · §11, §12, Summary and Q12.28–Q12.30: contention-monitoring reset, sticky barrier break in `StagedTotals`, latch timeout, plan coverage of §12, Summary precision (REVIEW-M12 findings 38, 41, 42, 46–52, 56 second and third items, 74, 77, 80 second half, 81)
-- Status: `todo` · Deps: REVIEW-M12 · needs: none
+- Status: `done` · Deps: REVIEW-M12 · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (§11, §12, Summary, Q12.28–Q12.30 only), `labs/concurrency/src/main/java/dev/interview/concurrency/m12/s12/ContentionSampler.java` (comment), `labs/concurrency/src/main/java/dev/interview/concurrency/m12/s11/StagedTotals.java`, `labs/concurrency/src/test/java/dev/interview/concurrency/m12/s11/StagedTotalsTest.java`, `_meta/reviews/REVIEW-M12.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: REVIEW-M12 findings 38, 41, 42, 46–52, 56, 74, 77, 80, 81; `sun.management.ThreadImpl`, `ThreadMXBean`, `CyclicBarrier`, `CountDownLatch`, `Phaser` source and Javadoc; JDK 25 `/opt/jdk-25/lib/src.zip`.
 - Acceptance: each finding is corrected as its Fix says (or better, with the reason logged), every changed claim has a basis tag (a lab test for any new behavioral claim), no new fact without a basis; Complete snippets re-copied byte-identical after any lab change; row 5 `check-links.mjs --planned` exits 0; row 6 row 12 flags none; Standard checks rows 3 and 4 for `concurrency` exit 0 (Java changed); `StagedTotalsTest` asserts a failing shard with one slow sibling throws well within the 2 s bound.
-- Done by: (pending)
+- Done by: S20261228-0001-claudecode-cloud (main session)
 
 ### FIX-M12-06 · M · Exercises: Ex12.4 `Pipeline` dead letter under interrupt, `shutdown` wakes waiting producers, `stop` hand-back; Ex12.3 `Memoizer` uniform failure; Ex12.1/12.2 test gaps (REVIEW-M12 findings 85–88, 95)
-- Status: `todo` · Deps: REVIEW-M12 · needs: none
+- Status: `done` · Deps: REVIEW-M12 · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (Ex12.1–Ex12.4 only), `labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex3/`, `labs/concurrency/src/main/java/dev/interview/concurrency/m12/ex4/`, `labs/concurrency/src/test/java/dev/interview/concurrency/m12/ex1|ex3|ex4/` (the files named in the LOG), `_meta/reviews/REVIEW-M12.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: REVIEW-M12 findings 85–88, 95; `CompletableFuture.reportGet`, `Semaphore`, `ExecutorService.awaitTermination` source; JDK 25 `/opt/jdk-25/lib/src.zip`.
 - Acceptance: each finding is corrected as its Fix says (or better, with the reason logged), every changed claim has a basis tag (a lab test for any new behavioral claim), no new fact without a basis; Complete snippets re-copied byte-identical after any lab change; row 5 `check-links.mjs --planned` exits 0; row 6 row 12 flags none; Standard checks rows 3 and 4 for `concurrency` exit 0 (Java changed); new tests: a `put`-based reporter under `shutdownNow` receives the item; a producer waiting for space is refused by `shutdown` while the consumer is still held; waiters of a `CancellationException`/`CompletionException` loader get the same `LoadException` cause as the loader's caller.
-- Done by: (pending)
+- Done by: S20261228-0001-claudecode-cloud (main session)
 
 ### FIX-M12-07 · M · Module-wide: bookkeeping text, repeated quotes, steps before answer code, short-answer length, Excerpt indentation (REVIEW-M12 findings 53, 67, 68, 69, 89, 90, 91, 97)
-- Status: `todo` · Deps: REVIEW-M12 · needs: none
+- Status: `done` · Deps: REVIEW-M12 · needs: none
 - Files touched: `modules/12-concurrency-locks-atomics-collections.md` (only the lines the findings list), `_meta/reviews/REVIEW-M12.md` (Resolutions), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: REVIEW-M12 findings 53, 67, 68, 69, 89, 90, 91, 97; STYLE-GUIDE §7.3; JDK 25 `/opt/jdk-25/lib/src.zip`.
 - Acceptance: each finding is corrected as its Fix says (or better, with the reason logged), every changed claim has a basis tag (a lab test for any new behavioral claim), no new fact without a basis; Complete snippets re-copied byte-identical after any lab change; row 5 `check-links.mjs --planned` exits 0; row 6 row 12 flags none; `grep -c 'STYLE-GUIDE\|M12 plan' modules/12-concurrency-locks-atomics-collections.md` → 0.
-- Done by: (pending)
+- Done by: S20261228-0001-claudecode-cloud (main session)
 
 ### HOUSE-44 · S · PROGRESS row 12 `closed` → `done` (after FIX-M12-01..07)
-- Status: `todo` · Deps: FIX-M12-01..07 · needs: none
+- Status: `done` · Deps: FIX-M12-01..07 · needs: none
 - Files touched: `PROGRESS.md` (row 12, Last updated), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: REVIEW-M12 Resolutions (every finding resolved or rejected).
 - Acceptance: row 12 reads `done`; row 5 `check-links.mjs --planned` exits 0.
-- Done by: (pending)
+- Done by: S20261228-0001-claudecode-cloud (main session)
 
 ## Phase D: source removal tasks (RUN.md §10.2, gate G2)
 

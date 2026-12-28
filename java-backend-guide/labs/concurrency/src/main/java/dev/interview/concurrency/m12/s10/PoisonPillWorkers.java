@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
@@ -39,14 +40,17 @@ public final class PoisonPillWorkers<T> {
         queue.put(new Work<>(item));
     }
 
-    // Queues one Stop per consumer and waits, within the bound shared by all of them, for every consumer to end.
+    // Queues one Stop per consumer and waits for every consumer to end, all within one bound. false: a Stop found no
+    // space in time (the queue stayed full, so a consumer is stuck), or a consumer was still running at the deadline.
     public boolean finish(Duration bound) throws InterruptedException {
-        for (int i = 0; i < consumers.size(); i++) {
-            queue.put(new Stop<>());
-        }
         long deadline = System.nanoTime() + bound.toNanos();
+        for (int i = 0; i < consumers.size(); i++) {
+            if (!queue.offer(new Stop<>(), remaining(deadline), TimeUnit.NANOSECONDS)) {
+                return false;
+            }
+        }
         for (Thread consumer : consumers) {
-            consumer.join(Duration.ofNanos(Math.max(1, deadline - System.nanoTime())));
+            consumer.join(Duration.ofNanos(Math.max(1, remaining(deadline))));
         }
         return consumers.stream().noneMatch(Thread::isAlive);
     }
@@ -71,5 +75,9 @@ public final class PoisonPillWorkers<T> {
         } catch (RuntimeException e) {
             failed.increment(); // the item failed; the consumer lives on
         }
+    }
+
+    private static long remaining(long deadline) {
+        return deadline - System.nanoTime();
     }
 }

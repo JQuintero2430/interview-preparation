@@ -40,8 +40,9 @@ final class Inbox<T> {
         this.stops = consumers;
     }
 
-    // Waits for a free slot. A producer that is still waiting when the inbox closes gets CLOSED once a slot frees up:
-    // consumers free slots as they drain, and drainItems frees the slots of everything it removes.
+    // Waits for a free slot. A producer that is still waiting when the inbox closes gets CLOSED at once: close()
+    // releases one extra permit, and every producer that wakes to find the inbox closed gives its permit back, which
+    // wakes the next one.
     Admission put(T item) throws InterruptedException {
         if (!open) {
             return Admission.CLOSED;
@@ -79,6 +80,7 @@ final class Inbox<T> {
             for (int i = 0; i < stops; i++) {
                 queue.add(new Stop<>()); // one of the reserved slots: never full
             }
+            freeSlots.release(); // wakes a waiting producer, which sees CLOSED and passes the permit on
             return true;
         } finally {
             admission.unlock();

@@ -9,6 +9,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -186,9 +188,10 @@ class PipelineTest {
         ThreadStates.awaitWaiting(late.thread());
 
         pipeline.shutdown();
-        release.countDown();
 
+        // Refused while the consumer is still held, so no slot has freed up: shutdown itself wakes the producer.
         assertThat(late.join(BOUND).failure()).isInstanceOf(PipelineClosedException.class);
+        release.countDown();
         assertThat(pipeline.awaitTermination(BOUND)).isTrue();
         assertThat(sorted(handled)).isEqualTo(range(0, 3));
     }
@@ -227,6 +230,52 @@ class PipelineTest {
         assertThat(failures).extracting(Failure::cause).allMatch(InterruptedException.class::isInstance);
         assertThat(handled).isEmpty();
         assertThat(pipeline.metrics()).isEqualTo(new PipelineMetrics.Snapshot(7, 0, 0, 2));
+    }
+
+    @Test
+    @DisplayName("Ex12.4 · (4) an item interrupted by shutdownNow reaches a reporter that waits (put), not lost")
+    void anInterruptedItemReachesAWaitingReporter() throws InterruptedException {
+        CountDownLatch inside = new CountDownLatch(1);
+        BlockingQueue<Integer> deadLetters = new ArrayBlockingQueue<>(4);
+        AtomicInteger reporterInterrupted = new AtomicInteger();
+        FailureReporter<Integer> putReporter = (item, cause) -> {
+            try {
+                deadLetters.put(item); // lockInterruptibly: throws at once if the interrupt is still set
+            } catch (InterruptedException e) {
+                reporterInterrupted.incrementAndGet();
+                Thread.currentThread().interrupt();
+            }
+        };
+        Pipeline<Integer> pipeline = Pipeline.start(new PipelineSpec(name, 4, 1), stalled(inside), putReporter);
+        pipeline.submit(0);
+        pipeline.submit(1);
+        assertThat(inside.await(BOUND.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+
+        assertThat(pipeline.shutdownNow()).containsExactly(1);
+
+        assertThat(pipeline.awaitTermination(BOUND)).isTrue();
+        assertThat(deadLetters).containsExactly(0);
+        assertThat(reporterInterrupted.get()).isZero();
+        assertThat(pipeline.metrics().failed()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("Ex12.4 · (4) consumers that died from an Error: stop still hands back the queued items")
+    void stopReturnsTheItemsOfDeadConsumers() throws InterruptedException {
+        ItemHandler<Integer> crashing = item -> {
+            if (item == 0) {
+                throw new HandlerCrash();
+            }
+            handled.add(item);
+        };
+        Pipeline<Integer> pipeline = Pipeline.start(new PipelineSpec(name, 4, 1), crashing, this::record);
+        for (int n = 0; n < 4; n++) {
+            pipeline.submit(n);
+        }
+
+        assertThat(pipeline.stop(BOUND)).containsExactly(1, 2, 3);
+        assertThat(liveConsumers()).isEmpty();
+        assertThat(handled).isEmpty();
     }
 
     @Test
@@ -413,6 +462,13 @@ class PipelineTest {
     }
 
     // helpers --------------------------------------------------------------------------------------------------------
+
+    // An Error that kills the consumer thread; no stack trace, so the default handler prints one line.
+    private static final class HandlerCrash extends Error {
+        HandlerCrash() {
+            super("simulated crash", null, false, false);
+        }
+    }
 
     private void record(Integer item, Exception cause) {
         failures.add(new Failure(item, cause));
