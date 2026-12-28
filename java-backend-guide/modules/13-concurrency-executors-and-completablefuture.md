@@ -314,15 +314,236 @@ In Spring code bases, `CustomizableThreadFactory` from `spring-context` is a rea
 Drilled in [Q13.01](#q13-01), [Q13.02](#q13-02) and [Q13.03](#q13-03).
 
 ## 2. `ExecutorService` lifecycle: shutdown, cancellation and the states of a `Future`
-<!-- TASK: SEC-M13-02 -->
 ### The problem it solves
+
+The export service from [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) now submits its renders to a fixed pool of eight threads. Two new problems appear on the first day. The nightly batch job that reuses the same component prints "done" and then never exits: the operations team finds the process still alive in the morning, holding a database connection, with eight idle threads called `pool-1-thread-1` to `pool-1-thread-8` in its thread dump. And on the application server, every redeploy of the service leaves the previous version's eight threads behind, so after a week of deploys the process carries dozens of idle workers from versions nobody runs any more. In both cases the pool was created and never stopped. A pool's workers are ordinary non-daemon threads, and the JVM waits for every non-daemon thread before it exits ([11 §2](11-concurrency-threads-and-jmm.md#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)).
+
+Stopping a pool raises the questions this section answers. What happens to the tasks still in the queue, and to the ones that are running? How long should shutdown wait, and what happens when a task refuses to stop? And on the other side of the `Future`: what does cancelling one task do to the thread running it, and how does the caller tell a task that succeeded from one that failed, was cancelled, or has not run yet? The answers are the lifecycle of an `ExecutorService` (`shutdown`, `shutdownNow`, `awaitTermination`, `close`), cancellation through `Future.cancel`, and the states a `Future` reports.
+
 ### Mental model
+
+Go back to the kitchen of [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads). At closing time there are two ways to close. The polite one is to lock the front door: no new orders are taken, but every ticket already on the rail is cooked and served, and the kitchen is empty when the last cook leaves (`shutdown`). The urgent one is to lock the door, take every ticket off the rail and hand the pile to the manager, and shout to the cooks to stop (`shutdownNow`). Shouting works only on cooks who listen: a cook who has decided to finish the dish finishes it ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)). Neither way waits for anything; the manager who wants to know when the kitchen is empty stands at the door with a watch (`awaitTermination`), and `close` is a manager who locks the door and waits as long as it takes.
+
+A `Future` is the order stub. Tearing it up (`cancel`) means the kitchen should not cook that order if it has not started; if a cook is already on it, `cancel(true)` also shouts at that cook. Either way the stub says "cancelled" at once, whatever the cook is still doing. The stub has four readings: still open, served, burnt, or cancelled.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> RUNNING
+    RUNNING --> SHUTDOWN: shutdown()
+    RUNNING --> STOP: shutdownNow()
+    SHUTDOWN --> STOP: shutdownNow()
+    SHUTDOWN --> TIDYING: queue and pool empty
+    STOP --> TIDYING: pool empty
+    TIDYING --> TERMINATED: terminated() hook done
+```
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> RUNNING: submit (queued or running)
+    RUNNING --> SUCCESS: task returns
+    RUNNING --> FAILED: task throws
+    RUNNING --> CANCELLED: cancel(...) before completion
+```
+
+What to notice: the pool's run state only moves forward, so a pool that has been shut down can never accept work again; there are two roads to `TERMINATED`, and on both of them the pool must first have no threads, which is why one task that never ends keeps a pool from terminating. In the `Future` diagram, `RUNNING` is the only state that is not final, and it covers "queued" as well as "running": the state machine does not distinguish a task that has not started from one that is halfway through.
+
 ### How it actually works
+
+**The run states.** A `ThreadPoolExecutor` packs its run state and its worker count into one `AtomicInteger`, `ctl`. The source lists the five run states and their transitions: `RUNNING` ("Accept new tasks and process queued tasks"), `SHUTDOWN` ("Don't accept new tasks, but process queued tasks"), `STOP` ("Don't accept new tasks, don't process queued tasks, and interrupt in-progress tasks"), `TIDYING` ("All tasks have terminated, workerCount is zero", the thread that moves the pool there runs the `terminated()` hook) and `TERMINATED` ("terminated() has completed"); "the runState monotonically increases over time, but need not hit each state" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). The public view is coarser: `isShutdown()` is true from `SHUTDOWN` on, `isTerminated()` only at `TERMINATED`, and `ThreadPoolExecutor.isTerminating()` in between, a method whose Javadoc says that `true` long after shutdown "may indicate that submitted tasks have ignored or suppressed interruption". `toString()` prints `Running`, `Shutting down` or `Terminated` with the pool size and active count; in the lab the same pool reads `[Running, pool size = 1, active threads = 1`, then `[Shutting down, pool size = 1`, then `[Terminated, pool size = 0`, and a second `shutdown()` on the terminated pool changes nothing [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java). The `terminated()` hook is a protected method that does nothing by default; a subclass can override it to release resources once the last worker has gone, and in the lab it runs after the last task and before `awaitTermination` returns [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java).
+
+**`shutdown`: stop taking work, finish the queue.** `shutdown()` "initiates an orderly shutdown in which previously submitted tasks are executed, but no new tasks will be accepted", and "does not wait for previously submitted tasks to complete execution" [Doc: Java 25 API, ExecutorService](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html). In `ThreadPoolExecutor` it moves the state to `SHUTDOWN` and interrupts only the *idle* workers, those blocked waiting for the next task, so they notice the new state and exit "promptly, not waiting for a straggler task to finish"; a worker running a task holds its own lock and is not interrupted [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Workers keep taking tasks from the queue in `SHUTDOWN` and exit when it is empty. In the lab, with one task running and one queued, `shutdown()` leaves `isShutdown()` true and `isTerminated()` false; a new `submit` throws `RejectedExecutionException` whose message contains `Shutting down`; the running task is not interrupted, and once it is released the queued task still runs and the pool terminates [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java).
+
+The rejection goes through the pool's `RejectedExecutionHandler`: `execute` calls it for any task that arrives when the pool is not `RUNNING` [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). The default `AbortPolicy` throws, which is the loud outcome; a pool configured with `CallerRunsPolicy` behaves differently after shutdown, because that policy runs the task on the caller only "unless the executor has been shut down, in which case the task is discarded", silently. The policies themselves are [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s.
+
+**`shutdownNow`: interrupt, drain and hand back.** `shutdownNow()` "attempts to stop all actively executing tasks, halts the processing of waiting tasks, and returns a list of the tasks that were awaiting execution", with "no guarantees beyond best-effort attempts": "typical implementations will cancel via `Thread#interrupt`, so any task that fails to respond to interrupts may never terminate" [Doc: Java 25 API, ExecutorService](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html). `ThreadPoolExecutor` moves to `STOP`, interrupts every started worker, and drains the queue into a new list [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). The list holds whatever was in the queue, and for submitted tasks that is the `FutureTask` objects `submit` returned ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)). Nothing completes those futures: they were never run and never cancelled, so they stay `RUNNING` forever, and a thread blocked in an untimed `get()` on one of them never wakes up. In the lab, `shutdownNow()` with one task running and two queued interrupts the running task and returns a list of two elements that are the very `Future` objects of the queued tasks, in queue order; afterwards the pool terminates, but the first drained future reports `isDone()` false and `state()` `RUNNING`, and `get(100 ms)` throws `TimeoutException` [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java). Whoever calls `shutdownNow` therefore owns that list: run the tasks elsewhere, persist them, or at least cancel their futures so that waiters get an answer.
+
+**`awaitTermination`: the only method that waits.** `awaitTermination(timeout, unit)` "blocks until all tasks have completed execution after a shutdown request, or the timeout occurs, or the current thread is interrupted, whichever happens first", and returns `false` if the time ran out [Doc: Java 25 API, ExecutorService](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html). Called without a prior `shutdown`, it simply waits out its timeout, because `isTerminated` "is never `true` unless either `shutdown` or `shutdownNow` was called first". The boolean is the result: ignoring it means not knowing whether the pool stopped. In the lab, a task that catches `InterruptedException` and goes back to waiting survives `shutdownNow()`: `awaitTermination(200 ms)` returns `false`, `isTerminating()` is true and `isTerminated()` false, and the pool terminates only once the task is released [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java).
+
+**The two-phase idiom.** The `ExecutorService` Javadoc gives the standard way to combine the three methods: `shutdown()`, wait a while with `awaitTermination`; if the pool has not terminated, `shutdownNow()` and wait a while again; and if the waiting thread is itself interrupted, call `shutdownNow()` and "preserve interrupt status" with `Thread.currentThread().interrupt()` [Doc: Java 25 API, ExecutorService](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html). The first phase gives well-behaved tasks a grace period to finish; the second stops the rest; the interrupt branch makes sure that a shutdown which is itself being cancelled does not keep waiting. The Code below is that idiom with the drained futures cancelled and a result instead of a line on `System.err`.
+
+**`close()`: shutdown and wait, as a resource.** Since Java 19, `ExecutorService` extends `AutoCloseable`. Its default `close()` "initiates an orderly shutdown in which previously submitted tasks are executed, but no new tasks will be accepted" and "waits until all tasks have completed execution and the executor has terminated"; "if interrupted while waiting, this method stops all executing tasks as if by invoking `shutdownNow()`. It then continues to wait until all actively executing tasks have completed. Tasks that were awaiting execution are not executed. The interrupt status will be re-asserted before this method returns" [Doc: Java 25 API, ExecutorService](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html). The implementation is a loop: if the pool is not terminated, `shutdown()`, then `awaitTermination(1, DAYS)` until it returns `true`, calling `shutdownNow()` once on the first interrupt [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java). So `close()` has no timeout at all: it is the right tool when the work is finite and must finish (a batch step, a test, a request that fans out and joins), and the wrong one for an application's shutdown, which needs a bound. In the lab, a `try`-with-resources block over a fixed pool returns only after the running and the queued task have both completed, with the pool terminated and nothing interrupted; a thread interrupted while inside `close()` makes the running task see the interrupt, the queued task never runs, and `close()` returns with the caller's interrupt flag set [Lab: CloseTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/CloseTest.java).
+
+One case follows directly from that loop: a task that calls `close()` on its own pool waits for the pool to terminate, which needs that very task to end, so it waits for itself. In the lab's child JVM, `close()` called from a task of a one-thread pool had not returned after a 1 s bound, the pool was shut down but not terminated, and after an outside `shutdownNow()` it still had not returned after another 1 s bound, because `close()` answers the interrupt by calling `shutdownNow()` and waiting again [Lab: CloseTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/CloseTest.java) (child main `SelfClosingPoolProbe`). The JVM could exit only because the pool's threads were daemons. `ForkJoinPool` overrides `close()` and documents one exception, the common pool, for which `close()` "has no effect on execution, and does not wait" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java) ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool)).
+
+**The JVM and a pool that is never stopped.** Idle workers of a fixed pool wait in the queue's `take()` forever, because a fixed pool has no keep-alive for its core threads ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)), and the default thread factory makes them non-daemon ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)). In the lab, a child JVM whose `main` runs one task on `pool-1-thread-1` and returns without shutting the pool down is still running after a 1 s bound; when a daemon helper thread reads a line from the child's standard input and calls `shutdown()`, the JVM exits with status 0 [Lab: LingeringPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/LingeringPoolTest.java) (child main `LingeringPoolProbe`). The helper thread did not keep the JVM alive itself because it was a daemon, and that is the tempting shortcut: a pool of daemon threads never blocks exit. It also never finishes anything at exit: in the same probe with a daemon thread factory, the JVM exits as soon as `main` returns, and the task still running prints nothing [Lab: LingeringPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/LingeringPoolTest.java). Daemon status fits threads whose work may be lost (a metrics flusher that can skip its last flush), not pools that run business work.
+
+**`Future.cancel` on a `FutureTask`.** `cancel(mayInterruptIfRunning)` "attempts to cancel execution of this task": it "has no effect if the task is already completed or cancelled"; "if this task has not started when `cancel` is called, this task should never run"; if it has started, the flag "determines whether the thread executing this task (when known by the implementation) is interrupted in an attempt to stop the task" [Doc: Java 25 API, Future](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Future.html). `FutureTask` implements it with one compare-and-set on its `state` field: only a task still in `NEW` can be cancelled; the state goes straight to a cancelled value, the runner thread (if there is one) is interrupted when the flag is true, and every thread waiting in `get()` is released [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java). Three consequences follow from that code, each checked in the lab [Lab: FutureCancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureCancellationTest.java):
+- **Not started yet:** `FutureTask.run()` begins with `if (state != NEW ...) return`, so a cancelled task that a worker later takes off the queue is skipped. In the lab, a queued task cancelled with `cancel(false)` never runs, and its future is `isCancelled()`, `isDone()`, `CANCELLED`, with `get()` throwing `CancellationException`.
+- **Running, `cancel(true)`:** the runner is interrupted, and the task stops only if it responds ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)). The worker clears the interrupt before its next task (`runWorker` interrupts a worker only while the pool is stopping, and otherwise clears the flag [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java)); in the lab, the next task on the same one-thread pool sees `isInterrupted()` false.
+- **Running, the task ignores the interrupt, or `cancel(false)`:** the `Future` reports cancelled at once, while the task runs on and holds its thread; when it finishes, its `set(result)` fails the compare-and-set and the result is thrown away. In the lab, after `cancel(true)` on a task that swallows `InterruptedException`, `isCancelled()` and `isDone()` are true and `state()` is `CANCELLED` while the task has not finished, `resultNow()` throws `IllegalStateException("Task was cancelled")`, and once the task returns, `get()` still throws `CancellationException`. With `cancel(false)` the task is never interrupted and runs to the end, and its value is discarded the same way.
+
+`cancel` returns `false` when the task had already completed, and changes nothing: in the lab, the future of a finished task keeps its result [Lab: FutureCancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureCancellationTest.java). The Javadoc adds that the return value "does not necessarily indicate whether the task is now cancelled; use `isCancelled`" [Doc: Java 25 API, Future](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Future.html). So `cancel` answers "will anyone wait for this result?" (no), never "has the work stopped?". [Q11.10](11-concurrency-threads-and-jmm.md#q11-10) is the incident where a task that swallows interruption makes a Cancel button useless; [Q13.05](#q13-05) asks for the exact readings.
+
+**The states of a `Future`.** `Future.State` (Java 19) has four constants: `RUNNING` ("The task has not completed"), `SUCCESS`, `FAILED` and `CANCELLED` [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java). `FutureTask` keeps seven internal values (`NEW`, `COMPLETING`, `NORMAL`, `EXCEPTIONAL`, `CANCELLED`, `INTERRUPTING`, `INTERRUPTED`) and maps them: `NEW` to `RUNNING`, `NORMAL` to `SUCCESS`, `EXCEPTIONAL` to `FAILED`, the three cancellation values to `CANCELLED`, and it spins through the brief `COMPLETING` value so that `state()` never reports a half-written result [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java). `isDone()` is true for all three final states ("Completion may be due to normal termination, an exception, or cancellation -- in all of these cases, this method will return `true`" [Doc: Java 25 API, Future](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Future.html)), so it never means "succeeded". `resultNow()` and `exceptionNow()` read a final state without waiting and without checked exceptions, and throw `IllegalStateException` for every other state. In the lab, a running task and a queued one both report `RUNNING`, and `resultNow()` on the queued one throws `IllegalStateException("Task has not completed")`; a successful task gives its value through `resultNow()` while `exceptionNow()` throws `"Task completed with a result"`; a failed one gives its exception through `exceptionNow()` while `resultNow()` throws `"Task completed with exception"`; a cancelled one throws `"Task was cancelled"` from both; and `isDone()` is true for success, failure and cancellation alike [Lab: FutureStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureStatesTest.java).
+
+**`FutureTask`: the adapter `submit` builds.** `FutureTask` "can be used to wrap a `Callable` or `Runnable` object", and "because `FutureTask` implements `Runnable`, a `FutureTask` can be submitted to an `Executor` for execution" [Doc: Java 25 API, FutureTask](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/FutureTask.html). It is the object `AbstractExecutorService.newTaskFor` creates for every `submit` ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)), so it is also what `shutdownNow` returns and what a custom pool's `beforeExecute` receives. Its `run()` executes the callable at most once: in the lab, a `FutureTask` run twice calls its callable once, and the `Future` returned by a `ThreadPoolExecutor`'s `submit` is a `FutureTask` [Lab: FutureStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureStatesTest.java). Spring's executor beans are stopped by the container when the context closes ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)), and by default their `shutdown()` calls `shutdownNow()` on the JDK pool and cancels every task it returns, without waiting, unless `waitForTasksToCompleteOnShutdown` or an await-termination period is configured [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java); Boot's properties for that are [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s.
+
 ### Code
+
+The example is the shutdown method an application calls when it stops, for every pool it owns. The approach: follow the two-phase idiom of the `ExecutorService` Javadoc, cancel the futures of the tasks that never started, and return what happened instead of printing it.
+
+1. `shutdown()` stops new submissions; `awaitTermination(grace)` gives running and queued tasks time to finish. If they do, the report says so and nothing was interrupted.
+2. Otherwise `shutdownNow()` interrupts the running tasks and drains the queue. Every drained task that is a `Future` (every `submit`ted one) is cancelled, so a thread waiting in `get()` gets a `CancellationException` instead of waiting forever.
+3. A second, shorter `awaitTermination` tells whether the interrupt worked; `false` means some task ignores interruption, which the caller should log with the pool's name.
+4. If the thread calling this method is interrupted, the application is being stopped harder: stop the pool at once, re-assert the interrupt for the caller, and return.
+
+```java
+package dev.interview.concurrency.m13.s02;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
+// The two-phase shutdown of the ExecutorService Javadoc (M13 §2), with two additions: the tasks shutdownNow returns
+// are cancelled, because their futures would otherwise never complete, and the caller learns what happened instead
+// of reading a line on System.err.
+public final class PoolShutdown {
+
+    private PoolShutdown() {}
+
+    public static ShutdownReport shutdownGracefully(ExecutorService pool, Duration grace, Duration afterInterrupt) {
+        pool.shutdown(); // phase 1: no new tasks; running and queued tasks go on
+        try {
+            if (pool.awaitTermination(grace.toNanos(), TimeUnit.NANOSECONDS)) {
+                return new ShutdownReport(true, false, List.of());
+            }
+            List<Runnable> neverStarted = stopNow(pool); // phase 2: interrupt running tasks, drain the queue
+            boolean terminated = pool.awaitTermination(afterInterrupt.toNanos(), TimeUnit.NANOSECONDS);
+            return new ShutdownReport(terminated, true, neverStarted);
+        } catch (InterruptedException e) {
+            List<Runnable> neverStarted = stopNow(pool); // the caller is being stopped too: do not keep waiting
+            Thread.currentThread().interrupt(); // re-assert, so the caller's own code sees it
+            return new ShutdownReport(pool.isTerminated(), true, neverStarted);
+        }
+    }
+
+    private static List<Runnable> stopNow(ExecutorService pool) {
+        List<Runnable> neverStarted = pool.shutdownNow();
+        for (Runnable task : neverStarted) {
+            if (task instanceof Future<?> future) { // a submitted task is a FutureTask: complete its Future
+                future.cancel(false);
+            }
+        }
+        return neverStarted;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s02/PoolShutdown.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s02/PoolShutdown.java)</sub>
+
+`ShutdownReport` is a record of `terminated`, `forced` and the `neverStarted` list ([ShutdownReport.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s02/ShutdownReport.java)). In the lab, a pool whose task finishes within the grace period reports `terminated` and not `forced`; a pool with a task blocked interruptibly and one queued reports `forced` and `terminated`, the running task was interrupted, and the queued task's future is the single `neverStarted` element, cancelled, with `get()` throwing `CancellationException`; a task that swallows interruption makes the report say `terminated = false`; and an interrupted caller returns at once with `forced` true and its interrupt flag set [Lab: PoolShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/PoolShutdownTest.java). The two durations add up to the longest time a shutdown can take, so they must fit inside the platform's own limit: a Kubernetes pod is "granted a term to terminate gracefully, which defaults to 30 seconds", after which the remaining processes get `KILL` [Doc: Kubernetes, Pod lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/) ([49](49-containers-kubernetes-and-aws.md)), and a pool that waits longer is killed mid-task anyway. The returned list is where a durable system saves the work it did not do (re-queue it in the broker, mark the job as not started), which is what [Ex13.3](#ex13-3) asks for.
+
+The second example is the cancellation reading an interviewer asks about most, from the lab: cancel a task that ignores interruption, and compare what the `Future` says with what the task does.
+
+1. The task swallows `InterruptedException` and goes back to waiting, so `cancel(true)` interrupts it without stopping it.
+2. Right after `cancel(true)`, the `Future` already reports `isCancelled()`, `isDone()` and `CANCELLED`, and `resultNow()` refuses with "Task was cancelled".
+3. The task is still running on the pool's only thread; when it is released it finishes, and its result is discarded: `get()` still throws `CancellationException`.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureCancellationTest.java
+@Test
+@DisplayName(
+        "M13 §2 · a task that ignores interruption keeps running after cancel(true) while the Future already reports cancelled")
+void cancelledIsNotStopped() throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(1, DAEMONS);
+    try {
+        StubbornTask stubborn = new StubbornTask();
+        Future<String> future = pool.submit(stubborn);
+        stubborn.awaitStarted();
+
+        assertThat(future.cancel(true)).isTrue();
+        stubborn.awaitInterrupted();
+
+        assertThat(future.isCancelled()).isTrue();
+        assertThat(future.isDone()).isTrue();
+        assertThat(future.state()).isEqualTo(Future.State.CANCELLED);
+        assertThat(stubborn.hasFinished()).isFalse(); // still running, and still holding the pool's only thread
+        assertThatThrownBy(future::resultNow)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Task was cancelled");
+        stubborn.release();
+        stubborn.awaitFinished(); // it returned "finished anyway"; the Future discards it
+        assertThatThrownBy(future::get).isInstanceOf(CancellationException.class);
+    } finally {
+        Pools.shutdownAndAwait(pool);
+    }
+}
+```
+
+`StubbornTask` is a test-side `Callable` that records each interrupt and waits again ([StubbornTask.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/StubbornTask.java)); it stands for any code that catches `InterruptedException` and carries on, or that blocks in a call which ignores interrupts, such as a socket read without a timeout ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)).
+
+#### Legacy
+
+On Java 8 to 17 there is no `close()`, no `state()` and no `resultNow()`. Finite work that today sits in a `try`-with-resources block is written with the two-phase idiom in a `finally`, and a future is classified with `isCancelled()` and a `get()` that throws:
+
+```java
+// Java 8 to 17: what try (ExecutorService pool = ...) { ... } and future.state() do on 19 and later
+ExecutorService pool = Executors.newFixedThreadPool(4);
+try {
+    Future<Report> future = pool.submit(task);
+    try {
+        Report report = future.get(30, TimeUnit.SECONDS); // SUCCESS
+    } catch (ExecutionException e) {
+        log.warn("report failed", e.getCause()); // FAILED: the task's own exception is the cause
+    } catch (CancellationException e) {
+        // CANCELLED
+    }
+} finally {
+    pool.shutdown();
+    if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+        pool.shutdownNow();
+    }
+}
+```
+<sub>Illustrative partial: `task`, `Report` and `log` stand for application code; the shutdown part is the [`PoolShutdown`](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s02/PoolShutdown.java) logic without the report.</sub>
+
+Before Java 11, `ThreadPoolExecutor` also had a `finalize()` method that shut the pool down; in JDK 25 it is empty and deprecated for removal, and the source notes that "previous versions of this class had a finalize method that shut down this executor, but in this version, finalize does nothing" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Code that relied on garbage collection to stop forgotten pools never had a guarantee that it would happen, and on 11 and later it does not happen at all (the single-thread executor's `Cleaner` of [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) is the only remaining backstop, and only for that factory).
+
 ### Failure modes and operations
+
+- **The process does not exit.** A batch job, a CLI tool or a test JVM that "finishes" but never ends almost always has a live non-daemon pool: its `main` returned while idle workers wait in `take()` [Lab: LingeringPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/LingeringPoolTest.java). A thread dump shows the workers `WAITING (parking)` in `LinkedBlockingQueue.take` under `ThreadPoolExecutor.getTask`, which waits with an untimed `take()` when the worker is not allowed to time out [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java) ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), and their names say which pool, if the pool was named ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)). Fix: shut the pool down in a `finally` or use `try`-with-resources, not `System.exit`, which skips the work still queued.
+- **Shutdown that never completes.** `shutdownNow()` interrupts, and a task that swallows the interrupt or blocks in a call that ignores it keeps the pool alive; `awaitTermination` returns `false` and `isTerminating()` stays true [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java). The symptom in production is a deploy that waits the whole grace period on every stop and then has the process killed. Log the pool name and the dump of its threads when the second `awaitTermination` fails, then fix the task: restore the interrupt flag, and give every blocking call its own timeout ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)).
+- **Unbounded waits on the way down.** `awaitTermination` with a huge timeout, or `close()`, on an application's shutdown path turns one stuck task into a stuck shutdown; a `close()` inside a task of the same pool never returns at all [Lab: CloseTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/CloseTest.java). Bound every wait, check its boolean, and keep `close()` for finite work owned by the calling thread.
+- **Losing the list `shutdownNow` returns.** The drained tasks are the work that was accepted and never done, and their futures never complete [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java). Ignoring the list loses that work without a trace and leaves any thread waiting in an untimed `get()` blocked forever. Cancel the futures, and re-queue or record the tasks.
+- **Work lost at exit with daemon pools.** A daemon thread factory makes exit fast by dropping whatever is running or queued when the last non-daemon thread ends [Lab: LingeringPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/LingeringPoolTest.java) ([11 §2](11-concurrency-threads-and-jmm.md#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities)). Use daemon threads only for work that may be lost.
+- **"Cancelled" work still holding threads.** A request that times out and cancels its future frees the caller, not the worker: the task runs on if it ignores the interrupt, and under a slow downstream the pool fills with work whose results nobody will read [Lab: FutureCancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureCancellationTest.java). The pool metric that shows it is an active count at the maximum while the callers' own timeouts fire ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure), [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)).
+- **What to observe at shutdown.** Log, per pool, how long the first phase took, whether `shutdownNow` was needed and how many tasks it returned (the `ShutdownReport` fields); a pool that needs `shutdownNow` on every deploy has a task that ignores interruption or a grace period shorter than its tasks. After a redeploy, the live thread count should return to its previous level: threads whose names belong to the old deployment are the leak of the Production scenario below.
+
+> [!IMPORTANT]
+> **Production scenario: every redeploy adds 32 threads until the app server dies.** *As the interviewer frames it:* "Our services run as WAR files on a shared Tomcat. After each redeploy of the billing service the JVM's live thread count goes up by 32 and never comes back down; after about forty redeploys in a month the server fails with `OutOfMemoryError: unable to create native thread` and takes six other applications with it. A restart fixes it until the next month. What is happening, and what do you change?"
+> **Reasoning.** A thread count that steps up by the same amount on every redeploy and never falls is a pool created by the application and never stopped, not a load problem. Confirm it with a thread dump ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)): groups of 32 idle workers `WAITING (parking)` in `ThreadPoolExecutor.getTask`, and with the default thread factory their names climb (`pool-1-thread-*`, `pool-2-thread-*`, ...), because the factory's pool counter is a static field of a JDK class and is shared by every deployment in the JVM [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java). The code is usually a field like `private final ExecutorService pool = Executors.newFixedThreadPool(32)` in a singleton or a servlet listener, with no code that stops it. Every redeploy creates a new class loader and a new pool; the old pool's workers are non-daemon threads that wait forever, and each of them keeps the old deployment's classes reachable through its task objects and its context class loader, so the old loader can never be unloaded ([08 §5](08-jvm-memory-and-class-loading.md#5-class-loaders-delegation-identity-custom-loaders-and-leaks)): a heap dump shows one web-application class loader per redeploy ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)), and metaspace grows along with the thread count. The failure comes when the process cannot create another native thread ([10 §9](10-jvm-performance-and-troubleshooting.md#9-outofmemoryerror-kinds-and-what-each-one-means)). Fix: give the pool an owner with a lifecycle and stop it there: in Spring, declare the executor as a bean (`ThreadPoolTaskExecutor`, which the context shuts down on close [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java)) or stop it in a `@PreDestroy` method; in plain servlet code, in `ServletContextListener.contextDestroyed`; in both cases with the bounded two-phase shutdown above [Lab: PoolShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/PoolShutdownTest.java), and with a named thread factory so the next dump says whose threads they are. Prevention: a live-thread-count metric per pool prefix with an alert when it grows across deploys, and a redeploy test that asserts no thread of the old deployment's pools is alive after undeploy.
+
+> [!NOTE]
+> **Version notes.** Java 5: `shutdown`, `shutdownNow`, `awaitTermination`, `Future.cancel` and `FutureTask` (`@since 1.5`) [Src: JDK 25, java.util.concurrent.ExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ExecutorService.java). · Java 11: `ThreadPoolExecutor.finalize()` no longer shuts the pool down ("Before JDK 11, finalize() had a non-empty method body") [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). · Java 19: `ExecutorService.close()` and `AutoCloseable`, `Future.state()`, `Future.State`, `resultNow()` and `exceptionNow()` (`@since 19`) [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java), so the first LTS with them is 21. · Java 25 (default): everything in this section; on 8 to 17 the Legacy block above replaces `close()` and `state()`.
+
 ### Best practices and anti-patterns
+
+- **Give every pool an owner that stops it**: a component with a shutdown callback, a Spring bean, or a `try`-with-resources block, because a pool nobody stops keeps the JVM alive and, in a container, outlives its deployment.
+- **Stop application pools with the bounded two-phase shutdown** (`shutdown`, `awaitTermination`, `shutdownNow`, `awaitTermination`, re-assert the interrupt), because it lets well-behaved tasks finish and still bounds how long a stop can take.
+- **Fit the shutdown bounds inside the platform's grace period**, because the orchestrator kills the process when its own limit expires, whatever the pool is doing.
+- **Check the boolean of every `awaitTermination` and log the pool name when it is `false`**, because a pool that does not terminate means a task that ignores interruption, which is a bug to find, not a delay to wait out.
+- **Handle the list `shutdownNow` returns: cancel the futures and re-queue or record the tasks**, because it is accepted work that will otherwise vanish, and its futures never complete on their own.
+- **Use `close()` for finite work owned by the calling thread** (a fan-out inside a request, a batch step, a test), and never from a task of the same pool, because it waits without a bound.
+- **Make tasks cancellable: respond to interruption and put timeouts on blocking calls**, because `shutdownNow`, `cancel(true)` and timed `invokeAll` all rely on interruption and nothing else ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)).
+- **Classify a finished future with `state()`, not with `isDone()`**, because `isDone()` is true for failures and cancellations too.
+- **Anti-pattern: daemon threads as the fix for a process that will not exit**, because they make the JVM drop running and queued work at exit instead of finishing it.
+- **Anti-pattern: `System.exit` to end a program whose pools are still running**, because it skips the queued work and hides the missing shutdown.
+- **Security:** when a pool stops, tasks that hold credentials, open transactions or partially written files are interrupted mid-way; make them clean up in `finally` (close connections, delete temporary files with personal data), because work dropped at shutdown otherwise leaves sensitive leftovers on disk or locks held in the database ([17](17-spring-transactions.md)).
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M13-02 -->
+
+- **"`shutdown` stops running tasks."** Correction: it only stops new submissions; running tasks are not interrupted and queued tasks still run; stopping running tasks is `shutdownNow`'s job, and even that only interrupts [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java) [Doc: Java 25 API, ExecutorService](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html). Why it exists: "shut down" sounds like switching a machine off, and the method returns at once, as if the work had stopped.
+- **"`shutdown()` waits until the pool is done."** Correction: neither `shutdown` nor `shutdownNow` waits; only `awaitTermination` and `close()` do [Doc: Java 25 API, ExecutorService](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html). Why it exists: code that calls `shutdown()` at the end of `main` appears to work, because the JVM itself waits for the non-daemon workers to finish the queue before it exits.
+- **"`cancel(true)` kills the thread."** Correction: it interrupts the thread running the task, and the task stops only if it responds to interruption; the thread is never killed, and a task that ignores the interrupt runs to the end on it [Lab: FutureCancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureCancellationTest.java) [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java). Why it exists: the `Future` reports `CANCELLED` at once, and `Thread.stop`, which did force a thread to stop, existed until Java 20 made it always throw `UnsupportedOperationException` ([11 §4](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception)).
+- **"`isDone()` means it succeeded."** Correction: `isDone()` is true after success, failure and cancellation; `state()` (or `get()`'s exceptions before Java 19) tells them apart [Lab: FutureStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureStatesTest.java) [Doc: Java 25 API, Future](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Future.html). Why it exists: in everyday English "done" means "finished the job", and the happy path never shows the difference.
+- **"`Future.State.RUNNING` means the task is running."** Correction: it means "not completed", and a task still waiting in the queue reports it too [Lab: FutureStatesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/FutureStatesTest.java) [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java). Why it exists: the constant's name, and `FutureTask`'s single `NEW` value covers both "queued" and "running".
+- **"Daemon pool threads are a fix for shutdown."** Correction: they let the JVM exit, by dropping the running and queued tasks at exit; they replace a missing shutdown with lost work [Lab: LingeringPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/LingeringPoolTest.java). Why it exists: the symptom (a process that does not exit) disappears at once, and the lost work is invisible until a job is found half done.
+- **"The tasks `shutdownNow` returns are cancelled."** Correction: they are removed from the queue and handed back, not cancelled; their futures stay `RUNNING` until someone cancels them [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java). Why it exists: the Javadoc speaks of cancelling "lingering tasks", and Spring's executor shutdown does cancel them, so code moved from Spring to a plain pool loses that step.
+
+Drilled in [Q13.04](#q13-04) and [Q13.05](#q13-05).
 
 ## 3. `ThreadPoolExecutor` inside: core threads, the work queue, the maximum and keep-alive
 <!-- TASK: SEC-M13-03 -->
