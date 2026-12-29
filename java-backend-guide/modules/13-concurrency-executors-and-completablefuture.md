@@ -834,15 +834,248 @@ protected void afterExecute(Runnable r, Throwable t) {
 Drilled in [Q13.03](#q13-03), [Q13.06](#q13-06), [Q13.07](#q13-07), [Q13.08](#q13-08) and [Q13.11](#q13-11).
 
 ## 4. Rejection policies, unbounded queues and back-pressure
-<!-- TASK: SEC-M13-04 -->
 ### The problem it solves
+
+The export team of [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive) takes the advice and bounds its queue: core 10, max 40, an `ArrayBlockingQueue` of 500. The next busy evening the queue fills up for the first time, and the logs fill with `RejectedExecutionException`. The web layer did not expect an exception from "hand this to the pool", so it returns HTTP 500 for exports that would have finished a minute later. Someone changes the policy to `DiscardPolicy` "so it stops crashing", and the 500s stop; two weeks later finance notices that about one export request in fifty never produced a file, and nothing in any log says why. A third attempt, `CallerRunsPolicy`, keeps every export but makes the HTTP threads render PDFs themselves, and the login page becomes slow whenever exports are busy.
+
+A bounded pool moves the overload decision from "later, as an out-of-memory error" to "now, at `execute`". When the queue is full and the pool is at its maximum, something must give, and the `RejectedExecutionHandler` decides what: the caller fails, the caller does the work, the work disappears, or older work disappears. Each answer is right for some work and an incident for other work. This section covers the four JDK policies and what each does to the caller and to the task (including the `Future` that `submit` returned), why an unbounded queue only hides the decision, and how to design back-pressure: make the producer slow down instead of failing or growing a backlog.
+
 ### Mental model
+
+Go back to the service counter of [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive). The waiting line is full and every clerk, temporary staff included, is busy. A new customer arrives. The doorman has one standing instruction, and there are four classic ones:
+- **Abort:** "We are full", said to the customer's face. The customer knows and can come back or go elsewhere.
+- **Caller runs:** the customer is handed the forms and serves themselves at a side desk. Nobody is turned away, but this customer is busy and cannot send the next one in, and if the customer was really a clerk from another counter, that counter stops too.
+- **Discard:** the customer is quietly shown out the back door. Nobody is told, and anyone waiting outside for that customer waits forever.
+- **Discard oldest:** the person at the front of the line, the one who has waited longest, is shown out the back door, and the newcomer takes a place at the end.
+
+Back-pressure is a fifth instruction, given before anyone reaches the door: a ticket dispenser outside with a fixed number of tickets. A new customer waits outside until a ticket comes back, so the hall never overflows and nobody is turned away, but the waiting moves upstream, to whoever sends customers.
+
+```mermaid
+flowchart TD
+    A["execute(task)"] --> B{"pool running?"}
+    B -- no --> H["RejectedExecutionHandler"]
+    B -- yes --> C{"queue.offer(task)<br/>or a thread below max?"}
+    C -- accepted --> D["task queued or running (§3)"]
+    C -- "queue full, max reached" --> H
+    H --> P1["AbortPolicy:<br/>caller gets RejectedExecutionException"]
+    H --> P2["CallerRunsPolicy:<br/>caller runs the task<br/>(after shutdown: dropped)"]
+    H --> P3["DiscardPolicy:<br/>task dropped, nothing reported"]
+    H --> P4["DiscardOldestPolicy:<br/>queue head dropped, execute retried<br/>(after shutdown: dropped)"]
+```
+
+What to notice: the same handler is called for two different reasons, saturation and shutdown, and three of the four policies treat the shutdown case as "drop silently"; and for three of the four, the caller of `execute` gets no exception, so the caller learns nothing unless the policy itself reports.
+
 ### How it actually works
+
+**When the handler is called.** The class Javadoc: new tasks "will be rejected when the Executor has been shut down, and also when the Executor uses finite bounds for both maximum threads and work queue capacity, and is saturated. In either case, the `execute` method invokes the `RejectedExecutionHandler.rejectedExecution(Runnable, ThreadPoolExecutor)` method of its `RejectedExecutionHandler`" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). In the source, `execute` calls `reject(command)` in two places: after a successful `offer` when the re-check finds the pool no longer running and can still remove the task, and when `addWorker(command, false)` fails, which happens either because the pool is at its maximum or because it is shut down; `reject` is one line, `handler.rejectedExecution(command, this)` [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). The handler runs on the thread that called `execute` (or `submit`), never on a pool thread. The interface contract: "in the absence of other alternatives, the method may throw an unchecked `RejectedExecutionException`, which will be propagated to the caller of `execute`" [Src: JDK 25, java.util.concurrent.RejectedExecutionHandler](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/RejectedExecutionHandler.java). An unbounded queue never triggers the saturation case, so for `newFixedThreadPool` the handler matters only after shutdown.
+
+**What `submit` hands the handler.** `submit` wraps the task in a `FutureTask` and calls `execute` with the wrapper ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)), so the handler receives the `FutureTask`, not your task, and the caller already holds a reference to that same `FutureTask` as its `Future`. A policy that throws makes `submit` throw before it returns. A policy that drops the task leaves the caller with a `Future` that nobody will ever run: `FutureTask.state()` maps every not-yet-completed state to `RUNNING` [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java), which `Future.State` documents as "the task has not completed", so a dropped task reports `RUNNING` forever, and `get()` without a timeout never returns. This is the most expensive fact in this section, and the policies' own documentation states it only as "a task that cannot be executed is simply dropped".
+
+**`AbortPolicy`, the default.** It "always throws `RejectedExecutionException`", with the message `"Task " + r + " rejected from " + e`, which includes the pool's `toString()` (run state, `pool size`, `active threads`, `queued tasks`, `completed tasks`) and so is a free snapshot for the log line; it is "the default handler for `ThreadPoolExecutor` and `ScheduledThreadPoolExecutor`" (the `defaultHandler` field is a `new AbortPolicy()`) [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). In the lab, a pool built without a handler reports an `AbortPolicy`; a saturated one-thread pool with a queue of 2 throws `RejectedExecutionException` whose message contains "rejected from", leaves its two queued tasks in place, and later completes exactly the three accepted tasks; and after `shutdown`, `AbortPolicy` is the only one of the four policies that throws [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java). Abort is the honest default: the caller learns of the overload at once and decides (fail the request with a 503 and a `Retry-After`, try later, use a fallback). Its cost is that every caller must handle an unchecked exception that nothing in the signature announces.
+
+**`CallerRunsPolicy`: the submitter does the work.** "A handler for rejected tasks that runs the rejected task directly in the calling thread of the `execute` method, unless the executor has been shut down, in which case the task is discarded"; the code is `if (!e.isShutdown()) { r.run(); }` [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). The class Javadoc calls this "a simple feedback control mechanism that will slow down the rate that new tasks are submitted" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html): while the producer runs one task itself it cannot submit others, so its submission rate drops to what the pool plus the producer can process. In the lab, a task rejected from a saturated pool runs on the test's own thread, `execute` returns only after it has run, and the pool's worker and queue are unchanged; with `submit`, the caller runs the `FutureTask`, so a task that throws does not throw from `submit`: the returned `Future` is already `FAILED` and `get()` throws `ExecutionException` with the task's exception as its cause [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java). Three properties follow. The task runs with the caller's thread-local state, not the pool's (its MDC, security context and open transaction, [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)). The caller is blocked for the full duration of the task, however long that is. And after `shutdown` the policy drops the task without a word: in the lab, `execute` on a shut-down `CallerRunsPolicy` pool returns normally and the task never runs [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java). "Caller runs never loses work" is true only while the pool is running.
+
+**`DiscardPolicy`: dropped, unreported.** "A handler for rejected tasks that silently discards the rejected task"; its `rejectedExecution` is empty [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java), and the class Javadoc says it "is designed only for those rare cases in which task completion is never relied upon" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). In the lab, a rejected task under `DiscardPolicy` causes no exception and never runs, and the pool's completed-task count afterwards counts only the accepted tasks, so nothing in the pool's own numbers records the loss; a task that was `submit`ted and discarded leaves a `Future` that is not done, reports `RUNNING` after the pool has terminated, and makes a timed `get` throw `TimeoutException` [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java).
+
+**`DiscardOldestPolicy`: the head of the queue makes room.** It "obtains and ignores the next task that the executor would otherwise execute, if one is immediately available, and then retries execution of task r, unless the executor is shut down, in which case task r is instead discarded"; the code is `e.getQueue().poll(); e.execute(r);` inside an `isShutdown` check [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Three details hide in that line. "Oldest" means "the head of the queue", which is the oldest task only in a FIFO queue. The retry is a full `execute`, which "can fail again, causing this to be repeated" when other producers refill the queue in between. And the evicted task is not cancelled: the class Javadoc calls the policy "rarely acceptable" and says that "in nearly all cases, you should also cancel the task to cause an exception in any component waiting for its completion, and/or log the failure", and the policy's own Javadoc offers a handler that polls the head, calls `cancel(false)` on it if it is a `Future`, and retries [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html) [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). In the lab, a one-thread pool with tasks A and B queued and a new task C ends with the queue holding exactly B, C, and after release B and C run in that order while A never runs; a `submit`ted task that is evicted the same way is neither done nor cancelled after the pool has terminated, while the task that replaced it succeeded [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java). The policy fits work where only the newest item matters (the latest price, the latest position of a vehicle), and then only if each task is self-contained, because nobody is told which one was dropped.
+
+**Custom handlers.** "It is possible to define and use other kinds of `RejectedExecutionHandler` classes. Doing so requires some care especially when policies are designed to work only under particular capacity or queuing policies" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). The useful ones do little: count the rejection (a metric per pool), cancel a dropped `Future` so its waiter is released, log at a rate-limited level, and then throw or drop. The popular "blocking" handler, which calls `executor.getQueue().put(task)` so that `execute` waits for space, is a trap. It writes into the queue behind `execute`'s back, skipping the re-check of [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive), and the handler is also called on shutdown. In the lab, such a handler on a pool that has already terminated returns normally, the task sits in the queue of a pool with zero threads, and it never runs [Lab: BlockingHandlerTrapTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/BlockingHandlerTrapTest.java). The `ThreadPoolExecutor` Javadoc also calls `getQueue()` "intended primarily for debugging and monitoring" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). If producers should wait, make them wait *before* `execute`, with a semaphore, as below.
+
+**Why an unbounded queue hides overload.** With an unbounded queue `offer` never fails, so the handler is never called for saturation, and the pool accepts work at any rate. In the lab, a fixed pool of two blocked threads accepts 10,000 further tasks without an exception or a handler call, holds all 10,000 in its queue with `Integer.MAX_VALUE - 10000` capacity left, and never grows past two threads [Lab: UnboundedQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/UnboundedQueueTest.java). Nothing fails; instead, three quantities grow together. *Latency:* a task that joins behind N queued tasks waits until those N have been processed, so at a throughput of X tasks per second it waits about N ÷ X seconds before it starts. This is Little's Law, L = λ·W (the average number of items in a stable system equals the arrival rate times the average time each spends there), applied to the queue: W = L ÷ λ, and in a queue that drains at the pool's throughput, λ is that throughput. For example, 24,000 queued e-mails drained by 10 threads that each send one e-mail per second leave the last one waiting about 24,000 ÷ 10 = 2,400 s, the 40 minutes of [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)'s sale; when arrivals exceed throughput, N keeps growing and so does W, without a limit. *Memory:* every queued task holds what it captured (an order, a request body), so the heap fills at the rate of the backlog ([Q12.26](12-concurrency-locks-atomics-collections.md#q12-26) is that incident with a hand-written producer). *Lost work on restart:* everything in the queue lives only in memory. And by the time the queue's latency is visible, the users have already felt it. A bounded queue turns all three into one early, visible event: a rejection, at a known backlog.
+
+**Back-pressure, rate limiting and load shedding.** Three different answers to "work arrives faster than we can do it", often confused:
+- **Back-pressure** slows the producer down to the consumer's pace: the producer waits (a full bounded queue's `put`, a semaphore's `acquire`) or does the work itself (`CallerRunsPolicy`). It needs a producer that *can* wait, such as a batch reader, a message consumer that stops polling, or a scheduler. Nothing is lost, and the delay moves upstream, all the way to whoever can absorb it (a broker holds messages; a user does not want to).
+- **Rate limiting** caps the rate at which work is admitted, whatever the consumer's current state (100 requests per second per client), usually at the edge of a service. It protects a resource from a known budget and is fair between clients, but it does not react to the consumer slowing down ([42](42-resilience-patterns.md) for limiters).
+- **Load shedding** refuses work early, cheaply and explicitly when the system is saturated (`AbortPolicy` mapped to `503 Service Unavailable`, a timed `tryAcquire` that gives up), so that the work the system does accept still finishes within its deadline. It loses work by design, so it suits requests the client can retry.
+
+Inside one process, the tools are a bounded queue plus a policy, and a `Semaphore` in front of the pool. A `Semaphore`'s `acquire` "acquires a permit from this semaphore, blocking until one is available, or the thread is interrupted", and its timed `tryAcquire` waits at most the given time [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html) ([12 §11](12-concurrency-locks-atomics-collections.md#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) for the mechanism). So one semaphore gives both behaviors: `acquire` is back-pressure, `tryAcquire(timeout)` is back-pressure up to a deadline and then shedding. The permit is released by the pool thread when the task ends, which a `Semaphore` allows: "there is no requirement that a thread that releases a permit must have acquired that permit by calling `acquire`" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html). The Code below builds this. Across services, back-pressure needs a protocol (a broker's consumer lag, HTTP 429 and 503 with `Retry-After`, gRPC flow control), which is [40](40-distributed-systems-fundamentals.md)'s; reactive streams make demand explicit with `request(n)`, which is [19](19-spring-reactive-webflux.md)'s.
+
+**A bounded pipeline as the worked design.** A service that uploads a large file in chunks has a fast producer (reading chunks from disk) and slow consumers (uploads over the network). Without a bound, the reader loads the whole file into memory while uploads crawl. The design: one reader thread, N uploader threads, and a bounded hand-off between them (a semaphore of N + k permits in front of an N-thread pool, or a bounded `BlockingQueue` the uploaders take from), so that at most N + k chunks are in memory and the reader waits when uploads are slow. Failed uploads are retried after a delay on a scheduler instead of by sleeping in an uploader ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)), with a maximum number of attempts, and progress (which chunks are done) is written somewhere durable so a restart resumes instead of starting over ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)'s `shutdownNow` list is the in-process half of that). [Ex13.3](#ex13-3) builds and tests it; the system-design version with object storage and multipart uploads is [53](53-system-design-method-and-cases.md)'s.
+
+**Spring's layer.** `ThreadPoolTaskExecutor` passes its `rejectedExecutionHandler` to the `ThreadPoolExecutor` it builds; the field defaults to a `new ThreadPoolExecutor.AbortPolicy()`, and `setRejectedExecutionHandler(null)` also falls back to `AbortPolicy` [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). Its `execute` and `submit` methods catch the JDK's `RejectedExecutionException` and throw Spring's `TaskRejectedException`, which extends `RejectedExecutionException` [Src: spring-core 7.0.10, TaskRejectedException](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskRejectedException.java), carrying the executor and the task [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). So the policies above behave identically under Spring, and `@Async` callers see the exception as soon as a bounded executor is full ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults) for Boot's default, unbounded, queue).
+
 ### Code
+
+The first example is the semaphore in front of a pool, the in-process back-pressure tool. The approach: count tasks in flight (queued or running) with permits, take a permit before handing a task to the executor, and give it back exactly once, whatever happens to the task.
+
+1. `submit` calls `acquire`, so a producer that finds no permit waits, parked, until a task ends; `trySubmit` waits at most a bound and returns `false`, which the caller turns into shedding (a 503, a retry later).
+2. `dispatch` wraps the task so that the permit is released in a `finally` on the pool thread, also when the task throws.
+3. If the executor refuses the task (it was shut down, or its own bound is smaller), `dispatch` releases the permit at once and rethrows: a permit that a failure path forgets is exactly the leak of [Q12.29](12-concurrency-locks-atomics-collections.md#q12-29).
+4. The bound must fit inside the pool's queue: a worker releases its permit before it is free to take the next task, so for an instant every permitted task may be waiting in the queue.
+
+```java
+package dev.interview.concurrency.m13.s04;
+
+import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+
+// Back-pressure in front of an executor (M13 §4): at most maxInFlight tasks are queued or running at once. A producer
+// that finds no permit waits (submit) or waits up to a bound and then gives up (trySubmit), instead of failing or
+// filling an unbounded queue. With maxInFlight no larger than the pool's queue capacity the pool never has to reject:
+// a worker gives its permit back before it is free to take the next task, so for a moment every permitted task may be
+// waiting in the queue (threads plus capacity is not enough). Every permit is released exactly once: when the task
+// ends, however it ends, or at once when the executor refuses the task (the leak of 12's Q12.29 is a permit that a
+// failure path never gives back).
+public final class BoundedSubmitter {
+
+    private final Executor executor;
+    private final Semaphore permits;
+
+    public BoundedSubmitter(Executor executor, int maxInFlight) {
+        if (maxInFlight < 1) {
+            throw new IllegalArgumentException("maxInFlight must be at least 1: " + maxInFlight);
+        }
+        this.executor = Objects.requireNonNull(executor, "executor");
+        this.permits = new Semaphore(maxInFlight);
+    }
+
+    // Blocks the producer until a permit is free: the producer slows to the pool's pace.
+    public void submit(Runnable task) throws InterruptedException {
+        permits.acquire();
+        dispatch(task);
+    }
+
+    // Waits at most maxWait for a permit; false means the task was not accepted (shed it, or tell the client to retry).
+    public boolean trySubmit(Runnable task, Duration maxWait) throws InterruptedException {
+        if (!permits.tryAcquire(maxWait.toNanos(), TimeUnit.NANOSECONDS)) {
+            return false;
+        }
+        dispatch(task);
+        return true;
+    }
+
+    public int availablePermits() {
+        return permits.availablePermits();
+    }
+
+    private void dispatch(Runnable task) {
+        try {
+            executor.execute(() -> runAndRelease(task));
+        } catch (RuntimeException rejected) {
+            permits.release(); // the task will never run, so its permit must come back now
+            throw rejected;
+        }
+    }
+
+    private void runAndRelease(Runnable task) {
+        try {
+            task.run();
+        } finally {
+            permits.release();
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s04/BoundedSubmitter.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s04/BoundedSubmitter.java)</sub>
+
+In the lab, with a fixed pool of 2 threads and 3 permits, three blocked tasks take every permit (two run, one queued); a fourth producer then sits in `WAITING` inside `acquire` instead of failing, and its task runs once the first tasks are released; `trySubmit` with no permit free returns `false` after its bound and the task never runs; a task that throws and a submission to a shut-down pool both give their permit back; and with 4 permits in front of a 2-thread pool with an `ArrayBlockingQueue` of 4 and `AbortPolicy`, eight producers submitting 50 tasks each complete all 400 with no rejection, in 20 of 20 repetitions [Lab: BoundedSubmitterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/BoundedSubmitterTest.java).
+
+The second example is the policy for work that may be dropped, written so that the drop is never silent. The approach: count each rejection, cancel the dropped task if it is a `Future`, and never run it on the caller.
+
+1. A `LongAdder` counts drops; it is cheap under contention ([12 §7](12-concurrency-locks-atomics-collections.md#7-contention-longadder-striping-and-false-sharing-contended)) and is what a metrics gauge reads.
+2. If the rejected `Runnable` is a `Future` (it came from `submit`), `cancel(false)` completes it, so a caller waiting on it gets `CancellationException` at once instead of waiting forever.
+3. The handler neither throws nor runs the task: the caller's latency stays independent of the pool's.
+
+```java
+package dev.interview.concurrency.m13.s04;
+
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.LongAdder;
+
+// A rejection policy for work that may be dropped under overload, without the two faults of DiscardPolicy (M13 §4):
+// every dropped task is counted, so the loss shows up on a dashboard, and a dropped submit()ted task is cancelled, so
+// a caller waiting on its Future gets a CancellationException instead of waiting forever. The calling thread never
+// runs the task and never blocks: shedding keeps the caller's latency independent of the pool's.
+public final class SheddingPolicy implements RejectedExecutionHandler {
+
+    private final LongAdder shed = new LongAdder();
+
+    @Override
+    public void rejectedExecution(Runnable task, ThreadPoolExecutor pool) {
+        shed.increment();
+        if (task instanceof Future<?> future) {
+            future.cancel(false); // the task never started: completing its Future releases whoever waits on it
+        }
+    }
+
+    public long shedCount() {
+        return shed.sum();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s04/SheddingPolicy.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s04/SheddingPolicy.java)</sub>
+
+In the lab, three tasks rejected by a saturated pool with `SheddingPolicy` give a count of 3 and none of them runs, and a `submit`ted task that is shed returns a `Future` that is already cancelled, whose `get()` throws `CancellationException` without waiting [Lab: SheddingPolicyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/SheddingPolicyTest.java). Compare `DiscardPolicy` on the same pool:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java
+@Test
+@DisplayName("M13 §4 · a submitted task that DiscardPolicy drops leaves a Future that never completes")
+void discardedSubmitNeverCompletes() throws InterruptedException {
+    ThreadPoolExecutor pool = SmallPools.oneThread(1, new ThreadPoolExecutor.DiscardPolicy());
+    CountDownLatch release = new CountDownLatch(1);
+    Future<?> dropped;
+    try {
+        SmallPools.saturate(pool, release);
+        dropped = pool.submit(() -> {});
+    } finally {
+        release.countDown();
+        Pools.shutdownAndAwait(pool);
+    }
+    // The pool has terminated, so nothing can ever run the FutureTask: it reports RUNNING ("has not completed")
+    // for good, and a caller without a timeout would wait forever.
+    assertThat(pool.isTerminated()).isTrue();
+    assertThat(dropped.isDone()).isFalse();
+    assertThat(dropped.state()).isEqualTo(Future.State.RUNNING);
+    assertThatThrownBy(() -> dropped.get(50, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+}
+```
+
+`SmallPools` builds the one-thread pools of these tests and fills them with tasks blocked on a latch ([SmallPools.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/SmallPools.java)). [Q13.09](#q13-09) compares the four policies, and [Q13.10](#q13-10) asks where back-pressure, rate limiting and shedding each belong; [Ex13.1](#ex13-1) adds an overflow strategy to a pool factory.
+
 ### Failure modes and operations
+
+- **An unhandled `RejectedExecutionException` becomes a 500.** `AbortPolicy` throws an unchecked exception that no signature announces [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java), so the first saturation of a newly bounded pool surfaces as generic errors in whatever called `execute`. Fix: catch it at the boundary that can decide (map it to `503` with `Retry-After`, or to a "try again later" response), and count it. Observability: a rejection counter per pool name, and an alert on any non-zero rate for pools that should never reject.
+- **Silent data loss with `DiscardPolicy` or `DiscardOldestPolicy`.** Neither reports, and the pool's completed count does not record the drop [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java); the loss is found weeks later from business data. Fix: a counting policy ([`SheddingPolicy`](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s04/SheddingPolicy.java)) and a dashboard panel for it.
+- **Callers hanging on dropped futures.** A `submit`ted task that a discard policy drops, or that `DiscardOldestPolicy` evicts, leaves a `Future` that never completes [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java); a `get()` without a timeout blocks its thread forever, and under load those blocked threads are the next pool exhaustion ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)). Fix: cancel in the policy ([Lab: SheddingPolicyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/SheddingPolicyTest.java)), and give every `get` a timeout.
+- **`CallerRunsPolicy` on the wrong thread.** On a request thread it adds the task's duration to the request's latency; on an event-loop or a message-listener thread it stalls every connection or partition that thread serves; on a pool thread that submits to its own saturated pool, the worker runs the new task inline instead of taking the queued work it was waiting to reach. The Production scenario below is the incident. Fix: use it only where the producer is a thread whose slowing down is the goal (a batch reader, a scheduler).
+- **Work dropped at shutdown without a trace.** After `shutdown`, `CallerRunsPolicy`, `DiscardPolicy` and `DiscardOldestPolicy` all drop new tasks silently [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java). During a rolling deploy, the requests still arriving at a stopping instance lose their background work. Fix: stop accepting traffic before stopping the pool (readiness probe first, [49](49-containers-kubernetes-and-aws.md)), and keep work that must survive in a durable queue.
+- **A blocking rejection handler.** A handler that `put`s into the queue strands tasks in a terminated pool [Lab: BlockingHandlerTrapTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/BlockingHandlerTrapTest.java) and blocks callers without a bound while the pool is saturated. Fix: a semaphore before `execute`, with a timed acquire.
+- **Under load, unbounded queues fail late and all at once.** Queue time grows as backlog ÷ throughput (Little's Law above), memory grows with the backlog, and the first visible symptom is latency or an `OutOfMemoryError`, not an error at submission [Lab: UnboundedQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/UnboundedQueueTest.java). What bounds it: a queue capacity chosen from the latency budget (capacity ≈ acceptable wait × throughput), and an alert on the age of the oldest queued task.
+
+> [!IMPORTANT]
+> **Production scenario: `CallerRunsPolicy` turned the HTTP threads into batch workers.** *As the interviewer frames it:* "Every API call in our order service writes an audit event through a small pool: 4 threads, a queue of 1,000, `CallerRunsPolicy`, because the audit trail is mandatory and must never lose events. Yesterday the audit database had a slow hour, writes went from 5 ms to 2 s, and the order API's p99 went from 80 ms to over 2 seconds, then requests started timing out at the load balancer, even for endpoints that never touch the order database. CPU was low. Why did a slow audit store take down the whole API, and what do you change?"
+> **Reasoning.** The audit store slowing down should only have slowed audit writes. What connects it to every endpoint is the rejection policy: 4 threads at 2 s per write process 2 events per second, the queue of 1,000 fills within seconds at API traffic rates, and from then on `CallerRunsPolicy` makes the thread that called `execute` run the audit write itself [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java) [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java). That thread is a request thread of the servlet container, so each request now includes a 2 s audit write; the container's request pool fills with threads doing audit work, and requests for unrelated endpoints wait for a free request thread, which explains the slowdown everywhere with idle CPU. Evidence: a thread dump during the incident with most request threads (`http-nio-…-exec-N`) inside the audit writer's JDBC call, with `ThreadPoolExecutor$CallerRunsPolicy.rejectedExecution` and `ThreadPoolExecutor.execute` below the audit frames in their stacks ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)); the audit pool's metrics flat at 4 active threads with a full queue; the container's busy-thread metric at its maximum. Fix: decide what "must never lose events" means. If it means durability, the in-memory queue never gave it (a restart loses up to 1,000 events), so write audit events to a durable outbox in the same transaction as the order, or to a broker, and let a separate consumer move them to the audit store at its own pace ([43](43-distributed-transactions-and-data-patterns.md) for the outbox). If an in-memory path stays, replace `CallerRunsPolicy` with a policy that sheds and counts (and spills to a local durable buffer if the business requires it), so the request thread never does audit work, and put a timeout on the audit write itself ([42](42-resilience-patterns.md)). Prevention: choose the policy per caller (`CallerRunsPolicy` only where the caller's slowing down is the intended effect, never on request or event-loop threads), alert on rejections and on queue-full time per pool, and load-test with a slowed dependency.
+
 ### Best practices and anti-patterns
+
+- **Choose the rejection policy explicitly for every pool, from what the caller can do**, because the default (`AbortPolicy`) is right only if every caller handles `RejectedExecutionException`, and the three others each lose or delay work in a way that must be a decision.
+- **Make every drop visible: count rejections per pool, and cancel dropped `Future`s**, because the JDK's discard policies record nothing and leave `submit` callers waiting forever.
+- **Put back-pressure before `execute` (a `Semaphore` with a timed acquire), not inside a rejection handler**, because a handler that blocks bypasses the pool's checks and is also called at shutdown.
+- **Size a semaphore in front of a pool no larger than the pool's queue capacity**, because a worker releases its permit before it can take the next task, so threads plus capacity can still be rejected under concurrency.
+- **Use `CallerRunsPolicy` only when the submitting thread is one you want slowed down** (a batch reader, a scheduler thread), because on a request or event-loop thread it moves the pool's slowness into every unrelated request.
+- **Bound queues from the latency budget: capacity ≈ acceptable queue wait × the pool's throughput**, because that is the backlog whose last task still starts in time (Little's Law); a larger queue only delays the rejection past the point where the result is useful.
+- **Map rejection to a retryable answer at the edge** (`503` with `Retry-After`, a negative acknowledgement to the broker), because the client or the broker is where waiting is cheap.
+- **Anti-pattern: `DiscardPolicy` to "stop the exceptions"**, because it trades a visible error for invisible data loss.
+- **Anti-pattern: a bigger queue as the fix for rejections**, because it adds queueing latency and memory and moves the same rejection later, when the work is already too old to matter.
+- **Security:** a pool fed by external input with an unbounded queue, or with `CallerRunsPolicy` on request threads, lets a client who controls the request rate exhaust memory or every request thread; bound the queue, shed with a cheap rejection, and rate-limit per client at the edge ([42](42-resilience-patterns.md)), because an overload that is accepted costs more than one that is refused.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M13-04 -->
+
+- **"`CallerRunsPolicy` never loses tasks."** Correction: after `shutdown` it discards the task without running it or throwing [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java) [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Why it exists: the class Javadoc's summary of the four policies describes the shutdown case only for `DiscardOldestPolicy`; the shutdown clause of `CallerRunsPolicy` is in its own Javadoc.
+- **"A bigger queue is safer."** Correction: a bigger queue delays the rejection and adds backlog ÷ throughput of waiting to every task behind it, plus the memory the tasks hold; an unbounded one never rejects at all [Lab: UnboundedQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/UnboundedQueueTest.java). Why it exists: in a quiet environment the queue is always short, so a larger capacity looks free.
+- **"Back-pressure and rate limiting are the same thing."** Correction: back-pressure follows the consumer's actual pace and makes the producer wait; rate limiting enforces a fixed budget whatever the consumer is doing; shedding refuses work. They solve different problems and are often combined. Why it exists: all three reduce the incoming rate, and some libraries put them under one "throttling" name.
+- **"`DiscardPolicy` only loses the task."** Correction: with `submit` it also leaves the caller a `Future` that never completes, so a `get()` without a timeout hangs [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java) [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java). Why it exists: the policy's documentation is written in terms of `execute`, where nobody holds a future.
+- **"`DiscardOldestPolicy` drops the oldest task."** Correction: it drops the head of the queue, "the next task that the executor would otherwise execute", which is the oldest only in a FIFO queue, and it retries `execute`, which can reject again [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Why it exists: the class name; almost every pool uses a FIFO queue.
+- **"The rejection handler runs on a pool thread."** Correction: it runs inside `execute`, on the submitting thread, which is why `CallerRunsPolicy` can run the task there and why a slow handler slows the caller [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java) [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java). Why it exists: "the pool rejects" sounds like something the pool does on its own threads.
+- **"A fixed thread pool rejects when it is overloaded."** Correction: its queue is unbounded, so it rejects only after shutdown; overload becomes backlog [Lab: UnboundedQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/UnboundedQueueTest.java). Why it exists: it has a fixed number of threads, which reads as a fixed capacity.
+
+Drilled in [Q13.07](#q13-07), [Q13.09](#q13-09) and [Q13.10](#q13-10); built in [Ex13.1](#ex13-1) and [Ex13.3](#ex13-3).
 
 ## 5. Sizing pools: CPU-bound vs I/O-bound work, separate pools and what to measure
 <!-- TASK: SEC-M13-05 -->
