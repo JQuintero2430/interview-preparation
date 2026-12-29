@@ -1078,15 +1078,216 @@ void discardedSubmitNeverCompletes() throws InterruptedException {
 Drilled in [Q13.07](#q13-07), [Q13.09](#q13-09) and [Q13.10](#q13-10); built in [Ex13.1](#ex13-1) and [Ex13.3](#ex13-3).
 
 ## 5. Sizing pools: CPU-bound vs I/O-bound work, separate pools and what to measure
-<!-- TASK: SEC-M13-05 -->
 ### The problem it solves
+
+Two teams in the same company size their pools on the same day and both get it wrong. The reporting team renders charts, pure computation, and gives its pool 200 threads "to be safe" on an 8-core machine; the reports get no faster than with 8 threads, and the rest of the service slows down, because 200 runnable threads now take turns on 8 cores. The integration team calls a partner API that takes about 200 ms to answer and does almost no work of its own, and gives its pool 8 threads "one per core"; the service tops out at 40 calls per second while the CPU sits at 5%, and the queue in front of the pool grows every afternoon.
+
+Both teams asked the same question, "how many threads?", without asking first what the threads spend their time doing. A thread that computes needs a core for all of its time, so more threads than cores add only switching. A thread that waits on a socket needs a core only for a sliver of its time, so many threads can share each core, until the thing they wait on runs out first. This section turns that into a starting number for each kind of work, derives the formula from Little's Law so that you can rebuild it in an interview instead of memorizing it, explains why the downstream limit usually decides, and shows why each workload gets its own pool, with a name and the metrics that tell you whether the number was right.
+
 ### Mental model
+
+Think of the clerks of [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive) again, and of the desks they work at. There are only as many desks as cores. A clerk who fills in forms needs a desk the whole time: hire more clerks than desks and they stand around taking turns, and every change of clerk at a desk costs a little time. A clerk who phones a supplier and waits on hold needs a desk only to dial and to write down the answer; while on hold, the clerk can stand in the corridor, and another clerk can use the desk. So a counter that mostly phones can employ many clerks per desk.
+
+How many? Count how much of each call is spent at the desk and how much on hold. If every call is 1 minute at the desk and 9 on hold, each desk can keep 10 clerks busy. But the supplier has only so many phone lines: if it answers 20 calls at a time, the 21st clerk waits for a line, not for a desk, and hiring a 100th clerk only lengthens the line at the supplier's switchboard. And if the forms clerks and the phone clerks share one team, a slow supplier keeps every clerk on hold, and nobody fills in forms.
+
+That picture holds the whole section: desks are cores, "at the desk" is compute time, "on hold" is wait time, the phone lines are the downstream limit, and the separate teams are separate pools.
+
 ### How it actually works
+
+**CPU-bound work: about one thread per available processor.** A task that never waits can use a core for its whole life, so the pool's useful size is the number of cores the JVM may use: `Runtime.availableProcessors()` "returns the number of processors available to the Java virtual machine", is "never smaller than one", and "may change during a particular invocation of the virtual machine", so "applications that are sensitive to the number of available processors should therefore occasionally poll this property" [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java). In a container, HotSpot computes that number from the CPU limits it reads, not from the host's cores ([Q10.28](10-jvm-performance-and-troubleshooting.md#q10-28) covers what it reads and how it rounds). In the lab, `PoolSizing.forCpuBound()` returns exactly `availableProcessors()`, and a child JVM started with `-XX:ActiveProcessorCount=2` or `=16` reports that count, and with it the CPU-bound size, as 2 or 16 [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java) [Lab: ProcessorCountTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/ProcessorCountTest.java). More threads than that cannot add parallelism, only switching: the processors are the *n* of Amdahl's Law, and the extra runnable threads wait in the operating system's run queue ([11 §1](11-concurrency-threads-and-jmm.md#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law), "Oversubscription"). Fewer threads than that leave cores idle, unless the rest of the process (request threads, GC threads, other pools) is meant to use them, which is why a CPU-bound pool in a web service is often set a little below the count rather than above it. `ForkJoinPool.commonPool()` follows the same rule with one thread fewer by default, `Math.max(1, availableProcessors() - 1)` [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java), because the thread that starts a parallel stream works too ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool)).
+
+**I/O-bound work: the formula, derived from Little's Law.** Little's Law says that in a stable system the average number of items inside equals the arrival rate times the average time each item spends inside, L = λ·W ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure) applied it to a queue). Apply it to the pool's threads. Let *C* be the CPU time one task needs (compute), *W* the time it spends waiting (on a socket, a disk, a lock), *N* the number of cores, and *U* the share of those cores you want this pool to keep busy (1.0 for "all of them").
+1. Each task occupies a core for *C*, so *N* cores at utilization *U* complete at most λ = *N* · *U* ÷ *C* tasks per second.
+2. Each task occupies a thread for *C* + *W*.
+3. By Little's Law, the number of threads busy at that rate is λ · (*C* + *W*) = *N* · *U* · (*C* + *W*) ÷ *C*.
+
+So threads ≈ *N* · *U* · (1 + *W* ÷ *C*). With *W* = 0 it gives back *N* · *U*, the CPU-bound case; the ratio *W* ÷ *C*, not the absolute latency, decides how many threads share a core. In the lab, `PoolSizing.forIoBound` implements the formula (rounded up), `fromLittlesLaw` implements L = λ·W, and the test checks that the two agree on the worked case below: 8 cores × 1.0 ÷ 10 ms = 800 tasks per second, times 100 ms each, is 80 threads either way [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java). Worked numbers, each one a row of that test:
+
+| Cores *N* | Utilization *U* | Wait *W* | Compute *C* | *W* ÷ *C* | Threads ≈ *N*·*U*·(1 + *W*÷*C*) | What it describes |
+|---|---|---|---|---|---|---|
+| 8 | 1.0 | 0 ms | 10 ms | 0 | 8 | pure computation: one per core |
+| 8 | 1.0 | 90 ms | 10 ms | 9 | 80 | a remote call that waits 9 times as long as it computes |
+| 8 | 0.5 | 90 ms | 10 ms | 9 | 40 | the same calls, leaving half the CPU to the rest of the service |
+| 4 | 0.75 | 50 ms | 5 ms | 10 | 33 | 4 × 0.75 × 11 = 33 |
+| 2 | 1.0 | 90 ms | 10 ms | 9 | 20 | the second row on a 2-CPU container |
+| 16 | 1.0 | 190 ms | 10 ms | 19 | 320 | a slower downstream: 20 threads per core |
+
+*W* and *C* are measured, not guessed. A trace shows how long each call waited on its dependency; CPU time per task comes from a profiler or from `ThreadMXBean.getCurrentThreadCpuTime()`, which "returns the total CPU time for the current thread in nanoseconds" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html#getCurrentThreadCpuTime()). The formula also assumes the waits overlap freely, which is true only until something else is full.
+
+**The downstream limit usually wins.** The formula answers "how many threads keep the CPU busy?", but an I/O-bound pool rarely runs out of CPU first. Its tasks wait on a resource with its own capacity: a database connection pool of 20, a partner who accepts 50 concurrent requests, a message broker's partition count. Little's Law applies to that resource too: a partner that answers in 200 ms and accepts 50 calls at a time can complete at most 50 ÷ 0.2 s = 250 calls per second, however many threads call it. Threads beyond the downstream limit do not raise throughput; they wait for a connection or a permit instead of for a reply, they hold their stack and their request while they wait, and they turn the dependency's limit into timeouts inside the connection pool ([22](22-jdbc-and-connection-pooling.md) sizes that pool and explains why it should stay small). So the useful pool size is the smaller of the formula's result and the downstream limit, which the lab's `capToDownstream` expresses as `min(computed, limit)` [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java). In the integration team's example, *C* ≈ 2 ms and *W* ≈ 200 ms on 8 cores gives 8 × 101 = 808 threads by the formula, and a partner quota of 50 makes 50 the real answer. This is also why the number is a starting point: run a load test at the expected peak, watch the pool and the dependency, and adjust.
+
+**Separate pools per workload.** When two kinds of work share one pool, the slower one decides how fast both go: if the partner slows down, its calls hold every thread, and catalog lookups that never touch the partner queue behind them. In the lab, a shared 2-thread pool with both threads inside slow partner calls holds a catalog task in its queue, not done, until the partner calls return; with one pool per dependency, a saturated "partner" pool (2 threads busy, queue full, the next call rejected) does not stop the "catalog" pool from completing 100 tasks while every partner thread is still waiting, in 20 of 20 repetitions [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java). This is the bulkhead pattern: one compartment floods, the ship stays up ([42](42-resilience-patterns.md) covers it across a service, with semaphores and timeouts). Each pool is sized from its own *W* ÷ *C* and its own downstream limit, bounded and given a rejection policy ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)), and named, so a thread dump shows which workload is stuck: the lab's pools name their threads `partner-1`, `partner-2` [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java), using the thread factory of [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads). The cost is idle capacity: each pool's threads cannot help the others, so separate pools only where a workload has its own dependency or its own latency budget.
+
+**What to measure per pool.** A size is right only if the metrics say so under real load. The numbers per pool, all available from `ThreadPoolExecutor` ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)) except the last two:
+- *active threads* against the maximum: a pool that sits at its maximum is saturated, one that never gets near it is oversized;
+- *queue size* and *remaining capacity*: a queue that grows means arrivals exceed throughput;
+- *queue wait time* (from submission to start): the latency the pool adds, which Little's Law predicts as backlog ÷ throughput;
+- *completed tasks* as a rate: the pool's throughput;
+- *rejections*: overload made visible ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s counting policy).
+
+Micrometer's `ExecutorServiceMetrics` binds most of these. For a `ThreadPoolExecutor` it registers `executor.completed` (a function counter over `getCompletedTaskCount`), and gauges `executor.active`, `executor.queued`, `executor.queue.remaining`, `executor.pool.size`, `executor.pool.core` and `executor.pool.max`, each tagged with the executor's name; the `ExecutorService` returned by `ExecutorServiceMetrics.monitor(...)` wraps every task so that it also records two timers, `executor` for the run time and `executor.idle`, started when the task is wrapped and stopped when it starts running, which is the queue wait [Src: Micrometer 1.17.2, ExecutorServiceMetrics](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/binder/jvm/ExecutorServiceMetrics.java) [Src: Micrometer 1.17.2, TimedExecutorService](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/internal/TimedExecutorService.java) [Src: Micrometer 1.17.2, TimedRunnable](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/internal/TimedRunnable.java). It registers no rejection counter, so rejections are counted by the policy itself. Naming, dashboards and alerts on these meters are [44](44-observability-logging-metrics-slos.md)'s.
+
+**The memory side of "more threads".** Each platform thread reserves a full stack (`-Xss`, 1024 KB on Linux/x64 by default) [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) but commits only the pages it uses, so an idle thread costs far less than its reservation, and a pool that grows with load still grows the process's native memory with it ([10 §10](10-jvm-performance-and-troubleshooting.md#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking) measured it). Past the operating system's or the container's limit on threads, starting one more fails with `OutOfMemoryError: unable to create native thread` ([10 §9](10-jvm-performance-and-troubleshooting.md#9-outofmemoryerror-kinds-and-what-each-one-means)). That is what a thread per task or a `newCachedThreadPool` with slow tasks runs into: one new thread for every task that arrives while the others still wait ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive) showed the cached pool's unbounded maximum; [Q13.11](#q13-11) is that incident).
+
+**Virtual threads change the thread cost, not the downstream.** A virtual thread per task removes the reason to limit threads for blocking work, because a waiting virtual thread does not hold a platform thread; it does not add a single connection or partner permit, so the downstream limit still needs a bound, typically a semaphore ([14](14-concurrency-virtual-threads.md)).
+
 ### Code
+
+The sizing code is arithmetic, kept in one place so that every pool's number has a written reason. The approach: one method per rule, each checking that its inputs make sense, each rounding up so that a fraction of a thread becomes a whole one.
+
+1. `forCpuBound` reads the processor count the JVM sees at the moment of the call.
+2. `forIoBound` computes *N* · *U* · (1 + *W* ÷ *C*) from two durations, so the inputs are the measured times, not a ratio someone guessed.
+3. `fromLittlesLaw` gives the same answer from a throughput and a time per task, the form to use when you know the request rate rather than the CPU time.
+4. `capToDownstream` applies the limit of the resource the tasks wait on.
+
+```java
+package dev.interview.concurrency.m13.s05;
+
+import java.time.Duration;
+
+// Starting points for pool sizes (M13 §5), as plain arithmetic. A CPU-bound pool gets one thread per processor the
+// JVM sees. An I/O-bound pool gets cores × target utilization × (1 + wait ÷ compute), which is Little's Law applied
+// to the threads: the cores can finish cores × utilization ÷ compute tasks per second, and each task holds a thread
+// for compute + wait. Either result is then capped by the limit of the resource the tasks wait on (a connection
+// pool, a partner's concurrency quota), and checked under load: these are starting points, not answers.
+public final class PoolSizing {
+
+    private static final double ROUNDING_SLACK = 1e-9;
+
+    private PoolSizing() {}
+
+    // One thread per processor available to this JVM (container-aware; it can change while the JVM runs).
+    public static int forCpuBound() {
+        return Runtime.getRuntime().availableProcessors();
+    }
+
+    public static int forIoBound(int cores, double targetUtilization, Duration waitPerTask, Duration computePerTask) {
+        requirePositive(cores, "cores");
+        if (!(targetUtilization > 0 && targetUtilization <= 1)) {
+            throw new IllegalArgumentException("targetUtilization must be in (0, 1]: " + targetUtilization);
+        }
+        if (waitPerTask.isNegative() || !computePerTask.isPositive()) {
+            throw new IllegalArgumentException(
+                    "wait must be >= 0 and compute > 0: " + waitPerTask + ", " + computePerTask);
+        }
+        double waitToCompute = (double) waitPerTask.toNanos() / computePerTask.toNanos();
+        return roundUp(cores * targetUtilization * (1 + waitToCompute));
+    }
+
+    // Little's Law: items in the system = arrival rate × time each item spends there.
+    public static int fromLittlesLaw(double tasksPerSecond, Duration timePerTask) {
+        if (!(tasksPerSecond > 0) || !timePerTask.isPositive()) {
+            throw new IllegalArgumentException("rate and time must be positive: " + tasksPerSecond + ", " + timePerTask);
+        }
+        return roundUp(tasksPerSecond * timePerTask.toNanos() / 1e9);
+    }
+
+    // More threads than the resource they wait on only moves the queue into that resource.
+    public static int capToDownstream(int poolSize, int downstreamLimit) {
+        requirePositive(poolSize, "poolSize");
+        requirePositive(downstreamLimit, "downstreamLimit");
+        return Math.min(poolSize, downstreamLimit);
+    }
+
+    private static int roundUp(double threads) {
+        return Math.max(1, (int) Math.ceil(threads - ROUNDING_SLACK));
+    }
+
+    private static void requirePositive(int value, String name) {
+        if (value < 1) {
+            throw new IllegalArgumentException(name + " must be at least 1: " + value);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s05/PoolSizing.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s05/PoolSizing.java)</sub>
+
+`ROUNDING_SLACK` keeps a result such as 80.00000000001, which floating point can produce from an exact 80, from rounding up to 81. Every row of the table above is a case of [PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java), which also checks that `fromLittlesLaw(400, 100 ms)` keeps 40 in flight and that inputs outside the formula's domain (zero cores, a utilization above 1, zero compute time) are refused.
+
+The second example shows why a number computed from the core count is fragile. A child JVM runs the computation that a service would run at start-up, once with 2 processors and once with 16:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/ProcessorCountTest.java
+@ParameterizedTest(name = "-XX:ActiveProcessorCount={0}")
+@CsvSource({"2, 20", "16, 160"})
+@DisplayName(
+        "M13 §5 · availableProcessors follows -XX:ActiveProcessorCount in a child JVM, and so does every size derived from it")
+void sizesFollowTheProcessorCountTheJvmSees(int processors, int ioPool) throws IOException, InterruptedException {
+    ChildJvm.Result result =
+            ChildJvm.run(ProcessorCountProbe.class, Map.of(), List.of("-XX:ActiveProcessorCount=" + processors));
+
+    assertThat(result.exitCode()).isZero();
+    assertThat(result.lines()).contains("processors=" + processors, "cpuPool=" + processors, "ioPool=" + ioPool);
+}
+```
+
+The probe prints `availableProcessors()`, `forCpuBound()` and `forIoBound(processors, 1.0, 90 ms, 10 ms)` ([ProcessorCountProbe.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/ProcessorCountProbe.java)). The CPU-bound size following the processor count is correct. The I/O-bound size following it is the trap of the Production scenario below: the work waited 90 ms per call on both machines, but the pool went from 160 threads to 20 only because the JVM saw fewer cores. For I/O-bound pools, *N* belongs in the formula only when the CPU really is the limit; otherwise the size comes from the downstream limit and the latency budget, written in configuration.
+
+The isolation test is the third example: two named pools, one saturated by blocked "partner" calls, the other completing its work.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java
+ThreadPoolExecutor partnerPool = BoundedPools.create("partner", 2, 2, 2, KEEP_ALIVE, (task, failure) -> {});
+ThreadPoolExecutor catalogPool =
+        BoundedPools.create("catalog", 2, 2, FAST_TASKS, KEEP_ALIVE, (task, failure) -> {});
+CountDownLatch partnerAnswers = new CountDownLatch(1); // the slow dependency answers only when the test says so
+try {
+    saturate(partnerPool, partnerAnswers);
+    assertThatThrownBy(() -> partnerPool.execute(new BlockingTask(partnerAnswers)))
+            .isInstanceOf(RejectedExecutionException.class);
+
+    CountDownLatch catalogDone = new CountDownLatch(FAST_TASKS);
+    for (int i = 0; i < FAST_TASKS; i++) {
+        catalogPool.execute(catalogDone::countDown);
+    }
+
+    assertThat(catalogDone.await(10, TimeUnit.SECONDS)).isTrue();
+    // Every catalog task finished while every partner thread is still waiting on its dependency.
+    assertThat(partnerPool.getActiveCount()).isEqualTo(2);
+    assertThat(partnerPool.getQueue()).hasSize(2);
+    assertThat(partnerPool.getCompletedTaskCount()).isZero();
+} finally {
+    partnerAnswers.countDown();
+    Pools.shutdownAndAwait(partnerPool);
+    Pools.shutdownAndAwait(catalogPool);
+}
+```
+
+`BoundedPools` is [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)'s factory (named threads, a bounded queue, `AbortPolicy`). The catalog pool's queue holds all 100 tasks on purpose: the first version of this test gave it a queue of 50, and the loop that submits 100 tasks outran the two threads and was rejected, which is [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s lesson about bounded queues showing up in a test. The test asserts only counts and completion, never how long anything took. [Q13.12](#q13-12) asks for the formula and the downstream argument, [Q13.13](#q13-13) for the pool layout and its metrics; [Ex13.1](#ex13-1) builds a pool factory whose sizes come from a spec, and [Ex13.2](#ex13-2) gives each downstream call an injected executor.
+
 ### Failure modes and operations
+
+- **A CPU-bound pool much larger than the cores.** More runnable threads than processors add context switches and cache misses and no parallelism ([11 §1](11-concurrency-threads-and-jmm.md#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)); the symptom is high CPU with throughput no better than at the processor count, and a run queue longer than the core count. Fix: size from `availableProcessors()` [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java), and keep blocking calls out of that pool so the small size stays right.
+- **One pool for CPU work and I/O work.** Sized for the I/O, it oversubscribes the CPU whenever the computation peaks; sized for the CPU, it idles while the calls wait; and a slow dependency takes every thread, including the ones the computation needed [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java). Fix: one pool per kind of work, each sized by its own rule.
+- **A pool larger than the connection pool it feeds.** 200 worker threads in front of 20 database connections give 180 threads waiting for a connection; latency grows inside the connection pool, its acquisition timeouts fire, and the database sees no more load than before. Observability: the connection pool's "pending" or "waiting threads" metric above zero while the executor's active count is at its maximum. Fix: cap the executor at the downstream limit [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java), and size the connection pool itself as [22](22-jdbc-and-connection-pooling.md) explains.
+- **Thread explosion.** A thread per task, or a `newCachedThreadPool` in front of slow calls, creates threads as fast as tasks arrive; native memory grows with them, and the end is `unable to create native thread` or a container kill ([10 §9](10-jvm-performance-and-troubleshooting.md#9-outofmemoryerror-kinds-and-what-each-one-means), [10 §10](10-jvm-performance-and-troubleshooting.md#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)). Observability: the JVM's live thread count tracking traffic. Fix: a bounded pool with a bounded queue ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)); [Q13.11](#q13-11) is the incident.
+- **Sized once, never measured.** A number chosen at launch outlives the latency profile it was chosen for: the downstream gets slower, a cache is added, the instance count doubles. Observability: active threads against the maximum, queue size and queue wait per pool (`executor.active`, `executor.queued`, `executor.idle` with Micrometer [Src: Micrometer 1.17.2, ExecutorServiceMetrics](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/binder/jvm/ExecutorServiceMetrics.java)), reviewed after every change to the dependency or the deployment.
+
+> [!IMPORTANT]
+> **Production scenario: the service moved to 2-CPU containers and every pool shrank.** *As the interviewer frames it:* "Our pricing service moved from 16-core VMs to Kubernetes, with a CPU limit of 2 per pod and four pods instead of one VM. Load tests on the VM handled 600 requests per second; now the four pods together top out at about 300, the CPU graphs show each pod at 15%, and p99 latency during the afternoon peak went from 300 ms to 4 seconds. Nothing in the code changed. Where do you look?"
+> **Reasoning.** Idle CPU with rising latency says the requests are waiting, not computing, so look for a limit that shrank with the move. The JVM in each pod now reports 2 processors instead of 16 ([Q10.28](10-jvm-performance-and-troubleshooting.md#q10-28)), and any pool sized from `availableProcessors()` at start-up shrank by the same factor: a supplier-call pool written as `availableProcessors() * 10` had 160 threads on the VM and has 20 per pod, 80 in total for the same traffic [Lab: ProcessorCountTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/ProcessorCountTest.java). Each supplier call waits about 250 ms, so by Little's Law 80 threads complete at most 80 ÷ 0.25 s = 320 calls per second, and above that the queue in front of each pool grows and every request waits in it. Evidence: the pool's `executor.pool.max` gauge (or a start-up log line) reading 20 per pod; `executor.active` flat at 20 with `executor.queued` and `executor.idle` rising during the peak; a thread dump showing all 20 `supplier-` threads in socket reads ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)); `availableProcessors()` logged as 2. Fix: size I/O pools from the work, not from the cores: the supplier's concurrency quota and the request rate give the number (600 calls per second × 0.25 s = 150 calls in flight across the fleet, about 38 per pod, capped by the supplier's limit), set it in configuration per pool, and keep only CPU-bound pools tied to the processor count. `-XX:ActiveProcessorCount=16` would restore the old sizes, but it also tells the GC and the common pool that 16 cores exist, so the 2-CPU quota throttles them. Prevention: log every pool's core, maximum and queue capacity at start-up next to `availableProcessors()`, alert on queue wait per pool, and load-test on the target container shape before the move. This differs from 10's container incident ([10 §10](10-jvm-performance-and-troubleshooting.md#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)), where the common pool shrank under parallel streams, and from [Q13.28](#q13-28), where the downstream itself slowed down.
+
 ### Best practices and anti-patterns
+
+- **Size CPU-bound pools from `availableProcessors()`, read when the pool is built**, because that is the parallelism the JVM can actually get, container limits included, and more threads add only switching.
+- **Size I/O-bound pools from measured wait and compute times, then cap them at the downstream limit**, because the formula only says how many threads keep the CPU busy, and the connection pool or partner quota usually runs out first.
+- **Treat every computed size as a starting point and confirm it with a load test at the expected peak**, because *W* ÷ *C* changes with the data, the dependency's latency and the instance count.
+- **Give each workload or dependency its own named, bounded pool**, because a shared pool lets the slowest dependency hold every thread, and named threads make a dump show which workload is stuck.
+- **Export active threads, queue size, queue wait, completed tasks and rejections for every pool**, because they are the only evidence that the size is right, and queue wait is the latency users feel.
+- **Log each pool's sizes at start-up next to the processor count**, because a size derived from the environment changes silently when the environment does.
+- **Anti-pattern: "one thread per core" for blocking work**, because it leaves the CPU idle while every thread waits on a socket.
+- **Anti-pattern: raising the pool size to fix slowness without checking the downstream**, because threads beyond the downstream limit only add waiting, memory and timeouts in the connection pool.
+- **Security:** a pool whose size or queue grows with request volume lets a client who controls that volume exhaust threads or native memory; keep every pool bounded and shed above the bound ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)), because a limit that does not exist cannot be defended.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M13-05 -->
+
+- **"More threads means more throughput."** Correction: for CPU-bound work throughput stops growing at the processor count ([11 §1](11-concurrency-threads-and-jmm.md#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)), and for I/O-bound work it stops at the downstream limit, 50 ÷ 0.2 s = 250 calls per second for a partner that takes 50 concurrent calls of 200 ms, however many threads call it. Why it exists: in a quiet test, adding threads to a pool that waits on I/O does help, up to the point where something else fills.
+- **"The formula gives the answer."** Correction: it gives the thread count that keeps the CPU at the target utilization, assuming the waits overlap freely; the downstream limit, memory and the latency budget then cut it, and a load test confirms it [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java). Why it exists: it is usually quoted alone, without its derivation, so its assumptions are invisible.
+- **"`availableProcessors()` is the machine's core count."** Correction: it is the number of processors available to this JVM, computed from container limits and `-XX:ActiveProcessorCount`, and it "may change during a particular invocation" [Src: JDK 25, java.lang.Runtime](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java) [Lab: ProcessorCountTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/ProcessorCountTest.java). Why it exists: on a laptop or a VM the two numbers are the same.
+- **"Virtual threads make pool sizing irrelevant."** Correction: they remove the cost of a thread that waits, so the thread count stops being the limit, but the connection pool, the partner's quota and the CPU still are; blocking work on virtual threads still needs a bound on concurrent calls to each dependency ([14](14-concurrency-virtual-threads.md)). Why it exists: "no pool" is read as "no limit".
+- **"Separate pools waste threads, so one big pool is more efficient."** Correction: one big pool is more efficient only while every workload is healthy; when one dependency slows down, it takes every thread, and unrelated work queues behind it [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java). Why it exists: average utilization, the number dashboards show, is higher with one pool.
+
+Drilled in [Q13.11](#q13-11), [Q13.12](#q13-12) and [Q13.13](#q13-13); built in [Ex13.1](#ex13-1) and [Ex13.2](#ex13-2).
 
 ## 6. Scheduled executors: delays, fixed rate vs fixed delay, and `Timer`
 <!-- TASK: SEC-M13-06 -->
