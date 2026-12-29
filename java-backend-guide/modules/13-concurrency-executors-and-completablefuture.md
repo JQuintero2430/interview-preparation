@@ -1290,15 +1290,207 @@ try {
 Drilled in [Q13.11](#q13-11), [Q13.12](#q13-12) and [Q13.13](#q13-13); built in [Ex13.1](#ex13-1) and [Ex13.2](#ex13-2).
 
 ## 6. Scheduled executors: delays, fixed rate vs fixed delay, and `Timer`
-<!-- TASK: SEC-M13-06 -->
 ### The problem it solves
+
+A service has work that must happen later, not now: retry a failed payment call in 2 seconds, refresh an exchange-rate cache every minute, give up on a partner call if no answer arrives within 3 seconds. The first version is usually a thread that sleeps: `new Thread(() -> { sleep(2_000); retry(); })`. That costs one thread per pending job, and a thread asleep is still a thread: 5,000 pending retries are 5,000 stacks, and none of them can be cancelled without an interrupt aimed at the right one. A pool from [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) does not help directly, because a worker that sleeps inside a task is a worker that does nothing else.
+
+What the service needs is a component that holds "run this at time T" entries, sorted by time, and lets a few threads sleep only until the earliest one is due. [11](11-concurrency-threads-and-jmm.md) and [12 §10](12-concurrency-locks-atomics-collections.md#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) promised this section: `DelayQueue` is the data structure, and `ScheduledExecutorService` is the executor built on that idea. This section covers its two periodic modes and what each does when a run takes longer than planned, what happens when a periodic run throws, what is inside `ScheduledThreadPoolExecutor` (a pool whose maximum size is ignored, a queue that keeps cancelled tasks), why `java.util.Timer` is legacy, and what Java 25 added to `ForkJoinPool`. Spring's `@Scheduled` is a layer on top of the same executor and belongs to [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults).
+
 ### Mental model
+
+Think of a kitchen ticket rail sorted by time. Each ticket says "start at 12:05" or "start at 12:05, then every 10 minutes". One or more cooks watch only the leftmost ticket; the cook on duty sets a kitchen timer for that ticket's time and naps until it rings or until someone pins an earlier ticket, and the other cooks wait to be called. When a ticket is due, a cook takes it off the rail and cooks it. A repeating ticket goes back on the rail only after the dish is done, with its next time written on it. Two rules decide that next time:
+- **Fixed rate:** the next time is the previous *planned* time plus the period, wherever the clock is now. If the dish took 35 minutes instead of 10, the next three tickets are already overdue and are cooked one after another until the rail is back on schedule.
+- **Fixed delay:** the next time is "when this dish was finished" plus the delay. A slow dish pushes every later one back; nothing is ever overdue.
+
+Either way, a repeating ticket is on the rail at most once, so the same dish is never cooked twice at the same time, however many cooks are idle. If a dish catches fire, the ticket is not pinned back: the job silently stops. And a ticket torn up before its time (cancelled) by default stays on the rail, crossed out, until its time comes and a cook throws it away.
+
+```mermaid
+sequenceDiagram
+    participant S as scheduler
+    participant R as fixed-rate task (period 10)
+    participant D as fixed-delay task (delay 10)
+    Note over S,D: both start at t=0; run 1 of each takes 35, later runs are quick
+    S->>R: run 1 at t=0 (ends t=35)
+    S->>R: run 2 planned t=10, starts t=35 (late)
+    S->>R: run 3 planned t=20, starts at once after run 2 (late)
+    S->>R: run 4 planned t=30, starts at once after run 3 (late)
+    S->>R: run 5 planned t=40: back on the original grid
+    S->>D: run 1 at t=0 (ends t=35)
+    S->>D: run 2 planned t=45 (35 + 10)
+    S->>D: run 3 planned 10 after run 2 ends
+```
+
+What to notice: the fixed-rate task keeps its grid of planned times (0, 10, 20, 30, 40) and pays for the overrun with a burst of late, back-to-back runs; the fixed-delay task moves its whole grid by the overrun and never bursts. Neither ever runs two copies of itself at once.
+
 ### How it actually works
+
+**The interface.** `ScheduledExecutorService` extends `ExecutorService` with four methods: `schedule(Runnable, delay, unit)` and `schedule(Callable, delay, unit)` for one-shot tasks, and `scheduleAtFixedRate(command, initialDelay, period, unit)` and `scheduleWithFixedDelay(command, initialDelay, delay, unit)` for periodic ones. Each returns a `ScheduledFuture`, which is a `Future` plus `getDelay(unit)`, the time left until the task is due. All delays are relative: "zero and negative delays (but not periods) are also allowed in `schedule` methods, and are treated as requests for immediate execution", while a period or delay of zero or less for the periodic methods throws `IllegalArgumentException` [Src: JDK 25, java.util.concurrent.ScheduledExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledExecutorService.java). `Executors.newScheduledThreadPool(n)` returns a `ScheduledThreadPoolExecutor`; `Executors.newSingleThreadScheduledExecutor()` wraps a one-thread `ScheduledThreadPoolExecutor` in a `DelegatedScheduledExecutorService`, so it cannot be cast back to reach the policy setters below [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java). `execute` and `submit` on a `ScheduledThreadPoolExecutor` are schedules with a delay of zero: `submit(callable)` returns a `RunnableScheduledFuture` that went through the same delayed queue [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java).
+
+**Fixed rate vs fixed delay, in the source.** Each task is a `ScheduledFutureTask` (a `FutureTask`) with a field `time`, the `System.nanoTime()` instant it is due, and a field `period`: positive for fixed rate, negative for fixed delay, zero for a one-shot task. After a periodic run returns normally, `setNextRunTime()` computes the next instant, and `reExecutePeriodic` puts the same task object back in the queue. For fixed rate it is `time += period`, the previous *planned* instant plus the period; for fixed delay it is `triggerTime(delay)`, which reads `System.nanoTime()` after the run has returned and adds the delay [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java). Three consequences follow, each asserted in the lab by reading the task's own `getDelay` at the start of every run and comparing instants on the `nanoTime` clock, never durations [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java):
+1. **Fixed delay counts from the end of a run.** The next planned instant is at least one delay after the previous run ended, in 20 of 20 repetitions, including after a first run that overran by three and a half periods.
+2. **Fixed rate never overlaps.** The Javadoc says that if a run "takes longer than its period, then subsequent executions may start late, but will not concurrently execute" [Src: JDK 25, java.util.concurrent.ScheduledExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledExecutorService.java). The mechanism is that the task is put back only after `run` returns. In the lab, a task that always takes twice its period, on a pool of 4 threads with 3 idle, never has two runs in flight, and each run starts after the previous one ended.
+3. **Fixed rate catches up; it does not skip.** "Start late" means, for several missed periods: the planned instants stay on the original grid, so after a run that overran by 3.5 periods the next three runs are all overdue when it ends, and they start late, one after another. The lab asserts that runs 2, 3 and 4 each start after their own planned instant. A fixed-rate job that stalls for an hour (a long GC pause, a laptop asleep, a blocked call) therefore fires a burst of back-to-back runs afterwards, one per missed period. If the work only makes sense once per wake-up (refresh a cache), use fixed delay, or check the time inside the task and return early.
+
+**An exception ends a periodic task.** A periodic run executes through `FutureTask.runAndReset()`, which returns `false` if the body threw; the task is then not put back, and the exception is stored in the future: when "an execution of the task throws an exception", calling `get()` "will throw `ExecutionException`, holding the exception as its cause", and "subsequent executions are suppressed" [Src: JDK 25, java.util.concurrent.ScheduledExecutorService](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledExecutorService.java). Nothing is logged, because the pool's thread never sees the exception ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) showed why `submit` swallows it). The lab's task throws on its third run: the future's state is `FAILED`, its exception is the one thrown, the queue is empty, and the run count stays at 3 [Lab: PeriodicFailureTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/PeriodicFailureTest.java). [Q06.13](06-java-exceptions-strings-io.md#q06-13) is the incident this causes (a nightly job that stops without a log line); the fix is to catch inside the body, which is what `GuardedTask` in the Code does.
+
+**Inside `ScheduledThreadPoolExecutor`.** It extends `ThreadPoolExecutor` ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)) and changes three things.
+- **A fixed-size pool.** Every constructor passes `Integer.MAX_VALUE` as the maximum and an unbounded `DelayedWorkQueue`, so by §3's rules the pool never grows past its core size: "because it acts as a fixed-sized pool using `corePoolSize` threads and an unbounded queue, adjustments to `maximumPoolSize` have no useful effect" [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java). The setter is not overridden: `setMaximumPoolSize(4)` is accepted and read back, and with one core thread and three due tasks the pool still has 1 thread and 2 tasks waiting in the queue; a maximum below the core size still throws `IllegalArgumentException`, as in any `ThreadPoolExecutor` [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java). The Javadoc also warns that a core size of zero or `allowCoreThreadTimeOut` "may leave the pool without threads to handle tasks once they become eligible to run".
+- **Its own delayed work queue.** `DelayedWorkQueue` is "a variant of unbounded DelayQueue": a binary heap ordered by `time`, ties broken by a sequence number so that tasks due at the same instant run in submission order, and each task records its index in the heap, which makes removal of a cancelled task O(log n) instead of a linear search. The threads wait on it with a Leader-Follower scheme: one thread, the leader, waits only until the head task is due, and the others wait without a timeout until signalled; a newly scheduled task that becomes the head resets the leader [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java). In the lab, with the only thread busy, three tasks scheduled at 30, 10 and 20 ms run in the order 10, 20, 30 once they are all due [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java). Delays are capped at about 146 years (`MAX_NANOS`), and the clock is `System.nanoTime()`, so changing the wall clock does not move a schedule.
+- **Cancelled tasks stay in the queue by default.** "By default, such a cancelled task is not automatically removed from the work queue until its delay elapses. While this enables further inspection and monitoring, it may also cause unbounded retention of cancelled tasks" [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java). In the lab, 1,000 tasks scheduled an hour ahead and cancelled leave the queue at 1,000 entries; `purge()` (inherited from `ThreadPoolExecutor`) removes them, and with `setRemoveOnCancelPolicy(true)` the next 1,000 cancellations leave it empty at once [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java). What stays is the task object, not what it captured: `FutureTask` sets its `callable` to `null` when it completes or is cancelled ("to reduce footprint") [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java), and in the lab the last of 10,000 cancelled requests is garbage-collected while its 10,000 cancelled tasks are still queued [Lab: CancelledTimeoutsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/CancelledTimeoutsTest.java). The cost is one live task object per cancelled schedule until its time comes, and a `getQueue().size()` that counts them.
+- **Shutdown policies.** `shutdown()` consults two flags. `continueExistingPeriodicTasksAfterShutdown` defaults to `false`, so periodic tasks are cancelled at shutdown; `executeExistingDelayedTasksAfterShutdown` defaults to `true`, so one-shot delayed tasks still run when due, and the pool terminates only after the last one has fired [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java). In the lab: by default a periodic task's future is cancelled by `shutdown()` and a task due in 50 ms still returns its value; with delayed tasks turned off, a task due in an hour is cancelled and the pool terminates at once; with periodic tasks kept, a heartbeat keeps running after `shutdown()` until `shutdownNow()` [Lab: ShutdownPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ShutdownPoliciesTest.java). The default matters at redeploy time: a pending 30-second timeout delays termination by up to 30 seconds ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future) covers the bounded shutdown).
+
+**`java.util.Timer`, and why it is legacy.** `Timer` (Java 1.3) has one background thread per timer, which runs every task "sequentially"; a slow task "hogs" it, and later tasks "bunch up" behind it [Src: JDK 25, java.util.Timer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Timer.java). Its thread runs `mainLoop()` inside a `try`/`finally` that, on any exit, sets `newTasksMayBeScheduled = false` and clears the queue, and `mainLoop()` catches only `InterruptedException`. So one task that throws a `RuntimeException` ends the thread, every task already queued is dropped, and every later `schedule` throws `IllegalStateException("Timer already cancelled.")`. The lab shows all three: the timer's thread ends, a task queued an hour ahead is still in state "scheduled" (`cancel()` returns `true`: it never ran), and the next `schedule` throws with that message; a one-thread `ScheduledThreadPoolExecutor` given the same failing task keeps its thread and runs the next task on it [Lab: TimerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/TimerTest.java). `Timer` also reads the wall clock: it compares `System.currentTimeMillis()` with each task's execution time and waits with `Object.wait(long)` [Src: JDK 25, java.util.Timer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Timer.java), so a wall-clock change (an NTP step, a manual change) changes when tasks fire, while `ScheduledThreadPoolExecutor` uses `nanoTime`. Its fixed-delay mode schedules the next run from the time the run *started* (`currentTime - period` at the moment it fires), not from its end, which with a single thread only means the next run is due as soon as the previous one returns if it took longer than the delay. The `Timer` Javadoc itself points to the replacement: `ScheduledThreadPoolExecutor` is "effectively a more versatile replacement for the `Timer`/`TimerTask` combination", and with one thread it is "equivalent to `Timer`". `Timer`'s thread is non-daemon by default, so a forgotten timer keeps the JVM alive like the forgotten pool of [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future).
+
+**Java 25: `ForkJoinPool` schedules too.** `ForkJoinPool` now implements `ScheduledExecutorService` (the `schedule` methods are `@since 25`), adds `submitWithTimeout(callable, timeout, unit, timeoutAction)` to cancel a task that runs too long, `cancelDelayedTasksOnShutdown()` and `getDelayedTaskCount()`; each pool starts one `DelayScheduler` thread, named after the pool plus `-delayScheduler`, on first use, which keeps a 4-ary heap of delayed tasks and relays each to the pool when it is due, and which is "designed to accommodate usages in which many or even most tasks are cancelled before executing (which is typical with IO-based timeouts)" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java) [Src: JDK 25, java.util.concurrent.DelayScheduler](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/DelayScheduler.java). The release note says the change "can help the performance of delayed task handling in network and other applications where delayed tasks are used for timeout handling, and where most timeouts are cancelled" [Doc: JDK 25 release notes, JDK-8319447](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8319447). `CompletableFuture`'s timers moved with it: `delayedExecutor`, `orTimeout` and `completeOnTimeout` now arm their delay on the common pool's scheduler (`ASYNC_POOL.scheduleDelayedTask`) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). In the lab, a `ForkJoinPool` returns a `ScheduledFuture` that is a `ForkJoinTask`, `submitWithTimeout` cancels and interrupts a task that never finishes, and both a `delayedExecutor` relay and an `orTimeout` fire on the thread `ForkJoinPool.commonPool-delayScheduler` [Lab: ForkJoinSchedulingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ForkJoinSchedulingTest.java). [§7](#7-forkjoinpool-work-stealing-and-the-common-pool) explains the pool itself and [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) the timeouts.
+
 ### Code
+
+The lab packages the two rules this section ends with: a scheduler whose cancelled tasks leave the queue and whose pending timeouts do not hold up shutdown, and a periodic body that cannot end its own schedule. The approach:
+1. Build the `ScheduledThreadPoolExecutor` directly (not through `Executors`), so the policy setters are reachable, with named threads ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)).
+2. Turn on remove-on-cancel and turn off "run delayed tasks after shutdown"; periodic tasks already stop at shutdown.
+3. Wrap every periodic body in a decorator that catches `RuntimeException`, reports it with the job's name, and returns normally, so `runAndReset()` sees success and the task is put back.
+
+```java
+package dev.interview.concurrency.m13.s06;
+
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.ThreadFactory;
+
+// A ScheduledThreadPoolExecutor with the two policies a service usually wants (M13 §6). Cancelled tasks leave the
+// queue at once instead of waiting there until their delay elapses, so per-request timeouts that are almost always
+// cancelled do not pile up. One-shot delayed tasks that have not fired yet are dropped at shutdown, so a pending 30 s
+// timeout does not keep the pool alive for 30 s. Periodic tasks already stop at shutdown by default.
+public final class Schedulers {
+
+    private Schedulers() {}
+
+    public static ScheduledThreadPoolExecutor create(String name, int threads) {
+        return create(threads, Thread.ofPlatform().name(name + "-", 1).factory()); // non-daemon: the owner stops it
+    }
+
+    public static ScheduledThreadPoolExecutor create(int threads, ThreadFactory threadFactory) {
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(threads, threadFactory);
+        scheduler.setRemoveOnCancelPolicy(true);
+        scheduler.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        return scheduler;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s06/Schedulers.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s06/Schedulers.java)</sub>
+
+```java
+package dev.interview.concurrency.m13.s06;
+
+import java.util.Objects;
+
+// A periodic job that survives its own failures (M13 §6). A periodic task that throws is never run again, and the
+// exception waits in a ScheduledFuture that nobody reads. Wrapping the body reports each failure with the job's name
+// and returns normally, so the next run is scheduled. Errors (OutOfMemoryError and the like) are not caught: they
+// still end the schedule and surface through the future.
+public final class GuardedTask implements Runnable {
+
+    @FunctionalInterface
+    public interface FailureListener {
+        void failed(String job, RuntimeException failure);
+    }
+
+    private final String job;
+    private final Runnable body;
+    private final FailureListener listener;
+
+    public GuardedTask(String job, Runnable body, FailureListener listener) {
+        this.job = Objects.requireNonNull(job);
+        this.body = Objects.requireNonNull(body);
+        this.listener = Objects.requireNonNull(listener);
+    }
+
+    @Override
+    public void run() {
+        try {
+            body.run();
+        } catch (RuntimeException failure) {
+            listener.failed(job, failure);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s06/GuardedTask.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s06/GuardedTask.java)</sub>
+
+With the guard, the body that threw on its third run reports `price-feed: feed unavailable` once and the schedule reaches its fifth run with the future not done [Lab: PeriodicFailureTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/PeriodicFailureTest.java). `Schedulers.create("timeouts", 1)` runs tasks on `timeouts-1`, cancels a 30-second task at `shutdown()` and terminates at once [Lab: CancelledTimeoutsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/CancelledTimeoutsTest.java). The listener is where the failure becomes visible: a log line with the job name and a failure counter per job.
+
+The catch-up test shows how a scheduling claim is asserted without timing anything. A test helper, `RunLog`, records for each run the instant the scheduler planned (`getDelay` read at the start of the run, added to `nanoTime`), the start and the end ([RunLog.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/RunLog.java)); the first run stays busy until its own planned instant is 3.5 periods in the past:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java
+ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1, DAEMONS);
+RunLog log = new RunLog(4, (index, self) -> {
+    if (index == 0) {
+        RunLog.overrunUntil(self, PERIOD, 3.5); // runs 2, 3 and 4 were due while run 1 was still busy
+    }
+});
+try {
+    ScheduledFuture<?> future =
+            scheduler.scheduleAtFixedRate(log.task(), 0, PERIOD.toNanos(), TimeUnit.NANOSECONDS);
+    log.bind(future);
+
+    List<Run> runs = log.awaitRuns();
+    future.cancel(false);
+
+    // Each next instant is the previous scheduled instant plus the period, so the three missed instants are
+    // already in the past when run 1 ends: they are neither skipped nor overlapped, they start late.
+    assertThat(runs.subList(1, 4)).allMatch(Run::startedLate);
+    for (int i = 1; i + 1 < runs.size(); i++) {
+        assertThat(runs.get(i + 1).startNanos())
+                .isGreaterThanOrEqualTo(runs.get(i).endNanos());
+    }
+} finally {
+    Pools.shutdownAndAwait(scheduler);
+}
+```
+
+Why this is deterministic: run *k* (for *k* = 2, 3, 4) is planned at initial + (*k* − 1) × period, at most initial + 3 periods, and run 1 ends after initial + 3.5 periods, so every one of them is overdue when it starts, whatever the machine's speed. The fixed-delay twin of this test asserts the opposite shape (each planned instant at least one delay after the previous end), and both run 20 times per build. `RunLog` reads `getDelay` before `nanoTime`, so the computed planned instant can only be later than the real one, which keeps the "at least one delay after" assertion safe.
+
+#### Legacy
+
+Code from before Java 5, and some code written since, refreshes data with a `java.util.Timer` and an anonymous `TimerTask` subclass passed to `timer.scheduleAtFixedRate(task, 0, 60_000)`: one thread, the wall clock, and a timer that the first `RuntimeException` from `run()` ends for good, with every other task on it ([TimerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/TimerTest.java) shows each of these). The replacement is `Schedulers.create("rates-refresh", 1)` with `scheduleWithFixedDelay(new GuardedTask("rates-refresh", body, listener), 0, 1, TimeUnit.MINUTES)`: the same single thread, `nanoTime` instead of the wall clock, a failure reported instead of fatal, and fixed delay because a cache refresh needs no catch-up burst.
+
 ### Failure modes and operations
+
+- **A periodic task without a `try`/`catch`.** The first exception suppresses every later run and is stored in a future nobody reads, so nothing is logged [Lab: PeriodicFailureTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/PeriodicFailureTest.java). Observability: the job's own "last success" timestamp or success counter stops moving; the error rate stays flat. Fix: `GuardedTask`, or a `try`/`catch` in the body; the incident is [Q06.13](06-java-exceptions-strings-io.md#q06-13).
+- **Fixed rate for work that can take longer than the period.** After a slow run, or a pause, the missed runs execute back to back [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java); a job that calls a database every minute calls it ten times in a row after a ten-minute stall. Observability: runs whose start lags their planned time (`getDelay()` negative at the start of the run, which is how the lab measures it). Fix: fixed delay for refresh-style work; fixed rate only when the number of runs per hour is the requirement.
+- **One scheduler thread for slow and fast jobs.** `newSingleThreadScheduledExecutor()`, a `Timer`, or Boot's auto-configured scheduler, whose `spring.task.scheduling.pool.size` defaults to 1 [Src: Spring Boot 4.1.2, TaskSchedulingProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingProperties.java) ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)), runs one task at a time, so a 10-minute report delays a 1-second heartbeat by 10 minutes. Observability: a thread dump with the scheduler thread inside the slow job, and late starts on every other job. Fix: give the scheduler enough threads, or keep the scheduler for triggering only and hand slow work to its own pool ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)).
+- **Cancelled tasks left in the queue.** With the default policy every cancelled timeout stays queued until its delay elapses [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java); the Production scenario below is what that does at scale. Fix: `setRemoveOnCancelPolicy(true)` [Lab: CancelledTimeoutsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/CancelledTimeoutsTest.java).
+- **`Timer` in new code.** One uncaught exception stops every task of the timer and makes the next `schedule` throw `IllegalStateException` [Lab: TimerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/TimerTest.java). Fix: a `ScheduledThreadPoolExecutor` with one thread, as the `Timer` Javadoc recommends.
+- **Shutdown that waits for delayed tasks.** The default `executeExistingDelayedTasksAfterShutdown = true` keeps the pool alive until the last pending one-shot task fires, so a pod with pending 30-second timeouts takes up to 30 seconds to stop [Lab: ShutdownPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ShutdownPoliciesTest.java). Fix: turn the policy off for timeouts, or bound the shutdown as in [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future).
+
+> [!IMPORTANT]
+> **Production scenario: cancelled idle timeouts fill the heap.** *As the interviewer frames it:* "Our chat gateway keeps a 30-minute idle timeout per connection. Every message re-arms it: cancel the old `ScheduledFuture`, schedule a new one, on a `newScheduledThreadPool(2)`. After each deploy the old generation grows steadily for about half an hour, then levels off far above where the previous release ran; GC runs more often, and our 'pending timeouts' gauge, which reads the scheduler's queue size, shows 3.5 million while we have 6,000 open connections. Nothing leaks in our session map. What is holding the memory?"
+> **Reasoning.** A gauge that is 600 times the number of connections says the queue holds something other than live timeouts. Each message cancels a timeout, and a cancelled task in a `ScheduledThreadPoolExecutor` stays in the queue until its delay elapses, by default [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java). Little's Law gives the size: cancelled tasks enter at the message rate and stay for the timeout, so at about 2,000 messages per second and 1,800 seconds the queue settles near 2,000 × 1,800 = 3.6 million entries, and it takes exactly one timeout period after a deploy to get there, which is the half-hour ramp. Evidence: a heap dump whose dominator tree has `ScheduledThreadPoolExecutor$DelayedWorkQueue` at the top, its array holding millions of `ScheduledThreadPoolExecutor$ScheduledFutureTask` objects ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)); `isCancelled()` true on a sample of them; a class histogram whose `ScheduledFutureTask` count tracks message rate × 1,800. The sessions themselves are not in that tree, because `FutureTask` drops its callable on cancel, so the memory is the task objects and the heap array, not the connections [Lab: CancelledTimeoutsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/CancelledTimeoutsTest.java); if a `decorateTask` override or a wrapper kept its own reference to the `Runnable`, each entry would also retain its session. Fix: build the scheduler with `setRemoveOnCancelPolicy(true)` (`Schedulers.create`), which removes each task from the heap in O(log n) at cancel time, so the queue holds about one entry per open connection; on a pool whose code you cannot change, call `purge()` periodically. On Java 25, timeouts armed through `CompletableFuture.orTimeout` or a `ForkJoinPool`'s `schedule` go to a delay scheduler designed for mostly-cancelled timeouts [Src: JDK 25, java.util.concurrent.DelayScheduler](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/DelayScheduler.java). A cheaper design re-arms nothing: store the last-activity time per connection and let one fixed-delay sweep close the idle ones. Prevention: a gauge of live timeouts kept by the application (not `getQueue().size()`, which counts cancelled ones), and a load test that runs longer than the longest timeout. This is not [Q06.13](06-java-exceptions-strings-io.md#q06-13) (a periodic job that stopped) and not [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s unbounded work queue (tasks that will run).
+
+> **Version notes.** Java 1.3: `java.util.Timer` and `TimerTask` (`@since 1.3`) [Src: JDK 25, java.util.Timer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Timer.java). · Java 5: `ScheduledExecutorService`, `ScheduledThreadPoolExecutor`, `Executors.newScheduledThreadPool` (`@since 1.5`) [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java). · Java 6: the `decorateTask` hooks (`@since 1.6`). · Java 7: `setRemoveOnCancelPolicy` and `getRemoveOnCancelPolicy` (`@since 1.7`); on Java 5 and 6 only `purge()` removes cancelled tasks. · Java 9: `CompletableFuture.delayedExecutor`, `orTimeout` and `completeOnTimeout` (`@since 9`) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java); through Java 24 they used a private one-thread daemon `ScheduledThreadPoolExecutor` named `CompletableFutureDelayScheduler`, with remove-on-cancel turned on [Src: JDK 21, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). · Java 25 (default): `ForkJoinPool` implements `ScheduledExecutorService` and adds `submitWithTimeout`, `cancelDelayedTasksOnShutdown` and `getDelayedTaskCount` (`@since 25`), and `CompletableFuture`'s timers run on the common pool's `ForkJoinPool.commonPool-delayScheduler` thread [Doc: JDK 25 release notes, JDK-8319447](https://www.oracle.com/java/technologies/javase/25-relnote-issues.html#JDK-8319447) [Lab: ForkJoinSchedulingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ForkJoinSchedulingTest.java); a thread dump of a Java 21 service shows `CompletableFutureDelayScheduler` instead.
+
 ### Best practices and anti-patterns
+
+- **Use a `ScheduledExecutorService` for delayed and periodic work, never a sleeping thread or a `Timer`**, because a scheduler holds thousands of pending jobs on a few threads, cancels them through their futures, and survives a failing task.
+- **Choose fixed delay unless the number of runs per period is the requirement**, because fixed rate answers a stall with a burst of back-to-back runs, and most periodic work (refresh, poll, clean up) needs only the next run.
+- **Wrap every periodic body so it cannot throw** (`GuardedTask`), and report the failure with the job's name, because one uncaught exception ends the schedule silently.
+- **Build the scheduler with `setRemoveOnCancelPolicy(true)` when tasks are timeouts that are usually cancelled**, because by default every cancelled task stays queued until its delay elapses.
+- **Decide the shutdown policies explicitly**, because the default runs pending one-shot tasks after `shutdown()` and holds up termination until the last one fires.
+- **Keep scheduler threads for triggering; move slow work to its own pool**, because a scheduler thread busy in one job delays every other job on it.
+- **Name the scheduler's threads and keep a reference to every `ScheduledFuture` you may need to cancel or inspect**, because a dump then shows which job is running, and the future is the only handle on the task.
+- **Anti-pattern: reading `getQueue().size()` as "pending work"**, because it counts cancelled tasks until their delay elapses.
+- **Anti-pattern: `Thread.sleep` inside a pooled task to wait for a retry**, because it holds a worker for the whole delay; schedule the retry instead.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M13-06 -->
+
+- **"Fixed-rate runs can overlap when a run takes longer than the period."** Correction: successive runs of one periodic task never overlap, even with idle threads in the pool; late runs start one after another [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java). Why it exists: "fixed rate" sounds like a promise to start every period whatever happens, and on other schedulers (cron, two independent instances of a service) runs do overlap.
+- **"Fixed rate skips the runs it missed."** Correction: the planned instants stay on the original grid, so the missed runs all execute, late and back to back [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java). Why it exists: "may start late" in the Javadoc is read as "the late one is dropped"; and cron-style schedulers, which fire only at the next matching time, do skip.
+- **"`cancel` removes the task from the queue."** Correction: it marks the future cancelled; the task stays in the queue until its delay elapses unless `setRemoveOnCancelPolicy(true)` is set or `purge()` is called [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java). Why it exists: the cancelled task never runs, so it looks gone; and `CompletableFuture`'s own timers did remove on cancel.
+- **"`maximumPoolSize` grows a scheduled pool under load."** Correction: the pool is fixed at its core size, because its queue is unbounded; the setter is accepted and ignored [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java). Why it exists: `ScheduledThreadPoolExecutor` inherits every `ThreadPoolExecutor` setter, and §3's maximum works there once the queue is bounded.
+- **"A periodic task that throws is retried at the next period."** Correction: the exception ends the schedule, and only the future knows [Lab: PeriodicFailureTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/PeriodicFailureTest.java). Why it exists: cron keeps firing after a failed run, and so does Spring's `@Scheduled`, whose default error handler for repeating tasks logs the exception and suppresses it [Src: spring-context 7.0.10, TaskUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/TaskUtils.java) ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)); people assume the JDK does the same.
+- **"A cancelled timeout keeps everything it captured alive."** Correction: a `FutureTask` drops its callable when it is cancelled, so what stays queued is the task object, not the request [Lab: CancelledTimeoutsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/CancelledTimeoutsTest.java); the queue still grows by one object per cancelled timeout. Why it exists: the lambda captured the request, so the leak looks like a request leak.
+
+Drilled in [Q13.14](#q13-14) and [Q13.15](#q13-15); Spring's `@Scheduled` on top of this executor is [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults).
 
 ## 7. `ForkJoinPool`: work stealing and the common pool
 <!-- TASK: SEC-M13-07 -->
