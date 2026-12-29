@@ -546,15 +546,292 @@ Before Java 11, `ThreadPoolExecutor` also had a `finalize()` method that shut th
 Drilled in [Q13.04](#q13-04) and [Q13.05](#q13-05).
 
 ## 3. `ThreadPoolExecutor` inside: core threads, the work queue, the maximum and keep-alive
-<!-- TASK: SEC-M13-03 -->
 ### The problem it solves
+
+The export service of [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) gets a busy season. The team expects rush hours, so it replaces the fixed pool with a hand-built one: `new ThreadPoolExecutor(10, 100, 60, SECONDS, new LinkedBlockingQueue<>())`, reading it as "ten threads normally, up to a hundred when it gets busy". On the first busy evening the dashboards show ten threads, never more, while the time between a user's click and the start of the render climbs from milliseconds to minutes. Nothing fails, nothing is rejected, and the ninety extra threads the configuration seems to promise never appear. A second team makes the opposite mistake: it uses `Executors.newCachedThreadPool()` for calls to a slow partner API, and during a partner outage the pool starts a new thread for every request until the process can no longer create threads.
+
+Both teams read the constructor's numbers as independent dials. They are not: the core size, the maximum, the queue and the keep-alive work together through one algorithm in `execute`, and the queue decides whether the maximum can ever be reached. This section opens that algorithm: when a `ThreadPoolExecutor` starts a thread, when it queues, when it grows, when threads end, what happens to a worker whose task throws, and how to read a live pool without fooling yourself.
+
 ### Mental model
+
+Think of a service counter. The **core** staff are hired as customers arrive and then stay, even when the hall is empty. When every core clerk is busy, a new customer joins the **waiting line** (the queue). Only when the line is full does the manager call in **temporary staff**, up to a fixed head count (the **maximum**), and a temporary clerk serves the customer who could not join the line, right away, ahead of everyone already waiting. When the line is full and the head count is reached, the next customer is turned away (rejection, [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). A clerk who stands idle for longer than the **keep-alive** goes home, as long as more clerks than the core head count are on duty; with `allowCoreThreadTimeOut` even the core staff may go home.
+
+Two consequences follow from the picture before any code. A waiting line with no end (an unbounded queue) is never full, so the manager never calls anyone in, and the maximum is a number nobody uses. And a counter with no waiting line at all (a `SynchronousQueue`) calls in a new clerk for every customer that no idle clerk can take at once.
+
+```mermaid
+flowchart TD
+    A["execute(task)"] --> B{"fewer threads<br/>than core?"}
+    B -- yes --> C["start a thread<br/>with task as its first task"]
+    B -- no --> D{"queue.offer(task)<br/>accepted?"}
+    D -- yes --> E{"re-check: still running?<br/>any thread left?"}
+    E -- "running, threads > 0" --> F["task waits in the queue"]
+    E -- "running, 0 threads" --> G["start a thread<br/>with no first task"]
+    E -- "shut down" --> R["remove the task and reject it"]
+    D -- no --> H{"fewer threads<br/>than max?"}
+    H -- yes --> I["start a thread<br/>with task as its first task"]
+    H -- no --> R2["reject: RejectedExecutionHandler (§4)"]
+```
+
+What to notice: the queue is tried *before* the maximum, so the maximum matters only when `offer` can fail, which means a bounded queue or a `SynchronousQueue`; and a thread started on the left or right branch runs the submitted task first, while a queued task waits for whichever thread frees up next.
+
 ### How it actually works
+
+**The three steps of `execute`.** The class Javadoc states the rule: "if fewer than corePoolSize threads are running, a new thread is created to handle the request, even if other worker threads are idle. Else if fewer than maximumPoolSize threads are running, a new thread will be created to handle the request only if the queue is full", and, on queuing, "if corePoolSize or more threads are running, the Executor always prefers queuing a request rather than adding a new thread" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). The source implements it in three steps: if the worker count is below core, `addWorker(command, true)`; otherwise, if the pool is running and `workQueue.offer(command)` succeeds, re-check; otherwise `addWorker(command, false)`, and if that fails, `reject(command)` [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). `offer` never blocks: a full queue answers `false` at once, which is what sends the task to the "grow or reject" branch. In the lab, a pool with core 2, maximum 4 and an `ArrayBlockingQueue` of 2, fed tasks that block on a latch, reads 1, 2, 2, 2, 3, 4 threads and 0, 0, 1, 2, 2, 2 queued tasks after the first six submissions, and the seventh is rejected with `RejectedExecutionException` [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java).
+
+**A new thread runs the task that caused it.** `addWorker(firstTask, core)` creates a `Worker` with the submitted task as its `firstTask`, and the new thread runs that task before it ever looks at the queue [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). So a `ThreadPoolExecutor` is not first-in, first-out under saturation: in the same lab run, tasks 5 and 6 (which made threads 3 and 4) are running while tasks 3 and 4, submitted earlier, are still in the queue [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java). Code that needs submission order needs one thread, or an ordering of its own.
+
+**The re-check after enqueueing.** Between reading the worker count and enqueueing, the pool may have been shut down or its last thread may have died. The source comment explains that after a successful `offer` "we still need to double-check whether we should have added a thread (because existing ones died since last checking) or that the pool shut down since entry into this method": if the pool is no longer running and the task can be removed again, it is rejected; else, if the worker count is 0, `addWorker(null, false)` starts a thread with no first task [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). That branch has a visible effect with a core size of 0: the first step never fires, every task is queued, and the re-check starts exactly one thread. In the lab, core 0, maximum 10 and an unbounded queue run three blocked tasks on one thread, with two queued [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java). A "core 0, max 10" pool with an unbounded queue is a single-thread executor.
+
+**`ctl`: one integer for the state and the count.** The run state of [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future) and the worker count live in one `AtomicInteger`, `ctl`: the high 3 bits hold the run state and the low 29 bits (`COUNT_BITS = Integer.SIZE - 3`) the count, which limits a pool to (2²⁹)−1 workers, "about 500 million", and makes the effective bounds `corePoolSize & COUNT_MASK` and `maximumPoolSize & COUNT_MASK` [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Packing both into one word lets `addWorker` check "still running and below the bound" and increment the count in a single compare-and-set ([12 §5](12-concurrency-locks-atomics-collections.md#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)): two concurrent `execute` calls cannot both take the last free slot. The source also warns that the count "may be transiently different from the actual number of live threads", and that the user-visible pool size "is reported as the current size of the workers set". Creating the `Thread` and adding it to that set happen under the pool's `mainLock`, after the count was reserved; if the `ThreadFactory` returns `null` or the pool was shut down meanwhile, `addWorkerFailed` gives the slot back.
+
+**`Worker`: a lock per thread, so that interrupts hit only idle threads.** Each worker is a small `AbstractQueuedSynchronizer` subclass ([12 §2](12-concurrency-locks-atomics-collections.md#2-condition-locksupport-and-the-abstractqueuedsynchronizer)) that its own thread locks around every task. The source explains why: the lock "protects against interrupts that are intended to wake up a worker thread waiting for a task from instead interrupting a task being run", and it is deliberately not reentrant, so a task that calls pool control methods such as `setCorePoolSize` cannot take it again [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). `interruptIdleWorkers` (used by `shutdown`, `setCorePoolSize`, `allowCoreThreadTimeOut` and `setMaximumPoolSize`) interrupts only a worker whose lock it can take, which is one waiting for a task; `getActiveCount()` is the number of workers whose lock is held at the moment it looks.
+
+**The worker loop and `getTask`.** A worker's thread runs `runWorker`: its first task, if it has one, then `getTask()` in a loop until that returns `null` [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). `getTask` is where keep-alive lives. A worker is "subject to culling" when `allowCoreThreadTimeOut || wc > corePoolSize`; such a worker waits with `workQueue.poll(keepAliveTime, NANOSECONDS)`, any other with an untimed `workQueue.take()`. A worker whose `poll` timed out returns `null` and exits, provided it is not the last thread while tasks remain queued. Nothing marks a worker as "core": core is only a count, and whichever worker's `poll` times out while the pool is above it is the one that leaves. In the lab, a pool with core 1 and maximum 2 grows to two threads; once both are idle, the pool shrinks back to one within the bound, and the thread that stays is either of the two, so the test asserts only that set (20 repetitions) [Lab: KeepAliveTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/KeepAliveTest.java).
+
+**Keep-alive and `allowCoreThreadTimeOut`.** The Javadoc: "if the pool currently has more than corePoolSize threads, excess threads will be terminated if they have been idle for more than the keepAliveTime", and "by default, the keep-alive policy applies only when there are more than corePoolSize threads, but method `allowCoreThreadTimeOut(boolean)` can be used to apply this time-out policy to core threads as well, so long as the keepAliveTime value is non-zero" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). With it, a pool can shrink to zero threads, and the next task simply starts a new one. In the lab, a pool of core 2 with `allowCoreThreadTimeOut(true)` and a 50 ms keep-alive drops to 0 threads after its tasks, a later task runs on a third, newly created thread, and calling `allowCoreThreadTimeOut(true)` on a pool with a zero keep-alive throws `IllegalArgumentException("Core threads must have nonzero keep alive times")` [Lab: KeepAliveTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/KeepAliveTest.java). This is also why a forgotten fixed pool keeps the JVM alive ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)): its idle workers are at core, so they wait in `take()` with no time limit.
+
+**On-demand start and prestarting.** "By default, even core threads are initially created and started only when new tasks arrive"; `prestartCoreThread()` and `prestartAllCoreThreads()` start them early, and "you probably want to prestart threads if you construct the pool with a non-empty queue" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). `prestartAllCoreThreads` calls `addWorker(null, true)` until it fails, so it never starts more than core [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). In the lab, a new pool of core 3 has 0 threads; `prestartAllCoreThreads()` returns 3 and the pool has 3 threads with no task completed; a second call returns 0; and a pool built over a queue that already holds a task has no thread and has not run it until `prestartCoreThread()` starts one [Lab: PrestartTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/PrestartTest.java). Prestarting moves thread creation out of the first requests after a deploy, which matters for pools whose thread creation is expensive (a large stack, a `ThreadFactory` that does work).
+
+**The queue decides what the maximum means.** The Javadoc names three strategies [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html), and the lab checks each with blocked tasks [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java):
+- **Direct hand-off, `SynchronousQueue`.** The queue holds nothing ([12 §10](12-concurrency-locks-atomics-collections.md#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)): `offer` succeeds only if an idle worker is already waiting in `poll`, so "an attempt to queue a task will fail if no threads are immediately available to run it, so a new thread will be constructed". It "generally require[s] unbounded maximumPoolSizes", which "admits the possibility of unbounded thread growth when commands continue to arrive on average faster than they can be processed". This is `newCachedThreadPool`: `ThreadPoolExecutor(0, Integer.MAX_VALUE, 60L, SECONDS, new SynchronousQueue<Runnable>())` [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java). In the lab, five blocked tasks make five threads and the queue size stays 0; once those five are idle in `getTask`, seven more blocked tasks reuse the five and start two new threads, seven in all.
+- **Unbounded queue, `new LinkedBlockingQueue<>()`.** New tasks "wait in the queue when all corePoolSize threads are busy. Thus, no more than corePoolSize threads will ever be created. (And the value of the maximumPoolSize therefore doesn't have any effect.)", which "admits the possibility of unbounded work queue growth". This is `newFixedThreadPool` and `newSingleThreadExecutor` [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java). In the lab, core 2, maximum 50 and 100 blocked tasks give 2 threads, a largest pool size of 2, and 98 queued tasks, with `Integer.MAX_VALUE - 98` capacity left.
+- **Bounded queue, `ArrayBlockingQueue(n)` or `LinkedBlockingQueue(n)`.** The only configuration in which core, queue and maximum all take effect, in that order, as the first lab run above shows. It "helps prevent resource exhaustion when used with finite maximumPoolSizes, but can be more difficult to tune": "using large queues and small pools minimizes CPU usage, OS resources, and context-switching overhead, but can lead to artificially low throughput", while "use of small queues generally requires larger pool sizes". Choosing the numbers is [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)'s job, and what happens when both are full is [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s.
+
+A fourth choice is an ordering queue, `PriorityBlockingQueue`. It is unbounded, so the maximum is dead as with any unbounded queue, and it orders by `compareTo`, so every task that reaches it must be `Comparable`. `execute` hands the queue the task itself; `submit` hands it the `FutureTask` it wraps the task in ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)), and `FutureTask` is not `Comparable`. `PriorityBlockingQueue.offer` casts each element to `Comparable` as it inserts it [Src: JDK 25, java.util.concurrent.PriorityBlockingQueue](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/PriorityBlockingQueue.java). In the lab, a one-thread pool over a `PriorityBlockingQueue` runs executed tasks of priorities 3, 1, 2 in the order 1, 2, 3; with `submit`, the first task is accepted (it goes to a new thread as its first task and never touches the queue), and the second throws `ClassCastException` naming `java.util.concurrent.FutureTask` and `java.lang.Comparable` from `submit`, even though the task inside is `Comparable`, and is not queued [Lab: PriorityQueuePoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/PriorityQueuePoolTest.java). The failure therefore appears only under load, once a task has to wait.
+
+**A worker whose task throws.** In `runWorker`, an exception thrown by `task.run()` is passed to `afterExecute` and rethrown, and "any thrown exception also conservatively causes thread to die"; `processWorkerExit` then removes the worker and calls `addWorker(null, false)` when the worker "exited due to user task exception or if fewer than corePoolSize workers are running or queue is non-empty but there are no workers" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). The exception ends in the dying thread's uncaught-exception handler ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)). A `submit`ted task never gets that far: its `FutureTask` catches the exception and keeps it for `get()`. In the lab, on a one-thread pool, a task given to `execute` that throws reaches the thread factory's handler with its message, the first thread ends, and the next task runs on `replaced-2` with the pool back at one thread; the same exception from a `submit`ted task leaves `kept-1` alive to run the next task, and no handler is called [Lab: WorkerReplacementTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/WorkerReplacementTest.java). The pool supervises its workers for you, which is exactly what a hand-written consumer thread from [12 §10](12-concurrency-locks-atomics-collections.md#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer) has to do itself; the cost is a new thread (and a new thread name in the logs) per failed `execute`d task.
+
+**Hook methods.** `beforeExecute(Thread, Runnable)` and `afterExecute(Runnable, Throwable)` are protected no-op methods "called before and after execution of each task", meant for "reinitializing ThreadLocals, gathering statistics, or adding log entries"; `terminated()` runs once the pool has terminated ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)) [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). Both per-task hooks run on the worker thread. The trap is in `afterExecute`'s Javadoc: "when actions are enclosed in tasks (such as `FutureTask`) either explicitly or via methods such as `submit`, these task objects catch and maintain computational exceptions, and so they do not cause abrupt termination, and the internal exceptions are *not* passed to this method"; it gives a sample that probes `r instanceof Future<?>` and calls `get()` to find them. The order matters too: a hook that throws kills the worker, and if `afterExecute` throws, "this exception is the one that will be in effect even if task.run throws" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). A `ThreadLocal` cleared in `afterExecute` is the pool-side half of [11 §11](11-concurrency-threads-and-jmm.md#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)'s leak, and logging context across pools is [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)'s.
+
+**Reading a live pool.** `getPoolSize()` is the size of the workers set (0 once the pool is at least `TIDYING`); `getActiveCount()` counts the workers whose lock is held and is documented as "the approximate number of threads that are actively executing tasks"; `getTaskCount()` and `getCompletedTaskCount()` are "only an approximation" because "the states of tasks and threads may change dynamically during computation", the completed count being one that "does not ever decrease across successive calls"; `getLargestPoolSize()` is the peak; `getQueue()` is "intended primarily for debugging and monitoring" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Each getter takes the pool's main lock on its own, so five calls are five moments, not one snapshot: under load, active + queued can disagree with the task count by the tasks that moved in between. The lab gets exact numbers only by blocking every task on a latch it controls; a dashboard never can, and it does not need to, because the trend is the signal.
+
 ### Code
+
+The first example is the pool the export team should have built: a `ThreadPoolExecutor` whose every number takes effect, plus the failure hook. The approach: choose a bounded queue so that the maximum is reachable, name the threads, make the rejection policy explicit, and subclass the pool only to override `afterExecute`.
+
+1. `BoundedPools.create` refuses a queue capacity below 1 and builds an `ArrayBlockingQueue`, so the pool queues after core and grows to the maximum only when the queue is full.
+2. The threads come from a naming factory (`exports-1`, `exports-2`, ...) and are non-daemon: the owner stops the pool ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)).
+3. `FailureReportingExecutor` passes `AbortPolicy` explicitly, so the reader of the code sees what happens on saturation instead of relying on the default ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+4. Its `afterExecute` calls `super` first, takes the `Throwable` when the task was `execute`d, and otherwise asks the `FutureTask` for its state: `FAILED` means `exceptionNow()` holds the task's own exception. Cancellations are not reported.
+
+```java
+package dev.interview.concurrency.m13.s03;
+
+import java.time.Duration;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+
+// A pool built by hand so that every number in its configuration takes effect (M13 §3): the queue is bounded, so the
+// pool grows past its core size once the queue is full and the maximum is reachable; the threads are named after the
+// pool; the rejection policy is explicit; failures are reported with the task. Which policy to choose is §4's topic.
+public final class BoundedPools {
+
+    private BoundedPools() {}
+
+    public static ThreadPoolExecutor create(
+            String name, int core, int max, int queueCapacity, Duration keepAlive, TaskFailureListener listener) {
+        if (queueCapacity < 1) {
+            throw new IllegalArgumentException("a bounded pool needs a queue capacity of at least 1: " + queueCapacity);
+        }
+        return new FailureReportingExecutor(
+                core,
+                max,
+                keepAlive,
+                new ArrayBlockingQueue<>(queueCapacity),
+                Thread.ofPlatform().name(name + "-", 1).factory(), // non-daemon: the pool's owner must stop it (§2)
+                listener);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s03/BoundedPools.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s03/BoundedPools.java)</sub>
+
+```java
+package dev.interview.concurrency.m13.s03;
+
+import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+// A ThreadPoolExecutor whose afterExecute hook reports every failed task (M13 §3), whichever way it was handed in:
+// an execute()d task's exception arrives as afterExecute's Throwable; a submit()ted task's exception was caught by its
+// FutureTask, so afterExecute receives null and the failure is read from the Future. This is the afterExecute example
+// of the ThreadPoolExecutor Javadoc, written with Future.state() (Java 19) instead of a get() that can throw.
+public class FailureReportingExecutor extends ThreadPoolExecutor {
+
+    private final TaskFailureListener listener;
+
+    public FailureReportingExecutor(
+            int corePoolSize,
+            int maximumPoolSize,
+            Duration keepAlive,
+            BlockingQueue<Runnable> queue,
+            ThreadFactory threadFactory,
+            TaskFailureListener listener) {
+        super(
+                corePoolSize,
+                maximumPoolSize,
+                keepAlive.toNanos(),
+                TimeUnit.NANOSECONDS,
+                queue,
+                threadFactory,
+                new ThreadPoolExecutor.AbortPolicy());
+        this.listener = Objects.requireNonNull(listener, "listener");
+    }
+
+    @Override
+    protected void afterExecute(Runnable task, Throwable thrown) {
+        super.afterExecute(task, thrown); // nest correctly with other subclasses: super first
+        Throwable failure = thrown != null ? thrown : failureInside(task);
+        if (failure != null) {
+            listener.onFailure(task, failure);
+        }
+    }
+
+    // A submitted task is a FutureTask that has already completed when afterExecute runs. A cancelled task is not
+    // reported: cancelling is the caller's decision, not a failure of the task.
+    private static Throwable failureInside(Runnable task) {
+        if (task instanceof Future<?> future && future.state() == Future.State.FAILED) {
+            return future.exceptionNow();
+        }
+        return null;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s03/FailureReportingExecutor.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s03/FailureReportingExecutor.java)</sub>
+
+`TaskFailureListener` is a one-method interface, `onFailure(Runnable task, Throwable failure)`, called on the worker thread ([TaskFailureListener.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s03/TaskFailureListener.java)). In the lab, `BoundedPools.create("exports", 2, 3, 4, ...)` with seven blocked tasks reads 3 threads, 3 active, 4 queued, a largest size of 3 and 0 completed (the `PoolSnapshot` record of one reading of the five counters, [PoolSnapshot.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s03/PoolSnapshot.java)), the first and seventh tasks run on `exports-1` and `exports-3`, and an eighth task is rejected [Lab: BoundedPoolsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/BoundedPoolsTest.java). The hook receives an `execute`d task's exception together with the very `Runnable` that was passed in, and a `submit`ted task's exception together with the `FutureTask` that `submit` returned; it runs on the worker that ran the task; the `execute`d failure still reaches the thread's uncaught-exception handler and still replaces the worker; and a successful task and a task cancelled while queued produce no report [Lab: HooksTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/HooksTest.java). The default handler of a thread built without one prints the stack trace to standard error, so an `execute`d failure appears twice in the output (the stack trace and the listener's report); a team that logs through the listener can give the factory a quieter handler, as [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) shows.
+
+The second example is the reading an interviewer asks for most: feed a bounded pool tasks that cannot finish, and read its counts after each submission.
+
+1. Every task waits on one release latch, so nothing in the pool can change between two readings, and the readings are exact.
+2. After each `execute`, record the pool size and the queue size.
+3. The seventh submission finds the queue full and the pool at its maximum, and is rejected.
+4. The tasks that made threads 3 and 4 run before the tasks queued earlier.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java
+@Test
+@DisplayName(
+        "M13 §3 · with a bounded queue the pool starts core threads, then queues, then grows to max, then rejects")
+void coreThenQueueThenMaxThenReject() throws Exception {
+    ThreadPoolExecutor pool = new ThreadPoolExecutor(
+            2, 4, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(2), new RecordingThreadFactory("bounded"));
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+        List<BlockingTask> tasks = new ArrayList<>();
+        List<String> readings = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            BlockingTask task = new BlockingTask(release);
+            tasks.add(task);
+            pool.execute(task);
+            readings.add("task " + i + ": threads=" + pool.getPoolSize() + " queued="
+                    + pool.getQueue().size());
+        }
+
+        assertThat(readings)
+                .containsExactly(
+                        "task 1: threads=1 queued=0", // below core: a new thread, with this task as its first
+                        "task 2: threads=2 queued=0",
+                        "task 3: threads=2 queued=1", // core reached: queue before growing
+                        "task 4: threads=2 queued=2",
+                        "task 5: threads=3 queued=2", // queue full: a thread beyond core, up to max
+                        "task 6: threads=4 queued=2");
+        assertThatThrownBy(() -> pool.execute(new BlockingTask(release)))
+                .isInstanceOf(RejectedExecutionException.class); // queue full and max reached: AbortPolicy
+        // Task 5 runs before tasks 3 and 4, which were submitted earlier: a new thread starts with the task that
+        // made it necessary, while the queued tasks wait for a free thread.
+        tasks.get(4).awaitStarted();
+        tasks.get(5).awaitStarted();
+        assertThat(tasks.get(2).hasStarted()).isFalse();
+        assertThat(tasks.get(3).hasStarted()).isFalse();
+        assertThat(PoolSnapshot.of(pool).largestPoolSize()).isEqualTo(4);
+    } finally {
+        release.countDown();
+        Pools.shutdownAndAwait(pool);
+    }
+}
+```
+
+`RecordingThreadFactory` is a test-side factory of daemon threads that keeps every thread it creates and records the exceptions that escape tasks ([RecordingThreadFactory.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/RecordingThreadFactory.java)); `BlockingTask` is the shared latch-blocked task of `m13.support.Pools`. [Q13.07](#q13-07) turns this reading into an Output question, and [Ex13.1](#ex13-1) asks for a pool configuration that survives a review.
+
+#### Legacy
+
+On Java 8 to 17 there is no `Future.state()` and no `exceptionNow()`, so `afterExecute` follows the Javadoc sample: probe for a completed `Future` and call `get()`, which cannot block there but still declares checked exceptions. Thread naming uses a hand-written factory such as [`LegacyNamedThreadFactory`](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s01/LegacyNamedThreadFactory.java) instead of `Thread.ofPlatform()`.
+
+```java
+// Java 8 to 17: the afterExecute sample of the ThreadPoolExecutor Javadoc, reporting instead of printing
+@Override
+protected void afterExecute(Runnable r, Throwable t) {
+    super.afterExecute(r, t);
+    if (t == null && r instanceof Future<?> && ((Future<?>) r).isDone()) {
+        try {
+            ((Future<?>) r).get(); // already done: returns at once or throws
+        } catch (CancellationException ce) {
+            t = null; // cancelled: the caller's decision, not reported (the Javadoc sample reports it)
+        } catch (ExecutionException ee) {
+            t = ee.getCause(); // the task's own exception
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
+    }
+    if (t != null) {
+        listener.onFailure(r, t);
+    }
+}
+```
+<sub>Illustrative partial: the method of a `ThreadPoolExecutor` subclass with a `listener` field; on 19 and later it is [`FailureReportingExecutor`](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s03/FailureReportingExecutor.java)'s `afterExecute`.</sub>
+
 ### Failure modes and operations
+
+- **The maximum that never arrives.** Core 10, max 100 and an unbounded queue run 10 threads forever; overload shows up as queueing time, not as threads or errors [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java) [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). The pool's own numbers give it away: `getPoolSize()` and `getLargestPoolSize()` stuck at core while the queue size grows. Fix: a bounded queue (with a rejection policy, [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)), or set core to the number of threads you actually want and drop the pretence of a maximum. The incident is the Production scenario below; [Q13.08](#q13-08) is the same bug read from code.
+- **Thread explosion with a direct hand-off.** A `SynchronousQueue` with an unbounded maximum (`newCachedThreadPool`) starts a thread for every task no idle thread can take, so when tasks slow down (a downstream timeout grows from 50 ms to 30 s) the thread count follows the arrival rate [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java) [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java). The end is native memory and `OutOfMemoryError: unable to create native thread` ([10 §9](10-jvm-performance-and-troubleshooting.md#9-outofmemoryerror-kinds-and-what-each-one-means)); before it, the live-thread metric and a thread dump full of identically named workers in the same blocking call ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). Fix: a finite maximum; a hand-off pool then rejects instead of growing. [Q13.11](#q13-11) is the incident.
+- **A priority pool that fails only under load.** `submit` to a pool over a `PriorityBlockingQueue` throws `ClassCastException` from the first task that has to wait, because `FutureTask` is not `Comparable` [Lab: PriorityQueuePoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/PriorityQueuePoolTest.java); a quiet test environment never queues a task, so the bug ships. Fix: `execute` with `Comparable` tasks, or override `newTaskFor` to return a comparable `FutureTask` subclass; and remember the queue is unbounded.
+- **Lost exceptions from `submit`.** A `submit`ted task that throws leaves no trace unless someone calls `get()`; the worker survives and no handler runs [Lab: WorkerReplacementTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/WorkerReplacementTest.java). Fire-and-forget work submitted this way fails silently. Fix: `execute` with a handler, or the `afterExecute` hook above [Lab: HooksTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/HooksTest.java).
+- **Thread churn from failing tasks.** Each `execute`d task that throws ends its worker and the pool starts a replacement [Lab: WorkerReplacementTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/WorkerReplacementTest.java), so a task that fails on every message turns the pool into a thread-per-task executor with ever-rising thread numbers in the names. The thread-name counter in the logs is the symptom; catch and report inside the task when failure is routine.
+- **A hook that throws or blocks.** `beforeExecute` and `afterExecute` run on the worker, around every task; an exception from them kills the worker, and a slow one adds its time to every task [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Keep hooks to bookkeeping (counters, `ThreadLocal` clean-up, one log line).
+- **Counters read as exact.** `getActiveCount()` and the task counts are approximations, and five getters are five different moments [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Alert on trends and saturation (active equal to the maximum for minutes, a queue that keeps growing), never on one exact reading.
+- **What to observe per pool.** Pool size, active count, largest pool size, queue size and remaining capacity, completed-task rate, rejections ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)), and the time a task waited in the queue (measured by stamping tasks at submission and reading the stamp in `beforeExecute`), because queue time is what users feel first. Which metrics Spring Boot and Micrometer export for a pool is [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s and [44](44-observability-logging-metrics-slos.md)'s.
+
+> [!IMPORTANT]
+> **Production scenario: core 10, max 200, and the pool never grows during the sale.** *As the interviewer frames it:* "Our checkout service hands confirmation e-mails and loyalty-point updates to an executor configured with core 10, max 200 and a `LinkedBlockingQueue`. On Black Friday customers got their confirmations 40 minutes late and loyalty points appeared the next morning. There were no errors, no rejections, CPU was at 15 %, and the team had sized the maximum for exactly this traffic. What happened, how do you prove it, and what do you change?"
+> **Reasoning.** No errors and no rejections with work arriving late means the work was accepted and waited, so look at the queue before the threads. The configuration explains it: a `LinkedBlockingQueue` built without a capacity is unbounded, `offer` never fails, and `execute` starts threads beyond core only when `offer` fails, so the pool ran 10 threads all evening and every task above their throughput waited in the queue [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html) [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java). Evidence, in order: the pool's metrics (pool size and largest pool size flat at 10, active count at 10, queue size climbing into the tens of thousands during the peak and draining for hours after it), a thread dump during the peak showing exactly ten workers with the pool's name, all `RUNNABLE` or waiting on the mail server ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)), and the heap: tens of thousands of queued task objects, each holding an order, are what a heap histogram shows if the queue grows long enough to matter ([10 §8](10-jvm-performance-and-troubleshooting.md#8-heap-dumps-and-memory-leaks-capture-dominator-trees-and-retained-size)). Low CPU fits too: ten threads mostly waiting on SMTP cannot use the machine. The 40 minutes is the queue length divided by the throughput of ten threads, Little's Law ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). Fix: decide which number you meant. If the downstream can take more concurrency, raise *core* to that number (with an unbounded queue, core is the pool size); if bursts should grow the pool, give the queue a capacity sized from the latency you can accept, so that it fills and the maximum takes effect [Lab: BoundedPoolsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/BoundedPoolsTest.java), and choose what happens beyond it ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)); size both from the downstream's limits, not from a guess ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)). Separate the two kinds of work, because loyalty updates should not wait behind e-mails ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)). Prevention: alert on the age of the oldest queued task, not only on the queue size or errors, and review every `ThreadPoolExecutor` constructor and `queueCapacity` setting for the combination "unbounded queue, maximum above core", which is dead configuration by definition.
+
+> [!NOTE]
+> **Framework vs language.** *The JDK* owns the algorithm: core, queue, maximum and keep-alive behave as above in every `ThreadPoolExecutor`, whoever builds it [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). *Spring* does not change it: `ThreadPoolTaskExecutor` builds a `ThreadPoolExecutor` in `initializeExecutor` (an anonymous subclass whose `execute` only applies the `TaskDecorator` before calling `super.execute`, and whose hooks forward to the Spring bean), with defaults core 1, max `Integer.MAX_VALUE`, keep-alive 60 s, `allowCoreThreadTimeOut` false and queue capacity `Integer.MAX_VALUE`; "any positive value will lead to a LinkedBlockingQueue instance; any other value will lead to a SynchronousQueue instance" [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). So the Spring defaults are an effectively unbounded queue, and the maximum does nothing until `queueCapacity` is set, exactly as with the JDK; a capacity of 0 gives the cached-pool hand-off with whatever maximum is configured. *Spring Boot* only sets those properties from `spring.task.execution.pool.*`, with defaults of its own that are [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s topic.
+
+> [!NOTE]
+> **Version notes.** Java 5: `ThreadPoolExecutor`, the hook methods, `prestartCoreThread`, `prestartAllCoreThreads` (`@since 1.5`) [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). · Java 6: `allowCoreThreadTimeOut` and `allowsCoreThreadTimeOut` (`@since 1.6`) [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java); before it, only threads beyond core could time out. · Java 19: `Future.state()` and `exceptionNow()`, which `FailureReportingExecutor` uses (`@since 19`) [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java); on 8 to 17 the Legacy block above uses `get()`. · Java 21: `Thread.ofPlatform()`, which `BoundedPools` uses to name threads (`@since 21`) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). · Java 25 (default): everything in this section.
+
 ### Best practices and anti-patterns
+
+- **Build application pools with the `ThreadPoolExecutor` constructor and a bounded queue**, because only then do core, queue and maximum all mean what they say, and the pool's capacity is a decision instead of an accident.
+- **Pass every argument explicitly: queue, `ThreadFactory` with names, `RejectedExecutionHandler`**, because the defaults (unnamed `pool-N-thread-M` threads, `AbortPolicy`) are what a reader has to guess otherwise ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads), [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+- **With an unbounded queue, set core to the pool size you want and max equal to it**, because the maximum has no effect there, and a different number only misleads the next reader.
+- **Never pair a `SynchronousQueue` with an unbounded maximum for work that can slow down**, because the thread count then follows the arrival rate; give it a finite maximum and a policy.
+- **Use `allowCoreThreadTimeOut(true)` for pools that are idle most of the time** (a nightly job's pool inside a long-running service), because idle core threads otherwise hold their stacks and keep a forgotten pool's JVM alive.
+- **Report failures of `submit`ted tasks in `afterExecute` or at the `Future`**, because the pool itself never logs them.
+- **Keep hooks short and exception-free**, because they run around every task on the worker thread and an exception kills the worker.
+- **Prestart core threads when the pool must answer fast right after start or is built over a non-empty queue**, because threads are otherwise created by the first tasks, or never.
+- **Anti-pattern: `PriorityBlockingQueue` with `submit`**, because the `FutureTask` wrapper is not `Comparable` and the first queued task throws.
+- **Anti-pattern: reading `getActiveCount()` as an exact number in code that makes decisions** ("submit only if a thread is free"), because it is an approximation the next instant can contradict; bound the work with the queue or a `Semaphore` instead ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+- **Security:** a pool with an unbounded queue or an unbounded maximum lets whoever controls the submission rate (a public endpoint, a message topic) consume memory or threads without limit; bound both for any pool fed by external input, because exhausting them is a denial of service that needs no exploit.
+
 ### Misconceptions and traps
-<!-- /TASK: SEC-M13-03 -->
+
+- **"The pool grows to max before it queues."** Correction: it queues once core threads are busy, and adds threads beyond core only when the queue refuses a task [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java) [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). Why it exists: "core" and "maximum" read like a minimum and a ceiling on one dial, and `newCachedThreadPool`, the pool most people watch grow, has no queue at all.
+- **"With an unbounded queue the maximum is a safety net for bursts."** Correction: with an unbounded queue the maximum is never reached; the Javadoc says it "doesn't have any effect" [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java) [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). Why it exists: the constructor accepts any maximum without a warning, and Spring's `ThreadPoolTaskExecutor` exposes `maxPoolSize` next to a default queue capacity of `Integer.MAX_VALUE` [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java).
+- **"Keep-alive applies to core threads."** Correction: only to threads beyond core, unless `allowCoreThreadTimeOut(true)` is set, which in turn needs a non-zero keep-alive [Lab: KeepAliveTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/KeepAliveTest.java) [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). Why it exists: there is one keep-alive argument and it sits next to the core size in the constructor.
+- **"The extra threads are the ones that leave."** Correction: workers carry no core or non-core mark; whichever idle worker times out while the pool is above core leaves, so a thread created first can be the one that ends [Lab: KeepAliveTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/KeepAliveTest.java) [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Why it exists: the mental model of "temporary staff" suggests named roles; the code only counts.
+- **"Tasks run in the order they were submitted."** Correction: a thread started for a task runs that task first, so under saturation later tasks can start before earlier queued ones; and a `PriorityBlockingQueue` reorders by design [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java) [Lab: PriorityQueuePoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/PriorityQueuePoolTest.java). Why it exists: with a FIFO queue and a fixed pool, the order does look like submission order, because no thread is ever added.
+- **"Core 0 means the pool runs as many threads as it needs."** Correction: with core 0 and a queue that accepts tasks, the re-check after enqueueing starts one thread and the rest queue behind it [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java) [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Why it exists: `newCachedThreadPool` has core 0 and grows, but only because its queue is a `SynchronousQueue`.
+- **"A task that throws kills the pool."** Correction: it kills only the worker that ran it, which the pool replaces, and only for `execute`; a `submit`ted task's exception stays in its `Future` and the worker lives on [Lab: WorkerReplacementTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/WorkerReplacementTest.java). Why it exists: a raw `Thread` whose `run` throws does end, and the stack trace on standard error looks like a crash.
+- **"`getActiveCount()` is exact."** Correction: the Javadoc calls it "the approximate number of threads that are actively executing tasks"; it counts workers holding their lock at one instant, and the other counters are read at other instants [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Why it exists: in a quiet test it always prints the expected number.
+
+Drilled in [Q13.03](#q13-03), [Q13.06](#q13-06), [Q13.07](#q13-07), [Q13.08](#q13-08) and [Q13.11](#q13-11).
 
 ## 4. Rejection policies, unbounded queues and back-pressure
 <!-- TASK: SEC-M13-04 -->
