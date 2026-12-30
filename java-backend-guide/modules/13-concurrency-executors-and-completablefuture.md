@@ -1495,12 +1495,256 @@ Drilled in [Q13.14](#q13-14) and [Q13.15](#q13-15); Spring's `@Scheduled` on top
 ## 7. `ForkJoinPool`: work stealing and the common pool
 <!-- TASK: SEC-M13-07 -->
 ### The problem it solves
+
+Some work splits into many small, independent pieces that produce more pieces as they run: sum a 100-million-element array by summing its halves, sort by sorting halves and merging, walk a tree by walking its subtrees. Run that on the `ThreadPoolExecutor` of [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive) and two problems appear. Every subtask goes through one shared work queue, so with eight threads producing and consuming thousands of tiny tasks, that queue's lock becomes the place where all of them wait. Worse, a parent task that submits its two halves and calls `get()` on them blocks its thread while it waits; with deep recursion every thread ends up waiting for children that sit in the queue with no thread free to run them, which is the thread-starvation deadlock of [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules).
+
+`ForkJoinPool` (Java 7) is an executor built for this shape of work. It gives every worker its own queue, so producing and consuming subtasks is mostly a private, uncontended operation; it lets idle workers take work from busy ones; and it turns "wait for my child" into "run something useful until my child is done". Since Java 8 the JVM also keeps one shared instance, the **common pool**, which parallel streams, `CompletableFuture`'s async methods without an executor and several JDK utilities use behind your back. This section covers both: how the pool and its tasks work, and what the common pool is, who shares it and what happens when one of its users blocks. Parallel streams on top of it are [05 §8](05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool); `CompletableFuture`'s choice of executor is [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation).
+
 ### Mental model
+
+Picture a print shop where each worker has a personal stack of job sheets on their desk instead of one shared inbox at the door. A worker who splits a job puts one half on top of their own stack and keeps working on the other half; when they need a new sheet they take it from the top of their own stack, the most recent one, which is the piece of the job they were just working on, still fresh in their head. A worker whose stack is empty does not sit idle: they walk to a colleague's desk and take a sheet from the *bottom* of that stack, the oldest one, which is usually the biggest unsplit piece, so one trip buys a lot of work. The owner and the visitor work at opposite ends, so they rarely reach for the same sheet. Jobs from outside customers land in a few shared submission trays that the workers also check.
+
+Two more rules complete the picture. A worker who needs a sub-result that is not ready does not just wait: they look for the missing piece (often still on their own stack) and do it themselves, or do another piece that leads to it. And if a worker must leave the desk to wait for something outside the shop (a delivery, a phone call), they can say so on the way out, and the manager may call in a spare worker; if they leave without a word, the manager still counts them as working.
+
+```mermaid
+flowchart LR
+    S["submission queues<br/>(tasks from outside threads)"]
+    subgraph W1["worker 1: busy"]
+        direction TB
+        A3["top: newest subtask<br/>(owner pushes and pops here, LIFO)"] --- A2["subtask"] --- A1["base: oldest subtask"]
+    end
+    subgraph W2["worker 2: busy"]
+        direction TB
+        B1["one subtask"]
+    end
+    W3["worker 3: idle,<br/>scanning"]
+    W4["worker 4: idle,<br/>scanning"]
+    A1 -- "steal from the base (FIFO)" --> W3
+    S -- "take a submission" --> W4
+```
+
+What to notice: the owner and the thieves touch opposite ends of a deque, so in the common case a push or pop by the owner does not contend with anybody; the thief takes the oldest subtask, which in a recursive split is the largest one left; and an outside thread never touches a worker's deque, it drops its task into a submission queue.
+
 ### How it actually works
+
+**Work-stealing deques.** Each worker owns a `WorkQueue`, a deque that supports only three of the four end operations: the owner pushes and pops at one end, and other workers poll (steal) at the other. Workers give "first priority to processing tasks from their own queues (LIFO or FIFO, depending on mode), then to randomized FIFO steals of tasks in other queues"; submissions from threads outside the pool "enter into submission queues", and the source credits work stealing with "better throughput than 'work dealing' in which producers assign tasks to idle threads", because a thread that finishes early can take a task before a signalled thread even wakes up [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). The order is observable with a single worker, where nobody can steal: a task that forks A, B and C and returns sees them run C, B, A in a default pool and A, B, C in a pool built with `asyncMode = true`, in 20 of 20 repetitions each [Lab: ForkJoinPoolBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/ForkJoinPoolBasicsTest.java). LIFO is right for recursive splitting (the newest subtask is the smallest and its data is still in the cache); FIFO, which the constructor describes as "local first-in-first-out scheduling mode for forked tasks that are never joined", suits event-style tasks [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). `Executors.newWorkStealingPool()` is simply `new ForkJoinPool(parallelism, defaultForkJoinWorkerThreadFactory, null, true)`, an async-mode pool sized to the available processors, which "makes no guarantees about the order in which submitted tasks are executed" [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java) [Lab: ForkJoinPoolBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/ForkJoinPoolBasicsTest.java).
+
+**Tasks: `fork`, `join` and the split threshold.** A `ForkJoinTask` is "a lightweight form of `Future`"; you normally extend `RecursiveTask<V>` (returns a value) or `RecursiveAction` (returns nothing) and implement `compute()`. Inside it, `fork()` "arranges asynchronous execution" by pushing the task on the current worker's deque, or, when called from a thread that is not a worker, on the common pool; `join()` "doesn't proceed until the task's result has been computed"; `invoke()` is "semantically equivalent to `fork(); join()` but always attempts to begin execution in the current thread"; and `invokeAll(a, b)` forks a set and joins them all [Src: JDK 25, java.util.concurrent.ForkJoinTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinTask.java). A task forked from the test thread, not joined, ran on a `ForkJoinWorkerThread` of `ForkJoinPool.commonPool()` [Lab: CommonPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolTest.java). Every recursive task needs a threshold below which it stops splitting and loops. The Javadoc's "very rough rule of thumb" is that a task should perform "more than 100 and less than 10000 basic computational steps": too big and "parallelism cannot improve throughput", too small and "memory and internal task maintenance overhead may overwhelm processing" [Src: JDK 25, java.util.concurrent.ForkJoinTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinTask.java). The threshold changes the cost, never the result: the lab's `RangeSum` over 100,000 values returns exactly the sequential loop's sum with thresholds of 1, 7, 1,000, 50,000 and 200,000 (larger than the array: no split at all) [Lab: RecursiveSumTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/RecursiveSumTest.java). The only deterministic thing about stealing is that `getStealCount()` is not negative; how many steals a run makes depends on timing, so no test asserts it.
+
+**`join` helps instead of waiting.** A worker that joins an unfinished task first tries to "take it from the local queue and run it"; if a thief took it, the worker looks up who stole it (each worker records the queue it last stole from) and runs a task from that thief's queue, which "would be on its own local deque if the to-be-joined task had not been stolen" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). That is why a recursion thousands of levels wide does not need thousands of threads, and why the order of the calls matters. The Javadoc says joins "should be performed innermost-first": `a.fork(); b.fork(); b.join(); a.join();` is "likely to be substantially more efficient than joining `a` before `b`" [Src: JDK 25, java.util.concurrent.ForkJoinTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinTask.java). The usual form is `left.fork(); right.compute(); left.join()`: the current thread computes one half while the other half waits on its deque, available to a thief. Writing `left.fork(); left.join(); right.compute()` gives the same result, but the joiner's first move is to pop `left` back off its own deque and run it, so unless a thief got there first the two halves run one after the other on one thread.
+
+**`ForkJoinPool` is an `ExecutorService`.** It extends `AbstractExecutorService`, and besides `ForkJoinTask`s its `execute`, `submit` and `invokeAll` accept "plain `Runnable`- or `Callable`-based activities as well" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). In the lab `submit(() -> 42)` returns a `Future` that is a `ForkJoinTask`, `invokeAll` of three `Callable`s returns their results in order, and the workers are daemon `ForkJoinWorkerThread`s named `ForkJoinPool-N-worker-M` [Lab: ForkJoinPoolBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/ForkJoinPoolBasicsTest.java). The difference from a `ThreadPoolExecutor` is therefore not the interface but the inside: per-worker deques and stealing instead of one queue, a target *parallelism* instead of a core and maximum size, no bounded queue and no rejection policy (the implementation rejects a task "only when the pool is shut down or internal resources have been exhausted"), daemon threads that retire after 60 seconds idle (`DEFAULT_KEEPALIVE`), and at most 32,767 running threads [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). So a `ForkJoinPool` cannot apply the back-pressure of [§4](#4-rejection-policies-unbounded-queues-and-back-pressure): what it cannot run yet, it holds. [Q13.16](#q13-16) puts the two executors side by side.
+
+**Blocking inside a pool: compensation and `ManagedBlocker`.** The pool "attempts to maintain enough active (or available) threads by dynamically adding, suspending, or resuming internal worker threads, even if some tasks are stalled waiting to join others. However, no such adjustments are guaranteed in the face of blocked I/O or other unmanaged synchronization" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). A worker blocked in a socket read, a JDBC call, `Thread.sleep` (on a platform thread it goes straight to a native sleep) or a `CountDownLatch.await` (a plain `LockSupport.park` inside AQS) still counts as running, and the pool adds nobody [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java) [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java). In the lab, a pool of parallelism 2 whose two workers wait on a latch keeps a pool size of 2, and a third task stays queued until the latch opens [Lab: CompensationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CompensationTest.java). The way to tell the pool is `ForkJoinPool.managedBlock(blocker)` with a `ManagedBlocker`, an object with two methods, `isReleasable()` ("`true` if blocking is unnecessary") and `block()`; when called on a worker, "the pool may first be expanded to ensure sufficient parallelism available during the call to `blocker.block()`", and on any other thread it is just the loop `while (!blocker.isReleasable()) if (blocker.block()) break;` [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). Three facts about it decide how it behaves in practice:
+1. **The JDK's own waits are mostly managed already.** In JDK 25, `CompletableFuture.join` and `get` wait through `managedBlock`, and so does every `Condition.await` of AQS, which covers `LinkedBlockingQueue.take`, `ArrayBlockingQueue.take` and waits on a `ReentrantLock` condition; `Phaser` and `LinkedTransferQueue` use it too [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java) [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java). In the lab, with both workers of a parallelism-2 pool inside the lab's `ManagedLatch`, inside `CompletableFuture.join` on an incomplete future, or inside `LinkedBlockingQueue.take` on an empty queue, a third task completes while both still wait, and the pool has grown past 2 threads, in 20 of 20 repetitions of each [Lab: CompensationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CompensationTest.java).
+2. **Compensation keeps the pool alive, not at full speed.** The constructor's `minimumRunnable` parameter is "the minimum allowed number of core threads not blocked by a join or `ManagedBlocker`", and its default of 1 "ensures liveness" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). `tryCompensate` first wakes an idle worker if there is one; otherwise, while more than `minimumRunnable` workers are still active, it only lowers the active count and creates no thread. Observed on JDK 25.0.5.1 (2026-12-30, 4 CPUs, 3 manual runs, not asserted): a pool of parallelism 4 with 4 tasks in managed blocks had 5 threads, and with 8 such tasks 9: one runnable spare at a time, not 4. A pool full of managed blocks is live but runs its remaining work on one thread.
+3. **Compensation is bounded.** A pool's `maximumPoolSize` caps the total; "by default, when a thread is about to block on a join or `ManagedBlocker`, but cannot be replaced because the maximumPoolSize would be exceeded, a `RejectedExecutionException` is thrown", unless a `saturate` predicate returns `true`, in which case "the pool continues to operate with fewer than the target number of runnable threads, which might not ensure progress" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). In the lab's pool of parallelism 1 and maximum 2, the first of three managed blockers gets the only spare and the other two fail with `RejectedExecutionException: Thread limit exceeded replacing blocked worker`; with `saturate` returning `true`, the second blocks without a spare and the third never starts until the latch opens [Lab: CompensationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CompensationTest.java). The JDK's `Condition.await` catches that exception and parks anyway [Src: JDK 25, java.util.concurrent.locks.AbstractQueuedSynchronizer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java); `CompletableFuture`'s wait does not. In a child JVM whose common pool allows no spare (`maximumSpares=0`, parallelism 1), a common-pool task calling `join()` on a future that never completes fails with that `RejectedExecutionException`, while the next common-pool task, calling `take()` on an empty `LinkedBlockingQueue`, parks and returns the item it is handed [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java).
+
+**The common pool.** `ForkJoinPool.commonPool()` (Java 8) is one static instance per JVM, used "by any `ForkJoinTask` that is not explicitly submitted to a specified pool" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). Its private constructor reads four system properties, `java.util.concurrent.ForkJoinPool.common.parallelism`, `.maximumSpares` (default `DEFAULT_COMMON_MAX_SPARES = 256`, "far in excess of normal requirements, but also far short of maximum capacity and typical OS thread limits"), `.threadFactory` and `.exceptionHandler`, ignores any exception while reading them ("upon any error in establishing these settings, default parameters are used"), and without the parallelism property sets `Math.max(1, Runtime.getRuntime().availableProcessors() - 1)` [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). Child JVMs confirm each rule: `-XX:ActiveProcessorCount=4` gives parallelism 3, `=2` and `=1` both give 1; the property set to 2 gives 2 whatever the CPU count, and set to `lots` is ignored (3 again) [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java). The Javadoc now discourages the property in favour of `setParallelism` (Java 19), which resizes a live pool; on the common pool it throws `UnsupportedOperationException("Cannot override System property")` when the property fixed the size. In the lab, `setParallelism(2)` on a 4-CPU common pool returns the previous 3, and with the property set it throws that exception [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java); [05 §8](05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool) explains why the default is one less than the processors (the calling thread of a parallel stream works too). Three more properties of the common pool:
+- **It cannot be shut down.** Its "run state is unaffected by attempts to `shutdown` or `shutdownNow`", and `close()` (Java 19) "has no effect on execution, and does not wait" [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). After all three calls the lab's common pool reports `isShutdown()` and `isTerminated()` false and still runs a task [Lab: CommonPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolTest.java). It ends with the JVM: "this pool and any ongoing processing are automatically terminated upon program `System.exit`", so a program that needs its asynchronous work finished must wait for it (`awaitQuiescence`, or the futures) before exiting.
+- **Its threads are daemons named `ForkJoinPool.commonPool-worker-N`**, the prefix the pool uses because, unlike other pools, it has no numbered name [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java) [Lab: CommonPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolTest.java). That name in a thread dump is the first clue that a parallel stream or a default-executor `CompletableFuture` is involved ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)).
+- **Its parallelism can be 0, and `CompletableFuture` refuses that.** The property accepts 0 ("strongly discouraged"), in which case `getParallelism()` still reports 1 (it returns at least 1). `CompletableFuture` reaches the pool through the package-private `asyncCommonPool()`, which raises a parallelism of 0 to 2 [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). In the lab, with the property at 0, `supplyAsync` runs on a `ForkJoinPool.commonPool-worker-…` thread and the reported parallelism goes from 1 to 2; on a one-CPU JVM (parallelism 1) `supplyAsync` also runs on a common-pool worker [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java). Before Java 25 that last case was different (Version notes below).
+
+**Who shares the common pool.** Everything that needs parallelism and was not given an executor:
+- parallel streams ([05 §8](05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool));
+- `CompletableFuture.supplyAsync`, `runAsync` and every `…Async` stage without an executor argument, and in Java 25 also the timers behind `orTimeout`, `completeOnTimeout` and `delayedExecutor` ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer), [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation));
+- `Arrays.parallelSort` and `Arrays.parallelPrefix`, which invoke `ForkJoinTask`s from the calling thread; `parallelSort` of objects sorts sequentially when the array has at most 8,192 elements (`MIN_ARRAY_SORT_GRAN = 1 << 13`) or the common pool's parallelism is 1 [Src: JDK 25, java.util.Arrays](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Arrays.java) ([04 §9](04-java-collections-internals.md#9-utilities-sorting-and-collection-equality));
+- `ConcurrentHashMap`'s bulk `forEach`, `search` and `reduce` above their `parallelismThreshold`, which partition the work over "the `ForkJoinPool.commonPool()` that is used for all parallel computations" [Src: JDK 25, java.util.concurrent.ConcurrentHashMap](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java) ([12 §8](12-concurrency-locks-atomics-collections.md#8-concurrenthashmap-internals-and-what-a-plain-hashmap-does-under-concurrent-writes));
+- any `ForkJoinTask` forked or invoked outside a pool, like the lab's `new RangeSum(values, 1_000).invoke()` from a test thread [Lab: RecursiveSumTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/RecursiveSumTest.java).
+
+That sharing is the whole risk. The common pool is sized for CPU work, typically a handful of threads, and every library in the process uses it. One code path that blocks in it (an HTTP call in a parallel stream, a `supplyAsync` around a JDBC query) holds those few threads, compensation does not help because socket and JDBC waits are unmanaged, and every unrelated parallel stream and default-executor `CompletableFuture` in the JVM waits behind it. [Q05.25](05-java-lambdas-streams-optional.md#q05-25) is that incident from the parallel-stream side and [Q13.17](#q13-17) from the pool's side. Virtual threads also run on a `ForkJoinPool`, but on their own scheduler pool, created by `VirtualThread.createDefaultScheduler()`, not on the common pool [Src: JDK 25, java.lang.VirtualThread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/VirtualThread.java) ([14](14-concurrency-virtual-threads.md)).
+
 ### Code
+
+The lab has two pieces of production code: a recursive task written the way the Javadoc recommends, and a blocker that tells the pool when a worker waits. The approach for the task:
+1. Below a threshold, loop: the sequential loop is the base case and the correctness reference.
+2. Above it, split the range in two halves.
+3. Fork the left half (it goes on this worker's deque, where a thief can take it), compute the right half on this thread, then join the left half; the join usually finds the left half still on the deque and runs it here, or helps the thief that took it.
+
+```java
+package dev.interview.concurrency.m13.s07;
+
+import java.util.Objects;
+import java.util.concurrent.RecursiveTask;
+
+// Divide-and-conquer sum of a long[] range (M13 §7). At or below the threshold it loops; above it, it splits the range
+// in two, forks the left half (pushed on this worker's own deque, where an idle worker may steal it), computes the
+// right half on this thread, then joins the left half. The order fork, compute, join keeps this thread busy while the
+// other half can run elsewhere; join before compute would leave it waiting.
+public final class RangeSum extends RecursiveTask<Long> {
+
+    private final long[] values;
+    private final int from;
+    private final int to;
+    private final int threshold;
+
+    public RangeSum(long[] values, int threshold) {
+        this(Objects.requireNonNull(values), 0, values.length, threshold);
+    }
+
+    private RangeSum(long[] values, int from, int to, int threshold) {
+        if (threshold < 1) {
+            throw new IllegalArgumentException("threshold must be at least 1: " + threshold);
+        }
+        this.values = values;
+        this.from = from;
+        this.to = to;
+        this.threshold = threshold;
+    }
+
+    @Override
+    protected Long compute() {
+        if (to - from <= threshold) {
+            return sequentialSum(values, from, to);
+        }
+        int middle = (from + to) >>> 1;
+        RangeSum left = new RangeSum(values, from, middle, threshold);
+        RangeSum right = new RangeSum(values, middle, to, threshold);
+        left.fork();
+        long rightSum = right.compute();
+        return left.join() + rightSum;
+    }
+
+    public static long sequentialSum(long[] values, int from, int to) {
+        long sum = 0;
+        for (int i = from; i < to; i++) {
+            sum += values[i];
+        }
+        return sum;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s07/RangeSum.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s07/RangeSum.java)</sub>
+
+`pool.invoke(new RangeSum(values, 1_000))` returns the sum on the calling thread; from a thread outside any pool, `new RangeSum(values, 1_000).invoke()` computes the top level on that thread and its forks in the common pool [Lab: RecursiveSumTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/RecursiveSumTest.java). For a sum of `long`s a parallel stream (`LongStream.of(values).parallel().sum()`) does the same splitting for you ([05 §8](05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool)); a hand-written task is worth it when the split is not over a collection: a tree, a recursive search, a divide-and-conquer algorithm.
+
+The blocker turns a wait the pool cannot see into one it can. The approach: `isReleasable()` answers "no need to block" when the latch is open or the deadline has passed; `block()` waits for the remaining time and returns `true`, so `managedBlock` calls it once and then stops; the static `await` returns whether the latch opened, like `CountDownLatch.await(timeout)`.
+
+```java
+package dev.interview.concurrency.m13.s07;
+
+import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.TimeUnit;
+
+// Waits for a CountDownLatch in a way a ForkJoinPool can see (M13 §7). A worker blocked in a plain latch.await() still
+// counts as running, so the pool adds no thread and the tasks queued behind it wait. Inside
+// ForkJoinPool.managedBlock the pool may first activate or create a spare worker, up to its maximum pool size. On a
+// thread that is not a ForkJoinPool worker it is a plain bounded await.
+public final class ManagedLatch implements ForkJoinPool.ManagedBlocker {
+
+    private final CountDownLatch latch;
+    private final long deadlineNanos;
+
+    private ManagedLatch(CountDownLatch latch, long deadlineNanos) {
+        this.latch = latch;
+        this.deadlineNanos = deadlineNanos;
+    }
+
+    // Returns true if the latch reached zero, false if the timeout elapsed first.
+    public static boolean await(CountDownLatch latch, Duration timeout) throws InterruptedException {
+        ManagedLatch blocker = new ManagedLatch(Objects.requireNonNull(latch), System.nanoTime() + timeout.toNanos());
+        ForkJoinPool.managedBlock(blocker);
+        return latch.getCount() == 0;
+    }
+
+    @Override
+    public boolean isReleasable() {
+        return latch.getCount() == 0 || remainingNanos() <= 0;
+    }
+
+    @Override
+    public boolean block() throws InterruptedException {
+        latch.await(remainingNanos(), TimeUnit.NANOSECONDS);
+        return true; // released or timed out: either way no more blocking is needed
+    }
+
+    private long remainingNanos() {
+        return deadlineNanos - System.nanoTime();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s07/ManagedLatch.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s07/ManagedLatch.java)</sub>
+
+The compensation tests show how a claim about thread creation is asserted without timing anything. Both workers of a parallelism-2 pool block, then one more task is submitted. A `ForkJoinPool` creates a thread beyond its parallelism only by compensating, so the extra task can complete while both workers are still blocked if and only if the blocking call was managed:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CompensationTest.java
+// Three blocking calls, each run on both workers of a parallelism-2 pool:
+CountDownLatch release = new CountDownLatch(1);
+assertQueuedTaskRunsWhileTwoWorkersBlock(() -> ManagedLatch.await(release, MAX_BLOCK), release::countDown);
+
+CompletableFuture<String> pending = new CompletableFuture<>();
+assertQueuedTaskRunsWhileTwoWorkersBlock(pending::join, () -> pending.complete("done"));
+
+LinkedBlockingQueue<String> queue = new LinkedBlockingQueue<>();
+assertQueuedTaskRunsWhileTwoWorkersBlock(queue::take, () -> queue.addAll(List.of("a", "b")));
+
+private static void assertQueuedTaskRunsWhileTwoWorkersBlock(Callable<?> blockingCall, Runnable unblock)
+        throws Exception {
+    ForkJoinPool pool = new ForkJoinPool(2);
+    CountDownLatch started = new CountDownLatch(2);
+    try {
+        List<ForkJoinTask<?>> blocked = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            blocked.add(pool.submit(() -> {
+                started.countDown();
+                return blockingCall.call();
+            }));
+        }
+        assertThat(started.await(BOUND.toSeconds(), TimeUnit.SECONDS)).isTrue();
+
+        ForkJoinTask<String> queued = pool.submit(() -> "queued");
+
+        assertThat(queued.get(BOUND.toSeconds(), TimeUnit.SECONDS)).isEqualTo("queued");
+        assertThat(blocked).noneMatch(ForkJoinTask::isDone);
+        assertThat(pool.getPoolSize()).isGreaterThan(2);
+    } finally {
+        unblock.run();
+        Pools.shutdownAndAwait(pool);
+    }
+}
+```
+
+The unmanaged twin (`plainBlockingIsInvisibleToThePool`) blocks both workers in a plain `CountDownLatch.await` and asserts the opposite: pool size 2 and the extra task not done until the latch opens. Neither assertion depends on how fast anything runs, and each test runs 20 times per build.
+
 ### Failure modes and operations
+
+- **Blocking I/O in the common pool.** A parallel stream or a `supplyAsync` without an executor that calls a remote service holds common-pool workers for the whole call, the pool does not compensate for socket or JDBC waits, and every other user of the common pool in the JVM queues behind it [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java) [Lab: CompensationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CompensationTest.java). Observability: low CPU with rising latency on endpoints that never block; a thread dump with every `ForkJoinPool.commonPool-worker-…` thread in a socket read under one code path ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)); `ForkJoinPool.commonPool().toString()` showing parallelism, active workers and queued submissions. Fix: give blocking work its own bounded executor ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)), or virtual threads ([14](14-concurrency-virtual-threads.md)); the incident is [Q05.25](05-java-lambdas-streams-optional.md#q05-25).
+- **A pool that grows a thread per blocked task.** The other side of compensation: code that waits on `CompletableFuture.join` or a `BlockingQueue` inside a pool's tasks gets a spare thread per blocked worker, up to the pool's maximum, 256 spares for the common pool [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java) [Lab: CompensationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CompensationTest.java). Observability: `getPoolSize()` far above `getParallelism()`, and hundreds of `commonPool-worker` threads in a dump, most of them parked in `CompletableFuture$Signaller.block`. Fix: compose instead of joining inside tasks (`thenCompose`, `allOf`; [§8](#8-completablefuture-building-and-composing-asynchronous-results)), and keep waits outside the pool.
+- **`RejectedExecutionException` from `join()`.** When a pool cannot add a spare (its maximum reached, or `maximumSpares=0` for the common pool), `managedBlock` throws "Thread limit exceeded replacing blocked worker", and `CompletableFuture.join` passes it to the caller although nothing was submitted [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java). Observability: that message in a stack trace under `ForkJoinPool.compensatedBlock`. Fix: the cause is too many tasks waiting inside the pool; remove the waits rather than raising the limit.
+- **A threshold that is too small or too large.** Too small and the pool spends its time creating, pushing and stealing tiny tasks; too large and there are fewer pieces than workers [Src: JDK 25, java.util.concurrent.ForkJoinTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinTask.java). The result does not change ([Lab: RecursiveSumTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/RecursiveSumTest.java)), so only a benchmark tells them apart ([10 §4](10-jvm-performance-and-troubleshooting.md#4-microbenchmarking-with-jmh-and-why-naive-timing-lies)). Start from the Javadoc's 100 to 10,000 steps per task, or from a split into a few times more tasks than workers.
+- **Joining before computing.** `left.fork(); left.join(); right.compute()` turns the recursion sequential on most levels, because the join usually pops `left` straight back off the worker's own deque. Observability: a correct result, one busy worker and the others idle. Fix: `left.fork(); right.compute(); left.join()`, or `invokeAll(left, right)`.
+- **Expecting `shutdown` to stop the common pool, or to wait for it.** The calls have no effect, and the JVM exit kills whatever is still running there, because the workers are daemons [Lab: CommonPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolTest.java). Fix: wait on the futures (or `awaitQuiescence`) before exit, and use your own pool for work whose lifecycle you need to control.
+- **Different pool sizes on different machines.** The common pool's parallelism comes from the CPU count the JVM sees at the moment it first touches the pool, so a container with a 1- or 2-CPU limit gets parallelism 1, and a laptop gets 7 or 15 [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java). Log `ForkJoinPool.getCommonPoolParallelism()` at startup, and do not tune it through the system property for one use case: it changes the pool for every library in the JVM.
+
+> **Version notes.** Java 7: `ForkJoinPool`, `ForkJoinTask`, `RecursiveTask`, `RecursiveAction`, `ForkJoinWorkerThread` and `ManagedBlocker` (`@since 1.7`) [Src: JDK 25, java.util.concurrent.ForkJoinTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinTask.java). · Java 8: the common pool (`commonPool()`, `getCommonPoolParallelism()`, `@since 1.8`), `CountedCompleter`, `Executors.newWorkStealingPool` (`@since 1.8`), and the JDK users of the common pool (parallel streams, `CompletableFuture`, `Arrays.parallelSort`, the `ConcurrentHashMap` bulk methods); JEP 155 lists the `ForkJoinPool` improvements among its concurrency updates [Final since Java 8, JEP 155] [Doc: JEP 155](https://openjdk.org/jeps/155) [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java). · Java 9: the constructor with `maximumPoolSize`, `minimumRunnable`, `saturate` and `keepAliveTime` (`@since 9`) [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). · Java 19: `setParallelism`, `lazySubmit` and `close()`; Java 20: `externalSubmit`; Java 22: `invokeAllUninterruptibly` (each `@since` that release). · Java 25 (default): `ForkJoinPool` implements `ScheduledExecutorService` ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)), and `CompletableFuture`'s default executor is `ForkJoinPool.asyncCommonPool()`, the common pool with a parallelism of 0 raised to 2 [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java) [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java). Before that, when the common pool's parallelism was 1 or less (a JVM that sees one or two CPUs), every async task without an executor got a new thread: Java 8 started one in `execAsync` [Src: JDK 8 GA, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk8u/blob/jdk8-b120/jdk/src/share/classes/java/util/concurrent/CompletableFuture.java), and Java 21 and 24 used a private `ThreadPerTaskExecutor` [Src: JDK 21, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java) [Src: JDK 24, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). A service on a 2-CPU container that moves from Java 21 to 25 therefore goes from a thread per `supplyAsync` to one shared worker; [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) covers what that does to latency.
+
 ### Best practices and anti-patterns
+
+- **Use a `ForkJoinPool` for CPU-bound divide-and-conquer work and a `ThreadPoolExecutor` for independent request-style tasks**, because stealing pays off when tasks spawn subtasks, and a `ThreadPoolExecutor` gives the bounded queue and rejection policy that request work needs ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+- **Write the recursion as fork one half, compute the other, join**, because the thread then works while the forked half waits to be stolen; joining first makes it sequential.
+- **Give every recursive task a threshold and a sequential base case**, because the base case is both the speed and the correctness reference.
+- **Keep blocking calls out of the common pool**: pass your own executor to every `CompletableFuture.*Async` call that does I/O and never put I/O in a parallel stream, because the common pool is shared by the whole JVM and does not compensate for I/O.
+- **Wrap an unavoidable wait inside a pool task in `ForkJoinPool.managedBlock`** (as `ManagedLatch` does), because an unmanaged wait leaves the pool one thread short; and know that compensation only keeps one spare runnable.
+- **Do not tune the common pool for one use case**, because `setParallelism` and the system property change it for every user in the JVM; build a dedicated `ForkJoinPool` instead, and shut it down yourself.
+- **Read `getCommonPoolParallelism()` at startup and log it**, because it depends on the CPUs the container shows the JVM.
+- **Anti-pattern: `new ForkJoinPool()` per request**, because each pool starts its own threads; create pools once and reuse them.
+- **Anti-pattern: using a `ForkJoinPool` as a bounded executor**, because it has no queue bound and no rejection policy, so overload becomes an ever-growing set of queued tasks.
+
 ### Misconceptions and traps
+
+- **"`ForkJoinPool` is not an `ExecutorService`; it only runs `ForkJoinTask`s."** Correction: it extends `AbstractExecutorService` and runs plain `Runnable`s and `Callable`s; what differs is the inside (per-worker deques, stealing, parallelism instead of core and maximum sizes) [Lab: ForkJoinPoolBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/ForkJoinPoolBasicsTest.java). Why it exists: the API is built around `fork`/`join`, and tutorials show nothing else.
+- **"`join()` blocks the thread like `Future.get()`."** Correction: a joining worker first runs the joined task itself if it is still on its deque, or helps the worker that stole it, and only then waits [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java). Why it exists: `ForkJoinTask` implements `Future`, so its `join` reads like `get`.
+- **"Work stealing means tasks run in parallel in submission order."** Correction: a worker takes its own tasks newest-first by default, thieves take the oldest, and nothing orders tasks across workers [Lab: ForkJoinPoolBasicsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/ForkJoinPoolBasicsTest.java). Why it exists: a `ThreadPoolExecutor` with a FIFO queue does start tasks in submission order, and people expect the same of every pool.
+- **"`ManagedBlocker` restores the pool to full parallelism while tasks block."** Correction: by default the pool only guarantees one runnable worker (`minimumRunnable = 1`), up to its maximum; four managed blocks in a parallelism-4 pool gave one spare, not four (observed, not asserted), and past the maximum `managedBlock` throws [Lab: CompensationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CompensationTest.java). Why it exists: the Javadoc speaks of maintaining "enough active (or available) threads", which reads as "as many as before".
+- **"Blocking in the common pool is fine because it adds threads when tasks block."** Correction: it compensates only for joins and managed blocks; socket reads, JDBC calls, `Thread.sleep` and a plain `CountDownLatch.await` are invisible to it [Lab: CompensationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CompensationTest.java). Why it exists: thread dumps of a busy common pool sometimes show many more workers than its parallelism, which are compensation for `CompletableFuture.join`, not for I/O.
+- **"`commonPool().shutdown()` at the end of `main` waits for async work."** Correction: it does nothing, and the JVM's exit ends the pool's daemon workers with whatever they were running [Lab: CommonPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolTest.java). Why it exists: on every other `ExecutorService`, `shutdown` followed by `awaitTermination` is the right ending ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)).
+- **"The common pool has as many threads as CPUs."** Correction: its parallelism is one less, and never below 1, so a one- or two-CPU container gets 1 [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java). Why it exists: `new ForkJoinPool()` and `newWorkStealingPool()` do default to the full processor count [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java).
+
+Drilled in [Q13.16](#q13-16) and [Q13.17](#q13-17); parallel streams on this pool are [Q05.23](05-java-lambdas-streams-optional.md#q05-23) and [Q05.25](05-java-lambdas-streams-optional.md#q05-25).
 <!-- /TASK: SEC-M13-07 -->
 
 ## 8. `CompletableFuture`: building and composing asynchronous results
