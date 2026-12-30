@@ -1750,12 +1750,275 @@ Drilled in [Q13.16](#q13-16) and [Q13.17](#q13-17); parallel streams on this poo
 ## 8. `CompletableFuture`: building and composing asynchronous results
 <!-- TASK: SEC-M13-08 -->
 ### The problem it solves
+
+A product page endpoint needs three answers: the product from the catalog service, its price from the pricing service, and its rating from the review service. Each call takes about a second, and the first version of the code makes them one after another, so every page takes three seconds and holds a request thread the whole time. The calls do not depend on each other much: only the price needs the catalog's answer (it is looked up by SKU); the rating could be fetched while the catalog call is still running.
+
+The tools of [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) and [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future) get you half-way. Submit the three calls to a pool and you get three `Future`s, but a `Future` can only be waited on: `get()` blocks the caller until the result is there. "When the catalog answers, ask pricing for that SKU" has to be written as "block on the catalog future, then submit the pricing call", which ties up a thread doing nothing but waiting, and "when all three are done, build the page" is a sequence of `get()` calls on the request thread. The code that says *what depends on what* is mixed with code that decides *which thread waits where*, and every extra dependency adds another blocked thread. A two-step call chain over five services turns into a small, fragile scheduler written by hand. This is the shape of [Q13.23](#q13-23) (ledger row honeywell-optum-md-01-77): the endpoint that takes 30 s because its calls run in sequence.
+
+`CompletableFuture` (Java 8) separates the two concerns: you declare the dependencies as stages attached to futures, and the library runs each stage when its inputs are ready, without a thread parked on each wait. This section builds and composes such chains. [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) covers what happens when they fail, which threads run the stages, timeouts and cancellation.
+
 ### Mental model
+
+Think of a `CompletableFuture` as an empty labelled box with a list of instructions taped to it. Somebody, at some point, puts a value (or an error note) into the box: a pool thread that finished a task, a callback from a library, your own code. The moment the box is filled, the instructions taped to it are carried out: "when this box has a product, start the pricing call and put its answer in that other box", "when both of these boxes are full, combine them into a page". Each instruction produces a new box, which can carry instructions of its own. Nobody stands next to a box waiting; the instructions run when the box is filled.
+
+Two things follow. A `CompletableFuture` is a result holder, not a task: it does not run anything by itself, and `new CompletableFuture<>()` is just an empty box that waits for someone to call `complete`. And a chain of stages is a graph of dependencies, not a sequence of steps: the product page is three boxes filled concurrently and a fourth that depends on them.
+
+```mermaid
+flowchart LR
+    ID(["load(id)"]) --> P["product<br/>supplyAsync(catalog)"]
+    ID --> R["rating<br/>supplyAsync(reviews)"]
+    P -- "thenCompose:<br/>needs the sku" --> PR["price<br/>supplyAsync(pricing)"]
+    P --> C1["thenCombine<br/>(product, price)"]
+    PR --> C1
+    C1 --> C2["thenCombine<br/>(priced, rating)"]
+    R --> C2
+    C2 --> PAGE(["the page future"])
+```
+
+What to notice: the catalog and review calls start together, the pricing call starts as soon as the catalog box is filled, and the page box is filled by the last combine; no thread waits between the boxes, and the caller gets the final box back at once, before any call has answered.
+
 ### How it actually works
+
+**A result field and a stack of dependents.** A `CompletableFuture` holds one `volatile Object result` and a `volatile Completion stack`. A `null` result means "not done"; completion is a compare-and-set of `result` from `null` to the value, or to an `AltResult` that boxes a `null` value or holds an exception. Dependent actions are `Completion` objects pushed on a Treiber stack (a lock-free linked stack, [12 §5](12-concurrency-locks-atomics-collections.md#5-atomics-and-compare-and-set-atomicinteger-atomicreference-and-the-aba-problem)); whoever completes the future then "pops off and runs those actions" [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). Because the result is set by one CAS, "when two or more threads attempt to `complete`, `completeExceptionally`, or `cancel` a CompletableFuture, only one of them succeeds" [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). In the lab, a completed future returns `false` to a second `complete`, to `completeExceptionally` and to `cancel`, and keeps its first value; and when eight threads race to complete one future, exactly one call returns `true` and its value is the one kept, in 20 of 20 repetitions [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java). Every stage method (`thenApply`, `thenCombine`, …) creates a new future and either runs the action at once, if its inputs are already complete, or pushes a `Completion` on its source's stack and re-checks for a completion that raced with the push. In the lab, two `thenApply` calls on one incomplete source make `getNumberOfDependents()` report 2 (an estimate meant for monitoring), and each returns its own future [Lab: CompositionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/CompositionTest.java). Dependencies "control the triggering of computations, but do not otherwise guarantee any particular ordering", so two stages attached to the same source may run in either order [Src: JDK 25, java.util.concurrent.CompletionStage](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletionStage.java).
+
+**What is visible to a stage.** `CompletableFuture` is a `Future`, and the package guarantees that "actions taken by the asynchronous computation represented by a `Future` happen-before actions subsequent to the retrieval of the result via `Future.get()` in another thread" [Src: JDK 25, java.util.concurrent package-info](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/package-info.java). Underneath, the supplier's writes come before the CAS on the `volatile` result, and a dependent stage or a `join` reads that field before it uses the value, so the volatile write-read pair is the happens-before edge ([11 §8](11-concurrency-threads-and-jmm.md#8-the-java-memory-model-visibility-reordering-and-happens-before)). A value handed from one stage to the next needs no extra synchronization; state shared *between* parallel stages outside the futures still does.
+
+**Creating futures.** Four ways, for four situations [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java):
+- `supplyAsync(supplier, executor)` and `runAsync(runnable, executor)` submit a task to the executor and return a future the task completes; without the executor argument they use the default async pool, which [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) examines (and [§7](#7-forkjoinpool-work-stealing-and-the-common-pool) showed is the shared common pool). This is the only step where `CompletableFuture` *starts* work.
+- `completedFuture(value)` and `failedFuture(exception)` (Java 9) return futures that are already complete, for cached answers, validation failures and tests [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java).
+- `new CompletableFuture<>()` returns an incomplete future that your code completes later with `complete(value)` or `completeExceptionally(exception)`. That is how you bridge a callback API, a message reply or any event into a future: in the lab, a future completed from a thread named `callback-thread` ran both of its `thenApply` stages [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java). [Exercise 12.3](12-concurrency-locks-atomics-collections.md#ex12-3) uses the same placeholder trick to make concurrent callers of a cache share one load.
+- `obtrudeValue` and `obtrudeException` overwrite the result "whether or not already completed"; the Javadoc reserves them for error recovery and warns that dependents may already have used the old outcome [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). In the lab, a stage attached before `obtrudeValue("replaced")` keeps the length of `"original"` [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java). Application code has no use for them.
+
+**One input: `thenApply`, `thenAccept`, `thenRun`, `thenCompose`.** The `CompletionStage` method names say what the action takes and returns: *apply* takes the result and returns a new value (a `Function`), *accept* takes it and returns nothing (a `Consumer`, the new stage completes with `null`), *run* takes nothing (a `Runnable`) [Src: JDK 25, java.util.concurrent.CompletionStage](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletionStage.java). In the lab, `thenAccept` and `thenRun` stages complete with `null` after their actions ran, in chain order [Lab: CompositionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/CompositionTest.java). The one that trips people up is *compose*. When the next step is itself asynchronous, the function returns a stage, and `thenApply` would put that stage inside the result: `user.thenApply(this::lookUpScore)` has type `CompletableFuture<CompletableFuture<Integer>>`, and its `join()` returns a future, not a score. `thenCompose` takes a function returning a `CompletionStage` and "flattens": the new future completes when the inner stage completes, with the inner stage's result. The implementation applies the function, converts its answer with `toCompletableFuture()` and relays that future's outcome to the dependent [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). It is `flatMap` for futures, the way `thenApply` is `map` ([05](05-java-lambdas-streams-optional.md) for the stream and `Optional` versions). In the lab, the same function gives 30 through `thenCompose` and a nested future through `thenApply`; a function that returns `null` instead of a stage fails the composed future with a `CompletionException` caused by a `NullPointerException` [Lab: CompositionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/CompositionTest.java).
+
+**Two inputs: *both* and *either*.** `thenCombine(other, (a, b) -> …)` runs when both futures have completed and combines their results; `thenAcceptBoth` and `runAfterBoth` are its consumer and runnable forms. The second source holds a `CoCompletion` that points at the same action, "shared so that at most one performs the action" [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). In the lab, a combine stays incomplete after its first input completes and returns 250 × 4 = 1,000 after the second [Lab: CompositionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/CompositionTest.java). `applyToEither`, `acceptEither` and `runAfterEither` fire on whichever input completes first; with two inputs that complete concurrently, "no guarantees" are made about which result is used, and if only one of them fails, none about whether the dependent fails [Src: JDK 25, java.util.concurrent.CompletionStage](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletionStage.java). In the lab, completing the replica's future before the primary's makes `applyToEither` answer with the replica's value [Lab: CompositionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/CompositionTest.java).
+
+**Many inputs: `allOf` and `anyOf`.** `allOf(cfs…)` returns a `CompletableFuture<Void>` that completes when all inputs complete; "the results, if any, of the given CompletableFutures are not reflected in the returned CompletableFuture, but may be obtained by inspecting them individually", and with no inputs it is already complete with `null` [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). The implementation, `andTree`, pairs the inputs into a balanced binary tree of `BiRelay` completions, and a `BiRelay` fires only when *both* of its sources have a result. So `allOf` does not fail fast: if one input fails, the returned future still waits for every other input, then completes exceptionally with a `CompletionException` holding that failure. In the lab, `allOf(a, b, c)` stays incomplete with `a` and `c` done and its `join()` returns `null` once `b` completes; `allOf(a, b)` with `a` failed stays incomplete until `b` completes, then fails with `a`'s exception as the cause [Lab: AllOfAnyOfTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/AllOfAnyOfTest.java). The usual way to get the results is to read them from the inputs once `allOf` has completed, when each `join()` returns immediately; the lab's `Futures.allAsList` wraps that pattern and keeps the input order. `anyOf(cfs…)` returns a `CompletableFuture<Object>` (the inputs may have different types) that completes "with the same result" as the first input to complete, *or with its failure*, wrapped in a `CompletionException`; with no inputs it never completes, and if an input is already complete when `anyOf` is called, it returns a completed future at once [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). In the lab, `anyOf` of a healthy and a broken future fails when the broken one completes first, although the healthy one succeeds a moment later [Lab: AllOfAnyOfTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/AllOfAnyOfTest.java). "The first *successful* answer" is not a JDK method; it is built by hand (complete one shared future from each input's success, and fail it only when all have failed).
+
+**Reading a result: `join`, `get`, `getNow`, `resultNow`.** For the same failure the readers throw differently [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java):
+- `get()` and `get(timeout, unit)` follow the `Future` contract: a checked `ExecutionException` whose cause is the original exception (unwrapped from the `CompletionException` the future stores), `InterruptedException` if the waiting thread is interrupted, `TimeoutException` from the timed form.
+- `join()` throws the unchecked `CompletionException` with the original exception as its cause, which is why it fits inside lambdas; an interrupt does not end its wait (it keeps waiting and sets the thread's interrupt status again when it returns).
+- `getNow(valueIfAbsent)` never waits: the fallback while incomplete, otherwise what `join` would return or throw.
+- `resultNow()` and `exceptionNow()` (Java 19, declared on `Future`) never wait and throw `IllegalStateException` when the future is not in the matching state; `state()` returns `RUNNING`, `SUCCESS`, `FAILED` or `CANCELLED` [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java).
+
+In the lab, a `supplyAsync` whose supplier throws `IllegalStateException("catalog down")` makes `join()` throw exactly a `CompletionException` and `get()` exactly an `ExecutionException`, both with that same exception instance as the cause; the same holds after `completeExceptionally`, where `exceptionNow()` returns the original exception; `get(50, MILLISECONDS)` on an incomplete future throws `TimeoutException` and leaves the future incomplete [Lab: JoinVsGetTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/JoinVsGetTest.java). How a failure travels through the stages before anybody reads it is [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation).
+
+**Exposing a future without letting callers complete it.** Every `CompletionStage` method of `CompletableFuture` returns a `CompletableFuture`, so a caller who receives one can call `complete` on it and answer on your behalf. Two Java 9 methods prevent that [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java):
+- `copy()` returns a new future that follows this one, "equivalent to `thenApply(x -> x)`": completing the copy does not touch the original. In the lab, a copy completed with `"forged"` keeps that value while the original and another copy see `"real"`; a copy of a failed original fails with a `CompletionException` around the original's exception [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java).
+- `minimalCompletionStage()` returns an instance of the private `MinimalStage` subclass, whose `complete`, `completeExceptionally`, `cancel`, `obtrude…`, `get`, `join`, `getNow`, `isDone` and the other non-`CompletionStage` methods all throw `UnsupportedOperationException`. Its `toCompletableFuture()` returns a *new*, ordinary future that follows the stage. In the lab, casting the stage back to `CompletableFuture` and calling `complete` or `join` throws that exception; the caller's converted copy can be completed with `1`, and a later conversion still sees the real quote, 12,050 [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java).
+
+The declared return type is the API decision: return `CompletionStage<T>` from a library or service method, and callers can compose but not wait or complete without converting first; return `CompletableFuture<T>` when the callers are your own code and need `join` or `allOf`. `java.net.http.HttpClient.sendAsync` returns a `CompletableFuture<HttpResponse<T>>` ([07 §8](07-java-modern-language-features.md#8-httpclient-and-the-library-changes-worth-knowing) and [Q07.19](07-java-modern-language-features.md#q07-19)), so everything here composes its responses directly.
+
 ### Code
+
+The lab's product page service is the problem statement in code. The approach:
+1. Wrap each blocking client call in `supplyAsync` on an executor the caller passes in, so the call runs on that pool and the method returns a future at once.
+2. Start the calls that need nothing (catalog, reviews) immediately.
+3. Chain the call that needs the catalog's answer with `thenCompose`, because its function starts another asynchronous call and so returns a stage.
+4. Combine the answers with `thenCombine` as they arrive, and return the final future without waiting.
+5. For many pages, start every `load` first and gather the results with `allOf`.
+
+```java
+package dev.interview.concurrency.m13.s08;
+
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.function.Supplier;
+
+// Builds a product page from three downstream services (M13 §8). loadSequentially waits for each call in turn, so
+// its latency is the sum of the three. load starts the catalog and review calls at once, starts the price call as
+// soon as the catalog answer gives the sku (thenCompose: the next step is itself an asynchronous call), and
+// combines the three answers when all have arrived. Every blocking call runs on the executor the caller provides,
+// never on the common pool.
+public final class ProductPageService {
+
+    private final CatalogClient catalog;
+    private final PricingClient pricing;
+    private final ReviewClient reviews;
+    private final Executor executor;
+
+    public ProductPageService(CatalogClient catalog, PricingClient pricing, ReviewClient reviews, Executor executor) {
+        this.catalog = Objects.requireNonNull(catalog);
+        this.pricing = Objects.requireNonNull(pricing);
+        this.reviews = Objects.requireNonNull(reviews);
+        this.executor = Objects.requireNonNull(executor);
+    }
+
+    public ProductPage loadSequentially(String id) {
+        Product product = catalog.product(id);
+        Price price = pricing.price(product.sku());
+        Rating rating = reviews.rating(id);
+        return new ProductPage(product, price, rating);
+    }
+
+    public CompletableFuture<ProductPage> load(String id) {
+        CompletableFuture<Product> product = call(() -> catalog.product(id));
+        CompletableFuture<Rating> rating = call(() -> reviews.rating(id));
+        CompletableFuture<Price> price = product.thenCompose(p -> call(() -> pricing.price(p.sku())));
+        return product.thenCombine(price, PricedProduct::new)
+                .thenCombine(rating, (priced, r) -> new ProductPage(priced.product(), priced.price(), r));
+    }
+
+    public CompletableFuture<List<ProductPage>> loadAll(List<String> ids) {
+        return Futures.allAsList(ids.stream().map(this::load).toList());
+    }
+
+    private <T> CompletableFuture<T> call(Supplier<T> blockingCall) {
+        return CompletableFuture.supplyAsync(blockingCall, executor);
+    }
+
+    private record PricedProduct(Product product, Price price) {}
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s08/ProductPageService.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s08/ProductPageService.java)</sub>
+
+The three clients are one-method interfaces (`CatalogClient`, `PricingClient`, `ReviewClient`) and the answers are records (`Product`, `Price`, `Rating`, `ProductPage`) in the same package. In the lab, `loadSequentially` makes the catalog, pricing and review calls in that order on the caller's thread; `load` has the catalog and review calls in flight at the same moment (each fake counts down a shared `CountDownLatch(2)` and waits for it, so neither could return if they ran one after the other), runs all three calls on `page-` pool threads, and calls pricing only after the catalog answered, in 20 of 20 repetitions; a pricing failure fails the page with a `CompletionException` holding the pricing exception; `loadAll("p3", "p1", "p2")` returns the pages in that order [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ProductPageServiceTest.java). The private `PricedProduct` record carries the first combine's two values to the second, instead of a `join()` inside a lambda.
+
+`allAsList` is the gathering helper. The approach: build `allOf` from the list, then, in a stage that runs only after every input has completed, read each input with `join()`, which returns immediately at that point.
+
+```java
+package dev.interview.concurrency.m13.s08;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+// Turns a list of futures into a future of a list (M13 §8). allOf completes when every input has completed and
+// carries no results (its value is null), so the results are read from the inputs afterwards: by then each join()
+// returns at once. If any input fails, the returned future fails too, but only after all inputs have completed.
+public final class Futures {
+
+    private Futures() {}
+
+    public static <T> CompletableFuture<List<T>> allAsList(List<CompletableFuture<T>> futures) {
+        CompletableFuture<?>[] inputs = futures.toArray(CompletableFuture<?>[]::new);
+        return CompletableFuture.allOf(inputs)
+                .thenApply(
+                        allDone -> futures.stream().map(CompletableFuture::join).toList());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s08/Futures.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s08/Futures.java)</sub>
+
+Concurrency is proved without a clock. Each fake call counts down a latch sized to the number of calls and waits for it to reach zero; a call can return `true` only if all the others were in flight at the same time:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java
+private static Supplier<Boolean> fakeCall(CountDownLatch allInFlight, Duration patience) {
+    return () -> {
+        allInFlight.countDown();
+        try {
+            return allInFlight.await(patience.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    };
+}
+
+@RepeatedTest(20)
+@DisplayName("M13 §8 · three independent calls started before joining run concurrently")
+void startAllThenJoin() throws InterruptedException {
+    ExecutorService pool = Executors.newFixedThreadPool(3);
+    try {
+        CountDownLatch allInFlight = new CountDownLatch(3);
+        List<CompletableFuture<Boolean>> calls = List.of(
+                CompletableFuture.supplyAsync(fakeCall(allInFlight, BOUND), pool),
+                CompletableFuture.supplyAsync(fakeCall(allInFlight, BOUND), pool),
+                CompletableFuture.supplyAsync(fakeCall(allInFlight, BOUND), pool));
+
+        List<Boolean> sawTheOthers = Futures.allAsList(calls).join();
+
+        assertThat(sawTheOthers).containsExactly(true, true, true);
+    } finally {
+        Pools.shutdownAndAwait(pool);
+    }
+}
+```
+
+The twin test, `joinEachInTurn`, starts a call, joins it, then starts the next, with a latch of 2 and 200 ms of patience: the first call always gives up and returns `false` because the second has not started, even though the pool has three threads. Starting everything before the first `join` is what makes the calls concurrent, not the pool [Lab: FanOutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java).
+
+The callback bridge is the other way to create a future. The approach: create an incomplete future, complete it from the two callbacks, and return a minimal stage so the caller cannot complete it.
+
+```java
+package dev.interview.concurrency.m13.s08;
+
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+
+// Adapts the callback API to a CompletionStage (M13 §8). The future is created incomplete, the callbacks complete it
+// with the value or the error, and the caller gets a minimal stage: it can attach stages and convert it with
+// toCompletableFuture(), but it cannot complete the adapter's future itself.
+public final class AsyncQuotes {
+
+    private final QuoteCallbackApi api;
+
+    public AsyncQuotes(QuoteCallbackApi api) {
+        this.api = Objects.requireNonNull(api);
+    }
+
+    public CompletionStage<Long> quote(String symbol) {
+        CompletableFuture<Long> result = new CompletableFuture<>();
+        api.requestQuote(symbol, new QuoteCallbackApi.Callback() {
+            @Override
+            public void onQuote(long cents) {
+                result.complete(cents);
+            }
+
+            @Override
+            public void onError(Throwable error) {
+                result.completeExceptionally(error);
+            }
+        });
+        return result.minimalCompletionStage();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s08/AsyncQuotes.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s08/AsyncQuotes.java)</sub>
+
+In the lab, the stage completes with 12,050 when the API calls `onQuote(12_050)`, and fails with a `CompletionException` whose cause has the message `market closed` when it calls `onError` [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java). A callback that is never called leaves the future incomplete forever, which is why every bridge needs a timeout at the caller ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)).
+
 ### Failure modes and operations
+
+- **Nested futures from `thenApply`.** A function that returns a future, passed to `thenApply`, gives `CompletableFuture<CompletableFuture<T>>`; code that joins the outer future gets the inner future back, and if the result is then dropped, the inner call's outcome (including its failure) is never observed [Lab: CompositionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/CompositionTest.java). The compiler shows the type, so the fix is to read it: a function returning a stage goes to `thenCompose`.
+- **A `join()` inside a stage.** `allOf(a, b).thenApply(v -> a.join() + b.join())` is safe, because both are complete when the stage runs. A `join()` or `get()` on a future that is *not* complete, inside a stage or a task, blocks a pool thread until another task finishes: on a bounded pool that is the thread-starvation deadlock of [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules), and on the common pool it makes the pool add compensating threads ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool)). Observability: pool threads parked in `CompletableFuture$Signaller.block` in a thread dump ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). Fix: compose (`thenCompose`, `thenCombine`, `allOf`) and keep the only blocking `join` at the outer edge, or return the future to the caller so the chain continues there.
+- **`allOf` waits for the slowest input, even after a failure.** One downstream fails in 10 ms and another hangs for 30 s: the combined future fails after 30 s, not 10 ms, because `allOf` does not fail fast [Lab: AllOfAnyOfTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/AllOfAnyOfTest.java). Under load the fan-out holds every request for its slowest call, and the latency of the slowest downstream becomes the latency of the page. Bound each input with a timeout ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)); if failing fast matters, complete a result future exceptionally from each input's failure, and give the whole fan-out a deadline.
+- **Fan-out moves the limit to the executor.** Concurrent calls cut a page's latency to roughly its slowest path, but a page being built now holds up to three pool threads at the same moment instead of one request thread, and as faster pages let more requests through, every downstream sees more concurrent calls. The executor passed to `supplyAsync` is the bound: size it with [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure) and give it a bounded queue ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). When it is full, `supplyAsync` itself throws `RejectedExecutionException` to the caller, because it calls `executor.execute` before returning [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java); in the lab, a one-thread pool with a `SynchronousQueue` and its thread busy rejects the second `supplyAsync` that way [Lab: FanOutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java). Code that builds a chain must therefore handle a rejection at the call, not only a failed future. Observability: the pool's active count and queue size, and per-downstream concurrency next to latency. Per-call timeouts, bulkheads and hedging across services are [42](42-resilience-patterns.md).
+- **A chain nobody observes.** A future whose result is never read, and that has no terminal stage handling failure, loses its failure silently: nothing logs it ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) has the handlers).
+- **A bridged future that is never completed.** A callback that never fires (a dropped message, a listener registered too late) leaves a future incomplete; every `join` on it blocks forever and every stage attached to it stays on its stack, holding references. Observability: `getNumberOfDependents()` growing on long-lived futures, and request threads parked in `join` with no time limit. Fix: complete every bridged future on every path, and put a deadline on it ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)).
+- **Callers completing your future.** A `CompletableFuture` returned from a shared component can be completed by any caller, and the first completion wins for everybody, including the component's own `complete` later [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java). Return `CompletionStage`, `copy()` or `minimalCompletionStage()` from shared code.
+
+> [!NOTE]
+> **Version notes.** Java 8: `CompletableFuture`, `CompletionStage` and `CompletionException` (`@since 1.8`) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). · Java 9 (JEP 266, "More Concurrency Updates": "enhancements to the CompletableFuture API"): `orTimeout`, `completeOnTimeout` and `delayedExecutor` ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)), `copy`, `minimalCompletionStage`, `completedStage`, `failedFuture`, `failedStage`, `completeAsync`, `newIncompleteFuture` and `defaultExecutor` for subclasses (each `@since 9`) [Final since Java 9, JEP 266] [Doc: JEP 266](https://openjdk.org/jeps/266). · Java 12: `exceptionallyAsync`, `exceptionallyCompose` and `exceptionallyComposeAsync`, declared on `CompletionStage` (`@since 12`; [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)) [Src: JDK 25, java.util.concurrent.CompletionStage](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletionStage.java). · Java 19: `Future.state()`, `resultNow()` and `exceptionNow()`, overridden in `CompletableFuture` (`@since 19`) [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java). · Java 25 (default): the default async executor is `ForkJoinPool.asyncCommonPool()` ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool) Version notes, [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)). Code written for Java 8 often has hand-written `failedFuture` helpers (`new CompletableFuture<>()` plus `completeExceptionally`) and no way to restrict callers; both can go once the baseline is 9 or later.
+
 ### Best practices and anti-patterns
+
+- **Start every independent call before the first `join`**, because concurrency comes from having the calls in flight together; joining each call before starting the next is sequential code on more threads ([Lab: FanOutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java)).
+- **Pass an executor to `supplyAsync` and `runAsync` when the work blocks**, because the default is the JVM-wide common pool, sized for CPU work ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool), [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)); give the executor to the class through its constructor, as `ProductPageService` does, so tests can pass their own.
+- **Use `thenCompose` when the next step is asynchronous and `thenApply` when it is a plain computation**, because `thenApply` with a stage-returning function nests the futures and loses the inner outcome.
+- **Combine with `thenCombine` and `allOf` instead of `join` inside stages**, because a stage that blocks on an incomplete future holds a pool thread and can starve the pool ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)).
+- **Read `allOf`'s results from its inputs, or through a helper like `allAsList`**, because `allOf` returns `CompletableFuture<Void>`; the helper keeps the input order and the types.
+- **Return `CompletionStage` from APIs others call** (or `copy()`, or `minimalCompletionStage()`), because a returned `CompletableFuture` can be completed by any caller and the first completion wins for all.
+- **Complete a bridged future on every path, including errors and timeouts**, because an incomplete future blocks every `join` on it forever and keeps its dependents in memory.
+- **Keep the blocking `join` at the edge** (the controller, `main`, the test), because the point of the chain is that nothing inside it waits.
+- **Anti-pattern: `CompletableFuture.supplyAsync(() -> call()).get()` right after creating it**, because it is a synchronous call that also occupies a pool thread.
+- **Anti-pattern: `obtrudeValue` to "fix" a result**, because stages that already ran keep the old value ([Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java)).
+- **Security:** a fan-out that runs on another pool does not carry the caller's thread-bound context (the authenticated user, the tenant, the MDC request ID) unless it is propagated explicitly, because that context lives in `ThreadLocal`s of the request thread; an authorization check inside a stage sees the pool thread's state ([§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces), [11 §11](11-concurrency-threads-and-jmm.md#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)). Pass the identity into the call as an argument instead of reading it from the thread.
+
 ### Misconceptions and traps
+
+- **"A `CompletableFuture` runs the task."** Correction: it is a result holder; `supplyAsync` and `runAsync` submit a task that completes it, and `new CompletableFuture<>()` runs nothing until somebody calls `complete` [Lab: ManualCompletionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ManualCompletionTest.java). Why it exists: most examples start with `supplyAsync`, so the class and the factory method blur together.
+- **"`allOf` returns the results."** Correction: it returns `CompletableFuture<Void>`, whose `join()` is `null`; the results are read from the inputs [Lab: AllOfAnyOfTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/AllOfAnyOfTest.java). Why it exists: `Promise.all` in JavaScript and similar helpers in other libraries do return the results, and Java's varargs of mixed types cannot.
+- **"`allOf` fails as soon as one input fails."** Correction: it waits for every input, then fails with a failed input's exception as the cause (if several failed, "may correspond to either") [Lab: AllOfAnyOfTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/AllOfAnyOfTest.java) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). Why it exists: "the result fails if any input fails" is true, and the Javadoc does not say *when*.
+- **"`anyOf` returns the first success."** Correction: it completes with the first *completion*, which may be a failure [Lab: AllOfAnyOfTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/AllOfAnyOfTest.java). Why it exists: it is used for "ask two replicas, take the fastest", where both usually succeed.
+- **"`thenApply` runs asynchronously."** Correction: it runs on the thread that completes the source, or on the caller if the source is already complete; only the `…Async` variants hand the action to an executor ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) proves both cases) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). Why it exists: the stage is declared before the value exists, so it looks deferred to another thread.
+- **"`thenApply` and `thenCompose` are interchangeable."** Correction: they are `map` and `flatMap`; given a function that returns a stage, `thenApply` nests it [Lab: CompositionTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/CompositionTest.java). Why it exists: with a function returning a plain value they behave the same, and the nested type is easy to miss behind `var`.
+- **"`join` and `get` are the same, one just avoids the checked exception."** Correction: they also wrap differently (`CompletionException` vs `ExecutionException`, same cause), and only `get` can be interrupted or given a timeout [Lab: JoinVsGetTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/JoinVsGetTest.java). Why it exists: on success they return the same value.
+- **"Passing a pool makes the calls parallel."** Correction: only starting them before waiting does; `supplyAsync(a, pool).join()` then `supplyAsync(b, pool).join()` runs them one at a time on a pool of three [Lab: FanOutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java). Why it exists: "async" in the method name suggests that the concurrency comes from the call itself.
+
+Drilled in [Q13.18](#q13-18), [Q13.19](#q13-19) and [Q13.23](#q13-23); [Exercise 13.2](#ex13-2) builds the bounded fan-out with deadlines, and [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) continues with failures, threads, timeouts and cancellation.
 <!-- /TASK: SEC-M13-08 -->
 
 ## 9. `CompletableFuture`: exceptions, threads, timeouts and cancellation

@@ -3127,11 +3127,11 @@ Appended by PLAN-M13 (S20261228-0601-claudecode-cloud). Plan: [M13](modules/M13.
 - Done by: S20261230-0001-claudecode-cloud (main session)
 
 ### SEC-M13-08 · L · §8 `CompletableFuture`: building and composing asynchronous results
-- Status: `todo` · Deps: SEC-M13-01 (`m13.support.Pools`) · needs: none
+- Status: `done` · Deps: SEC-M13-01 (`m13.support.Pools`) · needs: none
 - Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (region `SEC-M13-08`), lab `m13/s08/**`, `VERSIONS.md` (only to append a "Java concurrency JEPs" row), `SOURCES.md`
 - Inputs: [M13](modules/M13.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §8; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of §7; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources, linked as `jdk-25-ga` GitHub blob URLs; docs.oracle.com and openjdk.org (with `curl`) for the Java 25 Javadoc, JEPs and release notes.
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M13 §2 linked, not re-taught; every named test exists and passes (invariant tests green in 3 of 3 runs before they are kept; no test asserts a duration, a speed ratio or one interleaving); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: 
+- Done by: S20261230-0601-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
 
 ### SEC-M13-09 · L · §9 `CompletableFuture`: exceptions, threads, timeouts and cancellation
 - Status: `todo` · Deps: SEC-M13-01 (`m13.support.Pools`) · needs: none
