@@ -2273,12 +2273,280 @@ Drilled in [Q13.20](#q13-20), [Q13.21](#q13-21), [Q13.22](#q13-22) and [Q13.23](
 ## 10. Spring `@Async` and `@Scheduled`: proxies, Boot's pools and their defaults
 <!-- TASK: SEC-M13-10 -->
 ### The problem it solves
+
+An invoicing service sends a PDF by email after each order, and the email call takes two seconds. A developer adds `@Async` to `sendInvoice` and expects the order endpoint to return at once. In the first test nothing changes: the endpoint still takes two seconds. Two reasons stack up. The application has no `@EnableAsync`, and the call is made from another method of the same class. After both are fixed the endpoint is fast, and the month-end batch brings the next surprise: invoices arrive forty minutes late. The thread dump shows eight `task-` threads, all inside the mail client, and a queue of thirty thousand waiting calls, because Spring Boot's executor never grows past eight threads (ledger rows architect-md-02-30 and architect-md-02-33 describe this pair of failures). The same week, the nightly cache refresh runs two hours late: a 40-minute report job holds the only thread Boot gives to `@Scheduled` methods.
+
+Each surprise has one cause in the machinery this section takes apart: the proxy that turns a method call into a task, the rules that pick the executor, Boot's pool defaults, and the single scheduler thread.
+
 ### Mental model
+
+Think of a bean with `@Async` methods as an office with a receptionist at the door. A call that comes through the door (from another bean, through the reference Spring injected) is not handed to the clerk who owns the method: the receptionist writes it on a ticket, drops it in a tray, and tells the caller "done" (or hands back a claim ticket, a `Future`). One of a fixed number of runners takes tickets from the tray and carries out the work. A call made inside the office, from one of the bean's own methods to another, never passes the receptionist: the clerk does it on the spot, on the caller's thread. With Boot's defaults there are eight runners and the tray has no bottom, so under load the tray fills and the runners never multiply.
+
+`@Scheduled` is an alarm clock with one assistant. Each alarm hands a job to the same assistant, who finishes it before starting the next one; a long job makes every other alarm wait.
+
+```mermaid
+sequenceDiagram
+    participant C as caller (request thread)
+    participant P as proxy
+    participant I as AsyncExecutionInterceptor
+    participant E as executor (task-1..8)
+    participant T as target bean
+    C->>P: reports.render("daily")
+    P->>I: invoke(method call)
+    I->>E: submit(callable)
+    I-->>C: CompletableFuture (returns at once)
+    E->>T: render("daily") on task-N
+    T-->>E: completedFuture(value)
+    E-->>C: proxy's future completes with the value
+    Note over T: self-invocation: this.render(...) inside T<br/>never reaches P and runs on the caller's thread
+```
+
+What to notice: the caller gets the proxy's future, not the one the method returns, and the only path to the executor goes through the proxy.
+
 ### How it actually works
+
+**Turning it on.** Nothing is asynchronous until a configuration class carries `@EnableAsync`. It imports `ProxyAsyncConfiguration` (in the default `proxy` mode), which registers an `AsyncAnnotationBeanPostProcessor`; for every bean that has `@Async` on a method or on its class, that post-processor returns a proxy whose advice is an `AnnotationAsyncExecutionInterceptor` [Src: spring-context 7.0.10, EnableAsync](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/EnableAsync.java) [Src: spring-context 7.0.10, ProxyAsyncConfiguration](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/ProxyAsyncConfiguration.java). Spring Boot auto-configures an executor but never adds `@EnableAsync`: in the lab, the same bean without it is not a proxy and its `@Async` method runs on the calling thread; with it, the bean is a proxy and the method runs on a `task-` thread [Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java). A proxy (an object Spring puts in front of the bean so that calls through it can be intercepted) is the subject of [16](16-spring-aop-and-proxies.md); with `@EnableAsync`'s default `proxyTargetClass = false`, Spring proxies the bean's interfaces when it has any and generates a subclass of the bean otherwise [Src: spring-aop 7.0.10, AbstractAdvisingBeanPostProcessor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/framework/AbstractAdvisingBeanPostProcessor.java) [Src: spring-aop 7.0.10, ProxyProcessorSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/framework/ProxyProcessorSupport.java). Only calls through the proxy are intercepted, which the reference documentation states for the default mode [Doc: Spring Framework 7.0.10 reference, Task Execution and Scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html). In the lab, with a class-based proxy, a call from one method of the bean to its own `@Async` method runs on the caller, the same method called through the proxy runs on a `task-` thread, a package-private `@Async` method called through the proxy from the same package is asynchronous, and a private one runs on the caller because a subclass cannot override it [Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java).
+
+**What the interceptor does per call.** `AsyncExecutionInterceptor.invoke` finds the executor for the method (cached per method after the first call), wraps the real call in a `Callable` (run the target method; if it returned a `Future`, wait on it for the value; on any exception call `handleError`), and hands the `Callable` to `doSubmit`, which picks the submission by the method's declared return type: `CompletableFuture` → `submitCompletable`, any other `Future` → `submit`, `void` → `submit` and return `null`, anything else → `IllegalArgumentException("Invalid return type for async method (only Future and void supported): …")` [Src: spring-aop 7.0.10, AsyncExecutionInterceptor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionInterceptor.java) [Src: spring-aop 7.0.10, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java). That last branch throws before anything is submitted: in the lab, an `@Async` method declared to return `String` fails at the call and its body never runs [Lab: AsyncReturnTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReturnTypesTest.java). The method's own return value is a temporary handle: it returns `CompletableFuture.completedFuture(value)` on the executor thread, and the caller holds the future the proxy created, which completes with that value [Src: spring-context 7.0.10, Async](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/Async.java).
+
+**Where exceptions go.** `handleError` decides by return type. For a `Future`-returning method it rethrows inside the `Callable`, so the proxy's future completes exceptionally: in the lab, `join()` throws a `CompletionException` whose cause is the method's `IllegalStateException` [Lab: AsyncReturnTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReturnTypesTest.java). For a `void` method there is no caller left to tell, so the exception goes to the `AsyncUncaughtExceptionHandler`; the default, `SimpleAsyncUncaughtExceptionHandler`, logs it at error level ("Unexpected exception occurred invoking async method") and nothing else happens [Src: spring-aop 7.0.10, SimpleAsyncUncaughtExceptionHandler](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/SimpleAsyncUncaughtExceptionHandler.java). In the lab, an `AsyncConfigurer` bean that only supplies a handler receives the method name and the exception, on the `task-` thread [Lab: AsyncExceptionsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncExceptionsTest.java).
+
+**Which executor runs the call.** `determineAsyncExecutor` tries, in order: the qualifier in `@Async("name")`, resolved to an `Executor` bean by qualifier or bean name; otherwise the default executor, which is the one an `AsyncConfigurer` bean returns (only one `AsyncConfigurer` may exist), else the unique `TaskExecutor` bean, else an `Executor` bean named `taskExecutor`; and when all of those fail, the interceptor creates a `SimpleAsyncTaskExecutor`, which starts a new thread per call [Src: spring-aop 7.0.10, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java) [Src: spring-context 7.0.10, AbstractAsyncConfiguration](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/AbstractAsyncConfiguration.java). Boot adds two rules on top. When no `Executor` bean exists (or `spring.task.execution.mode=force`), it creates `applicationTaskExecutor` and registers an `AsyncConfigurer` that returns it; if you declare your own `AsyncConfigurer`, Boot wraps it, so a configurer that only supplies an exception handler still gets Boot's executor [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java). When you declare any `Executor` bean, Boot backs off completely and Spring's own lookup applies [Doc: Spring Boot 4.1.2 reference, Task Execution and Scheduling](https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html). The lab shows the four outcomes: `@Async("mailExecutor")` runs on a `mail-` thread; with two executor beans of your own Boot defines no `applicationTaskExecutor`; a plain `@Async` in that context, where neither bean is named `taskExecutor`, runs on a `SimpleAsyncTaskExecutor-` thread (a new thread per call, with only an info-level log line to say so); with `mode=force` the plain `@Async` goes back to a `task-` thread [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java) [Lab: AsyncExceptionsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncExceptionsTest.java).
+
+**Boot's executor and why it stays at eight threads.** On platform threads, `applicationTaskExecutor` is a `ThreadPoolTaskExecutor` built from `spring.task.execution.*`, whose defaults are: `pool.core-size` 8, `pool.max-size` `Integer.MAX_VALUE`, `pool.queue-capacity` `Integer.MAX_VALUE`, `pool.allow-core-thread-timeout` `true`, `pool.keep-alive` 60 s, `thread-name-prefix` `task-`, `shutdown.await-termination` `false`, `mode` `auto` [Src: spring-boot-autoconfigure 4.1.2, TaskExecutionProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutionProperties.java) [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). A positive queue capacity becomes a `LinkedBlockingQueue` of that capacity, zero a `SynchronousQueue` [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). The JDK pool underneath adds a thread beyond the core only when the queue refuses a task ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)), and a queue of `Integer.MAX_VALUE` never refuses, so the maximum is never reached: in the lab, 50 blocked calls leave 8 threads and 42 queued tasks. With `core-size=2`, `max-size=3` and `queue-capacity=2`, five calls fill two threads, the queue and a third thread, and the sixth call throws `TaskRejectedException` (a `RejectedExecutionException` subclass) from the proxy call itself, because the JDK pool's `AbortPolicy` rejection is translated by `ThreadPoolTaskExecutor` [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java) [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). With `spring.threads.virtual.enabled=true`, Boot builds a `SimpleAsyncTaskExecutor` on virtual threads instead: no pool and no queue, one new virtual thread per call (named `task-N` in the lab), limited only by `spring.task.execution.simple.concurrency-limit` if you set it [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java) [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java); virtual threads themselves are [14](14-concurrency-virtual-threads.md).
+
+**`ThreadPoolTaskExecutor` around `ThreadPoolExecutor`.** Spring's class is a bean-friendly wrapper: it creates the JDK `ThreadPoolExecutor` when the bean is initialized, applies a `TaskDecorator` to every task ([§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)), translates rejections into `TaskRejectedException`, exposes `getPoolSize()`, `getActiveCount()` and `getQueueSize()` (and the JDK pool itself through `getThreadPoolExecutor()`), and shuts the pool down when the context closes [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). By default that shutdown does not wait: it calls `shutdownNow()`, which interrupts running tasks and cancels queued ones; Boot's `spring.task.execution.shutdown.await-termination=true` switches it to `shutdown()` plus a wait of `shutdown.await-termination-period` [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) [Src: spring-boot 4.1.2, ThreadPoolTaskExecutorBuilder](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot/src/main/java/org/springframework/boot/task/ThreadPoolTaskExecutorBuilder.java). The JDK semantics of the two calls are [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future).
+
+**`@Scheduled`.** `@EnableScheduling` registers a `ScheduledAnnotationBeanPostProcessor`, which turns each `@Scheduled` method of a bean into a task for a `TaskScheduler`: `fixedRate` and `fixedDelay` (milliseconds unless `timeUnit` says otherwise, with an optional `initialDelay`) map to `scheduleAtFixedRate` and `scheduleWithFixedDelay`, a `cron` expression (resolved in the time zone of the `zone` attribute) to a trigger that computes the next run after each run; scheduled methods take no arguments and return `void` (reactive return types aside) [Doc: Spring Framework 7.0.10 reference, Task Execution and Scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html). On a `ThreadPoolTaskScheduler`, the fixed forms go straight to the JDK `ScheduledThreadPoolExecutor`, and a cron trigger to Spring's `ReschedulingRunnable`, which schedules the next run only when the current one has ended [Src: spring-context 7.0.10, ThreadPoolTaskScheduler](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskScheduler.java). The JDK rule of [§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer) therefore holds: one trigger never runs its method twice at once. In the lab, a `fixedRate = 10` job whose first run lasts far longer than 10 ms never had two runs in flight, even with two scheduler threads [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). Several `@Scheduled` annotations on one method are separate triggers and may overlap [Doc: Spring Framework 7.0.10 reference, Task Execution and Scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html). The scheduler is found like the executor: a unique `TaskScheduler` bean, else one named `taskScheduler`, else a `ScheduledExecutorService` bean, else a local `Executors.newSingleThreadScheduledExecutor()` [Src: spring-context 7.0.10, TaskSchedulerRouter](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/config/TaskSchedulerRouter.java). When scheduling is enabled and you defined no `TaskScheduler` or `ScheduledExecutorService`, Boot supplies `taskScheduler`, a `ThreadPoolTaskScheduler` with `spring.task.scheduling.pool.size` 1 and prefix `scheduling-` (a `SimpleAsyncTaskScheduler` on virtual threads when they are enabled) [Src: spring-boot-autoconfigure 4.1.2, TaskSchedulingProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingProperties.java) [Src: spring-boot-autoconfigure 4.1.2, DefaultTaskSchedulerConfiguration](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/DefaultTaskSchedulerConfiguration.java). So with or without Boot, every `@Scheduled` method in the application shares one thread unless you configure more.
+
+**Exceptions in scheduled methods.** Spring wraps each periodic task in a `DelegatingErrorHandlingRunnable` whose default handler for repeating tasks logs the exception at error level and suppresses it, so the next run still happens [Src: spring-context 7.0.10, TaskUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/TaskUtils.java). In the lab, a job that throws on its first run keeps running [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). This is the opposite of a bare `ScheduledExecutorService`, where one exception ends the periodic task silently ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer), [Q06.13](06-java-exceptions-strings-io.md#q06-13)).
+
 ### Code
+
+**A bean with every return type.** Approach: one bean whose `@Async` methods cover the supported return types and one that is refused, so each test asks one question about the proxy.
+
+1. `refresh` returns `void`: the caller gets nothing back, and a failure would go to the uncaught-exception handler.
+2. `render` returns `CompletableFuture<String>`: the body wraps its value in `completedFuture`, and the caller receives the proxy's future.
+3. `renderBroken` and `purge` throw, to show where each kind of failure goes.
+4. `title` returns `String`, which the interceptor refuses; `titleCalls` proves the body never ran.
+
+```java
+package dev.interview.concurrency.m13.s10;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.scheduling.annotation.Async;
+
+// The @Async return types Spring supports (void, Future, CompletableFuture) and one it refuses (String).
+public class AsyncReports {
+
+    private final ThreadLog log;
+    private final AtomicInteger titleCalls = new AtomicInteger();
+
+    public AsyncReports(ThreadLog log) {
+        this.log = log;
+    }
+
+    @Async
+    public void refresh(String reportId) {
+        log.record();
+    }
+
+    @Async
+    public CompletableFuture<String> render(String reportId) {
+        log.record();
+        return CompletableFuture.completedFuture(
+                reportId + " rendered on " + Thread.currentThread().getName());
+    }
+
+    @Async
+    public CompletableFuture<String> renderBroken(String reportId) {
+        throw new IllegalStateException("template missing for " + reportId);
+    }
+
+    @Async
+    public void purge(String reportId) {
+        throw new IllegalStateException("purge failed for " + reportId);
+    }
+
+    @Async
+    public String title(String reportId) {
+        titleCalls.incrementAndGet();
+        return "Title of " + reportId;
+    }
+
+    public int titleCalls() {
+        return titleCalls.get();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReports.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReports.java)</sub>
+
+In the lab, `render` completes with a value that names a `task-` thread, `renderBroken`'s future fails with the `IllegalStateException` as its cause, and `title` throws `IllegalArgumentException` at the call with `titleCalls()` still 0 [Lab: AsyncReturnTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReturnTypesTest.java).
+
+**Proving that Boot's executor does not grow.** Approach: fill the executor with calls that block on a latch, then read its counts while nothing can move.
+
+1. Start a context with Boot's `TaskExecutionAutoConfiguration` and `@EnableAsync` (the runner's `boot` field).
+2. Make 50 calls to an `@Async` method that waits on a closed latch.
+3. Read `getPoolSize()` and `getQueueSize()`: every count is fixed because no task can finish.
+4. Open the latch in `finally`, so the context can close.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java
+    @Test
+    @DisplayName("M13 §10 · Boot's executor stays at 8 threads while its queue grows")
+    void neverGrowsPastTheCore() {
+        boot.withBean(BlockingReports.class).run(context -> {
+            BlockingReports reports = context.getBean(BlockingReports.class);
+            ThreadPoolTaskExecutor executor = context.getBean("applicationTaskExecutor", ThreadPoolTaskExecutor.class);
+            CountDownLatch gate = new CountDownLatch(1);
+            try {
+                for (int i = 0; i < 50; i++) {
+                    reports.export(gate);
+                }
+
+                assertThat(executor.getPoolSize()).isEqualTo(8);
+                assertThat(executor.getQueueSize()).isEqualTo(42);
+            } finally {
+                gate.countDown();
+            }
+        });
+    }
+```
+
+The bounded configuration a production service should start from is a few properties; the lab binds the first three and the scheduler size through `ApplicationContextRunner` [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java) [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java), and the shutdown names come from Boot's properties classes [Src: spring-boot-autoconfigure 4.1.2, TaskExecutionProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutionProperties.java) [Src: spring-boot-autoconfigure 4.1.2, TaskSchedulingProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingProperties.java):
+
+```properties
+# Partial: application.properties fragment; the values are an example, not a sizing rule (§5)
+spring.task.execution.pool.core-size=16
+spring.task.execution.pool.max-size=32
+spring.task.execution.pool.queue-capacity=500
+spring.task.execution.shutdown.await-termination=true
+spring.task.execution.shutdown.await-termination-period=30s
+spring.task.scheduling.pool.size=4
+spring.task.scheduling.shutdown.await-termination=true
+spring.task.scheduling.shutdown.await-termination-period=30s
+```
+
+With a bounded queue the order of §3 applies: 16 threads, then 500 queued calls, then up to 32 threads, then `TaskRejectedException` at the caller, which the caller must handle (shed, retry later, or return `503`; [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). Sizing the numbers is [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure).
+
+**Two jobs on one scheduler thread.** Approach: two `@Scheduled` methods on one bean, where the report's first run is held by a gate, and the test checks that the refresh job is due but has not run.
+
+1. `buildReport` (fixed delay 50 ms) records its thread and blocks on the gate during its first run.
+2. `refreshCache` (initial delay 20 ms, fixed delay 20 ms) only counts its runs.
+3. The test waits until the report has started, then until the refresh task is overdue (`ScheduledTask.nextExecution()` returns `null` once its delay has passed), and asserts that the refresh count is still 0 and that the report ran on `scheduling-1`.
+4. After the gate opens, the refresh runs.
+
+```java
+package dev.interview.concurrency.m13.s10;
+
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.scheduling.annotation.Scheduled;
+
+// Two independent jobs on whatever scheduler Boot provides: a report whose first run is long, and a cache refresh.
+public class NightlyJobs {
+
+    private final JobGate gate;
+    private final ThreadLog reportThreads;
+    private final AtomicInteger refreshes = new AtomicInteger();
+
+    public NightlyJobs(JobGate gate, ThreadLog reportThreads) {
+        this.gate = gate;
+        this.reportThreads = reportThreads;
+    }
+
+    @Scheduled(fixedDelay = 50)
+    public void buildReport() throws InterruptedException {
+        reportThreads.record();
+        gate.holdFirstRun();
+    }
+
+    @Scheduled(initialDelay = 20, fixedDelay = 20)
+    public void refreshCache() {
+        refreshes.incrementAndGet();
+    }
+
+    public int refreshes() {
+        return refreshes.get();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/NightlyJobs.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/NightlyJobs.java)</sub>
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java
+    @RepeatedTest(3)
+    @DisplayName("M13 §10 · Boot's scheduler has one scheduling- thread, so a blocked @Scheduled job delays another")
+    void blockedJobDelaysTheOther() {
+        boot.withBean(ThreadLog.class).withBean(NightlyJobs.class).run(context -> {
+            JobGate gate = context.getBean(JobGate.class);
+            NightlyJobs jobs = context.getBean(NightlyJobs.class);
+            try {
+                assertThat(gate.awaitStarted(BOUND)).isTrue();
+                ScheduledTask refresh =
+                        taskNamed(context.getBean(ScheduledAnnotationBeanPostProcessor.class), "refreshCache");
+
+                await().atMost(BOUND).until(() -> refresh.nextExecution() == null);
+
+                assertThat(context.getBean(ThreadLog.class).threads()).containsExactly("scheduling-1");
+                assertThat(jobs.refreshes()).isZero();
+            } finally {
+                gate.open();
+            }
+            await().atMost(BOUND).until(() -> jobs.refreshes() > 0);
+        });
+    }
+```
+
+With `spring.task.scheduling.pool.size=2` the same pair behaves differently: the refresh runs at least three times while the report is still blocked [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java).
+
 ### Failure modes and operations
+
+- **`@Async` that is not asynchronous.** Missing `@EnableAsync`, a call from inside the same bean, a private method, or a bean created with `new` instead of being injected: the method runs on the caller and nothing logs it ([Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java)). Observability: the thread name in the method's log lines (`http-nio-…-exec-…` instead of `task-…`) and request latency that did not change. Fix: call through an injected reference (move the method to another bean), and keep proxy rules in mind ([16](16-spring-aop-and-proxies.md)).
+- **A refused return type.** Since Spring Framework 6.0 an `@Async` method that returns neither `void` nor a `Future` throws `IllegalArgumentException` at every call ([Lab: AsyncReturnTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReturnTypesTest.java)); before 6.0 the call ran and the caller got `null` (Version notes below). Code migrated from Spring Boot 2 can fail at runtime, only on the call path.
+- **The unbounded queue hides overload.** Boot's default pool keeps 8 threads and queues everything else ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java)). Under a slow downstream, latency of async work grows with the queue, memory grows with queued arguments, and a restart loses every queued task, because the default shutdown is `shutdownNow` [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). Observability: the executor's `getQueueSize()` and `getActiveCount()` exported as metrics, with the active count pinned at 8 while the queue grows; the meters to export are those of [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure), and Actuator's side is [21](21-spring-boot-actuator-and-operations.md). Configuration: `spring.task.execution.pool.queue-capacity` and `max-size`, plus a rejection decision at the caller. [Q13.25](#q13-25) drills this incident.
+- **The silent thread-per-call fallback.** Declaring two executor beans for other purposes, none named `taskExecutor` and no `AsyncConfigurer`, makes every plain `@Async` run on a new `SimpleAsyncTaskExecutor` thread ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java)); under load that is one platform thread per call with no limit, the failure of [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) and Q13.11. Observability: threads named `SimpleAsyncTaskExecutor-N` with growing N; the info line "More than one TaskExecutor bean found within the context, and none is named 'taskExecutor'" at the first call [Src: spring-aop 7.0.10, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java). Fix: an `AsyncConfigurer`, a qualifier on every `@Async`, or `spring.task.execution.mode=force`.
+- **One executor for unrelated work.** Every unqualified `@Async` in the application, plus Spring MVC's asynchronous request handling and other integrations, share `applicationTaskExecutor` [Doc: Spring Boot 4.1.2 reference, Task Execution and Scheduling](https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html). A slow dependency on one path fills the queue for all of them ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)). Fix: a named, bounded executor per dependency or workload, selected with `@Async("name")`.
+- **Async work that still blocks.** `@Async` moves a blocking call to another thread; the thread still blocks, the downstream's connection pool is still the limit ([22](22-jdbc-and-connection-pooling.md)), and a caller that calls `.join()` or `.get()` right after the call is synchronous again with an extra hand-off (ledger rows architect-md-02-32, architect-md-02-35, architect-md-02-37). Non-blocking I/O is [19](19-spring-reactive-webflux.md); cheap blocking threads are [14](14-concurrency-virtual-threads.md).
+- **`@Async` inside a transaction.** The async method runs on another thread, outside the caller's transaction, and may read before the caller commits ([17 §3](17-spring-transactions.md#3-transactional-through-the-proxy), [Q17.29](17-spring-transactions.md#q17-29)). Request-scoped beans and thread-bound context do not follow either ([15](15-spring-ioc-and-bean-lifecycle.md), [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)).
+- **`@Scheduled` jobs queue behind each other.** One `scheduling-1` thread runs every job, so a long job delays all the others ([Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java)). Configuration: `spring.task.scheduling.pool.size`, or a job that hands long work to its own executor. Deployment: with several replicas every pod runs every job; coordination (ShedLock and similar) is [21](21-spring-boot-actuator-and-operations.md).
+- **Shutdown cuts work in half.** On redeploy, the default executor and scheduler interrupt what is running and drop what is queued (above). Configuration: `spring.task.execution.shutdown.await-termination=true` with a period shorter than the platform's termination grace period, and jobs that can be resumed.
+
+> [!IMPORTANT]
+> **Production scenario: the nightly jobs ran late because one report took 40 minutes.** *As the interviewer frames it:* "A Boot service has three `@Scheduled` jobs: a cache refresh every 5 minutes, a session purge every 10 minutes, and a nightly report. After a data migration, the report takes 40 minutes instead of 2. For the next 40 minutes every night, customers see stale prices and sessions pile up in the store. Nothing errors. Why, and what do you change?"
+> **Reasoning.** All three jobs run on Boot's default scheduler, a `ThreadPoolTaskScheduler` with one thread [Src: spring-boot-autoconfigure 4.1.2, TaskSchedulingProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingProperties.java). While the report holds `scheduling-1`, the refresh and purge triggers come due and wait in the scheduler's queue; they run late [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java), and a fixed-rate job then runs its missed periods back to back [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java). Evidence: a thread dump with `scheduling-1` inside the report's query ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) and no other `scheduling-` thread; job start-time logs in which the refresh and purge start only after the report's end time; the report's duration graph. Fix: `spring.task.scheduling.pool.size` large enough for the jobs that may overlap, or better, keep the scheduler for triggering and hand the report to its own bounded executor, so a slow job cannot delay a fast one. Prevention: per-job duration and lag metrics (actual start minus planned start) with an alert, and a timeout inside long jobs. If the service runs on several pods, each pod runs each job; that is a separate decision ([21](21-spring-boot-actuator-and-operations.md)).
+
+> [!NOTE]
+> **Version notes.** Spring Framework 5.3 and earlier (Spring Boot 2.x): an `@Async` method with any other return type ran asynchronously and the caller received `null` [Src: spring-aop 5.3.39, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v5.3.39/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java); Spring Framework 6.0 (Spring Boot 3.0) made it an `IllegalArgumentException` [Changed in Spring Framework 6.0: non-`void`, non-`Future` `@Async` methods are refused] [Src: spring-aop 6.0.0, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v6.0.0/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java). · Spring Framework 6.0 deprecated `ListenableFuture` (and `AsyncResult`) in favor of `CompletableFuture`, and 7.0 removed `ListenableFuture` [Removed in Spring Framework 7.0] [Src: spring-core 6.2.10, ListenableFuture](https://github.com/spring-projects/spring-framework/blob/v6.2.10/spring-core/src/main/java/org/springframework/util/concurrent/ListenableFuture.java); `AsyncResult` is still present in 7.0.10, deprecated [Src: spring-context 7.0.10, AsyncResult](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/AsyncResult.java). · Spring Framework 6.1 / Spring Boot 3.2: `SimpleAsyncTaskExecutor.setVirtualThreads` (`@since 6.1`) and `spring.threads.virtual.enabled` [Src: spring-core 7.0.10, SimpleAsyncTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/SimpleAsyncTaskExecutor.java) [Src: spring-boot 4.1.2, Threading](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot/src/main/java/org/springframework/boot/thread/Threading.java). · Spring Boot 2.1: `spring.task.execution.*` and `spring.task.scheduling.*` arrive (`@since 2.1.0`); Boot 2.0 had no task auto-configuration, so `@Async` fell back to Spring's thread-per-call `SimpleAsyncTaskExecutor` [Src: spring-boot-autoconfigure 4.1.2, TaskExecutionProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutionProperties.java) [Src: spring-aop 7.0.10, AsyncExecutionInterceptor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionInterceptor.java). · Spring Boot 3.4 and earlier registered the executor under the names `applicationTaskExecutor` and `taskExecutor` [Src: spring-boot-autoconfigure 3.4.0, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v3.4.0/spring-boot-project/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java); 3.5 added `spring.task.execution.mode` (`@since 3.5.0`) and wires the executor into `@Async` through an `AsyncConfigurer` instead [Added in Spring Boot 3.5] [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java). · Spring Boot 4.x (default): the defaults and property names above.
+
+> [!NOTE]
+> **Framework vs language.** Java gives the machinery: `Executor`, `ThreadPoolExecutor` with its growth rule and rejection policies, `ScheduledThreadPoolExecutor` with its no-overlap rule for one periodic task, `CompletableFuture`, and the happens-before edges of submission ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)–[§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)). No Java language feature or JVM mechanism makes a method call asynchronous. Spring adds everything that makes `@Async` and `@Scheduled` work: the proxy that turns a call into a submitted `Callable` (and that a self-call bypasses), the executor lookup, the return-type rules, the uncaught-exception handler, the scheduler lookup and the log-and-continue error handler for periodic tasks, and `ThreadPoolTaskExecutor` as a lifecycle-managed wrapper. Boot adds only beans and defaults: `applicationTaskExecutor` (8 core threads, unbounded queue), `taskScheduler` (1 thread), the `spring.task.*` properties, and the back-off rules. When something does not run asynchronously, look at Spring (proxy, `@EnableAsync`, the executor chosen); when it runs late, look at the JDK pool underneath (threads, queue) and at Boot's defaults.
+
 ### Best practices and anti-patterns
+
+- **Enable it once, in one configuration class, and check it in a test**, because without `@EnableAsync` (or `@EnableScheduling`) the annotations are ignored silently ([Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java)).
+- **Call `@Async` methods from another bean, through the injected reference**, because a self-call and a private method bypass the proxy.
+- **Return `CompletableFuture<T>` (or `void` with a handler), never another type**, because other types are refused at the call since Spring 6.0, and a `CompletableFuture` carries both the value and the failure back to the caller.
+- **Give every `void` `@Async` method's failures a home**: an `AsyncUncaughtExceptionHandler` that logs with context and counts, because the default only logs and nothing else notices.
+- **Bound Boot's executor** (`queue-capacity`, `max-size`) **and decide what a rejection means at each call site**, because the default unbounded queue turns overload into hidden latency and lost work on restart ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+- **Name an executor per workload and select it with `@Async("name")`**, because one shared executor lets a slow dependency delay unrelated work, and the thread prefix in logs and dumps then tells you which workload is stuck.
+- **When you declare executor beans of your own, also declare which one `@Async` uses** (an `AsyncConfigurer`, a `taskExecutor` name, or `mode=force`), because otherwise an ambiguous lookup falls back to a new thread per call ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java)).
+- **Size the scheduler for the jobs that may overlap, and hand long work to an executor**, because Boot's scheduler has one thread and a long job delays every other job.
+- **Turn on `shutdown.await-termination` with a period inside the deployment's grace period**, because the default shutdown interrupts running tasks and drops queued ones.
+- **Anti-pattern: `@Async` followed by `.join()` in the same request**, because the request thread waits anyway and the hand-off only adds a queue in the middle.
+- **Security:** never put secrets or personal data in the arguments of `@Async` methods whose failures reach the uncaught-exception handler, because the handler receives the arguments (`params`) and a custom handler that logs them writes them to the logs [Src: spring-aop 7.0.10, AsyncUncaughtExceptionHandler](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncUncaughtExceptionHandler.java); log identifiers, not payloads ([44](44-observability-logging-metrics-slos.md)). Also bound the executor that serves user-triggered work, because an unbounded queue fed by an unauthenticated endpoint is a memory-exhaustion vector.
+
 ### Misconceptions and traps
+
+- **"`@Async` makes the code non-blocking."** Correction: it moves the call to another thread, which still blocks on the same I/O and the same connection pool ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java) shows eight threads blocked while 42 calls wait). Why it exists: the caller returns at once, which looks like non-blocking I/O from the outside; reactive code ([19](19-spring-reactive-webflux.md)) is the non-blocking model.
+- **"Boot's executor grows to many threads under load."** Correction: with the default unbounded queue it never exceeds its 8 core threads; the queue grows instead [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). Why it exists: `max-size` defaults to `Integer.MAX_VALUE`, and Boot's own reference says the 8 core threads "can grow and shrink according to the load" [Doc: Spring Boot 4.1.2 reference, Task Execution and Scheduling](https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html); growth needs a bounded queue ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)).
+- **"`@Async` works on any method of the bean."** Correction: only calls through the proxy are intercepted; a call from the same bean and a private method run on the caller [Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java). Why it exists: the annotation sits on the method, so it looks like a property of the method rather than of the path the call takes.
+- **"An `@Async` method that returns a value gives the caller `null`."** Once true: until Spring Framework 5.3. Now: the call throws `IllegalArgumentException` and the method never runs [Changed in Spring Framework 6.0: non-`void`, non-`Future` `@Async` methods are refused] [Lab: AsyncReturnTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReturnTypesTest.java). Why it exists: many answers and blog posts were written against Spring 4 and 5.
+- **"`@Scheduled` jobs run in parallel by default."** Correction: Boot's scheduler has one thread, and without Boot Spring creates a single-thread executor, so jobs run one after another [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java) [Src: spring-context 7.0.10, TaskSchedulerRouter](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/config/TaskSchedulerRouter.java). Why it exists: each job has its own annotation and its own trigger, which reads like its own thread.
+- **"A `fixedRate` job that overruns starts a second copy."** Correction: one trigger never overlaps itself; late runs start after the current one ends [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). Why it exists: "fixed rate" sounds like a promise to start on time whatever happens; overlapping runs come from several triggers on one method or from several pods.
+- **"An exception in a `@Scheduled` method stops the job, as with `scheduleAtFixedRate`."** Correction: Spring logs it and keeps the schedule [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). Why it exists: the JDK's periodic tasks do stop silently ([Q06.13](06-java-exceptions-strings-io.md#q06-13)), and `@Scheduled` uses them underneath.
+
+Drilled in [Q13.24](#q13-24), [Q13.25](#q13-25) and [Q13.26](#q13-26); [Exercise 13.4](#ex13-4) builds a bounded, named executor with a decorator, and [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces) follows the request context onto these threads.
 <!-- /TASK: SEC-M13-10 -->
 
 ## 11. Context propagation across thread pools: MDC, security context and traces
