@@ -2,8 +2,17 @@ package dev.interview.concurrency.m13.outputs;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import dev.interview.concurrency.m13.s04.SheddingPolicy;
+import dev.interview.concurrency.m13.s12.ThreadsByPool;
 import dev.interview.concurrency.m13.support.Pools;
+import dev.interview.concurrency.m13.support.Pools.BlockingTask;
 import dev.interview.testsupport.ChildJvm;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -122,5 +131,127 @@ class Q13OutputsTest {
         } finally {
             Pools.shutdownAndAwait(pool);
         }
+    }
+
+    @RepeatedTest(3)
+    @DisplayName("Q13.08 · core 1, max 50 and an unbounded queue: one task runs, the other nine wait in the queue")
+    void q13_08_reviewedPoolRunsOneTaskAtATime() throws Exception {
+        ThreadPoolExecutor pool = Q13_08.reportPool();
+        List<BlockingTask> tasks = blockingTasks(pool, 10);
+        try {
+            tasks.getFirst().awaitStarted();
+
+            assertThat(pool.getPoolSize()).isEqualTo(1);
+            assertThat(pool.getLargestPoolSize()).isEqualTo(1);
+            assertThat(pool.getActiveCount()).isEqualTo(1);
+            assertThat(pool.getQueue()).hasSize(9);
+            assertThat(tasks.subList(1, 10)).noneMatch(BlockingTask::hasStarted);
+        } finally {
+            tasks.getFirst().release(); // the tasks share one latch
+            Pools.shutdownAndAwait(pool);
+        }
+        assertThat(pool.getCompletedTaskCount()).isEqualTo(10);
+        assertThat(pool.getLargestPoolSize()).isEqualTo(1);
+    }
+
+    @RepeatedTest(3)
+    @DisplayName("Q13.08 · fix 1: core = max = 10 with a bounded queue runs the same burst on 10 threads at once")
+    void q13_08_fixedPoolRunsTheBurstInParallel() throws Exception {
+        ThreadPoolExecutor pool = Q13_08.fixedReportPool(10, 100);
+        List<BlockingTask> tasks = blockingTasks(pool, 10);
+        try {
+            for (BlockingTask task : tasks) {
+                task.awaitStarted();
+            }
+
+            assertThat(pool.getPoolSize()).isEqualTo(10);
+            assertThat(pool.getQueue()).isEmpty();
+            assertThat(pool.getQueue().remainingCapacity()).isEqualTo(100);
+            assertThat(pool.allowsCoreThreadTimeOut()).isTrue();
+            assertThat(pool.getRejectedExecutionHandler()).isInstanceOf(ThreadPoolExecutor.AbortPolicy.class);
+        } finally {
+            tasks.getFirst().release();
+            Pools.shutdownAndAwait(pool);
+        }
+    }
+
+    @RepeatedTest(3)
+    @DisplayName("Q13.08 · fix 2: core 1, max 50, queue 4: the burst fills the queue first, then grows to 6 threads")
+    void q13_08_burstPoolGrowsOnceItsQueueIsFull() throws Exception {
+        ThreadPoolExecutor pool = Q13_08.burstReportPool(1, 50, 4);
+        List<BlockingTask> tasks = blockingTasks(pool, 10);
+        try {
+            List<BlockingTask> running = new ArrayList<>(tasks.subList(5, 10));
+            running.addFirst(tasks.getFirst());
+            for (BlockingTask task : running) {
+                task.awaitStarted();
+            }
+
+            assertThat(pool.getPoolSize()).isEqualTo(6);
+            assertThat(pool.getQueue()).hasSize(4);
+            assertThat(tasks.subList(1, 5)).noneMatch(BlockingTask::hasStarted); // queued earlier, still waiting
+        } finally {
+            tasks.getFirst().release();
+            Pools.shutdownAndAwait(pool);
+        }
+        assertThat(pool.getCompletedTaskCount()).isEqualTo(10);
+    }
+
+    @Test
+    @DisplayName("Q13.11 · a cached pool starts one thread per blocked call: 200 calls, 200 partner-calls threads")
+    void q13_11_cachedPoolGrowsWithTheBlockedCalls() throws Exception {
+        ThreadPoolExecutor pool = (ThreadPoolExecutor) Q13_11.partnerCallsBefore();
+        List<BlockingTask> calls = blockingTasks(pool, 200);
+        try {
+            for (BlockingTask call : calls) {
+                call.awaitStarted();
+            }
+
+            assertThat(pool.getPoolSize()).isEqualTo(200);
+            assertThat(pool.getLargestPoolSize()).isEqualTo(200);
+            assertThat(pool.getQueue()).isEmpty();
+            ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+            assertThat(threads.getThreadCount()).isGreaterThanOrEqualTo(200);
+            Map<String, Long> groups = ThreadsByPool.group(threads.dumpAllThreads(false, false));
+            assertThat(groups)
+                    .containsEntry("partner-calls · TIMED_WAITING · java.util.concurrent.CountDownLatch.await", 200L);
+        } finally {
+            calls.getFirst().release();
+            Pools.shutdownAndAwait(pool);
+        }
+    }
+
+    @Test
+    @DisplayName("Q13.11 · the bounded replacement: 20 threads, 50 queued, the other 130 calls shed and counted")
+    void q13_11_boundedPoolHoldsItsSizeAndSheds() throws Exception {
+        SheddingPolicy shed = new SheddingPolicy();
+        ThreadPoolExecutor pool = Q13_11.partnerCallsAfter(20, 50, shed);
+        List<BlockingTask> calls = blockingTasks(pool, 200);
+        try {
+            for (BlockingTask call : calls.subList(0, 20)) {
+                call.awaitStarted();
+            }
+
+            assertThat(pool.getPoolSize()).isEqualTo(20);
+            assertThat(pool.getLargestPoolSize()).isEqualTo(20);
+            assertThat(pool.getQueue()).hasSize(50);
+            assertThat(shed.shedCount()).isEqualTo(130);
+        } finally {
+            calls.getFirst().release();
+            Pools.shutdownAndAwait(pool);
+        }
+        assertThat(pool.getCompletedTaskCount()).isEqualTo(70);
+    }
+
+    // Executes `count` tasks that share one release latch, so releasing any of them releases all.
+    private static List<BlockingTask> blockingTasks(ThreadPoolExecutor pool, int count) {
+        CountDownLatch release = new CountDownLatch(1);
+        List<BlockingTask> tasks = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            BlockingTask task = new BlockingTask(release);
+            tasks.add(task);
+            pool.execute(task);
+        }
+        return tasks;
     }
 }

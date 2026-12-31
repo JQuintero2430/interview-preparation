@@ -3688,27 +3688,357 @@ Tasks 1 and 2 start the core threads; 3 and 4 fill the queue; 5 and 6 find it fu
 <!-- TASK: QB-M13-02 -->
 <a id="q13-08"></a>
 ### Q13.08 · Bug hunt · A pool configured with core 1, max 50 and a `new LinkedBlockingQueue<>()` never runs more than one task at a time
+<!-- ledger: data-storage-md-01-08 -->
+
+A colleague wrote the pool behind the report service's "render" endpoint, meaning "one thread when it is quiet, up to 50 when it gets busy". Under load, reports render one at a time, the time before a render starts climbs into minutes, nothing is rejected and the CPU is idle. Find the bug, show how you would prove it, and fix it.
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m13/outputs/Q13_08.java
+    // Under review: "one thread when it is quiet, up to 50 when it gets busy".
+    public static ThreadPoolExecutor reportPool() {
+        return new ThreadPoolExecutor(
+                1,
+                50,
+                60,
+                TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(),
+                Thread.ofPlatform().name("report-", 1).factory());
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The queue is unbounded, so `offer` never fails, and a `ThreadPoolExecutor` starts threads beyond the core size only when `offer` fails. The pool therefore stays at its core size, one thread, forever: the maximum of 50 has no effect, and every task after the first waits in the queue. The fix is to decide which number was meant: either make the wanted parallelism the core size (core = max = N, a bounded queue, `allowCoreThreadTimeOut(true)` for quiet periods), or keep a small core and bound the queue, so that a full queue is what grows the pool.
+
+**Full explanation.** `execute` tries three things in order ([Q13.06](#q13-06)): start a thread if the pool is below core, else queue the task, else start a thread up to the maximum. Here the first step fires once, for the first task; from then on the pool is at core, and step 2 always succeeds, because a `LinkedBlockingQueue` built without a capacity holds up to `Integer.MAX_VALUE` tasks. Step 3, the only one that uses the maximum, is never reached. The Javadoc states the consequence for this exact configuration: with an unbounded queue "no more than corePoolSize threads will ever be created. (And the value of the maximumPoolSize therefore doesn't have any effect.)" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html).
+
+The proof is a test that holds every task still, so the counts are exact rather than a snapshot of a moving pool ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)). In the lab, ten tasks that block on one latch, given to `reportPool()`, leave the pool at 1 thread, a largest pool size of 1, 1 active thread and 9 queued tasks, with none of the other nine started; after the release all ten complete and the largest pool size is still 1, in 3 of 3 repetitions [Lab: Q13OutputsTest.q13_08_reviewedPoolRunsOneTaskAtATime](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java). Every symptom of the incident follows: reports render one after another; the time before a render starts is the backlog divided by the throughput of one thread, Little's Law applied to the queue ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)); nothing is rejected, because the queue accepts everything; and the CPU is idle, because one thread cannot use the machine.
+
+Why it passes review: the constructor accepts any maximum without a warning, the numbers read like a minimum and a ceiling on one dial, and a quiet test never has a second task waiting. Spring makes the same configuration the default: `ThreadPoolTaskExecutor` has a queue capacity of `Integer.MAX_VALUE` unless `queueCapacity` is set, so its `maxPoolSize` does nothing either [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java) ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive) Framework vs language; Boot's own defaults are [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s).
+
+The fix: two configurations, which differ in when the extra threads appear.
+- **Fix 1, the usual one: the wanted size is the core size.** Core = max = N starts a thread for each of the first N tasks (step 1), a bounded queue makes the backlog finite, an explicit `AbortPolicy` makes the overflow visible ([Q13.09](#q13-09)), and `allowCoreThreadTimeOut(true)` lets the threads leave when the service is quiet, which was the intent of "one thread when it is quiet". In the lab, `fixedReportPool(10, 100)` runs the same ten blocked tasks on 10 threads at once with an empty queue [Lab: Q13OutputsTest.q13_08_fixedPoolRunsTheBurstInParallel](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java), and a pool configured this way drops to 0 threads when idle and starts a new one for the next task [Lab: KeepAliveTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/KeepAliveTest.java).
+- **Fix 2: keep the small core, bound the queue.** With core 1, max 50 and an `ArrayBlockingQueue` of 4, the burst of ten first fills the queue and only then grows the pool: 6 threads (1 core plus 5 started by tasks 6 to 10, each running the task that caused it) and 4 queued tasks, while tasks 2 to 5, submitted earlier, are still waiting [Lab: Q13OutputsTest.q13_08_burstPoolGrowsOnceItsQueueIsFull](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java). This is "grow under bursts", but every burst pays a queue's worth of latency before the first extra thread starts, so the capacity has to come from the latency budget ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+
+Prefer fix 1 when you know the parallelism you want, which for a render pool you do ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure) sizes it): its thread count is predictable, and submission order is kept, because no thread is ever started for a later task while earlier ones wait.
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m13/outputs/Q13_08.java
+    // Fix 1: the number of threads you want is the core size, the queue is bounded, and idle threads may leave.
+    public static ThreadPoolExecutor fixedReportPool(int threads, int queueCapacity) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                threads,
+                threads,
+                60,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(queueCapacity),
+                Thread.ofPlatform().name("report-", 1).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+
+    // Fix 2: keep a small core, but bound the queue, so that a burst which fills it grows the pool up to the maximum.
+    public static ThreadPoolExecutor burstReportPool(int core, int max, int queueCapacity) {
+        return new ThreadPoolExecutor(
+                core,
+                max,
+                60,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(queueCapacity),
+                Thread.ofPlatform().name("report-", 1).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Can you relieve it in production before the fix is deployed?* Yes, if the pool is reachable (a management endpoint, a JMX operation): `setCorePoolSize(n)` "overrides any value set in the constructor", and if the new value is larger, "new threads will, if needed, be started to execute any queued tasks"; it throws `IllegalArgumentException` above the maximum [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). Raising core to 50 here drains the backlog with up to 50 threads. The queue is still unbounded, so it is a stopgap, not the fix.
+- *Would core 0 and max 50 behave better?* No. With core 0, step 1 never fires, every task is queued, and the re-check after enqueueing starts exactly one thread because there is none, so the pool again runs one task at a time [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java). `newCachedThreadPool` has core 0 and grows only because its queue is a `SynchronousQueue`, which brings the opposite problem ([Q13.11](#q13-11)).
+- *How do you find this configuration before it ships, and see it in production?* In review: any `ThreadPoolExecutor` (or `ThreadPoolTaskExecutor`) whose maximum is above its core size while the queue is unbounded is dead configuration by definition. In production: pool size and largest pool size flat at core while the queue size and the queue wait grow, for example Micrometer's `executor.pool.size` flat while `executor.queued` and `executor.idle` rise [Src: Micrometer 1.17.2, ExecutorServiceMetrics](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/binder/jvm/ExecutorServiceMetrics.java) ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)).
+
+**Trap to avoid.** "Raise the maximum to 200." With an unbounded queue the maximum is never reached, whatever its value; the same holds for Spring's `maxPoolSize` while `queueCapacity` keeps its default. The number to change is the core size, or the queue's capacity.
+
+</details>
 
 <a id="q13-09"></a>
 ### Q13.09 · Difference · Abort, caller-runs, discard and discard-oldest: what each rejection policy does to the caller and to the work
+<!-- ledger: data-storage-md-01-08 -->
+
+A bounded pool is saturated: its queue is full and all its threads, up to the maximum, are busy. Compare what each of the four JDK rejection policies does to the thread that called `execute` or `submit`, to the rejected task, and to anyone waiting on that task's `Future`. When would you choose each?
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** The rejection handler runs inside `execute`, on the submitting thread. `AbortPolicy`, the default, throws `RejectedExecutionException` to the caller. `CallerRunsPolicy` runs the task on the caller's own thread before `execute` returns, which slows the producer down. `DiscardPolicy` drops the task and tells nobody. `DiscardOldestPolicy` drops the head of the queue instead and retries the new task. With `submit`, the two discard policies leave a `Future` that never completes. After `shutdown`, only `AbortPolicy` still throws; the other three drop the task silently.
+
+**Full explanation.** `execute` calls the handler in two situations, saturation (the queue refuses and the pool is at its maximum) and shutdown, and the handler runs on the thread that called `execute` [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). `submit` wraps the task in a `FutureTask` and calls `execute` with it, so the handler receives the wrapper, which the caller already holds as its `Future` ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). Every cell of this table is asserted in the lab [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java):
+
+| Policy | The caller of `execute` | The rejected task | A `submit` caller's `Future` | After `shutdown` | Fits |
+|---|---|---|---|---|---|
+| `AbortPolicy` (default) | gets `RejectedExecutionException`, whose message includes the pool's state | never runs; the queued tasks stay | `submit` throws, so no `Future` is returned | throws | callers that can fail fast and retry: map it to `503` with `Retry-After` |
+| `CallerRunsPolicy` | runs the task itself; `execute` returns only after it | runs on the caller's thread, with the caller's thread-local state | already done when `submit` returns; a task that threw makes `get()` throw `ExecutionException` | dropped silently | producers whose slowing down is the goal: a batch reader, a scheduler thread |
+| `DiscardPolicy` | nothing | never runs; the pool's counters do not record it | never completes: `state()` stays `RUNNING`, a timed `get` times out | dropped silently | work whose completion nobody relies on, which is rare |
+| `DiscardOldestPolicy` | nothing; `execute` is retried | runs; the head of the queue is dropped in its place | the evicted task's `Future` never completes | dropped silently | streams where only the newest item matters, with the eviction counted and cancelled |
+
+The Javadoc's own assessment matches the last column: the discard policy is "designed only for those rare cases in which task completion is never relied upon", the discard-oldest policy is "rarely acceptable", and "in nearly all cases, you should also cancel the task to cause an exception in any component waiting for its completion, and/or log the failure" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). That is what a custom handler is for: [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s `SheddingPolicy` counts every dropped task and cancels a dropped `Future`, so its waiter gets a `CancellationException` instead of waiting forever, and it never runs the task on the caller [Lab: SheddingPolicyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/SheddingPolicyTest.java).
+
+How to choose: start from what the caller can do. A request thread can fail fast but must not do slow work, so Abort (mapped to a retryable answer) or a counting shed. A batch producer can wait, so caller-runs or, better, a semaphore before `execute` ([Q13.10](#q13-10)). Nobody should choose a policy that loses work without counting it. Spring changes none of this: `ThreadPoolTaskExecutor` defaults to `AbortPolicy` too and rethrows the rejection as `TaskRejectedException`, a subclass of `RejectedExecutionException` [Src: spring-core 7.0.10, TaskRejectedException](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskRejectedException.java).
+
+**Follow-ups an interviewer will ask.**
+- *Why not a handler that calls `getQueue().put(task)`, so that `execute` simply waits for space?* Because it writes into the queue behind `execute`'s back, skipping the re-check, and the handler is also called on shutdown: in the lab such a handler on a terminated pool returns normally and leaves the task in the queue of a pool with zero threads, where it never runs [Lab: BlockingHandlerTrapTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/BlockingHandlerTrapTest.java). If producers should wait, they wait before `execute`, on a semaphore ([Q13.10](#q13-10)).
+- *`DiscardOldestPolicy` drops "the oldest" task: is that always the one that waited longest?* Only in a FIFO queue. It polls the head, "the next task that the executor would otherwise execute", so with a `PriorityBlockingQueue` it drops the highest-priority task; and its retry is a full `execute`, which can be rejected again when other producers refill the queue [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java).
+- *What does the default policy cost a caller who was not expecting it?* `RejectedExecutionException` is unchecked and no signature announces it, so the first saturation of a newly bounded pool surfaces as generic errors (HTTP 500) wherever `execute` was called ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). Catch it at the boundary that can decide, and count it per pool.
+
+**Trap to avoid.** "`CallerRunsPolicy` never loses work, so it is the safe choice." After `shutdown` it discards the task without running it or throwing [Lab: RejectionPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/RejectionPoliciesTest.java), and while the pool runs it moves the pool's slowness onto whatever thread submitted, which on request threads is an outage ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure) Production scenario).
+
+</details>
 
 <a id="q13-10"></a>
 ### Q13.10 · Concept · Back-pressure vs rate limiting vs load shedding: bounded queues, `CallerRunsPolicy` and semaphores in front of a pool
+<!-- ledger: data-storage-md-01-09, data-storage-md-01-16 -->
+
+An ingest job reads records from a large file much faster than its worker pool can write them to the database, and its memory grows until the job fails. The interviewer asks: "What is back-pressure, how do you implement it inside one JVM in front of a thread pool, and how is it different from rate limiting and from load shedding?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Back-pressure makes the producer slow down to the consumer's actual pace: when the consumer is full, the producer waits (on a full bounded queue's `put`, on a semaphore's `acquire`) or does the work itself (`CallerRunsPolicy`), so nothing is lost and nothing piles up. Rate limiting admits work at a fixed budget, whatever the consumer is doing. Load shedding refuses work early and cheaply once the system is saturated, so that the accepted work still finishes in time. In front of a pool, one `Semaphore` gives both of the first and the last: `acquire` is back-pressure, `tryAcquire(timeout)` is back-pressure up to a deadline and then shedding.
+
+**Full explanation.** The ingest job fails because nothing pushes back: the pool's queue is unbounded, so the reader's `execute` always succeeds, and the backlog, each task holding its record, grows at the difference between the read rate and the write rate. In the lab, a fixed pool of two blocked threads accepts 10,000 further tasks without an exception and holds all of them in its queue [Lab: UnboundedQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/UnboundedQueueTest.java). A bigger queue only delays the failure; the fix is to make the reader wait.
+
+The three answers to "work arrives faster than we can do it" differ in who waits and what is lost ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)):
+
+| | Back-pressure | Rate limiting | Load shedding |
+|---|---|---|---|
+| Reacts to | the consumer's actual pace | a fixed budget (per second, per client) | saturation now |
+| Who waits | the producer | the client, once over budget | nobody: the work is refused |
+| What is lost | nothing | requests over the budget, even when the consumer is idle | the refused work, by design |
+| Needs | a producer that can wait (a batch reader, a message consumer that stops fetching) | an admission point at the edge | a cheap, explicit refusal the client can retry (`503` with `Retry-After`) |
+| In one JVM | `Semaphore.acquire`, a full `BlockingQueue.put`, `CallerRunsPolicy` | a limiter in front of the work ([42](42-resilience-patterns.md)) | `tryAcquire(timeout)` that gives up, `AbortPolicy`, a counting shed policy |
+
+Inside one JVM the semaphore goes *before* `execute`. `Semaphore.acquire` blocks "until one is available, or the thread is interrupted", the timed `tryAcquire` waits at most the given time, and the permit may be released by the pool thread when the task ends, because "there is no requirement that a thread that releases a permit must have acquired that permit by calling `acquire`" [Doc: Java 25 API, Semaphore](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Semaphore.html) ([12 §11](12-concurrency-locks-atomics-collections.md#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger) for the mechanism). [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s `BoundedSubmitter` is this design, and the lab checks each property: a producer that finds no permit waits instead of failing; `trySubmit` gives up after its bound and the task never runs; a permit comes back when the task throws and when the executor refuses the task; and with the number of permits equal to the queue capacity, concurrent producers never see a rejection [Lab: BoundedSubmitterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/BoundedSubmitterTest.java). The permit count is the queue capacity, not threads plus capacity, because a worker gives its permit back before it is free to take the next task, so for a moment every permitted task may sit in the queue.
+
+`CallerRunsPolicy` is back-pressure too, of a cruder kind: the producer runs one task itself and cannot submit others meanwhile, which the Javadoc calls "a simple feedback control mechanism that will slow down the rate that new tasks are submitted" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html). It suits the file reader here, and it is an incident on request threads ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure) Production scenario).
+
+The same bound shapes the classic pipeline question, one reader thread and N uploader threads sending chunks of a file: a hand-off of N + k permits (or a bounded `BlockingQueue` the uploaders take from) keeps at most N + k chunks in memory and makes the reader wait when uploads slow down; failed uploads are retried after a delay on a scheduler ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)) rather than by sleeping in an uploader; and completed chunks are recorded durably, so a restart resumes. [Ex13.3](#ex13-3) builds and tests it. Across services, back-pressure needs a protocol (consumer lag on a broker, `429` and `503` with `Retry-After`), which is [40](40-distributed-systems-fundamentals.md)'s, and reactive streams make the demand explicit with `request(n)` ([19](19-spring-reactive-webflux.md)).
+
+**Follow-ups an interviewer will ask.**
+- *Where does such a semaphore usually go wrong?* A permit that a failure path never returns: after enough failures every producer waits forever, which is [Q12.29](12-concurrency-locks-atomics-collections.md#q12-29)'s incident. Release in `finally` around the task, and release at once when `execute` throws, as `BoundedSubmitter` does [Lab: BoundedSubmitterTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/BoundedSubmitterTest.java).
+- *Can an HTTP request handler apply back-pressure?* Only briefly. The user cannot be made to wait for minutes, so a request path waits a short bound (`tryAcquire` with a timeout below the request's deadline) and then sheds with a retryable answer; real back-pressure lives where waiting is cheap, in a broker or a batch reader.
+- *Is a rate limiter in front of the pool enough?* It protects the pool from a known budget, but it does not react when the consumer slows down: at a fixed 200 admissions per second and a database that drops to 50 writes per second, the backlog grows again. Use the limiter for fairness between clients at the edge ([42](42-resilience-patterns.md)) and a bound like the semaphore for the consumer's pace.
+
+**Trap to avoid.** "A big queue is back-pressure." A queue absorbs the difference between the two rates; it never tells the producer to slow down, and an unbounded one never refuses anything [Lab: UnboundedQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/UnboundedQueueTest.java). Back-pressure is the moment the producer has to wait.
+
+</details>
 
 <a id="q13-11"></a>
 ### Q13.11 · Production scenario · Thousands of threads appear and CPU spikes after a feature launch: a thread per task and a cached thread pool
+<!-- ledger: honeywell-optum-md-01-76 -->
+
+*As the interviewer frames it:* "We launched live price comparison: every product-page request now calls three partner APIs. During the first evening peak the JVM's thread count went from about 300 to over 9,000 on each pod, CPU jumped to 90%, latency exploded, and two pods died with `OutOfMemoryError: unable to create native thread`. The partner calls go through `Executors.newCachedThreadPool()`, and one older code path still does `new Thread(() -> callPartner(...)).start()`. The partners' latency went from 150 ms to about 3 s that evening. Walk me through what happened, how you prove it, and what you change."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Both code paths start a thread for every call that finds no idle thread, so the number of threads is the call rate times the call's duration. When the partners slowed down twentyfold, so did the thread count, until creating and scheduling thousands of threads ate the CPU and the operating system refused to create more. Prove it with the thread count against partner latency, a thread dump grouped by pool name, and the OOM message; fix it with a bounded pool per partner sized from its quota, a bounded queue, a counted shedding policy, and a timeout on the call itself.
+
+**Full explanation.** *What the symptoms say.* Thousands of threads, high CPU and an `unable to create native thread` error together point at thread creation without a bound, not at a CPU-bound bug: a hot loop raises CPU without adding threads, and that particular `OutOfMemoryError` means the JVM could not start one more thread, not that the heap was full ([10 §9](10-jvm-performance-and-troubleshooting.md#9-outofmemoryerror-kinds-and-what-each-one-means), [Q10.23](10-jvm-performance-and-troubleshooting.md#q10-23)). The coincidence with the partners' latency is the second clue.
+
+*Hypotheses, ranked.*
+1. **Threads that follow the downstream latency.** `newCachedThreadPool` is a `ThreadPoolExecutor` with core 0, maximum `Integer.MAX_VALUE` and a `SynchronousQueue` [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java): its `offer` succeeds only when an idle worker is waiting, so every call that arrives while the others are still waiting starts a new thread ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)). It "will reuse previously constructed threads when they are available", which is the case for short calls and not for slow ones. `new Thread(...).start()` per call is the same without even the reuse, and so is `Executors.newThreadPerTaskExecutor` with a platform-thread factory, whose Javadoc says "the number of threads created by the Executor is unbounded" [Src: JDK 25, java.util.concurrent.Executors](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Executors.java). By Little's Law the threads in flight equal the call rate times the call time ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)): at, say, 800 page requests per second per pod and three calls each, 2,400 calls per second at 150 ms keep 360 threads busy, and at 3 s they keep 7,200. Each thread reserves a native stack (1024 KB by default on Linux/x64) [Doc: java man page](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html), which is why native memory and the process's thread limit run out before the heap does ([10 §10](10-jvm-performance-and-troubleshooting.md#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)). The CPU goes to starting threads and to the scheduler: when replies arrive, thousands of runnable threads take turns on a few cores, which adds switching and no parallelism ([11 §1](11-concurrency-threads-and-jmm.md#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law), "Oversubscription").
+2. **A CPU-bound bug that shipped with the feature** (an expensive comparison per partner response, a regular expression with backtracking). It would show a few hot threads, not thousands of waiting ones.
+3. **Garbage-collection pressure** from the extra objects each request now holds. It would show in the GC log as frequent or long collections, and it would not explain the thread count.
+
+*The evidence that decides.*
+- **The JVM's live thread count** (`ThreadMXBean.getThreadCount()`, or the metric your agent exports from it) tracking the partners' latency curve minute by minute, while the request rate rises only modestly.
+- **Thread dumps grouped by pool, state and first frame** ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)): thousands of threads of one pool in the same socket read under the partner client, plus a crowd of unnamed `Thread-N` threads from the raw `new Thread` path. Named threads make this one line instead of thousands: in the lab, 200 blocked calls on the cached pool are 200 threads (pool size and largest pool size 200, queue empty), and grouping the dump with §12's `ThreadsByPool` gives a single entry, `partner-calls · TIMED_WAITING · java.util.concurrent.CountDownLatch.await`, counted 200 times [Lab: Q13OutputsTest.q13_11_cachedPoolGrowsWithTheBlockedCalls](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java).
+- **Per-thread CPU** (`top -H` matched to the dump, [Q10.29](10-jvm-performance-and-troubleshooting.md#q10-29)): the CPU spread thinly over many threads rules out hypothesis 2, which would show a few threads near 100%.
+- **The OOM line and native memory**: `unable to create native thread` in the logs, and Native Memory Tracking's `Thread` category growing with the thread count ([10 §10](10-jvm-performance-and-troubleshooting.md#10-containers-and-native-memory-oomkilled-vs-java-oom-and-native-memory-tracking)).
+- **The partners' latency histogram** from the client's own metrics or traces, rising before the thread count does.
+
+*Fix.* Bound the concurrency to each partner where it belongs, at the partner's capacity:
+- One `ThreadPoolExecutor` per partner, core = max = the partner's concurrency quota, a bounded queue sized from the latency budget, named threads, and a policy that counts and cancels what it sheds ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). In the lab, `partnerCallsAfter(20, 50, shed)` given the same 200 blocked calls stays at 20 threads (largest pool size 20), queues 50 and sheds the other 130, each counted [Lab: Q13OutputsTest.q13_11_boundedPoolHoldsItsSizeAndSheds](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java).
+- A timeout on the partner call itself (connect and read timeouts on the HTTP client), because only a timeout on the call returns the thread; a timeout at the caller leaves the call running ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)).
+- A fallback for the page when a partner's call is shed or times out (show the comparison without that partner), so shedding degrades the page instead of failing it ([42](42-resilience-patterns.md)).
+- Delete the raw `new Thread` path; it bypasses every bound.
+
+*Prevention and monitoring.* Treat `new Thread`, `newCachedThreadPool` and platform thread-per-task executors in request paths as review findings; alert on the live thread count and on rejections per pool; load-test new features with the downstream slowed to its timeout, which is the condition that turns a cached pool into thousands of threads.
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m13/outputs/Q13_11.java
+    // Before: "a cached pool reuses idle threads, so it is cheap".
+    public static ExecutorService partnerCallsBefore() {
+        return Executors.newCachedThreadPool(
+                Thread.ofPlatform().name("partner-calls-", 1).factory());
+    }
+
+    // After: at most maxConcurrentCalls threads (the partner's concurrency quota), a queue sized from the latency
+    // budget, and every call beyond both shed by a policy that counts it and cancels its Future (M13 §4).
+    public static ThreadPoolExecutor partnerCallsAfter(int maxConcurrentCalls, int queueCapacity, SheddingPolicy shed) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                maxConcurrentCalls,
+                maxConcurrentCalls,
+                30,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(queueCapacity),
+                Thread.ofPlatform().name("partner-calls-", 1).factory(),
+                shed);
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *A cached pool reuses threads. Why did it not reuse them here?* It reuses only idle threads. With 3-second calls no thread is idle when the next call arrives, so the `SynchronousQueue` refuses the hand-off and `execute` starts a thread up to a maximum of `Integer.MAX_VALUE`; in the lab, once five blocked tasks are idle again, seven new ones reuse the five and start only two more [Lab: GrowthOrderTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s03/GrowthOrderTest.java). Reuse depends on the tasks being short, which is exactly what a slow downstream takes away.
+- *Would virtual threads have prevented this?* They remove the native-thread exhaustion, because a blocked virtual thread does not hold a platform thread, but 7,200 concurrent calls would still have reached partners that were already failing. The bound moves to a semaphore per partner: JEP 444 says not to pool virtual threads to limit concurrency but to "use constructs specifically designed for that purpose, such as semaphores" [Doc: JEP 444](https://openjdk.org/jeps/444) ([14](14-concurrency-virtual-threads.md)).
+- *With a quota of 20 concurrent calls at 3 s each, most calls are shed. Is that not worse?* It is the honest capacity: 20 calls in flight at 3 s complete about 7 calls per second, whatever the thread count, and every thread beyond the quota only waits, holds memory and adds load to a partner that is already slow. Shedding fast with a fallback keeps the rest of the page and the rest of the service alive; reducing the timeout and adding a circuit breaker ([42](42-resilience-patterns.md)) is the next step.
+
+**Trap to avoid.** "Raise the container's thread limit or the pod's memory." That moves the cliff to a higher thread count and lets the pod spend even more CPU on threads that only wait; the number of threads has to follow the downstream's capacity, not its latency.
+
+</details>
 
 <a id="q13-12"></a>
 ### Q13.12 · Trade-off · Sizing a pool for CPU-bound and for I/O-bound work: the formula, Little's Law, and why the downstream limit usually wins
+<!-- ledger: data-storage-md-01-03, architect-md-09-02 -->
+
+"How many threads should a pool have? Give me a number for a pool that renders charts, which is pure computation, and for one that calls a partner API that answers in about 200 ms, on an 8-core machine. Then tell me what usually decides the number in practice, and what you lose by choosing too many or too few."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** For CPU-bound work, about one thread per available processor, so 8, or slightly fewer if the service needs CPU for other things. For I/O-bound work, threads ≈ cores × target utilization × (1 + wait ÷ compute), which follows from Little's Law; with 2 ms of compute per 200 ms call that is 8 × 1.0 × 101 = 808. In practice the downstream limit (the partner's concurrency quota, the connection pool) is far lower and decides: the useful size is the smaller of the two. Too many threads wait on the downstream and overload it; too few leave throughput on the table. Either way the number is a starting point that a load test confirms.
+
+**Full explanation.** *The CPU-bound case.* A task that never waits uses a core for its whole life, so threads beyond the cores the JVM may use add switching and no parallelism ([11 §1](11-concurrency-threads-and-jmm.md#1-processes-and-threads-concurrency-vs-parallelism-and-amdahls-law)). The number to read is `Runtime.availableProcessors()`, which reflects container limits and `-XX:ActiveProcessorCount` rather than the host's cores ([Q10.28](10-jvm-performance-and-troubleshooting.md#q10-28)); in the lab, `PoolSizing.forCpuBound()` returns exactly that count, and child JVMs started with `-XX:ActiveProcessorCount=2` and `=16` report 2 and 16 [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java) [Lab: ProcessorCountTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/ProcessorCountTest.java).
+
+*The I/O-bound case, rebuilt from Little's Law.* Little's Law says the average number of items in a stable system is the arrival rate times the time each one spends inside, L = λ·W. A task needs *C* of CPU and waits *W*; *N* cores at utilization *U* complete λ = *N*·*U* ÷ *C* tasks per second; each task holds a thread for *C* + *W*; so the threads busy at that rate are *N*·*U*·(*C* + *W*) ÷ *C* = *N*·*U*·(1 + *W* ÷ *C*). With *W* = 0 it gives back the CPU-bound answer, and it shows that the ratio of waiting to computing, not the latency alone, decides how many threads share a core. The lab implements both the formula and L = λ·W and checks that they agree on worked rows [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java):
+
+| Cores | Utilization | Wait | Compute | Threads | Note |
+|---|---|---|---|---|---|
+| 8 | 1.0 | 0 ms | 10 ms | 8 | pure computation |
+| 8 | 1.0 | 90 ms | 10 ms | 80 | a remote call that waits 9× as long as it computes |
+| 8 | 0.5 | 90 ms | 10 ms | 40 | the same, leaving half the CPU to the rest of the service |
+
+*The downstream limit.* The formula answers "how many threads keep the CPU busy?", but an I/O-bound pool's threads wait on something with its own capacity. Little's Law applies there too: a partner that accepts 50 concurrent calls of 200 ms completes at most 50 ÷ 0.2 s = 250 calls per second, however many threads call it, and threads beyond 50 wait for a permit or a connection instead of for a reply ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)). The lab's `capToDownstream` is `min(computed, limit)` [Lab: PoolSizingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolSizingTest.java). This is also why every pool problem is a Little's Law problem: the threads a dependency holds are its call rate times its latency, so 20 calls per second need 2 threads at 100 ms and 200 at 10 s [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java), and a rise in latency, not in traffic, is what usually exhausts a pool ([Q13.28](#q13-28), [54](54-architect-production-scenarios.md)).
+
+*The trade-off.*
+- **A larger pool** absorbs latency spikes and keeps throughput up while the downstream has headroom. It costs native memory per thread, sends more concurrent load to a downstream exactly when it is slow, and moves the queueing into the connection pool, where acquisition timeouts fire. It wins when the dependency is elastic and the latency budget is tight.
+- **A smaller pool** protects the downstream, makes saturation visible early (queue growth, rejections), and keeps the process's footprint predictable. It costs throughput and adds queue wait under bursts. It wins when the dependency is shared, fragile or quota-bound, which is most of the time.
+- **Either way, measure.** *W* comes from traces, *C* from a profiler or `ThreadMXBean.getCurrentThreadCpuTime()`, which "returns the total CPU time for the current thread in nanoseconds" [Doc: Java 25 API, ThreadMXBean](https://docs.oracle.com/en/java/javase/25/docs/api/java.management/java/lang/management/ThreadMXBean.html#getCurrentThreadCpuTime()); then a load test at the expected peak, watching active threads against the maximum and the queue wait ([Q13.13](#q13-13)).
+
+This thread-pool formula has nothing to do with sizing a database connection pool: that number comes from what the database can execute concurrently and is usually small, and it caps the thread pool in front of it, not the other way round ([22](22-jdbc-and-connection-pooling.md)).
+
+**Follow-ups an interviewer will ask.**
+- *Where does the rule of thumb "2 × cores for I/O" come from?* It is the formula with *W* ÷ *C* = 1, a task that waits as long as it computes. Real remote calls usually wait much longer than they compute, so the rule undersizes them, while the downstream limit usually caps the result anyway; derive the number instead of quoting the rule.
+- *The service moved to containers with 2 CPUs and every pool shrank. Why?* Pools computed from `availableProcessors()` at start-up shrink with the container's CPU limit; I/O pools should be sized from the work and the downstream quota, not from the cores ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure) Production scenario).
+- *Do virtual threads make this question obsolete?* For the thread count of blocking work, yes; for the downstream limit, no. A semaphore per dependency then carries the number this answer computes ([14](14-concurrency-virtual-threads.md)).
+
+**Trap to avoid.** Giving one number for both pools, "one per core" for blocking calls or "200 to be safe" for computation. The first leaves the CPU idle while every thread waits on a socket; the second makes 200 runnable threads take turns on 8 cores. And never "unbounded": a pool without a limit has no answer to a slow downstream ([Q13.11](#q13-11)).
+
+</details>
 
 <a id="q13-13"></a>
 ### Q13.13 · Design · One pool or several: separating workloads, naming threads, bounding each pool and the metrics every pool needs
+<!-- ledger: microservices-pdf-02-01 -->
+
+"Our order service does four kinds of background work, all through one `Executors.newFixedThreadPool(64)`: calls to a payment provider during checkout, catalog lookups, PDF invoice rendering, and fire-and-forget confirmation e-mails. Last month the payment provider slowed down and catalog pages timed out too. Design the executors: how many pools, how each is sized and bounded, how you name them, and what you monitor."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** One pool per workload that has its own dependency or its own latency budget, here four: payments, catalog, rendering, e-mail. That is the bulkhead pattern: a slow payment provider can then fill only the payment pool. Each pool is a `ThreadPoolExecutor` built by hand: sized by its own rule (the provider's quota for I/O pools, the processor count for rendering), with a bounded queue, a rejection policy chosen for its caller, and threads named after the pool. Every pool exports active threads against the maximum, queue size, queue wait, completion rate and rejections. The cost is idle capacity, so separate by dependency, not by endpoint.
+
+**Full explanation.** *Why one shared pool failed.* With one pool, the slowest dependency decides how fast everything goes: when payment calls slow down they hold more and more of the 64 threads, and catalog lookups, which never touch the provider, wait in the same queue. In the lab, a shared 2-thread pool whose threads are inside slow calls holds a fast task in its queue, not started, until the slow calls return; with one pool per dependency, a saturated "partner" pool (both threads busy, queue full, the next call rejected) does not stop a "catalog" pool from completing 100 tasks, in 20 of 20 repetitions [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java). The bulkhead pattern across a service, with semaphore and pool variants, is [42](42-resilience-patterns.md)'s; this is its in-process form.
+
+*The design.* Each row applies one earlier rule: the size from [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure), the queue and the policy from [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive) and [§4](#4-rejection-policies-unbounded-queues-and-back-pressure).
+
+| Pool (thread prefix) | Kind of work | Size from | Queue | When full | Why |
+|---|---|---|---|---|---|
+| `payments-` | blocking calls on the checkout path | the provider's concurrency quota, capped below the formula | small, from the checkout latency budget | `AbortPolicy`, mapped to "payment pending, retry" | the caller is a user request: fail fast, never wait minutes |
+| `catalog-` | blocking calls to the catalog service | the formula, capped at the catalog's limit | small | shed and count, serve the cached page | isolated from the provider's latency |
+| `render-` | CPU-bound PDF rendering | `availableProcessors()`, or fewer to leave CPU for requests | larger: invoices can wait | `CallerRunsPolicy` only if the producer is a batch job; otherwise abort | more threads than cores add only switching |
+| `mail-` | fire-and-forget e-mails | the mail server's limit | bounded | shed and count, or better a durable outbox | in-memory work is lost on restart anyway |
+
+Three rules hold for every pool. **Bounded**: core, maximum and queue all finite, or the pool turns a slow dependency into a backlog or a thread explosion ([Q13.08](#q13-08), [Q13.11](#q13-11)). **Named**: a thread factory such as `Thread.ofPlatform().name("payments-", 1).factory()`, so a dump says which workload is stuck; in the lab each pool's threads carry its name, `partner-1`, `partner-2` [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java), and §12 groups a dump by that prefix, state and first frame, so fifty stuck threads of one pool read as one line [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). **Never waiting on itself**: a task must not block on a sub-task submitted to its own pool, because as many such tasks as threads deadlock the pool ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)); if invoice rendering needs catalog data, the render task gets it from the catalog pool, or composes without blocking.
+
+*What every pool exports.* Active threads against the maximum (saturation), queue size and remaining capacity (backlog), queue wait from submission to start (the latency users feel, which Little's Law predicts as backlog ÷ throughput), completed tasks as a rate (throughput) and rejections (overload made visible). Micrometer's `ExecutorServiceMetrics` registers `executor.active`, `executor.queued`, `executor.queue.remaining`, `executor.pool.size`, `executor.pool.core`, `executor.pool.max` and `executor.completed`, tagged with the pool's name, and the `ExecutorService` it returns from `monitor(...)` records `executor.idle`, the queue wait; it registers no rejection counter, so the policy counts rejections itself [Src: Micrometer 1.17.2, ExecutorServiceMetrics](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/binder/jvm/ExecutorServiceMetrics.java) [Src: Micrometer 1.17.2, TimedRunnable](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/internal/TimedRunnable.java). Alerts go on trends: active at the maximum for minutes, queue wait above the budget, any rejection in a pool that should never reject ([44](44-observability-logging-metrics-slos.md) for naming, dashboards and SLOs).
+
+*The cost.* Threads in one pool cannot help another, so the four pools together hold more idle threads than one pool at the same average load, and each pool's numbers must be maintained. That is the price of isolation: separate where a workload has its own dependency or latency budget, and keep together what shares both.
+
+**Follow-ups an interviewer will ask.**
+- *Why not a semaphore per dependency instead of a pool per dependency?* A semaphore bounds concurrent calls without extra threads or a hand-off, so the caller's own thread makes the call; it fits when the caller may block (and with virtual threads, where threads are cheap, it is the natural bulkhead, [14](14-concurrency-virtual-threads.md)). A pool adds a queue, its own threads and the ability to time out the caller while the call continues. [42](42-resilience-patterns.md) compares the two bulkheads.
+- *How many pools is too many?* When pools appear per endpoint or per feature rather than per dependency or latency class, idle threads add up and nobody can size them. A small number of pools with clear owners, plus the shared pools the frameworks bring (the servlet container's request threads, Boot's `applicationTaskExecutor`, [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)), is the usual shape.
+- *Who creates and stops them?* One owner per pool, a component with a lifecycle (a Spring bean whose destroy method shuts the pool down with a bound), and components that use a pool receive it as an `Executor` so they cannot shut down a pool they share ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future), [Q13.01](#q13-01)).
+
+**Trap to avoid.** "One big pool is more efficient." It has better average utilization only while every dependency is healthy; the day one slows down, it holds every thread and takes the unrelated work with it, which is the incident in this question.
+
+</details>
 
 <a id="q13-14"></a>
 ### Q13.14 · Difference · `scheduleAtFixedRate` vs `scheduleWithFixedDelay` vs `Timer`: overruns, exceptions and why `Timer` is legacy
 
+A job refreshes an exchange-rate cache every minute; another closes the books at the end of each hour; legacy code schedules both with `java.util.Timer`. Explain how `scheduleAtFixedRate` and `scheduleWithFixedDelay` differ when a run takes longer than its period, what happens when a run throws, and why `Timer` should be replaced.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Fixed rate plans each run from the previous *planned* time plus the period, so after an overrun the missed runs execute late and back to back until the schedule is back on its grid. Fixed delay plans each run from the *end* of the previous one plus the delay, so an overrun pushes every later run back and nothing bursts. Neither ever runs two copies of the same task at once. With both, a run that throws ends the schedule silently; the exception sits in the `ScheduledFuture`. `Timer` runs all its tasks on one thread, follows the wall clock, and one uncaught exception kills that thread with every task on it, after which `schedule` throws `IllegalStateException`. A one-thread `ScheduledThreadPoolExecutor` is the replacement.
+
+**Full explanation.** In a `ScheduledThreadPoolExecutor` a periodic task is put back in the queue only after its run returns, with its next time computed by `setNextRunTime()`: `time += period` for fixed rate, the current `System.nanoTime()` plus the delay for fixed delay [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java). Everything in the first two columns follows from that, and the lab asserts it by reading each run's planned instant on the `nanoTime` clock, never durations [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java) [Lab: PeriodicFailureTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/PeriodicFailureTest.java) [Lab: TimerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/TimerTest.java):
+
+| | `scheduleAtFixedRate` | `scheduleWithFixedDelay` | `Timer` |
+|---|---|---|---|
+| Next run planned from | the previous planned time + period | the end of the previous run + delay | fixed rate: the first planned time; fixed delay: the previous run's start |
+| After an overrun | missed runs start late, one after another, until back on the grid | every later run moves back; no burst | fixed rate catches up "in rapid succession" too |
+| Two runs of one task at once | never, even with idle threads in the pool | never | never: one thread for everything |
+| A run that throws | later runs suppressed; `get()` throws `ExecutionException`; nothing logged | same | the timer's thread ends, every queued task is dropped, later `schedule` throws `IllegalStateException` |
+| Clock | `System.nanoTime()` | `System.nanoTime()` | the wall clock (`System.currentTimeMillis()`) |
+| Threads | the pool's core threads | the pool's core threads | one per `Timer`, shared by all its tasks |
+
+The `Timer` column is from its source: one background thread runs the timer's tasks "sequentially", a slow task "hogs" it, and later tasks "bunch up"; in fixed-rate mode "two or more executions will occur in rapid succession to 'catch up'"; its thread's loop catches only `InterruptedException`, so any other exception ends the thread and cancels the timer [Src: JDK 25, java.util.Timer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Timer.java). In the lab, the timer's thread ends after one task throws, a task queued an hour ahead never runs, and the next `schedule` throws with the message "Timer already cancelled."; a one-thread `ScheduledThreadPoolExecutor` given the same failing task keeps its thread and runs the next task [Lab: TimerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/TimerTest.java). The `ScheduledThreadPoolExecutor` Javadoc presents itself as "preferable to `java.util.Timer` when multiple worker threads are needed" [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java), and even with one thread it survives a failing task and ignores wall-clock steps, which is why it replaces `Timer` everywhere ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)).
+
+Choosing between the two modes for the jobs in the question: the cache refresh needs only the next refresh, so fixed delay, which never answers a stall with a burst of identical refreshes. The hourly close is "sensitive to absolute time", the case `Timer`'s own Javadoc gives for fixed rate [Src: JDK 25, java.util.Timer](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/Timer.java), but a fixed rate of one hour counts hours from the first run's planned time on the `nanoTime` clock, not from the top of the hour on the calendar; a job tied to the calendar wants a cron-style trigger (Spring's `@Scheduled(cron = …)`, [Q13.26](#q13-26)) or a one-shot task that computes the delay to the next hour each time. Whichever mode, wrap the body so it cannot throw: §6's `GuardedTask` reports the failure and the schedule keeps running [Lab: PeriodicFailureTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/PeriodicFailureTest.java). The silent stop is [Q06.13](06-java-exceptions-strings-io.md#q06-13)'s incident.
+
+**Follow-ups an interviewer will ask.**
+- *If a fixed-rate run takes longer than its period, does the pool start a second copy on an idle thread?* No. The task object is re-queued only after its run returns, so runs of one task are serial; in the lab a task that always takes twice its period, on a pool of 4 threads with 3 idle, never has two runs in flight [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java). Overlap happens across processes: two pods running the same schedule, which is [21](21-spring-boot-actuator-and-operations.md)'s and [Q13.26](#q13-26)'s problem.
+- *Does Spring's `@Scheduled` stop after an exception, like the JDK?* No: its default error handler for repeating tasks logs the exception and lets the schedule go on [Src: spring-context 7.0.10, TaskUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/TaskUtils.java). Code moved from `@Scheduled` to a bare `ScheduledExecutorService` therefore loses that safety unless the body catches.
+- *How do you notice a fixed-rate job falling behind?* Read the task's own delay at the start of each run: a negative `getDelay()` means the run started after its planned time, which is how the lab measures lateness ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)); export it as a "schedule lag" metric per job.
+
+**Trap to avoid.** "Fixed rate skips the runs it missed" or "fixed rate runs overlap". It does neither: the missed runs all execute, late and one after another, which after a long pause means a burst of identical work against whatever the job calls.
+
+</details>
+
 <a id="q13-15"></a>
 ### Q13.15 · Concept · Inside `ScheduledThreadPoolExecutor`: the delayed work queue, a fixed pool size, cancelled tasks that stay queued, and shutdown policies
+
+"`ScheduledThreadPoolExecutor` extends `ThreadPoolExecutor`. What does it change inside? Cover how it waits for the next due task, how big the pool can get, what happens to a cancelled task, and what `shutdown()` does to delayed and periodic tasks."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** It keeps every task in its own unbounded `DelayedWorkQueue`, a binary heap ordered by due time, where one "leader" thread sleeps only until the head is due. Because that queue is unbounded, the pool is fixed at its core size, and `setMaximumPoolSize` is accepted and ignored. `execute` and `submit` are schedules with a delay of zero, and a periodic task is the same task object re-queued after each run. A cancelled task stays in the queue until its delay elapses unless `setRemoveOnCancelPolicy(true)` is set or `purge()` is called. At `shutdown()`, periodic tasks are cancelled and pending one-shot tasks still run by default, so termination waits for the last one.
+
+**Full explanation.** The class changes four things in its parent, each asserted in the lab [Lab: ScheduledPoolInsideTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ScheduledPoolInsideTest.java) [Lab: ShutdownPoliciesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ShutdownPoliciesTest.java) [Src: JDK 25, java.util.concurrent.ScheduledThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ScheduledThreadPoolExecutor.java):
+
+1. **The queue.** `DelayedWorkQueue` is "a variant of unbounded DelayQueue" ([12 §10](12-concurrency-locks-atomics-collections.md#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer)): a binary heap of `ScheduledFutureTask`s ordered by their `time` (a `System.nanoTime()` instant), ties broken by a sequence number, so that "tasks scheduled for exactly the same execution time are enabled in first-in-first-out (FIFO) order of submission". Each task records its heap index, which makes removing a cancelled task O(log n). Threads wait with a Leader-Follower scheme: the leader waits only until the head is due, the others wait without a timeout until signalled, and a new task that becomes the head clears the leader and signals one waiting thread, which then times its wait to the new head. In the lab, with the only thread busy, tasks scheduled at 30, 10 and 20 ms run in the order 10, 20, 30 once they are all due. The promise is only a lower bound: delayed tasks "execute no sooner than they are enabled, but without any real-time guarantees about when, after they are enabled, they will commence", which is what a busy pool turns into lateness.
+2. **A fixed size.** Every constructor passes `Integer.MAX_VALUE` as the maximum and an unbounded queue, so by [Q13.06](#q13-06)'s rule the pool never grows past core; the Javadoc says "adjustments to `maximumPoolSize` have no useful effect". In the lab, `setMaximumPoolSize(4)` is accepted and read back, and with one core thread and three due tasks the pool still has one thread and two tasks waiting. A core size of 0 or `allowCoreThreadTimeOut` "may leave the pool without threads to handle tasks once they become eligible to run", so neither suits a scheduler.
+3. **Everything is a scheduled task.** `execute` and `submit` go through `schedule` with a delay of zero, so `submit(callable)` returns a `RunnableScheduledFuture` that passed through the same delayed queue. A periodic task runs through `FutureTask.runAndReset()` and is put back after each normal run; a run that throws makes `runAndReset` return `false`, so the task is not re-queued and its future holds the exception ([Q13.14](#q13-14)). The protected `decorateTask` hooks let a subclass wrap each task as it is scheduled.
+4. **Cancellation and shutdown policies.** "By default, such a cancelled task is not automatically removed from the work queue until its delay elapses", which "may also cause unbounded retention of cancelled tasks"; in the lab 1,000 tasks scheduled an hour ahead and cancelled leave 1,000 entries, `purge()` removes them, and with `setRemoveOnCancelPolicy(true)` the next 1,000 cancellations leave the queue empty at once. What stays queued is the task object, not what it captured: in the lab the request a cancelled timeout referred to is garbage-collected while its task is still queued [Lab: CancelledTimeoutsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/CancelledTimeoutsTest.java). At `shutdown()` two flags decide: `continueExistingPeriodicTasksAfterShutdown` (default `false`, so periodic tasks are cancelled) and `executeExistingDelayedTasksAfterShutdown` (default `true`, so one-shot tasks still run when due, and the pool terminates after the last one). In the lab, by default a periodic task is cancelled by `shutdown()` while a task due in 50 ms still returns its value; with delayed tasks turned off, a task due in an hour is cancelled and the pool terminates at once; with periodic tasks kept, a heartbeat runs on until `shutdownNow()`.
+
+What it does not change is the worker machinery: workers, keep-alive and the hook methods are [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)'s, and the rejection policy defaults to `AbortPolicy`, which a scheduler with an unbounded queue calls only for tasks scheduled after shutdown ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). [§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)'s `Schedulers.create` builds a scheduler with the settings a timeout scheduler needs, named threads, remove-on-cancel and no delayed tasks after shutdown [Lab: CancelledTimeoutsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/CancelledTimeoutsTest.java).
+
+**Follow-ups an interviewer will ask.**
+- *Jobs on a scheduler of 2 threads start late when a report job runs long. Raise the maximum?* The maximum has no effect here. Raise the core size, or, better, keep the scheduler for triggering and hand slow work to a pool of its own, so that a long report cannot delay a heartbeat ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer), [Q13.13](#q13-13)).
+- *A "pending timeouts" gauge reads `getQueue().size()` and shows millions. Is something leaking?* Probably cancelled timeouts waiting out their delay: the queue counts them until their time comes, so the gauge reads the message rate times the timeout, not the live timeouts. `setRemoveOnCancelPolicy(true)` brings it back to about one entry per live timeout; [§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)'s Production scenario is that incident with a heap dump.
+- *What did Java 25 add next to it?* `ForkJoinPool` now implements `ScheduledExecutorService`, with one `DelayScheduler` thread per pool that is "designed to accommodate usages in which many or even most tasks are cancelled before executing" [Src: JDK 25, java.util.concurrent.DelayScheduler](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/DelayScheduler.java); `CompletableFuture`'s timeouts fire on the common pool's `ForkJoinPool.commonPool-delayScheduler` thread [Lab: ForkJoinSchedulingTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/ForkJoinSchedulingTest.java). For your own schedules `ScheduledThreadPoolExecutor` stays the general-purpose choice.
+
+**Trap to avoid.** "Cancelling a scheduled task removes it from the queue." It marks the future cancelled; without remove-on-cancel or `purge()` the task object stays queued until its delay elapses, and a gauge or a heap that counts it keeps growing with every cancellation.
+
+</details>
 
 <!-- /TASK: QB-M13-02 -->
 
