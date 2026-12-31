@@ -3162,11 +3162,11 @@ Appended by PLAN-M13 (S20261228-0601-claudecode-cloud). Plan: [M13](modules/M13.
 - Done by: S20261231-0601-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
 
 ### QB-M13-01 · M · Q13.01–Q13.07
-- Status: `todo` · Deps: SEC-M13-01, SEC-M13-02, SEC-M13-03, SEC-M13-04 · needs: none
+- Status: `done` · Deps: SEC-M13-01, SEC-M13-02, SEC-M13-03, SEC-M13-04 · needs: none
 - Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (region `QB-M13-01`), lab `m13/outputs/**` (one `Q13_mm` class per question in the range that M13 §5 gives one; tests appended to `m13/outputs/Q13OutputsTest`, created by the first QB task that needs it; Spring code for Q13.25 in the test tree), `SOURCES.md`
 - Inputs: [M13](modules/M13.md) §3 (ledger rows and their Notes) and §5 (rows Q13.01–Q13.07); the sections the questions drill; STYLE-GUIDE §5, §7.4, §7.5; [QUALITY-BAR](QUALITY-BAR.md) D; the `### Q` headings of the linked modules (05, 06, 10, 11, 12, 17) so nothing is repeated.
 - Acceptance: each question has Short answer → Full explanation → Code (optional) → Follow-ups (≥ 2, answered) → Trap to avoid; Output short answers give the exact output or the permitted set plus 1–2 sentences of reasoning, each asserted by a `Q13.mm · …` test; `Production scenario` answers follow symptoms → ranked hypotheses → evidence → fix → prevention and name the concrete evidence; `<!-- ledger: … -->` lines list the rows of M13 §3 for each question, and the source errors in their Notes are corrected, not repeated; questions that cite section tests cite them, not re-prove them; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: 
+- Done by: S20261231-1201-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
 
 ### QB-M13-02 · M · Q13.08–Q13.15
 - Status: `todo` · Deps: SEC-M13-03, SEC-M13-04, SEC-M13-05, SEC-M13-06, SEC-M13-12 · needs: none
