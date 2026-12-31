@@ -2858,12 +2858,398 @@ Drilled in [Q13.27](#q13-27); [Exercise 13.4](#ex13-4) puts an MDC and request-c
 ## 12. Pool exhaustion, thread-starvation deadlock and slow downstreams: diagnosis and design rules
 <!-- TASK: SEC-M13-12 -->
 ### The problem it solves
+
+A service stops answering. Requests time out at the load balancer, the error rate climbs, and the dashboards make no sense: CPU sits at 5%, the heap is flat, the garbage collector is quiet, and nothing is logged. Every thread of the request pool is busy, yet none of them is doing anything. Restarting the service fixes it for an hour.
+
+Three different faults look exactly like this from the outside, and each needs a different fix:
+- **Pool exhaustion.** More work arrives than the pool can serve: a traffic spike, a batch job that shares the pool. Each task behaves as it always did, every worker is busy, and new work waits in the queue or is rejected. More capacity, or less work, would help.
+- **Thread-starvation deadlock.** Every worker waits for a task that sits in the queue of the same pool, so no thread will ever be free to run it. More threads only raise the load at which it happens again; the fix is in the design.
+- **A slow downstream saturating a shared pool.** A dependency's latency rose, every thread that calls it waits on it, and requests that never touch that dependency wait behind them. More threads send more concurrent calls to a dependency that is already failing; the fixes are timeouts on the call and a pool per dependency.
+
+The earlier sections each showed one piece: bounded queues and rejection ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)), separate pools and their metrics ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)), timeouts that complete a future without stopping its work ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)). This section puts them together as a diagnosis: how each of the three faults works inside the pool, which evidence separates them, and the design rules that prevent all three. Reading the thread dumps themselves is [10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) and [Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18); here the dumps are one input among several, and the focus is on why the pool ends up that way.
+
 ### Mental model
+
+Go back to the counter of [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive): a fixed number of clerks, one waiting line.
+- **Exhaustion** is the day after a holiday: twice the usual number of customers, each with an ordinary case. All clerks are busy the whole time and the line grows faster than they can serve it. The clerks are working normally; there are simply too few of them for the crowd.
+- **Starvation deadlock** is a counter where each clerk, halfway through a case, writes a request for a stamp, drops it at the back of the *same* line, and waits at the desk for the stamp to come back. When every clerk is waiting, the stamp requests sit in the line, and the only people who could process them are the clerks waiting for them. Nobody holds anything another clerk needs; they all just wait for the line, which does not move.
+- **A slow downstream** is a supplier whose phone line slows down. Every clerk who phones it is on hold for minutes, and soon every clerk is on hold. A customer who only wants a form signed waits in the same line as everyone else, even though the supplier has nothing to do with the form.
+
+In all three the clerks are "busy" and the room is quiet. The question that tells them apart is the same: **what are the busy threads waiting on?**
+
+```mermaid
+flowchart TD
+    S["Every thread of a pool is busy, latency explodes"] --> Q{"What are the busy threads waiting on?"}
+    Q -->|"nothing unusual: normal work, at the pool's full rate"| E["Exhaustion: more work arrives than the pool serves (§4, §5)"]
+    Q -->|"a Future or CompletableFuture of a task in the same pool"| T["Thread-starvation deadlock: fix the design, not the size"]
+    Q -->|"a socket, a connection pool, a permit for a dependency"| D["Slow downstream: timeouts on the call, one pool per dependency, shed load"]
+    Q -->|"a lock held by another thread"| L["Lock contention or a lock deadlock (12 §4)"]
+    E --> M["Evidence: active = max, queue growing, rejections (pool metrics)"]
+    T --> M2["Evidence: one frame in every thread, parts in the queue, no deadlock reported"]
+    D --> M3["Evidence: threads in a socket read for one client, the dependency's latency histogram"]
+```
+
 ### How it actually works
+
+**Pool exhaustion: arrivals faster than the pool can serve.** A pool of *N* threads whose tasks take *S* seconds each completes at most *N* ÷ *S* tasks per second, and a request's latency is its wait in the queue plus *S*. While arrivals stay below that rate the queue stays short; above it the queue grows for as long as the excess lasts, and every new request waits for all the work queued before it. With an unbounded queue the pool accepts everything and the wait grows without a limit; with a bounded queue the overflow is rejected and the caller hears about it at once ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). In the lab, a shared pool whose two threads are inside slow calls holds the next task in its queue, not started, until a slow call returns [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java). This is the only one of the three faults that more capacity fixes, and only if the capacity is not itself waiting on something smaller (§5's downstream limit).
+
+**Thread-starvation deadlock: tasks that wait for tasks of their own pool.** A `ThreadPoolExecutor` knows nothing about what its tasks wait for. A task that submits sub-tasks to its own pool and then blocks on their futures holds a thread while the sub-tasks wait in the queue for a thread. Each such task is harmless on its own, as long as some thread is free to run the sub-tasks. When as many of these tasks run at once as the pool has threads, no thread is free, and none will ever become free, because each thread waits for work only another thread could do. In the lab, `CartTotals.totalBlocking` runs a cart task that submits one price task per item and waits for them; with the same 2-thread pool for both levels and 2 carts in flight, the pool stops: both threads are `TIMED_WAITING`, the 4 price tasks sit in the queue, the pool reports 2 active threads out of 2, 4 queued, 0 completed, and nothing changes until the test interrupts the threads [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java).
+
+Three properties of this hang matter in an interview and in an incident:
+1. **The JVM does not see a deadlock.** `ThreadMXBean.findDeadlockedThreads()` "finds cycles of platform threads that are in deadlock waiting to acquire object monitors or ownable synchronizers" [Src: JDK 25, java.lang.management.ThreadMXBean](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadMXBean.java). The cart threads hold no lock that another thread wants; they are parked waiting for a `FutureTask` to complete. In the lab the method does not report them, and grouping their stacks by pool, state and first frame gives one line, `carts · TIMED_WAITING · java.util.concurrent.FutureTask.awaitDone`, for both threads [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). A thread dump's "Found one Java-level deadlock" section stays empty for the same reason ([Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18) reads such dumps).
+2. **A bigger pool only moves the threshold.** The hang needs as many concurrent outer tasks as the pool has threads, not a particular pool size. In the lab, fixed pools of 2, 4 and 8 threads all hang with 2, 4 and 8 carts in flight, and all complete with one cart fewer [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). So the bug passes every test with light traffic and fires at the first burst that reaches the pool size: a doubled pool means a doubled burst, which production eventually sends.
+3. **Timeouts turn the hang into errors, not into success.** With a deadline on each wait, the first cart to finish can only fail: no thread is free to run any price before a timeout frees one. The freed thread may then run the remaining prices in time for the other cart, so the lab asserts the permitted set: every cart either times out or completes, and at least one times out [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). (Observed on 2026-12-31, JDK 25.0.5.1, one run of 20 repetitions: in 6 of them one cart completed after the other had timed out.) A service in this state answers with a burst of timeouts and then recovers for a while, which is why the fault looks intermittent.
+
+The same shape appears in forms that do not look like "submit and wait":
+- **`join` inside a `CompletableFuture` stage on the same bounded executor.** A stage that starts another async computation on its own executor and calls `join()` on it waits for a task queued behind itself. In the lab, on a one-thread executor, `orTimeout(200 ms)` completes the outer future with a `TimeoutException` while the thread is still inside `join` and the inner task is still queued; the pool reports 1 active thread and 1 queued task [Lab: JoinInStageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/JoinInStageTest.java). Composing with `thenCompose` on the same executor completes, because no thread waits while the inner stage is queued [Lab: JoinInStageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/JoinInStageTest.java) ([§8](#8-completablefuture-building-and-composing-asynchronous-results) teaches the composition).
+- **Nested `@Async` calls.** An `@Async` method that calls another bean's `@Async` method on the same executor and then waits for its `CompletableFuture` is the cart example written with annotations. Boot's default executor has 8 core threads and an unbounded queue, so it never grows past 8 threads ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java), [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)), and the 8th concurrent outer call is the one that stops it.
+- **`invokeAll` from inside a task of the same pool,** and a task that calls `close()` on its own pool, which waits for the pool to terminate and so for itself ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)).
+
+`ForkJoinPool` is the exception by design: a worker that joins a task first tries to run it itself, and a worker that blocks through `join` or a `ManagedBlocker` can be compensated by a spare thread ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool)). A `ThreadPoolExecutor` does neither: its worker loop takes the next task from the queue only after the current one returns [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java).
+
+**A slow downstream: the threads wait on someone else's capacity.** By Little's Law, the number of threads busy with calls to a dependency is the call rate times the call's duration: 20 calls per second at 100 ms keep 2 threads busy, and the same 20 calls per second at 10 s keep 200 busy [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java) (the arithmetic is §5's `PoolSizing.fromLittlesLaw`). A pool of 50 that was four times too big at 100 ms is full within seconds at 10 s, and every request that shares the pool now waits behind the calls, whether it needs that dependency or not ([Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java) shows the shared pool and the bulkhead that avoids it). Two details decide whether the service recovers:
+1. **Only a timeout on the call itself returns the thread.** A timeout at the caller (`orTimeout`, `get(timeout)`) completes the caller's future and leaves the call running ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)). In the lab, two partner calls that never answer, each wrapped in `orTimeout(100 ms)`, fail both callers with `TimeoutException`, and afterwards the pool still has 2 of 2 threads active, the fast task submitted next waits in the queue, and neither partner call was interrupted [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java). When the call has its own 100 ms timeout (a socket read timeout, a connection-acquire timeout), the calls fail, the threads come back, and the fast task completes while the partner is still silent [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java).
+2. **Waiting work keeps arriving.** Callers that time out usually retry, and their users press reload, so a saturated pool receives more work exactly when it can serve less; the queue grows, every queued request is older than its caller's deadline by the time it starts, and the service does work that nobody will read. This is the collapse at load that [54](54-architect-production-scenarios.md) treats across a system, and the reason to reject or shed early rather than queue: an unbounded queue accepts every one of those requests without complaint [Lab: UnboundedQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/UnboundedQueueTest.java) ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+
+**The evidence that separates the three.** Each fault leaves a different trace in three places, and an incident needs all three because each alone is ambiguous:
+
+| Evidence | Exhaustion | Starvation deadlock | Slow downstream |
+|---|---|---|---|
+| Pool metrics ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)) | active = max, queue growing, completions continue at the pool's rate | active = max, queue holds the pool's own sub-tasks, completions stop | active = max, completions at the dependency's rate, queue wait rising |
+| Thread dumps, grouped by pool and frame ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)) | `RUNNABLE` in your own code, frames that change between dumps | every thread of one pool parked on a `FutureTask` or `CompletableFuture` in the same frame, unchanged between dumps | threads in a socket read or a connection-pool acquire under one client |
+| Downstream latency ([44](44-observability-logging-metrics-slos.md)) | normal | normal (the calls never start) | the dependency's latency histogram moved first |
+
+The lab's `PoolSnapshot` reads the pool side in one call and calls a pool *saturated* when every thread is active and work is waiting [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java). Read the numbers as a trend: `getActiveCount` "returns the approximate number of threads that are actively executing tasks", the task counts are "only an approximation" because "the states of tasks and threads may change dynamically during computation", and access to the queue "is intended primarily for debugging and monitoring" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). In production these come from Micrometer's executor gauges, plus the `executor.idle` timer for the queue wait (§5).
+
+**Virtual threads change the first two faults, not the third.** A virtual thread per task removes the pool-size limit, so running out of *threads* and the starvation deadlock of a bounded pool both go away: in the lab, `totalBlocking` with a `newVirtualThreadPerTaskExecutor` for both levels completes 8 carts that all wait for their prices at once [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). A slow dependency still holds every in-flight call, though, and without a bound on concurrent calls per dependency the waiting moves into its connection pool or into the dependency itself ([14](14-concurrency-virtual-threads.md) covers the semaphore that replaces the pool as the bound).
+
 ### Code
+
+The cart service shows the starvation rule as code. The approach: the same two-level work (a cart, then a price per item) written twice, once blocking a pool thread on sub-tasks and once composing stages, with the pools injected so that a test can wire both levels to one pool.
+
+1. `totalBlocking` submits the cart task to `carts`; the task loads the items, submits one price task per item to `prices`, and waits for all of them within one deadline.
+2. `sumWithin` cancels every price task in `finally`, so a cart that failed or timed out does not leave queued work behind for nobody.
+3. `totalComposed` builds one `CompletableFuture` per price, joins them with `allOf`, and puts the deadline on the result with `orTimeout`; no thread waits while a price is queued.
+
+```java
+package dev.interview.concurrency.m13.s12;
+
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+// Two levels of work (M13 §12): a cart task fans out one price task per item and adds the prices. `totalBlocking`
+// keeps a cart thread waiting for its price tasks, so the two levels must run on different pools: when `carts` and
+// `prices` are the same bounded pool and every thread holds a cart, the price tasks wait in that pool's queue behind
+// the threads that wait for them (thread-starvation deadlock). `totalComposed` never blocks a pool thread on another
+// task, so it completes on any pool, shared or not.
+public final class CartTotals {
+
+    private final ExecutorService carts;
+    private final ExecutorService prices;
+    private final CartPricing pricing;
+    private final Duration deadline;
+
+    public CartTotals(ExecutorService carts, ExecutorService prices, CartPricing pricing, Duration deadline) {
+        this.carts = carts;
+        this.prices = prices;
+        this.pricing = pricing;
+        this.deadline = deadline;
+    }
+
+    public Future<Long> totalBlocking(String cartId) {
+        return carts.submit(
+                () -> sumWithin(submitPrices(pricing.items(cartId)), System.nanoTime() + deadline.toNanos()));
+    }
+
+    public CompletableFuture<Long> totalComposed(String cartId) {
+        return CompletableFuture.supplyAsync(() -> pricing.items(cartId), carts)
+                .thenCompose(this::priceAll)
+                .orTimeout(deadline.toNanos(), TimeUnit.NANOSECONDS);
+    }
+
+    private List<Future<Long>> submitPrices(List<String> items) {
+        List<Future<Long>> futures = new ArrayList<>();
+        for (String item : items) {
+            futures.add(prices.submit(() -> pricing.price(item)));
+        }
+        return futures;
+    }
+
+    // Waits for every price within one shared deadline; on any failure, cancels the prices nobody will read.
+    private static long sumWithin(List<Future<Long>> futures, long deadlineNanos)
+            throws InterruptedException, ExecutionException, TimeoutException {
+        try {
+            long total = 0;
+            for (Future<Long> future : futures) {
+                total += future.get(deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
+            }
+            return total;
+        } finally {
+            futures.forEach(future -> future.cancel(true));
+        }
+    }
+
+    // A stage per price, joined by allOf: no thread waits while the prices are queued or running.
+    private CompletableFuture<Long> priceAll(List<String> items) {
+        List<CompletableFuture<Long>> futures = items.stream()
+                .map(item -> CompletableFuture.supplyAsync(() -> pricing.price(item), prices))
+                .toList();
+        return CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
+                .thenApply(done ->
+                        futures.stream().mapToLong(CompletableFuture::join).sum());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s12/CartTotals.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s12/CartTotals.java)</sub>
+
+Wired as `new CartTotals(pool, pool, …)`, `totalBlocking` starves as soon as the carts in flight equal the pool's threads; wired with a second pool for prices, the same burst completes [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). `totalComposed` completes 8 carts on one shared 2-thread pool, because a cart occupies a thread only while it runs `items` or `price`, never while it waits [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). Only `items` and `price` may block, and they block on the dependency, not on the pool.
+
+The evidence is code too. `PoolSnapshot` reads the pool's numbers at once; `ThreadsByPool` groups `ThreadInfo`s the way an engineer groups a dump: strip the `-N` suffix that the pool's thread factory adds ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)), then key by state and the first frame that is not parking machinery.
+
+```java
+package dev.interview.concurrency.m13.s12;
+
+import java.util.concurrent.ThreadPoolExecutor;
+
+// The first evidence for a stuck pool (M13 §12), read in one place: every thread active and work waiting behind them.
+// The counts are approximate while tasks start and finish (ThreadPoolExecutor's Javadoc), so a dashboard reads
+// them as a trend; a test reads them only while the tasks are held still.
+public record PoolSnapshot(int poolSize, int active, int maximum, int queued, long completed) {
+
+    public static PoolSnapshot of(ThreadPoolExecutor pool) {
+        return new PoolSnapshot(
+                pool.getPoolSize(),
+                pool.getActiveCount(),
+                pool.getMaximumPoolSize(),
+                pool.getQueue().size(),
+                pool.getCompletedTaskCount());
+    }
+
+    // No thread is free and work is waiting: new tasks now wait for a running task to finish.
+    public boolean saturated() {
+        return active >= maximum && queued > 0;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s12/PoolSnapshot.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s12/PoolSnapshot.java)</sub>
+
+```java
+package dev.interview.concurrency.m13.s12;
+
+import java.lang.management.ThreadInfo;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.stream.Collectors;
+
+// Groups a thread dump the way M13 §12 reads one: by pool (the thread name without its "-N" suffix), state and the
+// first frame that is not parking machinery. Fifty threads with the same key are one problem, not fifty.
+public final class ThreadsByPool {
+
+    private static final String[] PARKING_PACKAGES = {"jdk.internal.misc.", "java.util.concurrent.locks."};
+
+    private ThreadsByPool() {}
+
+    public static Map<String, Long> group(ThreadInfo[] threads) {
+        return Arrays.stream(threads)
+                .collect(Collectors.groupingBy(ThreadsByPool::key, TreeMap::new, Collectors.counting()));
+    }
+
+    private static String key(ThreadInfo thread) {
+        return pool(thread.getThreadName()) + " · " + thread.getThreadState() + " · " + firstOwnFrame(thread);
+    }
+
+    private static String pool(String threadName) {
+        return threadName.replaceFirst("-\\d+$", "");
+    }
+
+    private static String firstOwnFrame(ThreadInfo thread) {
+        return Arrays.stream(thread.getStackTrace())
+                .filter(frame -> !isParking(frame.getClassName()))
+                .findFirst()
+                .map(frame -> frame.getClassName() + "." + frame.getMethodName())
+                .orElse("(no frames)");
+    }
+
+    private static boolean isParking(String className) {
+        return Arrays.stream(PARKING_PACKAGES).anyMatch(className::startsWith);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s12/ThreadsByPool.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s12/ThreadsByPool.java)</sub>
+
+The test that holds a starved pool still and reads it: two carts on a 2-thread pool with a 10 s deadline, then the evidence once every cart has submitted its prices and parked.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java
+@RepeatedTest(5)
+@DisplayName(
+        "M13 §12 · a starved pool: every thread waits on a FutureTask, the parts sit in the queue, and no deadlock is found")
+void starvationEvidence() throws InterruptedException {
+    ThreadPoolExecutor shared = fixedPool("carts", 2);
+    GatedCartPricing pricing = new GatedCartPricing(2);
+    try {
+        CartTotals totals = new CartTotals(shared, shared, pricing, LONG_DEADLINE);
+        totals.totalBlocking("c1");
+        totals.totalBlocking("c2");
+        List<Thread> workers = awaitStuck(shared, pricing, 2);
+
+        assertThat(PoolSnapshot.of(shared)).isEqualTo(new PoolSnapshot(2, 2, 2, 4, 0));
+        assertThat(PoolSnapshot.of(shared).saturated()).isTrue();
+
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long[] ids = workers.stream().mapToLong(Thread::threadId).toArray();
+        long[] deadlocked = threads.findDeadlockedThreads();
+        assertThat(deadlocked == null ? new long[0] : deadlocked).doesNotContain(ids);
+        Map<String, Long> groups = ThreadsByPool.group(threads.getThreadInfo(ids, Integer.MAX_VALUE));
+        assertThat(groups)
+                .containsExactly(
+                        Map.entry("carts · TIMED_WAITING · java.util.concurrent.FutureTask.awaitDone", 2L));
+    } finally {
+        shared.shutdownNow(); // interrupts the two waiting carts; their get() throws InterruptedException
+        assertThat(shared.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+    }
+}
+```
+
+The same hang with a `CompletableFuture`, and the fix. The test keeps a handle on the inner stage so that it can complete it in `finally`: `join` waits without responding to interruption (it calls `waitingGet(false)` and only re-sets the interrupt flag when it returns), so `shutdownNow` alone would leave the worker parked [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java).
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/JoinInStageTest.java
+@RepeatedTest(20)
+@DisplayName(
+        "M13 §12 · join inside a CompletableFuture stage on a one-thread executor starves the stage it waits for")
+void joinInsideAStageStarves() throws Exception {
+    ThreadPoolExecutor checkout = ThreadStarvationTest.fixedPool("checkout", 1);
+    CompletableFuture<CompletableFuture<String>> innerStage = new CompletableFuture<>();
+    try {
+        CompletableFuture<String> order = CompletableFuture.supplyAsync(
+                        () -> {
+                            CompletableFuture<String> price =
+                                    CompletableFuture.supplyAsync(() -> "price", checkout);
+                            innerStage.complete(price);
+                            return "cart+" + price.join(); // the only thread waits for a task queued behind it
+                        },
+                        checkout)
+                .orTimeout(200, TimeUnit.MILLISECONDS);
+        CompletableFuture<String> price = innerStage.get(10, TimeUnit.SECONDS);
+
+        assertThatThrownBy(() -> order.get(10, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasCauseInstanceOf(TimeoutException.class);
+        // The timeout completed the caller's future; the thread is still inside join and the price still queued.
+        assertThat(price).isNotDone();
+        assertThat(PoolSnapshot.of(checkout)).isEqualTo(new PoolSnapshot(1, 1, 1, 1, 0));
+    } finally {
+        innerStage.thenAccept(price -> price.complete("released by the test")); // lets join return
+        Pools.shutdownAndAwait(checkout);
+    }
+}
+```
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/JoinInStageTest.java
+@RepeatedTest(20)
+@DisplayName(
+        "M13 §12 · thenCompose on the same one-thread executor completes, because no thread waits for the inner stage")
+void thenComposeOnTheSameExecutorCompletes() throws Exception {
+    ThreadPoolExecutor checkout = ThreadStarvationTest.fixedPool("checkout", 1);
+    try {
+        CompletableFuture<String> order = CompletableFuture.supplyAsync(() -> "cart", checkout)
+                .thenCompose(cart -> CompletableFuture.supplyAsync(() -> cart + "+price", checkout));
+
+        assertThat(order.get(10, TimeUnit.SECONDS)).isEqualTo("cart+price");
+    } finally {
+        Pools.shutdownAndAwait(checkout);
+    }
+}
+```
+
+Finally, the difference between a timeout at the caller and a timeout on the call. The partner call below has its own read timeout, modeled by a bounded `await`; the test checks that the fast task completes while the partner has still not answered.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java
+@RepeatedTest(20)
+@DisplayName(
+        "M13 §12 · a timeout on the call itself returns the thread: the fast task runs while the partner is still silent")
+void callTimeoutReturnsTheThread() throws Exception {
+    ThreadPoolExecutor api = ThreadStarvationTest.fixedPool("api", 2);
+    CountDownLatch partnerAnswers = new CountDownLatch(1); // never answers during the test
+    Callable<String> partnerCall = () -> {
+        if (!partnerAnswers.await(100, TimeUnit.MILLISECONDS)) { // the client's own read timeout
+            throw new IllegalStateException("partner did not answer within 100 ms");
+        }
+        return "answer";
+    };
+    try {
+        List<Future<String>> slow = List.of(api.submit(partnerCall), api.submit(partnerCall));
+        AtomicInteger catalogRuns = new AtomicInteger();
+        Future<?> catalog = api.submit(catalogRuns::incrementAndGet);
+
+        catalog.get(10, TimeUnit.SECONDS);
+        assertThat(catalogRuns).hasValue(1);
+        assertThat(partnerAnswers.getCount()).isEqualTo(1);
+        for (Future<String> call : slow) {
+            assertThatThrownBy(() -> call.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(IllegalStateException.class)
+                    .hasRootCauseMessage("partner did not answer within 100 ms");
+        }
+    } finally {
+        Pools.shutdownAndAwait(api);
+    }
+}
+```
+
 ### Failure modes and operations
+
+The three faults of this section, and the variants that cause most incidents, from the first evidence to the prevention:
+
+| Cause | First evidence | Fix | Prevention |
+|---|---|---|---|
+| Exhaustion: more work than the pool serves | active = max, queue size and queue wait rising, completions steady [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java) | add capacity where the work actually waits (threads, CPU, connections), or reduce the work | a bounded queue with a rejection policy ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)), sizing from §5, load tests at peak |
+| Starvation deadlock: tasks block on sub-tasks of the same pool | completions stop; every thread of one pool parked on a `FutureTask` in one frame; no deadlock reported [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java) | a separate pool per level, or compose without blocking | the rule "never block a pool thread on work queued to the same pool", checked in review; a burst test with as many outer tasks as threads |
+| `join` or `get` inside a stage on its own executor | the outer future times out while the inner stage is still queued [Lab: JoinInStageTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/JoinInStageTest.java) | `thenCompose`, `allOf` | no blocking call inside a stage; `join` only at the edge, on a thread that owns no pool |
+| Slow downstream on a shared pool | every thread in a call to one client; that client's latency histogram moved first; unrelated endpoints slow [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java) | a timeout on the call; a bulkhead pool or a semaphore per dependency ([42](42-resilience-patterns.md)) | a client timeout on every remote call, one pool or permit budget per dependency |
+| Caller-side timeout only | callers fail on time, yet the pool stays full and queued work waits [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java) | a timeout on the call, shorter than the caller's | treat `orTimeout` as the caller's budget and the client timeout as the thread's |
+| Blocking in the common pool | `ForkJoinPool.commonPool-worker-*` threads in socket reads; parallel streams slow everywhere ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool)) | an executor of your own for every blocking `*Async` call | no blocking calls in parallel streams or executor-less async stages |
+
+Operations around these faults:
+- **Health checks on another pool.** A liveness probe served by the starved pool fails, and the orchestrator restarts the instance, which hides the evidence and moves its load onto the others; a probe served by a separate pool says "alive" while the business pool is stuck ([Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18) uses that signal). Expose the pool's saturation as a readiness signal or a metric instead, and take three thread dumps before any restart ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention)). Kubernetes restarts a container that "fails its liveness probe more times than the configured tolerance" [Doc: Kubernetes, Pod lifecycle](https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/).
+- **Alert on saturation, not on CPU.** The three faults keep CPU low, so a CPU alert never fires. Alert on active = max for longer than a few seconds, on queue wait, and on rejections, per pool; the meters are §5's and the alerting is [44](44-observability-logging-metrics-slos.md)'s [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java).
+- **Name every pool.** Grouping a dump by pool only works if each pool's threads carry its name; `pool-3-thread-7` says nothing ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)) [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java).
+- **Deployment.** Fewer CPUs in a smaller container lower every pool sized from `availableProcessors()` ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)), and with it the burst that triggers a starvation deadlock; a pool that never hung on 16 CPUs can hang on 2 [Lab: ProcessorCountTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/ProcessorCountTest.java) [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java).
+
+> [!NOTE]
+> **Version notes.** Java 5: `ThreadPoolExecutor`, `FutureTask` and `ThreadMXBean` (`@since 1.5`) [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java) [Src: JDK 25, java.util.concurrent.FutureTask](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/FutureTask.java) [Src: JDK 25, java.lang.management.ThreadMXBean](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadMXBean.java); · Java 6: `findDeadlockedThreads`, which adds ownable synchronizers to the monitors that `findMonitorDeadlockedThreads` checks (`@since 1.6`) [Src: JDK 25, java.lang.management.ThreadMXBean](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadMXBean.java). · Java 9: `orTimeout` (`@since 9`) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). · Java 19: `Future.state()`, `resultNow()` and `exceptionNow()`, which the lab uses to classify outcomes (`@since 19`) [Src: JDK 25, java.util.concurrent.Future](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/Future.java), and `Thread.threadId()` (`@since 19`) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). · Java 21: `Thread.ofPlatform()` builders for named thread factories (`@since 21`) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java) and virtual threads [Final since Java 21, JEP 444] [Doc: JEP 444](https://openjdk.org/jeps/444); `findDeadlockedThreads` covers platform threads only: "cycles that include virtual threads are not found by this method" [Src: JDK 25, java.lang.management.ThreadMXBean](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadMXBean.java).
+
 ### Best practices and anti-patterns
+
+- **Never block a pool thread on work queued to the same pool**, because the pool cannot tell a waiting task from a working one, and once every thread waits no thread is left to run what they wait for; use a separate pool per level, or compose with `thenCompose` and `allOf`.
+- **Bound everything: threads, queues and every wait**, because an unbounded queue hides exhaustion until memory or latency gives out, and an unbounded wait turns a slow dependency or a starved pool into a permanent hang instead of an error.
+- **Put a timeout on every remote call, shorter than the caller's deadline**, because only the call's own timeout gives the thread back; the caller's `orTimeout` is the budget for the answer, not a way to free resources.
+- **Give each dependency, or each workload with its own latency budget, its own bounded pool or permit budget**, because a shared pool lets the slowest dependency take every thread; this is the bulkhead of [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure) and [42](42-resilience-patterns.md).
+- **Shed or degrade before queueing**, because work that waits longer than its caller's deadline is wasted, and a queue that grows during an outage makes the recovery slower; reject early with a clear error, or serve a fallback ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+- **Keep blocking work out of the common pool**, because it is shared by every parallel stream and executor-less async stage in the JVM ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool)).
+- **Size pools with §5's formula and check them against the connection pool behind them**, because a pool larger than its database connection pool moves the queue into the connection pool, where it is harder to see ([22](22-jdbc-and-connection-pooling.md)).
+- **Test with a burst as large as the pool**, because starvation needs as many concurrent outer tasks as threads, and a test with one request never reaches it.
+- **Anti-pattern: raising the pool size to make a starvation deadlock go away**, because it only raises the burst that triggers it again, and it hides the design error until a bigger burst.
+
 ### Misconceptions and traps
+
+- **"Idle CPU means the service is not loaded."** Correction: CPU measures computation, not waiting; a pool whose threads all wait on a dependency, a lock or each other is fully loaded at a few percent CPU [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). Why it exists: for CPU-bound work the two numbers move together, and most dashboards put CPU first.
+- **"A bigger pool fixes starvation."** Correction: it moves the threshold; pools of 2, 4 and 8 threads all hang once as many outer tasks run as there are threads [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). Why it exists: after the resize the incident stops for a while, because the next burst large enough takes longer to come.
+- **"No deadlock in the dump means no deadlock-like hang."** Correction: the JVM's detector finds only cycles on monitors and ownable synchronizers; threads waiting on futures of their own pool are not a cycle it can see [Src: JDK 25, java.lang.management.ThreadMXBean](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.management/share/classes/java/lang/management/ThreadMXBean.java) [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java). Why it exists: "deadlock" is taught with two locks taken in opposite order ([12 §4](12-concurrency-locks-atomics-collections.md#4-deadlock-livelock-and-starvation-conditions-lock-ordering-and-detection)), and the dump tool is named after that case.
+- **"The caller timed out, so the thread is free."** Correction: the timeout completes the caller's future; the call keeps the pool thread until it returns or its own timeout fires [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java). Why it exists: the caller sees the `TimeoutException` on its own thread at the expected moment, so the work looks finished.
+
+Drilled in [Q13.11](#q13-11) (unbounded threads), [Q13.13](#q13-13) (one pool or several), [Q13.25](#q13-25) (`@Async` under load) and [Q13.28](#q13-28) (a slow partner API stops the whole service).
 <!-- /TASK: SEC-M13-12 -->
 
 ## Summary
