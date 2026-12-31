@@ -2119,6 +2119,28 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskScheduler.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/config/TaskSchedulerRouter.java
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/SimpleAsyncTaskExecutor.java
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ScopedValue.html#inheritance
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.CallerRunsPolicy.html
+- https://docs.spring.io/spring-security/reference/features/integrations/concurrency.html
+- https://github.com/micrometer-metrics/context-propagation/blob/v1.2.1/context-propagation/src/main/java/io/micrometer/context/ContextRegistry.java
+- https://github.com/micrometer-metrics/context-propagation/blob/v1.2.1/context-propagation/src/main/java/io/micrometer/context/ContextSnapshot.java
+- https://github.com/micrometer-metrics/context-propagation/blob/v1.2.1/context-propagation/src/main/java/io/micrometer/context/DefaultContextSnapshot.java
+- https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-observation/src/main/resources/META-INF/services/io.micrometer.context.ThreadLocalAccessor
+- https://github.com/open-telemetry/opentelemetry-java/blob/v1.67.0/context/src/main/java/io/opentelemetry/context/Context.java
+- https://github.com/qos-ch/slf4j/blob/v_2.0.20/slf4j-api/src/main/java/org/slf4j/MDC.java
+- https://github.com/spring-projects/spring-boot/blob/v3.5.0/spring-boot-project/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java
+- https://github.com/spring-projects/spring-boot/blob/v4.0.0/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java
+- https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingConfigurations.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskDecorator.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/support/CompositeTaskDecorator.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/support/ContextPropagatingTaskDecorator.java
+- https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/concurrent/DelegatingSecurityContextRunnable.java
+- https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/InheritableThreadLocalSecurityContextHolderStrategy.java
+- https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/SecurityContextHolder.java
+- https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/SecurityContextHolderThreadLocalAccessor.java
+- https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/task/DelegatingSecurityContextAsyncTaskExecutor.java
+- https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/resources/META-INF/services/io.micrometer.context.ThreadLocalAccessor
+- https://openjdk.org/jeps/506
 
 ## 17 spring-transactions
 

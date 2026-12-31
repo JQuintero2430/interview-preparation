@@ -2552,12 +2552,307 @@ Drilled in [Q13.24](#q13-24), [Q13.25](#q13-25) and [Q13.26](#q13-26); [Exercise
 ## 11. Context propagation across thread pools: MDC, security context and traces
 <!-- TASK: SEC-M13-11 -->
 ### The problem it solves
+
+A payments service puts a request ID into the logging context of every request, and its log pattern prints it, so one `grep` finds every line of one payment. After the fraud check moves into an `@Async` method ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)), the fraud check's log lines have an empty request ID. The audit row it writes has no user, because the security context is empty on that thread. In the tracing UI the payment's trace ends at the controller, and the fraud check appears as a separate trace with no parent. Nothing failed, but the support team can no longer follow one payment from end to end, and the auditors ask why some actions have no user.
+
+All three are the same fact from [11 §11](11-concurrency-threads-and-jmm.md#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal): the logging context (SLF4J's MDC, the "mapped diagnostic context"), Spring Security's `SecurityContextHolder` and the current trace span are all stored per thread, and a pool runs the task on a different thread, which never had them. Someone has to carry the context across. This section shows where the copy must happen, which tools do it (by hand, Spring's `TaskDecorator`, Micrometer's context snapshots, Spring Security's delegating executors), and the four ways a copy goes wrong.
+
 ### Mental model
+
+Think of a hospital patient with a wristband. A nurse who takes a blood sample to the lab does not expect the lab technician to know whose blood it is: the nurse labels the tube at the bedside, before it leaves, and the technician reads the label, does the work, and takes the label off when the tube is done, so the next tube does not carry an old name. Context propagation is that label. The label is written on the caller's thread at the moment of submission (capture), read on the worker before the task runs (restore), and removed when the task ends (clean up, which means putting back whatever the worker had before).
+
+```mermaid
+sequenceDiagram
+    participant R as request thread
+    participant D as decorator / wrapper
+    participant Q as pool queue
+    participant W as worker thread
+    R->>D: execute(task)
+    Note over R,D: capture: read MDC, security context, trace on the request thread
+    D->>Q: wrapped task (carries the captured values)
+    Q->>W: worker takes the wrapped task
+    Note over W: restore: remember the worker's own values, install the captured ones
+    W->>W: task.run()
+    Note over W: finally: put the worker's own values back (on a pool thread: none)
+```
+
+What to notice: the capture runs on the request thread, inside `execute`, and is the only step that can see the request's context. Everything after it runs later, on a thread that may serve a hundred other requests.
+
 ### How it actually works
+
+**Nothing in Java copies context per task.** A `ThreadLocal` value belongs to the thread that set it, and a pool task runs on another thread, so the task sees nothing ([Lab: ThreadLocalOnPoolsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/ThreadLocalOnPoolsTest.java)). `InheritableThreadLocal` copies values when a thread is *created*, not when a task is submitted; a pool thread is created by whichever submission made the pool grow and keeps that copy for every later task, as 11 showed [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java). So propagation is always code that wraps the task.
+
+**Where the capture runs.** The only code that runs on the submitting thread is `execute` (or `submit`) itself, before the hand-off. A wrapping `Executor` reads the context there and returns a `Runnable` that holds the values; the worker installs them in `run`. Spring's `ThreadPoolTaskExecutor` does exactly this with a `TaskDecorator`: the `ThreadPoolExecutor` it builds overrides `execute` and calls `taskDecorator.decorate(command)` before `super.execute`, so `decorate` runs on the caller and the `Runnable` it returns runs on the worker [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). `TaskDecorator` is a single-method interface (`Runnable decorate(Runnable)`), and its Javadoc warns that the `Runnable` it receives may be a wrapper of the user's task, which for a `Future`-based call does not propagate exceptions from `run`, so a decorator is the place for context, not for error handling [Src: spring-core 7.0.10, TaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskDecorator.java).
+
+**Restore means "put back what was there".** The wrapper must leave the worker as it found it. On a pool thread that means empty, but a task does not always run on a pool thread: under `CallerRunsPolicy` ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)) a rejected task runs on the submitting thread itself [Doc: ThreadPoolExecutor.CallerRunsPolicy, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.CallerRunsPolicy.html). A wrapper that calls `remove()` in `finally` then wipes the caller's own context in the middle of its request; one that saves the previous value and reinstates it does not ([Lab: SnapshotExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/SnapshotExecutorTest.java)). Spring Security's `DelegatingSecurityContextRunnable` follows the same rule: it reads the worker's original context in `run`, installs the delegate context, and in `finally` reinstates the original, clearing only when the original was empty [Src: spring-security-core 7.1.2, DelegatingSecurityContextRunnable](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/concurrent/DelegatingSecurityContextRunnable.java). (The reference's sketch of that class clears in `finally`; the shipped code restores [Doc: Spring Security reference, Concurrency Support](https://docs.spring.io/spring-security/reference/features/integrations/concurrency.html).)
+
+**The MDC.** SLF4J's `MDC` is a per-thread map of strings, held by the logging backend's adapter (Logback here, through Boot's logging starter: slf4j-api 2.0.20, logback-classic 1.5.38 in the lab's dependency tree). Propagation uses three static methods: `getCopyOfContextMap()` returns a copy of the current thread's map "or null"; `setContextMap(map)` first clears the thread's map and then copies the given one, and accepts `null` since SLF4J 2.0.0; `clear()` empties it [Src: slf4j-api 2.0.20, MDC](https://github.com/qos-ch/slf4j/blob/v_2.0.20/slf4j-api/src/main/java/org/slf4j/MDC.java). A copy, not the map itself, crosses the thread boundary.
+
+**What Boot wires.** Boot's task-execution auto-configuration collects every `TaskDecorator` bean in order: one bean is applied as is, several are wrapped in a `CompositeTaskDecorator`, and the result is set on the auto-configured executor (and, through the scheduling configuration, on the auto-configured scheduler) [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java) [Src: spring-boot-autoconfigure 4.1.2, TaskSchedulingConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingConfigurations.java). `CompositeTaskDecorator` applies its decorators in list order, each wrapping the result of the previous one, so the last one is outermost [Src: spring-core 7.0.10, CompositeTaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/support/CompositeTaskDecorator.java). In the lab, an MDC decorator bean and a tenant decorator bean both reached the `@Async` method ([Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java)). An executor you build yourself gets a decorator only if you call `setTaskDecorator` (or the builder's `taskDecorator`) on it.
+
+**Snapshots of every registered context: Micrometer.** Writing one decorator per context does not scale, so Micrometer's context-propagation library (`io.micrometer:context-propagation`, 1.2.1 in the Micrometer 1.17.2 BOM) generalizes it. A `ThreadLocalAccessor` describes one thread-bound value (its key, how to read, set and reset it); a `ContextRegistry` holds the accessors and loads them through `ServiceLoader` [Src: context-propagation 1.2.1, ContextRegistry](https://github.com/micrometer-metrics/context-propagation/blob/v1.2.1/context-propagation/src/main/java/io/micrometer/context/ContextRegistry.java); `ContextSnapshot.wrap(Runnable)` sets every captured value around the task and its `Scope` restores the previous values on close [Src: context-propagation 1.2.1, ContextSnapshot](https://github.com/micrometer-metrics/context-propagation/blob/v1.2.1/context-propagation/src/main/java/io/micrometer/context/ContextSnapshot.java) [Src: context-propagation 1.2.1, DefaultContextSnapshot](https://github.com/micrometer-metrics/context-propagation/blob/v1.2.1/context-propagation/src/main/java/io/micrometer/context/DefaultContextSnapshot.java). Spring's `ContextPropagatingTaskDecorator` is that idea as a `TaskDecorator`: `decorate` returns `factory.captureAll().wrap(runnable)`, and its Javadoc warns of "some overhead" that makes it a poor fit for "lots of very small tasks" [Src: spring-core 7.0.10, ContextPropagatingTaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/support/ContextPropagatingTaskDecorator.java). Accessors come from the libraries that own the context: micrometer-observation 1.17.2 registers `ObservationThreadLocalAccessor` (the current `Observation`; how tracing builds on it is [45](45-opentelemetry.md)'s topic), and spring-security-core 7.1.2 registers `SecurityContextHolderThreadLocalAccessor` [Src: micrometer-observation 1.17.2, META-INF/services](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-observation/src/main/resources/META-INF/services/io.micrometer.context.ThreadLocalAccessor) [Src: spring-security-core 7.1.2, META-INF/services](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/resources/META-INF/services/io.micrometer.context.ThreadLocalAccessor). Boot 4.1 registers a `ContextPropagatingTaskDecorator` bean when `spring.task.execution.propagate-context=true` *and* `ContextSnapshot` is on the class path (`@ConditionalOnClass`) [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java); without the library the property does nothing, silently ([Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java)). The lab does not have the library, so the snapshot's own behavior is cited from its source, not run.
+
+**The security context.** `SecurityContextHolder` delegates to a strategy chosen by the system property `spring.security.strategy` or `setStrategyName`; the default is `MODE_THREADLOCAL`, and the others are `MODE_INHERITABLETHREADLOCAL` and `MODE_GLOBAL` [Src: spring-security-core 7.1.2, SecurityContextHolder](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/SecurityContextHolder.java). The inheritable strategy is a static `InheritableThreadLocal<Supplier<SecurityContext>>` [Src: spring-security-core 7.1.2, InheritableThreadLocalSecurityContextHolderStrategy](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/InheritableThreadLocalSecurityContextHolderStrategy.java), so it has the creation-time behavior above: a pool thread keeps the context of the request that created it. The per-task tools are `DelegatingSecurityContextRunnable` (and `…Callable`), and the executors that wrap every task with them: `DelegatingSecurityContextExecutor`, `…ExecutorService`, `…ScheduledExecutorService`, and for Spring's interfaces `DelegatingSecurityContextTaskExecutor` and `DelegatingSecurityContextAsyncTaskExecutor` [Src: spring-security-core 7.1.2, DelegatingSecurityContextAsyncTaskExecutor](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/task/DelegatingSecurityContextAsyncTaskExecutor.java). Constructed without an explicit context, the wrapper reads `SecurityContextHolder.getContext()` when it is created, that is, inside `execute` on the submitting thread [Src: spring-security-core 7.1.2, DelegatingSecurityContextRunnable](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/concurrent/DelegatingSecurityContextRunnable.java). Spring Security's filter chain and its configuration are [37](37-spring-security-architecture.md)'s topic.
+
+**`CompletableFuture` chains.** Each `…Async` stage is a separate submission. When the previous stage completes, the completing thread fires the dependent stage, and for an async stage that means calling `executor.execute(this)` on that thread [Src: JDK 25, CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java) (the `Completion.claim` method). So the capture for stage *n* runs on the thread that finished stage *n − 1*. A chain whose every async stage uses a capturing executor carries the context from hop to hop, because each worker has it installed while it completes the stage; a stage without an executor runs on the default async pool ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)) with no context, and every capturing stage after it captures that emptiness ([Lab: CompletableFutureContextTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/CompletableFutureContextTest.java)).
+
+**Traces and scoped values.** OpenTelemetry keeps the current span in its own `Context`, and `Context.taskWrapping(executor)` returns an executor that propagates it [Src: opentelemetry-context 1.67.0, Context](https://github.com/open-telemetry/opentelemetry-java/blob/v1.67.0/context/src/main/java/io/opentelemetry/context/Context.java); where traces break across hand-offs, queues and services is [45](45-opentelemetry.md)'s topic. Scoped values [Final since Java 25, JEP 506] [Doc: JEP 506](https://openjdk.org/jeps/506) bind a value for the extent of a call and are inherited by threads forked in a `StructuredTaskScope` [Preview in Java 25, JEP 505], not by pool tasks [Doc: ScopedValue, Java SE 25](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ScopedValue.html#inheritance); they are [14](14-concurrency-virtual-threads.md)'s topic.
+
 ### Code
+
+**A snapshot of several slots.** Approach: model what every propagation tool does, with nothing but the JDK, so the three steps are visible: read a set of thread-bound values on the caller, install them around the task, put back what the worker had.
+
+1. `ContextSlot<T>` is one piece of thread-bound context with `get` and `set` (`null` removes); `ThreadLocalSlot` adapts a `ThreadLocal`. This is the role of Micrometer's `ThreadLocalAccessor`.
+2. `CapturedContext.capture(slots)` reads every slot on the calling thread and keeps the values.
+3. `wrap(task)` returns a `Runnable` that first records the running thread's own values, installs the captured ones, runs the task, and in `finally` reinstates the recorded values.
+4. `SnapshotExecutor` is a Decorator over any `Executor`: `execute` captures (on the caller) and hands the wrapped task to the delegate.
+
+```java
+package dev.interview.concurrency.m13.s11;
+
+import java.util.List;
+import java.util.Objects;
+
+// The values of several context slots, read on one thread and installed around a task on another.
+public final class CapturedContext {
+
+    private final List<Entry<?>> entries;
+
+    private CapturedContext(List<Entry<?>> entries) {
+        this.entries = entries;
+    }
+
+    // Runs on the submitting thread: every slot is read now, before the task is handed off.
+    public static CapturedContext capture(List<? extends ContextSlot<?>> slots) {
+        return new CapturedContext(slots.stream().<Entry<?>>map(Entry::of).toList());
+    }
+
+    // The wrapper installs the captured values, runs the task, then puts back what the running thread had before.
+    public Runnable wrap(Runnable task) {
+        Objects.requireNonNull(task, "task");
+        return () -> {
+            List<Entry<?>> previous =
+                    entries.stream().<Entry<?>>map(Entry::install).toList();
+            try {
+                task.run();
+            } finally {
+                previous.forEach(Entry::reinstate);
+            }
+        };
+    }
+
+    private record Entry<T>(ContextSlot<T> slot, T value) {
+
+        static <T> Entry<T> of(ContextSlot<T> slot) {
+            return new Entry<>(slot, slot.get());
+        }
+
+        Entry<T> install() {
+            Entry<T> previous = of(slot);
+            slot.set(value);
+            return previous;
+        }
+
+        void reinstate() {
+            slot.set(value);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s11/CapturedContext.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s11/CapturedContext.java)</sub>
+
+```java
+package dev.interview.concurrency.m13.s11;
+
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.Executor;
+
+// Decorator: every task given to the delegate carries the context of the thread that submitted it.
+public final class SnapshotExecutor implements Executor {
+
+    private final Executor delegate;
+    private final List<ContextSlot<?>> slots;
+
+    public SnapshotExecutor(Executor delegate, List<? extends ContextSlot<?>> slots) {
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.slots = List.copyOf(slots);
+    }
+
+    // Called on the submitting thread, so the capture sees that thread's context.
+    @Override
+    public void execute(Runnable task) {
+        delegate.execute(CapturedContext.capture(slots).wrap(task));
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/s11/SnapshotExecutor.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/s11/SnapshotExecutor.java)</sub>
+
+The tests pin the timing of the capture and the restore. In the lab, a task queued behind a busy worker saw the request ID the caller had when it submitted, not the one set afterwards; a task given to the bare pool afterwards found both slots empty; and under `CallerRunsPolicy` the caller still had its request ID after the task ran on it, while the hand-written `ClearingExecutor` (install, then `remove()` in `finally`) left the caller with none ([Lab: SnapshotExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/SnapshotExecutorTest.java)). [Exercise 11.4](11-concurrency-threads-and-jmm.md#ex11-4) builds the single-context version of this wrapper over an `ExecutorService`.
+
+**One hop without the wrapper.** Approach: build a three-stage chain with all stages registered before the first can finish (a latch holds stage 1), so the thread that submits each later stage is known; the middle stage uses the default pool.
+
+1. Stage 1 runs on the capturing executor and sees `req-9`.
+2. Stage 2 has no executor, so it runs on the default async pool and sees nothing.
+3. Stage 3 uses the capturing executor again, but its capture runs on stage 2's thread, which has nothing to capture.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/CompletableFutureContextTest.java
+    @RepeatedTest(20)
+    @DisplayName("M13 §11 · the capture runs on the thread that submits the next stage: after one hop on the default"
+            + " pool, a later stage on the capturing executor sees no request ID")
+    void oneUnwrappedHopBreaksLaterStages() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        SnapshotExecutor withContext = new SnapshotExecutor(pool, List.of(new ThreadLocalSlot<>(requestId)));
+        CountDownLatch registered = new CountDownLatch(1);
+        try {
+            requestId.set("req-9");
+
+            CompletableFuture<List<String>> chain = CompletableFuture.supplyAsync(
+                            () -> {
+                                awaitQuietly(registered);
+                                return List.of(String.valueOf(requestId.get()));
+                            },
+                            withContext)
+                    .thenApplyAsync(this::appendCurrent)
+                    .thenApplyAsync(this::appendCurrent, withContext);
+            registered.countDown();
+
+            assertThat(chain.get(BOUND.toSeconds(), TimeUnit.SECONDS)).containsExactly("req-9", "null", "null");
+        } finally {
+            registered.countDown();
+            requestId.remove();
+            Pools.shutdownAndAwait(pool, BOUND);
+        }
+    }
+```
+
+**The Spring version: an MDC `TaskDecorator`.** Approach: the same three steps in the shape Spring's executors accept; declared as a bean, Boot puts it on the auto-configured executor.
+
+1. `decorate` runs on the submitting thread and takes a copy of its MDC (possibly `null`).
+2. The returned `Runnable` saves the worker's MDC, installs the copy, runs the task.
+3. `finally` reinstates the worker's MDC, which on a pool thread clears it.
+
+```java
+package dev.interview.concurrency.m13.s11;
+
+import java.util.Map;
+import org.slf4j.MDC;
+import org.springframework.core.task.TaskDecorator;
+
+public class MdcTaskDecorator implements TaskDecorator {
+
+    // Spring calls decorate inside execute, on the submitting thread: this copy is the caller's MDC.
+    @Override
+    public Runnable decorate(Runnable task) {
+        Map<String, String> callerMdc = MDC.getCopyOfContextMap();
+        return () -> {
+            Map<String, String> workerMdc = MDC.getCopyOfContextMap();
+            install(callerMdc);
+            try {
+                task.run();
+            } finally {
+                install(workerMdc);
+            }
+        };
+    }
+
+    private static void install(Map<String, String> mdc) {
+        if (mdc == null) {
+            MDC.clear();
+            return;
+        }
+        MDC.setContextMap(mdc);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/MdcTaskDecorator.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/MdcTaskDecorator.java)</sub>
+
+The test runs Boot's executor with one thread, so the second call lands on the same thread as the first and shows that nothing was left behind:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java
+    @Test
+    @DisplayName("M13 §11 · a TaskDecorator bean copies the MDC into an @Async method and clears it after")
+    void decoratorCopiesThenClears() {
+        boot.withBean(MdcTaskDecorator.class).run(context -> {
+            ContextReader reader = context.getBean(ContextReader.class);
+            MDC.put("requestId", "req-1");
+
+            Seen during = reader.read().get(BOUND_SECONDS, TimeUnit.SECONDS);
+            MDC.clear();
+            Seen next = reader.read().get(BOUND_SECONDS, TimeUnit.SECONDS);
+
+            assertThat(during.requestId()).isEqualTo("req-1");
+            assertThat(next.thread()).isEqualTo(during.thread());
+            assertThat(next.requestId()).isNull();
+        });
+    }
+```
+
+Without the decorator bean, the same `@Async` method sees an empty MDC on its `task-` thread ([Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java)). The tenant decorator in the lab (`TenantTaskDecorator`) is `CapturedContext.capture(List.of(RequestTenant.SLOT)).wrap(task)`: a `TaskDecorator` and the hand-written executor are the same mechanism.
+
+**The security context and the library route.** Approach: since Boot composes every `TaskDecorator` bean, the security context needs one more bean, not a new executor. `DelegatingSecurityContextRunnable`'s one-argument constructor reads the current context, and Spring calls it inside `decorate`, on the submitting thread [Src: spring-security-core 7.1.2, DelegatingSecurityContextRunnable](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/concurrent/DelegatingSecurityContextRunnable.java). Spring Security is not on the lab's class path, so this is a configuration fragment.
+
+```java
+// Partial: a bean definition in a @Configuration class; spring-security-core 7.1.2 on the class path, not run in the lab
+@Bean
+TaskDecorator securityContextTaskDecorator() {
+    return DelegatingSecurityContextRunnable::new;
+}
+```
+
+With Micrometer's library on the class path, one property replaces the hand-written decorators for every context that registers an accessor (observation, security; the MDC only if something registers an accessor for it) [Src: spring-boot-autoconfigure 4.1.2, TaskExecutionProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutionProperties.java):
+
+```properties
+# Partial: application.properties; needs io.micrometer:context-propagation on the class path, otherwise it is ignored
+spring.task.execution.propagate-context=true
+```
+
 ### Failure modes and operations
+
+- **Capturing on the worker.** A task that reads the context itself, or a wrapper that captures inside `run`, reads the worker's thread-locals: empty on a fresh pool thread ([Lab: ThreadLocalOnPoolsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/ThreadLocalOnPoolsTest.java)), another request's on a leaky one ([Q11.28](11-concurrency-threads-and-jmm.md#q11-28)). The capture belongs in `execute` or `decorate`.
+- **Restoring without cleaning up.** A wrapper that installs the context and never resets it leaves it on the pool thread, and the next task that is submitted *without* a context (a scheduled job, a message listener) runs as the last request's user or tenant. That is 11's tenant leak ([Q11.28](11-concurrency-threads-and-jmm.md#q11-28)) moved into the wrapper.
+- **Clearing instead of restoring.** `remove()` or `MDC.clear()` in `finally` is right on a pool thread and wrong on the caller: with `CallerRunsPolicy`, a saturated pool runs the task on the request thread, and the request loses its own request ID and user for the rest of its work ([Lab: SnapshotExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/SnapshotExecutorTest.java)). It shows up only under load, as log lines of the *request* thread without a request ID after the first rejection. Reinstate the previous value instead.
+- **One executor decorated, another not.** The decorator lives on one executor bean. Work that reaches any other executor runs without context: a `CompletableFuture` stage without an executor argument (the common pool), a parallel stream ([05 §8](05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool)), an executor built with `new` or by a library, a second `ThreadPoolTaskExecutor` bean that Boot does not configure. In a chain, one such hop empties the context for every later stage, including stages that do use the decorated executor ([Lab: CompletableFutureContextTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/CompletableFutureContextTest.java)). Observability: log lines with an empty request ID, grouped by thread-name prefix (`ForkJoinPool.commonPool-worker-`, a custom pool's prefix), point at the undecorated hop; in tracing, the work appears as a new root trace instead of a child span ([45](45-opentelemetry.md)).
+- **Mutable context shared across threads.** A snapshot copies references. If the context object is mutable (a list of breadcrumbs, a `SecurityContext` whose authentication is replaced later, a map), the caller and the task hold the same instance and mutate it with no synchronization ([Lab: SnapshotExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/SnapshotExecutorTest.java)). The MDC is safe because `getCopyOfContextMap` copies; your own context should be an immutable value (a record).
+- **The property that does nothing.** `spring.task.execution.propagate-context=true` without `io.micrometer:context-propagation` registers no decorator and logs nothing ([Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java)). Check the bean in a test, as the lab does, rather than trusting the property.
+- **Cost under load.** Every submission captures (the MDC copy is a new map per task) and every queued task holds its captured values until it runs, so a long queue ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)) also holds a long list of context copies; Spring's own Javadoc warns about the overhead for many small tasks [Src: spring-core 7.0.10, ContextPropagatingTaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/support/ContextPropagatingTaskDecorator.java). Propagate the few values you need (request ID, user, trace), not every thread-local the application has.
+- **What does not follow, by design.** A transaction is bound to the thread by Spring, so async work runs outside the caller's transaction even with a decorator ([17 §3](17-spring-transactions.md#3-transactional-through-the-proxy), [Q17.29](17-spring-transactions.md#q17-29)); request-scoped beans are bound to the request's thread too ([15](15-spring-ioc-and-bean-lifecycle.md)). Pass the data the task needs as arguments instead of propagating those.
+- **Deployment.** Boot also hands `TaskDecorator` beans to the auto-configured scheduler [Src: spring-boot-autoconfigure 4.1.2, TaskSchedulingConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingConfigurations.java), where there is no request context, so a decorator must work when there is nothing to capture (the lab's decorators install `null`, which clears). After an upgrade from Boot 3, check that every decorator bean is still wanted: Boot 4 applies all of them, where Boot 3.5 applied one only if it was the only one (Version notes).
+
+> [!IMPORTANT]
+> **Production scenario: audit entries recorded under another user.** *As the interviewer frames it:* "Our audit trail is written by an `@Async` method. It used to record no user at all, so a developer set `SecurityContextHolder` to `MODE_INHERITABLETHREADLOCAL`, and the user appeared. Months later a customer finds actions in their audit history that they never performed. It happens to a few percent of entries, and only for some users. What happened, and how do you fix it?"
+> **Reasoning.** The inheritable strategy copies the security context into a thread when the thread is *created* [Src: spring-security-core 7.1.2, InheritableThreadLocalSecurityContextHolderStrategy](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/InheritableThreadLocalSecurityContextHolderStrategy.java). Boot's executor creates its `task-` threads on demand and retires idle ones after 60 seconds, core threads included ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java)), so each new thread is born inside some user's request and keeps that user's context for every audit write it runs until it retires [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java). That explains "a few percent" and "only some users": the users whose requests happened to grow the pool. Evidence: join audit rows with the request log on the request ID; the mismatched rows all come from `task-` threads, and each thread name maps to one wrong user for a period that ends at a quiet gap. Fix: go back to `MODE_THREADLOCAL` and propagate per task, with a `DelegatingSecurityContextRunnable` decorator bean, a `DelegatingSecurityContextAsyncTaskExecutor` around the audit executor, or `propagate-context` with the context-propagation library [Src: spring-security-core 7.1.2, DelegatingSecurityContextAsyncTaskExecutor](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/task/DelegatingSecurityContextAsyncTaskExecutor.java). Better still for an audit record, pass the acting user's ID as a method argument, so the record never depends on thread state. Prevention: a test that submits two audit writes for two users through the real executor and checks both, and an assertion in the audit path that the recorded user equals the one in the request context. Correct the affected audit rows from the request log. (11's [Q11.28](11-concurrency-threads-and-jmm.md#q11-28) is the hand-written `ThreadLocal` version of a cross-tenant leak; this one is Spring Security's mode switch.)
+
+> [!NOTE]
+> **Version notes.** Spring Framework 4.3: `TaskDecorator` (`@since 4.3`) [Src: spring-core 7.0.10, TaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskDecorator.java). · Spring Framework 6.1 (Spring Boot 3.2): `CompositeTaskDecorator` and `ContextPropagatingTaskDecorator` (both `@since 6.1`) [Src: spring-core 7.0.10, CompositeTaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/support/CompositeTaskDecorator.java) [Src: spring-core 7.0.10, ContextPropagatingTaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/support/ContextPropagatingTaskDecorator.java). · Spring Boot 3.5.0: a `TaskDecorator` bean was applied only if it was the only one (`getIfUnique`), so two decorator beans meant neither was applied [Src: spring-boot-autoconfigure 3.5.0, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v3.5.0/spring-boot-project/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java); Spring Boot 4.0.0 composes them in order [Changed in Spring Boot 4.0: several `TaskDecorator` beans are composed] [Src: spring-boot-autoconfigure 4.0.0, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.0.0/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java). · Spring Boot 4.1: `spring.task.execution.propagate-context` (absent from 4.0.0's configuration, present in 4.1.0's) [Added in Spring Boot 4.1] [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java). · Spring Security 6.5: `SecurityContextHolderThreadLocalAccessor` (`@since 6.5`), so context snapshots carry the security context [Added in Spring Security 6.5] [Src: spring-security-core 7.1.2, SecurityContextHolderThreadLocalAccessor](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/SecurityContextHolderThreadLocalAccessor.java). · SLF4J 2.0.0: `MDC.setContextMap(null)` allowed [Src: slf4j-api 2.0.20, MDC](https://github.com/qos-ch/slf4j/blob/v_2.0.20/slf4j-api/src/main/java/org/slf4j/MDC.java). · Java 25: scoped values final [Final since Java 25, JEP 506] [Doc: JEP 506](https://openjdk.org/jeps/506) (preview in 21, [14](14-concurrency-virtual-threads.md)).
+
+> [!NOTE]
+> **Framework vs language.** Java gives `ThreadLocal` and `InheritableThreadLocal` (copied at thread creation) and the executors' `execute` hook where a wrapper can capture; nothing in the JDK copies context per task, and `CompletableFuture` submits each async stage from whichever thread completed the previous one ([Lab: CompletableFutureContextTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/CompletableFutureContextTest.java)). Spring Framework adds `TaskDecorator`, `CompositeTaskDecorator` and `ContextPropagatingTaskDecorator`, applied by `ThreadPoolTaskExecutor` inside `execute`; Boot adds the wiring (every `TaskDecorator` bean onto its executor and scheduler, the `propagate-context` property). Micrometer's context-propagation library adds the generic snapshot of registered `ThreadLocalAccessor`s; Spring Security adds its holder strategies and the delegating runnables and executors; OpenTelemetry adds its own `Context` and `taskWrapping`. SLF4J adds the MDC, and the logging backend stores it. `@Async` itself copies nothing ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)).
+
 ### Best practices and anti-patterns
+
+- **Capture in `execute` or `decorate`, restore in the task, reinstate the previous values in `finally`**, because only the submitting thread can see the context, and reinstating (not clearing) keeps the caller intact when `CallerRunsPolicy` runs the task on it.
+- **Propagate through the executor, not inside each task**, because a wrapper on the executor covers every task and every async `CompletableFuture` stage that uses it, while per-task code is forgotten in the next task someone writes.
+- **Give every async stage and every hand-off an executor you configured**, because the default async pool and parallel streams have no decorator, and one undecorated hop empties the context for the rest of the chain.
+- **Keep propagated context small and immutable** (a record with the request ID, user ID, tenant), because the snapshot shares references, and a mutable context shared between threads is a data race.
+- **Declare decorators as beans and test them through the real executor**, because Boot wires every `TaskDecorator` bean onto its executor and scheduler, and a test that submits through the bean is the only proof that a property or a bean actually took effect.
+- **Prefer the library route when you use Micrometer Observation or tracing**, because `ContextPropagatingTaskDecorator` carries every registered context (observation, security, your own accessors) with one bean, and its accessors restore previous values the way a correct wrapper must.
+- **Pass what the task needs as arguments when you can**, because an argument cannot be lost between threads, while propagated context depends on every executor being decorated; keep propagation for cross-cutting values (logging, tracing, security).
+- **Anti-pattern: `InheritableThreadLocal` (or `MODE_INHERITABLETHREADLOCAL`) to make pools see the request context**, because the copy happens once per thread, at creation, and later tasks see a stale request's context.
+- **Security:** propagate the security context per task (a `DelegatingSecurityContextRunnable` decorator, a `DelegatingSecurityContextAsyncTaskExecutor`, or context snapshots) and never with the inheritable mode on pooled threads, because the inheritable copy makes work run as the user who happened to create the thread, which is an authorization failure, not only a logging bug [Src: spring-security-core 7.1.2, SecurityContextHolder](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/SecurityContextHolder.java).
+- **Security:** put identifiers in the MDC, never tokens, passwords or personal data, because the MDC is printed into every log line the request (and now its async work) writes, and logs travel to more systems and people than the request did ([44](44-observability-logging-metrics-slos.md)).
+
 ### Misconceptions and traps
+
+- **"`InheritableThreadLocal` solves pools."** Correction: it copies at thread creation; a pool thread keeps the copy from the request that created it, and every later task sees that stale value ([Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java)). Why it exists: it works with `new Thread(...)` per request, which is how early code and many tutorials start threads, and it seems to work in a test that makes one call.
+- **"`@Async` copies the security context."** Correction: the proxy only submits a task to the executor; the security context reaches the method only if the executor is wrapped or decorated [Src: spring-security-core 7.1.2, DelegatingSecurityContextAsyncTaskExecutor](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/task/DelegatingSecurityContextAsyncTaskExecutor.java) ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)). Why it exists: Spring Security does propagate it for Spring MVC's asynchronous request processing, which it integrates with [Doc: Spring Security reference, Concurrency Support](https://docs.spring.io/spring-security/reference/features/integrations/concurrency.html), and people generalize that to every async mechanism.
+- **"The MDC follows the request."** Correction: the MDC follows the *thread*; an `@Async` method without a decorator logs with an empty MDC ([Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java)). Why it exists: in thread-per-request code the thread and the request are the same thing, so the MDC looks like request state.
+- **"Clearing in `finally` is always the safe cleanup."** Correction: on the caller's own thread (`CallerRunsPolicy`, a synchronous executor, a `CompletableFuture` stage that runs on the caller) it destroys the caller's context; reinstate what was there [Lab: SnapshotExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/SnapshotExecutorTest.java). Why it exists: the usual example is a filter at the request boundary ([11 §11](11-concurrency-threads-and-jmm.md#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)), where the thread had nothing before and clearing is the same as restoring.
+- **"Setting `spring.task.execution.propagate-context=true` is enough."** Correction: the bean is conditional on Micrometer's context-propagation library, so without it nothing is registered and nothing is logged [Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java). Why it exists: most Boot properties work on their own, and this one's dependency is visible only in the auto-configuration source.
+
+Drilled in [Q13.27](#q13-27); [Exercise 13.4](#ex13-4) puts an MDC and request-context decorator on a bounded `@Async` executor.
 <!-- /TASK: SEC-M13-11 -->
 
 ## 12. Pool exhaustion, thread-starvation deadlock and slow downstreams: diagnosis and design rules

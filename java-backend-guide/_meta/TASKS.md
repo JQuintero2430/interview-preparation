@@ -3148,11 +3148,11 @@ Appended by PLAN-M13 (S20261228-0601-claudecode-cloud). Plan: [M13](modules/M13.
 - Done by: S20261230-1801-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
 
 ### SEC-M13-11 · M · §11 Context propagation across thread pools: MDC, security context and traces
-- Status: `todo` · Deps: SEC-M13-01 (`m13.support.Pools`) · needs: none
+- Status: `done` · Deps: SEC-M13-01 (`m13.support.Pools`) · needs: none
 - Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (region `SEC-M13-11`), lab `m13/s11/**`, `VERSIONS.md` (only to append a "Java concurrency JEPs" row), `SOURCES.md`
 - Inputs: [M13](modules/M13.md) §1 (lab design), §2 (boundaries and incoming promises), §3 (ledger rows homed in this section) and §4 entry §11; STYLE-GUIDE §2.2, §3, §4, §6, §7; [QUALITY-BAR](QUALITY-BAR.md) B, C; the last 40 lines of §10; [VERSIONS](../VERSIONS.md); `/opt/jdk-25/lib/src.zip` (or the macOS JDK's `lib/src.zip`) for JDK sources, linked as `jdk-25-ga` GitHub blob URLs; docs.oracle.com and openjdk.org (with `curl`) for the Java 25 Javadoc, JEPs and release notes; Spring Framework 7.0.10 and Spring Boot 4.1.2 reference documentation (docs.spring.io with `curl`) and tagged sources (`raw.githubusercontent.com/spring-projects/spring-framework/v7.0.10/…`, `…/spring-boot/v4.1.2/…`), or the jars in `~/.m2` read with `javap`; Spring Security 7 reference "Concurrency Support" and its tagged sources (Spring Security is not on the lab class path: Doc/Src claims only).
 - Acceptance: the §2.2 subsections in order (a skipped Failure modes only with the reason in the LOG line); every key claim of the plan entry verified by the named test or source, with basis tags, or dropped; claims marked "verify" settled or removed; required callouts present, placed just before Best practices, and each Production scenario callout describing an incident no question repeats; every Misconception with its origin; boundaries of M13 §2 linked, not re-taught; every named test exists and passes (invariant tests green in 3 of 3 runs before they are kept; no test asserts a duration, a speed ratio or one interleaving); links to the questions that drill the section; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: 
+- Done by: S20261231-0001-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
 
 ### SEC-M13-12 · M · §12 Pool exhaustion, thread-starvation deadlock and slow downstreams: diagnosis and design rules
 - Status: `todo` · Deps: SEC-M13-01 (`m13.support.Pools`) · needs: none
