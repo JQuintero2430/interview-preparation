@@ -5215,6 +5215,329 @@ The test for criterion 4 shows the replacement by name: after `jobs-1` or `jobs-
 <!-- TASK: EX-M13-02 -->
 <a id="ex13-2"></a>
 ### Exercise 13.2 · A product-page aggregator with parallel calls, timeouts and fallbacks
+
+**Problem.** The shop's product page needs three downstream services: pricing, inventory and reviews. Their clients are already asynchronous: each returns a `CompletableFuture` that its library completes on its own threads. [Q13.23](#q13-23) fixed a page whose blocking calls ran one after another; this team starts from asynchronous clients and still gets it wrong in three ways. Its first version chains `thenCombine` and `orTimeout` without naming an executor, so the page's own code runs on whatever thread completes each future, including the common pool's timeout thread. A failing price keeps the page waiting for the reviews anyway. And when the page gives up on a call, the call goes on. Write `ProductPageService.load(productId)`: it returns a `CompletableFuture<ProductPage>`, makes the three calls at once on an executor it is given, serves stock and reviews as optional parts with fallbacks, treats the price as critical, and keeps the whole page within a deadline.
+
+**Constraints.**
+- Plain `java.util.concurrent` on Java 25, no Spring. The clients are three interfaces (`PriceClient`, `StockClient`, `ReviewClient`), each with one method that returns a `CompletableFuture`; the service receives them grouped in one `Downstreams` record.
+- The service gets an `Executor` in its constructor and never uses the common pool, not even through a stage written without an executor.
+- The time budget is a `PageTimeouts` record: one timeout per call and a deadline for the page.
+- A page served with a fallback says so: `ProductPage` carries the list of the parts it is missing, and an observer is told.
+- No `Thread.sleep`, in the solution or the tests; every wait has a bound.
+- STYLE-GUIDE §7.1: small methods, at most 4 dependencies per class, a named pattern instead of a long class.
+
+**Acceptance criteria.**
+- [ ] (1) The three calls are in flight at the same time: every fake reaches a `CountDownLatch(3)` and waits there for the other two, within a bound, with no timing assertion. This holds for clients that block inside their call method as well.
+- [ ] (2) When all three calls succeed, the page combines the three answers and records no degradation.
+- [ ] (3) A failed reviews call gives the page with no reviews and a recorded degradation (a failed stock call: unknown stock); a failed price call fails the whole page with the domain exception `ProductPageUnavailableException`, at once, without waiting for the optional calls. A client that throws instead of returning a failed future is treated the same way.
+- [ ] (4) A call that never answers is cut by its own timeout within the bound: `completeOnTimeout` with the fallback for an optional part, `orTimeout` for the price.
+- [ ] (5) The page deadline fails the page within its bound, even while every call is still within its own timeout.
+- [ ] (6) No stage runs on a `ForkJoinPool.commonPool` thread: the thread of every stage is captured, in the success, failure and timeout paths; the common pool is refused as the executor.
+- [ ] (7) The written answer explains why the work behind a timed-out call keeps running and what the clients must do to stop it; the service cancels the client futures it no longer needs.
+
+<details><summary>Hint 1</summary>
+
+Look at which thread runs each stage. A non-async stage runs on the thread that completes its source ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)): here that is a client's I/O thread, the thread that called `load` when a future is already complete, or `ForkJoinPool.commonPool-delayScheduler` when `orTimeout` or `completeOnTimeout` fires. Adding `Async` and your executor to every stage that runs your code moves all of it to one place. Rather than remembering that at every call site, put every stage behind one small class.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+`allOf` and `thenCombine` complete only when every input has completed, even after one has failed ([§8](#8-completablefuture-building-and-composing-asynchronous-results)). A critical part therefore needs its own path to the page. For the calls that are abandoned, remember that a timeout completes only the future it is called on, and cancelling a dependent does not reach its source ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)). Keep the client's own future, because it is the only thing you can cancel.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Each part of the page is its own small pipeline, and the page joins them:
+
+1. **One rule for every stage.** `PageStages` is a Facade over `CompletableFuture`: every function of ours goes in through it as an `…Async` stage on the page executor, and each stage reports its name and thread to the `PageObserver`. The service never calls `thenApply` or `exceptionally` directly, so no call site can forget the executor. The one stage without an executor is `thenCompose(Function.identity())`, which only relays the client's answer and runs none of our code.
+2. **The calls.** `DownstreamCall.start` calls the client *inside* a `supplyAsync` on the page executor, so the three calls start together even if a client blocks in its call method, and the caller never waits. It keeps two futures: the client's own future (wrapped in `started`), and `answer`, our relay of it. Timeouts complete `answer`; only the client's future can be cancelled.
+3. **Critical and optional parts.** The price gets `orTimeout`, and any failure, timeout included, becomes `ProductPageUnavailableException` (`PRICE_FAILED` or `PRICE_TIMED_OUT`). Stock and reviews get `completeOnTimeout` with the fallback, and a failure becomes the same fallback; either way the part is a `PartResult` that carries a `Degradation` (`FAILED` or `TIMED_OUT`).
+4. **Assembly, fail-fast and the deadline.** `allOf` over the three parts, then one assembly stage. A failed price completes the page at once through `failFast`, instead of waiting until the optional parts settle. `orTimeout(page)` bounds the rest, and one recovery stage turns every failure into the domain exception.
+5. **Stopping.** When a part settles, whether by an answer, a fallback or a failure, its call cancels the client's future (`stopWhenDone`). When the page fails, it cancels its parts, and each part then stops its call.
+
+The service wires the pieces together:
+
+```java
+package dev.interview.concurrency.m13.ex2;
+
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
+
+// Builds a product page from three downstream calls made at the same time (Ex13.2). The price is critical: its
+// failure or timeout (orTimeout) fails the page at once with ProductPageUnavailableException. Stock and reviews are
+// optional: a failure or a timeout (completeOnTimeout) puts a fallback in their place and records a Degradation.
+// A deadline bounds the whole page. Every stage runs on the injected executor, never the common pool, and a part
+// that has settled, or a page that has failed, cancels the client futures it no longer needs.
+public final class ProductPageService {
+
+    private final Downstreams clients;
+    private final PageTimeouts timeouts;
+    private final PageStages stages;
+    private final PageObserver observer;
+
+    public ProductPageService(Downstreams clients, PageTimeouts timeouts, Executor executor, PageObserver observer) {
+        if (executor == ForkJoinPool.commonPool()) {
+            throw new IllegalArgumentException("a product page needs its own executor, not the common pool");
+        }
+        this.clients = Objects.requireNonNull(clients);
+        this.timeouts = Objects.requireNonNull(timeouts);
+        this.observer = Objects.requireNonNull(observer);
+        this.stages = new PageStages(executor, observer);
+    }
+
+    public CompletableFuture<ProductPage> load(String productId) {
+        CompletableFuture<Price> price =
+                critical(productId, call(PagePart.PRICE, () -> clients.price().price(productId)));
+        CompletableFuture<PartResult<Stock>> stock = optional(
+                call(PagePart.STOCK, () -> clients.stock().stock(productId)), timeouts.stock(), Stock.unknown());
+        CompletableFuture<PartResult<List<Review>>> reviews = optional(
+                call(PagePart.REVIEWS, () -> clients.reviews().reviews(productId)), timeouts.reviews(), List.of());
+        CompletableFuture<ProductPage> page = stages.afterAll(
+                "page:assemble",
+                () -> assemble(productId, price.join(), stock.join(), reviews.join()),
+                price,
+                stock,
+                reviews);
+        failFast(price, page);
+        return withDeadline(productId, page, List.of(price, stock, reviews));
+    }
+
+    private <T> DownstreamCall<T> call(PagePart part, Supplier<CompletableFuture<T>> client) {
+        return DownstreamCall.start(part, client, stages);
+    }
+
+    // Critical part: its own timeout fails it, and any failure becomes the page's domain exception.
+    private CompletableFuture<Price> critical(String productId, DownstreamCall<Price> call) {
+        CompletableFuture<Price> answer =
+                call.answer().orTimeout(timeouts.price().toNanos(), NANOSECONDS);
+        CompletableFuture<Price> part = stages.recover(answer, "price:failure", failure -> {
+            throw ProductPageUnavailableException.priceFailed(productId, unwrap(failure));
+        });
+        call.stopWhenDone(part);
+        return part;
+    }
+
+    // Optional part: its own timeout completes it with the fallback, and a failure is replaced by the fallback.
+    private <T> CompletableFuture<PartResult<T>> optional(DownstreamCall<T> call, Duration timeout, T fallback) {
+        PagePart part = call.part();
+        CompletableFuture<PartResult<T>> live = stages.<T, PartResult<T>>map(
+                        call.answer(), part.label() + ":value", PartResult::live)
+                .completeOnTimeout(PartResult.timedOut(part, fallback, timeout), timeout.toNanos(), NANOSECONDS);
+        CompletableFuture<PartResult<T>> settled = stages.recover(
+                live, part.label() + ":fallback", failure -> PartResult.failed(part, fallback, unwrap(failure)));
+        call.stopWhenDone(settled);
+        return settled;
+    }
+
+    private ProductPage assemble(
+            String productId, Price price, PartResult<Stock> stock, PartResult<List<Review>> reviews) {
+        List<Degradation> degradations = Stream.of(stock, reviews)
+                .flatMap(part -> part.degradation().stream())
+                .toList();
+        degradations.forEach(degradation -> observer.degraded(productId, degradation));
+        return new ProductPage(productId, price, stock.value(), reviews.value(), degradations);
+    }
+
+    // allOf (like thenCombine) waits for every input, even after one has failed (M13 §8): without this, a failed
+    // price would fail the page only when the optional calls had answered or timed out.
+    private void failFast(CompletableFuture<Price> price, CompletableFuture<ProductPage> page) {
+        stages.whenDone(price, "price:fail-fast", () -> {
+            if (price.state() == Future.State.FAILED) {
+                page.completeExceptionally(price.exceptionNow());
+            }
+        });
+    }
+
+    private CompletableFuture<ProductPage> withDeadline(
+            String productId, CompletableFuture<ProductPage> page, List<CompletableFuture<?>> parts) {
+        page.orTimeout(timeouts.page().toNanos(), NANOSECONDS);
+        return stages.recover(page, "page:failure", failure -> {
+            parts.forEach(part -> part.cancel(false)); // each part's stopWhenDone then cancels its client's future
+            throw pageFailure(productId, unwrap(failure));
+        });
+    }
+
+    private ProductPageUnavailableException pageFailure(String productId, Throwable cause) {
+        return switch (cause) {
+            case ProductPageUnavailableException known -> known;
+            case TimeoutException late ->
+                ProductPageUnavailableException.deadlineExceeded(productId, timeouts.page(), late);
+            default -> ProductPageUnavailableException.internal(productId, cause);
+        };
+    }
+
+    private static Throwable unwrap(Throwable failure) {
+        Throwable cause = failure;
+        while ((cause instanceof CompletionException || cause instanceof ExecutionException)
+                && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex2/ProductPageService.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex2/ProductPageService.java)</sub>
+
+The call, and the only place where a client's future is kept:
+
+```java
+package dev.interview.concurrency.m13.ex2;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+// One call to a downstream client (Ex13.2), and the means to stop it. The client is called on the page executor, so
+// a client that blocks inside its call method holds a page thread, not the caller, and the three calls still start
+// together. A timeout or a failed page completes only our own futures; the client's future, and the work behind
+// it, would go on (M13 §9: cancellation does not travel upstream). stopWhenDone closes that gap: once the part
+// that uses this call has settled, the client's future is cancelled, which stops the work if the client made its
+// future cancelable.
+final class DownstreamCall<T> {
+
+    private final PagePart part;
+    private final PageStages stages;
+    private final CompletableFuture<CompletableFuture<T>> started;
+    private final CompletableFuture<T> answer;
+
+    private DownstreamCall(PagePart part, PageStages stages, CompletableFuture<CompletableFuture<T>> started) {
+        this.part = part;
+        this.stages = stages;
+        this.started = started;
+        this.answer = started.thenCompose(Function.identity()); // a relay only: no code of ours runs here
+    }
+
+    static <T> DownstreamCall<T> start(PagePart part, Supplier<CompletableFuture<T>> client, PageStages stages) {
+        return new DownstreamCall<>(part, stages, stages.supply(part.label() + ":call", client));
+    }
+
+    PagePart part() {
+        return part;
+    }
+
+    // Our own future for the client's answer: timeouts may complete it without touching the client's future.
+    CompletableFuture<T> answer() {
+        return answer;
+    }
+
+    // Cancels the client's future once settled completes, however it completes: a no-op for a call that has
+    // answered, and, for a call the executor has not made yet, a cancel right after the client returns its future.
+    void stopWhenDone(CompletableFuture<?> settled) {
+        stages.whenDone(settled, part.label() + ":stop", () -> started.thenAccept(future -> future.cancel(true)));
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex2/DownstreamCall.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex2/DownstreamCall.java)</sub>
+
+The Facade, shown with the two kinds of stage the failure paths use (`supply`, `map` and `afterAll` follow the same pattern):
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex2/PageStages.java
+    <T> CompletableFuture<T> recover(CompletableFuture<T> source, String stage, Function<Throwable, ? extends T> fn) {
+        return source.exceptionallyAsync(
+                failure -> {
+                    ran(stage);
+                    return fn.apply(failure);
+                },
+                executor);
+    }
+
+    void whenDone(CompletableFuture<?> source, String stage, Runnable action) {
+        source.whenCompleteAsync(
+                (value, failure) -> {
+                    ran(stage);
+                    action.run();
+                },
+                executor);
+    }
+
+    private void ran(String stage) {
+        observer.stageRan(stage, Thread.currentThread());
+    }
+```
+
+The data types are records: `ProductPage` (with `degraded()`), `Degradation`, `PageTimeouts` (every timeout positive), `Stock` (`Stock.unknown()` is the fallback), and the package-private `PartResult`. The exception's message names the product, the reason and the broken budget: `product page p-1 unavailable: DEADLINE_EXCEEDED (no page within PT0.1S)` ([ProductPageUnavailableException](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex2/ProductPageUnavailableException.java), [ProductPage](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex2/ProductPage.java)).
+
+Three details decide whether the design works, and each is in the JDK 25 source [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java):
+
+- *Why the fail-fast is needed.* `BiApply.tryFire`, the completion behind `thenCombine`, returns early while either source's `result` is still `null`; it does not look at whether the other source has failed. `allOf` is built from the same two-input relays, and [§8](#8-completablefuture-building-and-composing-asynchronous-results) showed it waits for every input. Without `failFast`, a price that fails in 5 ms fails the page only when reviews has answered or timed out. The test for criterion 3 asserts both sides: the page fails while the two optional calls still hang, and, on the same inputs, a bare `allOf` and a bare `thenCombine` stay incomplete until the pending input completes.
+- *Why a call that has not started yet is still stopped.* `stopWhenDone` uses `started.thenAccept(future -> future.cancel(true))`. If the executor has not made the call yet, the action waits on `started`, and cancels the client's future as soon as the client returns it. If the call has answered, `cancel` on a completed future does nothing.
+- *Why cancelling our own future is not enough.* `answer` is a new future that `thenCompose` completes from the client's future. Cancelling `answer`, or any stage after it, completes only that future, because "cancellation does not travel upstream" ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation), [Lab: CancellationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s09/CancellationTest.java)). That is why `DownstreamCall` keeps `started`.
+
+**Why the work behind a timed-out call keeps running, and what the clients must do (criterion 7).** When stock times out, `completeOnTimeout` puts the fallback into *our* future and stops there. Its `Timeout` task calls `complete(value)` on the future it was called on. It has no reference to the client's future, still less to the thread or socket doing the work, so the client never learns that nobody is waiting ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation), [Lab: TimeoutsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s09/TimeoutsTest.java)). The service can do one more thing: cancel the client's future, which `stopWhenDone` does. Whether that stops anything depends on the client. A plain `CompletableFuture` cannot: its `cancel` "has the same effect as `completeExceptionally(new CancellationException())`", and `mayInterruptIfRunning` "has no effect in this implementation because interrupts are not used to control processing" [Doc: Java 25 API, CompletableFuture](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletableFuture.html). In the lab, the stock fake's future is cancelled within the bound after the page was served, but its work is still blocked. Released, it finishes with its late value, which goes nowhere. To stop the work, a client must do one of three things:
+- return a future whose `cancel` reaches the work, as `HttpClient`'s futures do ("attempts to cancel the HTTP exchange", [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)), or as [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)'s `InterruptibleFutures` does by running the work as a task whose `Future` interrupts it;
+- put its own timeout on the request (the connect and read timeouts of [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)'s `GuardedPriceService`), so the work ends by itself a little after the page has stopped waiting;
+- pass the remaining budget to the downstream service with the request, so the downstream can give up too.
+
+With `InterruptibleFutures` as the client, the same timeout interrupts the work without a release. So the service's cancel is necessary, but the client decides whether it is enough.
+
+**How each criterion is met.**
+- (1) `threeCallsAreInFlightTogether` (20 repetitions) gives the three fakes one `CountDownLatch(3)`: each counts down on a `downstream-` thread, then waits up to 10 s for the other two and fails its call if they never come. The page has no degradation, which means all three met. `blockingClientsAreCalledOnTheExecutor` (20 repetitions) moves the latch into the client methods themselves, so each call blocks the thread that made it. The page still completes, and the three calls were made on three different `page-` threads. A `load` that called the clients itself would have blocked in the first call, waiting for two calls it had not made yet, until the fake gave up [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java).
+- (2) `combinesAllThreeAnswers` asserts the whole record: `ProductPage("p-1", price, stock, reviews, [])`, `degraded()` false, and no report to the observer [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java).
+- (3) `optionalFailuresDegradeThePage` asserts the page with no reviews and exactly one `Degradation(REVIEWS, FAILED, "java.lang.IllegalStateException: reviews: 503")`, reported once to the observer, and then the page with unknown stock. `failedPriceFailsThePage` asserts the `PRICE_FAILED` reason, the product id and the client's exception instance as the cause. `clientsThatThrowAreTreatedLikeFailedFutures` has a client throw from its call method instead of returning a future: `supplyAsync` catches the exception, so the reviews part degrades and the price fails the page as before. `failedPriceFailsThePageWithoutWaitingForOptionalCalls` fails the price while stock and reviews hang with 2-minute timeouts. The page fails within the bound, both calls are still hanging, and the `allOf` and `thenCombine` contrast above shows why `failFast` is there. In a manual run with `failFast` commented out (2027-01-01), this test failed, and so did criterion 6's test [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java).
+- (4) `optionalCallsAreCutByTheirOwnTimeouts` hangs stock and reviews with 100 ms timeouts: the page arrives after at least 100 ms and within 10 s, with unknown stock, no reviews and two `TIMED_OUT` degradations (`no answer within PT0.1S`). `criticalCallIsCutByItsOwnTimeout` hangs the price with a 100 ms timeout and a 2-minute deadline. The page fails within the same bounds with `PRICE_TIMED_OUT`, caused by the `TimeoutException` of `orTimeout` [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java).
+- (5) `deadlineFailsThePageWhileEachCallIsWithinItsTimeout` hangs all three calls, each with a 2-minute timeout, under a 100 ms deadline. The page fails after at least 100 ms and within 10 s with `DEADLINE_EXCEEDED`, the exact message above and a `TimeoutException` cause [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java).
+- (6) `noStageRunsOnTheCommonPool` runs six pages: full, reviews failed, stock timed out, price failed, price timed out, and deadline missed. It then shuts the page executor down, so every stage that was going to run has run. Every recorded stage ran on a `page-` thread, and the recorded names cover the calls, the live values, the fallback, the price failure and the fail-fast, the assembly, the page failure and the three stops. The constructor refuses `ForkJoinPool.commonPool()`. Without `PageStages`, the timeout paths would run our code on the delay scheduler: [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) shows a non-async stage after a fired `orTimeout` running on `ForkJoinPool.commonPool-delayScheduler` [Lab: StageThreadsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s09/StageThreadsTest.java). In a manual run (2027-01-01), replacing `exceptionallyAsync` by `exceptionally` in `PageStages.recover` made this test fail [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java).
+- (7) The three tests below also failed in a manual run (2027-01-01) with `stopWhenDone` emptied. `timedOutWorkKeepsRunningWhenTheClientIgnoresCancel` is the first case above: cancelled, still running, finished only when released, not interrupted, the served page unchanged. `cancelableClientStopsItsWorkWhenThePartTimesOut` gives stock an `InterruptibleFutures` client: the work is interrupted within the bound, without a release. `missedDeadlineStopsEveryCall` misses the deadline with three such clients: all three are interrupted and all three client futures are cancelled [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java).
+
+The first test of criterion 7 shows the gap that only the client can close:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java
+    @Test
+    @DisplayName("Ex13.2 · (7) a timed-out call whose client ignores cancellation keeps running after the page is"
+            + " served; its late answer is discarded")
+    void timedOutWorkKeepsRunningWhenTheClientIgnoresCancel() throws Exception {
+        Hold stock = hold();
+        AtomicReference<CompletableFuture<Stock>> clientFuture = new AtomicReference<>();
+        Downstreams clients = clientsWithStock(id -> {
+            clientFuture.set(downstream.hang(stock, Stock.of(99)));
+            return clientFuture.get();
+        });
+        CompletableFuture<ProductPage> future =
+                service(clients, new PageTimeouts(LONG, SHORT, LONG, LONG)).load("p-1");
+
+        ProductPage page = get(future);
+        assertThat(page.stock()).isEqualTo(Stock.unknown());
+        Awaitility.await()
+                .atMost(BOUND)
+                .until(() ->
+                        clientFuture.get() != null && clientFuture.get().isCancelled()); // the service did its part
+        assertThat(stock.awaitStarted(BOUND)).isTrue();
+        assertThat(stock.finished()).isFalse(); // but nothing told the work: it is still running
+
+        stock.release();
+        assertThat(stock.awaitFinished(BOUND)).isTrue();
+        assertThat(stock.interrupted()).isFalse();
+        assertThat(future.resultNow().stock()).isEqualTo(Stock.unknown()); // the late 99 went nowhere
+    }
+```
+
+**Alternative approach:** blocking clients on virtual threads. Submit three `Callable`s to `Executors.newVirtualThreadPerTaskExecutor()`, one virtual thread each, "never pooled" [Doc: JEP 444](https://openjdk.org/jeps/444). Then wait on each `Future` with `get(remaining, unit)`, where `remaining` is the time left until the page's deadline. An optional part that throws `TimeoutException` or `ExecutionException` gets its fallback, and any `Future` left over is stopped with `cancel(true)`, which interrupts its thread ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)). **Trade-offs:** the code reads top to bottom, with no stages and no question of which thread runs what, and cancellation reaches the work, because a `FutureTask` owns its thread. In return, the waiting happens on the request thread, the clients must be blocking calls that answer an interrupt, and the fail-fast has to be written as "wait for the price first". Java 25's `StructuredTaskScope` packages exactly this fork, join and cancel pattern, but it is a preview API (JEP 505, fifth preview) [Doc: JEP 505](https://openjdk.org/jeps/505), taught in [14](14-concurrency-virtual-threads.md). The `CompletableFuture` version fits clients that are already asynchronous, and it holds a thread only for the short hops, not for the whole call. The reactive version of the same design is [19](19-spring-reactive-webflux.md)'s.
+
+**Interviewer follow-ups.**
+- *"The page executor is full. What happens?"* `supplyAsync` throws the `RejectedExecutionException` at the call ([§8](#8-completablefuture-building-and-composing-asynchronous-results), [Lab: FanOutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java)), so `load` throws. Worse, if the price call was accepted and the stock call refused, the price call has started and nothing will ever cancel it. A stage later in a chain behaves better: when its executor refuses it, the refusal is caught and completes that stage's future exceptionally (`claim()` calls `execute` inside the `try` of each completion) [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java), so a page already under way fails instead of hanging. The fix is in one place: `PageStages.supply` turns a refusal into `CompletableFuture.failedFuture(e)`, as [Q13.23](#q13-23)'s `start` does. Then a refused optional call degrades, a refused price fails the page, and the controller answers 503. Size the executor with [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)'s rules, and keep its queue bounded.
+- *"How do you choose the numbers?"* Start from the page's budget: the gateway's limit minus rendering and network time gives the deadline. Each call's timeout then sits below the deadline and a little above that service's normal p99, so a healthy service is not cut and a sick one is cut before the page must give up. The client's own read timeout goes just above the call's timeout, so the work ends soon after the page has stopped waiting ([Q13.23](#q13-23)). With asynchronous clients, the page executor holds a thread only for each hop, so it needs few threads. With clients that block, Little's Law applies ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)): 200 pages per second × 3 calls × 0.3 s per call is 180 threads busy on average.
+- *"The price service is slow now and then. Can we retry it?"* Only inside the budget. Retry with `exceptionallyCompose` when the first try fails quickly, and only if enough of the price timeout is left. A hedged second request after the p95, with the first answer winning, does better against slow answers and doubles the load on a service that may be slow because it is overloaded. Both belong to [42](42-resilience-patterns.md) (retries, hedging, circuit breakers), with a retry budget so retries cannot multiply an outage.
+- *"How does the team see the degradation?"* The `PageObserver` is the hook. Count degradations by part and kind (`reviews` / `TIMED_OUT`), and add an attribute to the request's span. A fallback that fires on every request is an outage the page hides, so alert on its rate, not on single events ([44](44-observability-logging-metrics-slos.md), [45](45-opentelemetry.md)).
+
+**Tests:** [ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java) (criteria 1 to 7), with the test-side fakes [Downstream](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/Downstream.java) and [Hold](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/Hold.java), and the observer [RecordingObserver](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/RecordingObserver.java).
+
+</details>
 <!-- /TASK: EX-M13-02 -->
 
 <!-- TASK: EX-M13-03 -->
