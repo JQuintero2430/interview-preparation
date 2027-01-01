@@ -2143,6 +2143,9 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/task/DelegatingSecurityContextAsyncTaskExecutor.java
 - https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/resources/META-INF/services/io.micrometer.context.ThreadLocalAccessor
 - https://openjdk.org/jeps/506
+- https://github.com/spring-projects/spring-boot/blob/v4.1.2/module/spring-boot-tomcat/src/main/java/org/springframework/boot/tomcat/autoconfigure/TomcatServerProperties.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/ScheduledAnnotationBeanPostProcessor.java
+- https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/CronTrigger.java
 
 ## 17 spring-transactions
 

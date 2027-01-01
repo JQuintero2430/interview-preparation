@@ -1,18 +1,28 @@
 package dev.interview.concurrency.m13.outputs;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import dev.interview.concurrency.m13.s04.SheddingPolicy;
+import dev.interview.concurrency.m13.s10.AsyncConfig;
+import dev.interview.concurrency.m13.s10.ThreadLog;
+import dev.interview.concurrency.m13.s11.MdcTaskDecorator;
+import dev.interview.concurrency.m13.s11.RequestTenant;
+import dev.interview.concurrency.m13.s11.Seen;
+import dev.interview.concurrency.m13.s11.TenantTaskDecorator;
 import dev.interview.concurrency.m13.s12.ThreadsByPool;
 import dev.interview.concurrency.m13.support.Pools;
 import dev.interview.concurrency.m13.support.Pools.BlockingTask;
 import dev.interview.testsupport.ChildJvm;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -20,9 +30,17 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
+import org.springframework.aop.support.AopUtils;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.task.TaskExecutionAutoConfiguration;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 // Claims of the M13 question bank (Q13.01 to Q13.28). Output questions run their Q13_mm main in a child JVM, so the
 // output is that of a real program, with standard error merged into it: a stack trace printed by the JVM's default
@@ -281,6 +299,392 @@ class Q13OutputsTest {
                         "on the failed future itself, exceptionally saw java.lang.IllegalArgumentException: unknown sku",
                         "one stage later, exceptionally saw CompletionException caused by"
                                 + " java.lang.IllegalArgumentException: unknown sku");
+    }
+
+    @Test
+    @DisplayName("Q13.23 · before: the sequential page never has more than one downstream call in flight")
+    void q13_23_sequentialCallsNeverOverlap() throws Exception {
+        CallTracker tracker = new CallTracker();
+
+        Q13_23.Dashboard page = Q13_23.loadSequentially(new Q13_23.Downstreams(
+                tracker.answering("profile"), tracker.answering("orders"), tracker.answering("recs")));
+
+        assertThat(page).isEqualTo(new Q13_23.Dashboard("profile", "orders", "recs"));
+        assertThat(tracker.maxInFlight()).isEqualTo(1);
+        assertThat(tracker.threads()).containsOnly(Thread.currentThread().getName());
+    }
+
+    @RepeatedTest(3)
+    @DisplayName("Q13.23 · after: the three calls are in flight at once on dashboard-calls threads and the page"
+            + " combines them")
+    void q13_23_parallelCallsOverlap() throws Exception {
+        ThreadPoolExecutor pool = Q13_23.dashboardCalls(3);
+        CallTracker tracker = new CallTracker();
+        CountDownLatch allThree = new CountDownLatch(3);
+        try {
+            Q13_23.DashboardService service = new Q13_23.DashboardService(
+                    new Q13_23.Downstreams(
+                            tracker.meeting(allThree, "profile"),
+                            tracker.meeting(allThree, "orders"),
+                            tracker.meeting(allThree, "recs")),
+                    pool,
+                    new Q13_23.Budget(Duration.ofSeconds(5), Duration.ofSeconds(8)));
+
+            Q13_23.Dashboard page = service.load().get(10, TimeUnit.SECONDS);
+
+            assertThat(page).isEqualTo(new Q13_23.Dashboard("profile", "orders", "recs"));
+            assertThat(tracker.maxInFlight()).isEqualTo(3);
+            assertThat(tracker.threads()).hasSize(3).allMatch(name -> name.startsWith("dashboard-calls-"));
+        } finally {
+            Pools.shutdownAndAwait(pool);
+        }
+    }
+
+    @RepeatedTest(3)
+    @DisplayName("Q13.23 · a recommendations call that hangs falls back at its per-call deadline while the call"
+            + " still holds its thread")
+    void q13_23_hangingOptionalCallFallsBack() throws Exception {
+        ThreadPoolExecutor pool = Q13_23.dashboardCalls(3);
+        CallTracker tracker = new CallTracker();
+        CountDownLatch partner = new CountDownLatch(1);
+        try {
+            Q13_23.DashboardService service = new Q13_23.DashboardService(
+                    new Q13_23.Downstreams(
+                            tracker.answering("profile"),
+                            tracker.answering("orders"),
+                            tracker.blockedUntil(partner, "recs")),
+                    pool,
+                    new Q13_23.Budget(Duration.ofMillis(200), Duration.ofSeconds(2)));
+
+            Q13_23.Dashboard page = service.load().get(5, TimeUnit.SECONDS);
+
+            assertThat(page).isEqualTo(new Q13_23.Dashboard("profile", "orders", "no recommendations"));
+            assertThat(tracker.inFlight()).isEqualTo(1);
+        } finally {
+            partner.countDown();
+            Pools.shutdownAndAwait(pool);
+        }
+    }
+
+    @Test
+    @DisplayName("Q13.23 · a failing optional call falls back; a failing required profile fails the page")
+    void q13_23_failuresByImportance() throws Exception {
+        ThreadPoolExecutor pool = Q13_23.dashboardCalls(3);
+        CallTracker tracker = new CallTracker();
+        Q13_23.Budget budget = new Q13_23.Budget(Duration.ofSeconds(1), Duration.ofSeconds(2));
+        try {
+            Q13_23.DashboardService ordersDown = new Q13_23.DashboardService(
+                    new Q13_23.Downstreams(
+                            tracker.answering("profile"),
+                            tracker.failing(new java.io.IOException("orders 503")),
+                            tracker.answering("recs")),
+                    pool,
+                    budget);
+            Q13_23.DashboardService profileDown = new Q13_23.DashboardService(
+                    new Q13_23.Downstreams(
+                            tracker.failing(new java.io.IOException("profile 503")),
+                            tracker.answering("orders"),
+                            tracker.answering("recs")),
+                    pool,
+                    budget);
+
+            assertThat(ordersDown.load().get(5, TimeUnit.SECONDS))
+                    .isEqualTo(new Q13_23.Dashboard("profile", "orders unavailable", "recs"));
+            assertThatThrownBy(() -> profileDown.load().get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .cause()
+                    .isInstanceOf(java.io.IOException.class)
+                    .hasMessage("profile 503");
+        } finally {
+            Pools.shutdownAndAwait(pool);
+        }
+    }
+
+    @RepeatedTest(3)
+    @DisplayName("Q13.23 · a hanging required profile fails the page with TimeoutException at the total deadline")
+    void q13_23_totalDeadline() throws Exception {
+        ThreadPoolExecutor pool = Q13_23.dashboardCalls(3);
+        CallTracker tracker = new CallTracker();
+        CountDownLatch profileService = new CountDownLatch(1);
+        try {
+            Q13_23.DashboardService service = new Q13_23.DashboardService(
+                    new Q13_23.Downstreams(
+                            tracker.blockedUntil(profileService, "profile"),
+                            tracker.answering("orders"),
+                            tracker.answering("recs")),
+                    pool,
+                    new Q13_23.Budget(Duration.ofMillis(200), Duration.ofMillis(300)));
+
+            assertThatThrownBy(() -> service.load().get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .cause()
+                    .isInstanceOf(TimeoutException.class);
+        } finally {
+            profileService.countDown();
+            Pools.shutdownAndAwait(pool);
+        }
+    }
+
+    @RepeatedTest(3)
+    @DisplayName("Q13.23 · a full executor rejects the third call at once; it never runs and its answer falls back")
+    void q13_23_fullExecutorSheds() throws Exception {
+        ThreadPoolExecutor pool = Q13_23.dashboardCalls(2);
+        CallTracker tracker = new CallTracker();
+        CountDownLatch downstreams = new CountDownLatch(1);
+        try {
+            Q13_23.DashboardService service = new Q13_23.DashboardService(
+                    new Q13_23.Downstreams(
+                            tracker.blockedUntil(downstreams, "profile"),
+                            tracker.blockedUntil(downstreams, "orders"),
+                            tracker.answering("recs")),
+                    pool,
+                    new Q13_23.Budget(Duration.ofSeconds(5), Duration.ofSeconds(8)));
+
+            CompletableFuture<Q13_23.Dashboard> page = service.load();
+            downstreams.countDown();
+
+            assertThat(page.get(10, TimeUnit.SECONDS))
+                    .isEqualTo(new Q13_23.Dashboard("profile", "orders", "no recommendations"));
+            assertThat(tracker.calls()).isEqualTo(2);
+            assertThat(pool.getLargestPoolSize()).isEqualTo(2);
+        } finally {
+            downstreams.countDown();
+            Pools.shutdownAndAwait(pool);
+        }
+    }
+
+    @Test
+    @DisplayName("Q13.25 · before: placeOrder calls its own @Async sendInvoice, which runs on the request thread")
+    void q13_25_selfInvocationRunsOnTheCaller() {
+        ThreadLog mailThreads = new ThreadLog();
+        CountDownLatch mailServerUp = new CountDownLatch(0);
+        SPRING_ASYNC
+                .withUserConfiguration(AsyncConfig.class)
+                .withBean(Q13_25InvoiceService.class, () -> new Q13_25InvoiceService(mailThreads, mailServerUp))
+                .run(context -> {
+                    Q13_25InvoiceService invoices = context.getBean(Q13_25InvoiceService.class);
+
+                    assertThat(invoices.placeOrder("order-1")).isEqualTo("placed order-1");
+                    assertThat(AopUtils.isAopProxy(invoices)).isTrue();
+                    assertThat(mailThreads.threads())
+                            .containsExactly(Thread.currentThread().getName());
+                });
+    }
+
+    @Test
+    @DisplayName("Q13.25 · join right after the @Async call keeps the request thread waiting until the mail is sent")
+    void q13_25_joinAfterTheCallBlocksTheCaller() {
+        ThreadLog mailThreads = new ThreadLog();
+        CountDownLatch mailServer = new CountDownLatch(1);
+        mailContext(mailThreads, mailServer).run(context -> {
+            Q13_25OrderService orders = context.getBean(Q13_25OrderService.class);
+            ExecutorService requests = Executors.newSingleThreadExecutor(
+                    Thread.ofPlatform().name("request-", 1).factory());
+            try {
+                java.util.concurrent.Future<String> request =
+                        requests.submit(() -> orders.placeOrderAndWait("order-1"));
+
+                assertThat(mailThreads.awaitFirst(Duration.ofSeconds(5))).startsWith("invoice-mail-");
+                assertThat(request.isDone()).isFalse();
+                mailServer.countDown();
+                assertThat(request.get(5, TimeUnit.SECONDS)).isEqualTo("placed order-1");
+            } finally {
+                mailServer.countDown();
+                Pools.shutdownAndAwait(requests);
+            }
+        });
+    }
+
+    @Test
+    @DisplayName("Q13.25 · after: placeOrder returns while the mail is still being sent on an invoice-mail thread")
+    void q13_25_callThroughAnotherBeanReturnsAtOnce() {
+        ThreadLog mailThreads = new ThreadLog();
+        CountDownLatch mailServer = new CountDownLatch(1);
+        mailContext(mailThreads, mailServer).run(context -> {
+            try {
+                String placed = context.getBean(Q13_25OrderService.class).placeOrder("order-1");
+
+                assertThat(placed).isEqualTo("placed order-1");
+                assertThat(mailThreads.awaitFirst(Duration.ofSeconds(5))).startsWith("invoice-mail-");
+            } finally {
+                mailServer.countDown();
+            }
+        });
+    }
+
+    @Test
+    @DisplayName("Q13.25 · after: 2 mail threads and a queue of 3 hold five invoices; the sixth order defers its"
+            + " invoice instead of queueing")
+    void q13_25_boundedMailExecutorDefers() {
+        ThreadLog mailThreads = new ThreadLog();
+        CountDownLatch mailServer = new CountDownLatch(1);
+        mailContext(mailThreads, mailServer).run(context -> {
+            Q13_25OrderService orders = context.getBean(Q13_25OrderService.class);
+            ThreadPoolTaskExecutor executor = context.getBean(Q13_25MailConfig.EXECUTOR, ThreadPoolTaskExecutor.class);
+            try {
+                List<String> placed = new ArrayList<>();
+                for (int i = 1; i <= 6; i++) {
+                    placed.add(orders.placeOrder("order-" + i));
+                }
+
+                assertThat(placed.subList(0, 5)).allMatch(result -> !result.endsWith("deferred"));
+                assertThat(placed.get(5)).isEqualTo("placed order-6, invoice deferred");
+                assertThat(orders.deferredInvoices()).containsExactly("order-6");
+                assertThat(executor.getPoolSize()).isEqualTo(2);
+                assertThat(executor.getQueueSize()).isEqualTo(3);
+            } finally {
+                mailServer.countDown();
+            }
+        });
+    }
+
+    @Test
+    @DisplayName("Q13.27 · the reviewed code: neither the @Async method nor its default-pool stage sees the request ID"
+            + " or the tenant")
+    void q13_27_reviewedCodeLosesTheContext() {
+        FRAUD_CHECK.withBean(Q13_27FraudCheck.class).run(context -> {
+            List<Seen> seen = withRequestContext(
+                    () -> context.getBean(Q13_27FraudCheck.class).check("pay-1"));
+
+            assertThat(seen.get(0).thread()).startsWith("task-");
+            assertThat(seen.get(1).thread()).startsWith("ForkJoinPool.commonPool-worker-");
+            assertThat(seen).allSatisfy(step -> {
+                assertThat(step.requestId()).isNull();
+                assertThat(step.tenant()).isNull();
+            });
+        });
+    }
+
+    @Test
+    @DisplayName("Q13.27 · decorator beans fix the @Async method, but the stage on the default pool still sees nothing")
+    void q13_27_decoratorsDoNotReachTheDefaultPool() {
+        FRAUD_CHECK
+                .withBean(Q13_27FraudCheck.class)
+                .withBean(MdcTaskDecorator.class)
+                .withBean(TenantTaskDecorator.class)
+                .run(context -> {
+                    List<Seen> seen = withRequestContext(
+                            () -> context.getBean(Q13_27FraudCheck.class).check("pay-1"));
+
+                    assertThat(seen.get(0))
+                            .extracting(Seen::requestId, Seen::tenant)
+                            .containsExactly("req-7", "acme");
+                    assertThat(seen.get(1).thread()).startsWith("ForkJoinPool.commonPool-worker-");
+                    assertThat(seen.get(1))
+                            .extracting(Seen::requestId, Seen::tenant)
+                            .containsExactly(null, null);
+                });
+    }
+
+    @Test
+    @DisplayName("Q13.27 · the fix: decorator beans and no hop to the default pool; both steps see the request ID and"
+            + " the tenant")
+    void q13_27_fixedCodeKeepsTheContext() {
+        FRAUD_CHECK
+                .withBean(Q13_27FraudCheckFixed.class)
+                .withBean(MdcTaskDecorator.class)
+                .withBean(TenantTaskDecorator.class)
+                .run(context -> {
+                    List<Seen> seen = withRequestContext(
+                            () -> context.getBean(Q13_27FraudCheckFixed.class).check("pay-1"));
+
+                    assertThat(seen).hasSize(2).allSatisfy(step -> {
+                        assertThat(step.thread()).startsWith("task-");
+                        assertThat(step.requestId()).isEqualTo("req-7");
+                        assertThat(step.tenant()).isEqualTo("acme");
+                    });
+                });
+    }
+
+    private static final ApplicationContextRunner SPRING_ASYNC = new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(TaskExecutionAutoConfiguration.class));
+
+    private static final ApplicationContextRunner FRAUD_CHECK = SPRING_ASYNC
+            .withUserConfiguration(AsyncConfig.class)
+            .withPropertyValues("spring.task.execution.pool.core-size=1");
+
+    private static ApplicationContextRunner mailContext(ThreadLog mailThreads, CountDownLatch mailServer) {
+        return SPRING_ASYNC
+                .withUserConfiguration(Q13_25MailConfig.class)
+                .withBean(Q13_25Mailer.class, () -> new Q13_25Mailer(mailThreads, mailServer))
+                .withBean(Q13_25OrderService.class);
+    }
+
+    // Runs the call as a request would: request ID in the MDC, tenant in its holder, both removed afterwards.
+    private static List<Seen> withRequestContext(java.util.concurrent.Callable<CompletableFuture<List<Seen>>> call)
+            throws Exception {
+        MDC.put("requestId", "req-7");
+        RequestTenant.set("acme");
+        try {
+            return call.call().get(5, TimeUnit.SECONDS);
+        } finally {
+            MDC.clear();
+            RequestTenant.clear();
+        }
+    }
+
+    // Fake downstream calls for Q13.23: each records its thread and how many calls were in flight at once.
+    private static final class CallTracker {
+
+        private final AtomicInteger inFlight = new AtomicInteger();
+        private final AtomicInteger maxInFlight = new AtomicInteger();
+        private final AtomicInteger calls = new AtomicInteger();
+        private final List<String> threads = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+        Q13_23.Call answering(String value) {
+            return () -> tracked(() -> value);
+        }
+
+        Q13_23.Call failing(Exception failure) {
+            return () -> tracked(() -> {
+                throw failure;
+            });
+        }
+
+        // Counts down and waits for the others: it returns only if all calls of the latch are in flight at once.
+        Q13_23.Call meeting(CountDownLatch all, String value) {
+            return () -> tracked(() -> {
+                all.countDown();
+                if (!all.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("the calls were not in flight at the same time");
+                }
+                return value;
+            });
+        }
+
+        Q13_23.Call blockedUntil(CountDownLatch release, String value) {
+            return () -> tracked(() -> {
+                release.await(10, TimeUnit.SECONDS);
+                return value;
+            });
+        }
+
+        private String tracked(Q13_23.Call call) throws Exception {
+            calls.incrementAndGet();
+            threads.add(Thread.currentThread().getName());
+            maxInFlight.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+            try {
+                return call.fetch();
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        }
+
+        int inFlight() {
+            return inFlight.get();
+        }
+
+        int maxInFlight() {
+            return maxInFlight.get();
+        }
+
+        int calls() {
+            return calls.get();
+        }
+
+        List<String> threads() {
+            return List.copyOf(threads);
+        }
     }
 
     // Executes `count` tasks that share one release latch, so releasing any of them releases all.

@@ -4442,21 +4442,415 @@ What does stop the work, in order of preference:
 <!-- TASK: QB-M13-04 -->
 <a id="q13-23"></a>
 ### Q13.23 · Production scenario · A REST endpoint takes 30 s because it calls three services one after another: making the calls parallel, bounded and with deadlines
+<!-- ledger: honeywell-optum-md-01-77 -->
+
+*As the interviewer frames it:* "Our account page endpoint calls three services: the customer profile, the order history and recommendations. On a normal day the page takes about 1.5 s. Last week recommendations had a bad deploy and answered in about 20 s, and the page took over 30 s, far past the gateway's 10 s limit, so users saw errors for the whole page, not only a missing recommendations box. The code calls the three clients one after the other on the request thread. How do you prove where the time goes, and how do you make the page fast and keep it answering when one service is slow?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Calls made one after another add up: the page's latency is the sum of the three, and any single slow call delays the whole page by its full duration. A trace with three spans in a row, each starting when the previous one ends, proves it. The fix has four parts: start the independent calls at once on a dedicated, bounded executor and combine the results (`CompletableFuture`); give every optional call its own deadline and a fallback; give the page a total deadline shorter than the gateway's; and put a timeout on each client call itself, because a deadline on a future frees the caller, not the thread making the call. Parallel calls bring the page to the slowest call's latency, not lower, and only if the downstreams can take the concurrent load.
+
+**Full explanation.** *What the symptoms say.* The normal 1.5 s is about the sum of three calls of about 0.5 s each, and 30 s is a 20 s call plus the other two plus retries or queueing. A page whose latency tracks the *sum* of its dependencies is running them in sequence; one that tracks the *maximum* runs them in parallel. The whole page failing when only recommendations was slow says a second thing: the page has no deadline of its own, and no call is optional.
+
+*Hypotheses, ranked.*
+1. **Sequential calls with no deadlines.** The code waits for each client before calling the next one, so a slow call adds its full duration and blocks the calls after it. In the lab, the sequential version never has more than one downstream call in flight [Lab: Q13OutputsTest.q13_23_sequentialCallsNeverOverlap](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java), which is the property that makes latencies add up. [§8](#8-completablefuture-building-and-composing-asynchronous-results) shows the same shape with `ProductPageService.loadSequentially` and the trap of joining each call before starting the next one, which is sequential even on a pool of three [Lab: FanOutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java).
+2. **Requests queueing in front of the page.** If the request threads are all busy (the slow page holds each one for 30 s), new requests wait for a thread, and the latency includes the wait. That is [Q13.28](#q13-28)'s failure, and it shows as a growing gap between the request's arrival and its first span.
+3. **Retries inside a client.** A client that retries a slow call multiplies its duration; the trace shows repeated spans to the same service.
+
+*The evidence that decides.*
+- **A distributed trace of one slow request** ([45](45-opentelemetry.md)): three child spans laid end to end, the recommendations span about 20 s long, and the profile and orders spans starting only after the previous span ended. Parallel calls would show three overlapping spans.
+- **Per-dependency latency histograms** from the clients' metrics ([44](44-observability-logging-metrics-slos.md)): recommendations' p99 moved from under 1 s to about 20 s at the deploy, the other two did not move.
+- **Request-thread metrics**: the servlet pool's busy threads rising with the page's latency, which separates hypothesis 2.
+- **The code path itself**: three blocking calls in a row, or `supplyAsync(...).join()` per call.
+
+*Fix.* Make the calls run in parallel, bound every one of them, and decide what the page does without each answer:
+- **Start all independent calls before waiting for any.** `supplyAsync(call, executor)` for each, then `thenCombine` to build the page. In the lab, the three fake calls meet at a `CountDownLatch(3)` that each counts down and then waits on, so the page completes only if all three are in flight at once; it does, on three `dashboard-calls-` threads [Lab: Q13OutputsTest.q13_23_parallelCallsOverlap](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java).
+- **A dedicated executor, bounded.** Not the common pool: blocking calls there delay every parallel stream and executor-less async stage in the JVM ([Q13.17](#q13-17)). The lab's `dashboardCalls(n)` has *n* named threads and a `SynchronousQueue`, so a burst beyond *n* concurrent calls is rejected at once; `supplyAsync` throws the `RejectedExecutionException` to the caller ([Lab: FanOutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java)), and `start` turns it into a failed future so the fallback applies. In the lab, with two threads held by the profile and orders calls, the recommendations call is rejected, never runs, and the page gets `"no recommendations"` [Lab: Q13OutputsTest.q13_23_fullExecutorSheds](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java). Size it from the downstreams' capacity with [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)'s formula: each page holds up to three threads, so the pool needs about three times the page's concurrency.
+- **A deadline and a fallback per optional call.** `completeOnTimeout(fallback, perCall)` plus `exceptionally(failure -> fallback)`. In the lab, a recommendations call that never answers leaves the page complete, with the fallback, at its 200 ms deadline, while that call still holds its thread [Lab: Q13OutputsTest.q13_23_hangingOptionalCallFallsBack](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java); a failing orders call gives `"orders unavailable"` [Lab: Q13OutputsTest.q13_23_failuresByImportance](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java).
+- **No fallback for what the page cannot do without, and a total deadline.** The profile is required: its failure fails the page with the original exception as the cause [Lab: Q13OutputsTest.q13_23_failuresByImportance](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java), and when it hangs, `orTimeout(total)` fails the page with a `TimeoutException` at the total deadline [Lab: Q13OutputsTest.q13_23_totalDeadline](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java), which the controller turns into a clear error well before the gateway's 10 s.
+- **A timeout on each client call.** `completeOnTimeout` and `orTimeout` complete the future and leave the call running ([Q13.22](#q13-22)); in the lab the hanging call is still in flight after the page has answered [Lab: Q13OutputsTest.q13_23_hangingOptionalCallFallsBack](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java). Only the HTTP client's own connect and read timeouts return the thread ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)'s `GuardedPriceService`) [Lab: GuardedPriceServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s09/GuardedPriceServiceTest.java). Set it a little above the per-call deadline, so the future's fallback answers the page and the client timeout frees the thread soon after.
+
+*Prevention and monitoring.* A latency budget per endpoint, split across its dependencies and written next to the code (per-call deadlines, the total, the client timeouts); a trace-based check in review or in a load test that the independent spans overlap; per-dependency latency and fallback counters, because a fallback that fires on every request is an outage that the page hides; and a load test with each dependency slowed to its timeout, one at a time. [Exercise 13.2](#ex13-2) builds the full aggregator.
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m13/outputs/Q13_23.java
+    // The executor for the page's downstream calls: a fixed number of threads and no queue, so a burst beyond the
+    // threads is rejected at once (and falls back) instead of waiting behind calls that are already slow.
+    public static ThreadPoolExecutor dashboardCalls(int threads) {
+        return new ThreadPoolExecutor(
+                threads,
+                threads,
+                30,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                Thread.ofPlatform().name("dashboard-calls-", 1).factory(),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    public static final class DashboardService {
+
+        static final String NO_ORDERS = "orders unavailable";
+        static final String NO_RECOMMENDATIONS = "no recommendations";
+
+        private final Downstreams downstreams;
+        private final Executor executor;
+        private final Budget budget;
+
+        public DashboardService(Downstreams downstreams, Executor executor, Budget budget) {
+            this.downstreams = Objects.requireNonNull(downstreams);
+            this.executor = Objects.requireNonNull(executor);
+            this.budget = Objects.requireNonNull(budget);
+        }
+
+        // After: start all three, give the optional ones a fallback, bound the whole page.
+        public CompletableFuture<Dashboard> load() {
+            CompletableFuture<String> profile = start(downstreams.profile());
+            CompletableFuture<String> orders = optional(start(downstreams.orders()), NO_ORDERS);
+            CompletableFuture<String> recommendations =
+                    optional(start(downstreams.recommendations()), NO_RECOMMENDATIONS);
+            return profile.thenCombine(orders, Partial::new)
+                    .thenCombine(recommendations, (partial, recs) -> partial.with(recs))
+                    .orTimeout(budget.total().toNanos(), TimeUnit.NANOSECONDS);
+        }
+
+        private CompletableFuture<String> start(Call call) {
+            try {
+                return CompletableFuture.supplyAsync(() -> fetch(call), executor);
+            } catch (RejectedExecutionException shed) {
+                return CompletableFuture.failedFuture(shed);
+            }
+        }
+
+        private CompletableFuture<String> optional(CompletableFuture<String> answer, String fallback) {
+            return answer.completeOnTimeout(fallback, budget.perCall().toNanos(), TimeUnit.NANOSECONDS)
+                    .exceptionally(failure -> fallback);
+        }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Why not run the three calls with `parallelStream()` or `supplyAsync` without an executor?* Both use the common `ForkJoinPool`, sized for CPU work at about one thread per core and shared by the whole JVM. Three blocking calls per request take its workers from every other user of the pool, and the pool's compensation does not cover a plain blocking socket read ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool), [Q13.17](#q13-17)).
+- *The pricing call needs the product's SKU from the catalog. Can it still run in parallel?* Not with the catalog call, but with everything else: start the independent calls at once and chain the dependent one with `thenCompose` on the first's result, so the page takes the longer of (catalog + pricing) and the independent calls [Lab: ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/ProductPageServiceTest.java) ([§8](#8-completablefuture-building-and-composing-asynchronous-results), [Q13.19](#q13-19)).
+- *Does making the calls parallel put more load on the downstreams?* The same number of calls per page, but arriving together: the peak number of concurrent calls to each service can rise, and a service with a small concurrency limit may start to queue or reject. That is why the executor is bounded and sized against the downstreams' capacity, and why hedged requests (sending a duplicate call after a delay) are a separate decision with a load cost ([42](42-resilience-patterns.md)).
+- *Would virtual threads change the design?* They remove the cost of a blocked thread, so the executor can be `newVirtualThreadPerTaskExecutor()` and the request thread can even block on `join()` cheaply; the deadlines, fallbacks, client timeouts and a per-dependency bound (a semaphore) are still needed ([14](14-concurrency-virtual-threads.md)).
+
+**Trap to avoid.** "Wrap each call in `supplyAsync` and the page is fast." Calling `join()` on each future before starting the next is still sequential, parallel calls without client timeouts still leave threads stuck for 20 s, and without a fallback per optional call one slow service still fails the whole page.
+
+</details>
 
 <a id="q13-24"></a>
 ### Q13.24 · Concept · How `@Async` works: `@EnableAsync`, the proxy, supported return types, exceptions, and which executor runs it
+<!-- ledger: architect-md-02-34, architect-md-02-36, architect-md-02-37, architect-md-02-31, architect-md-02-32, security-jpa-md-04-34, architect-md-09-01 -->
+
+A Spring Boot 4.1 service annotates `ReportService.render(String id)` with `@Async`. Explain everything that has to be true for the call to run on another thread, what the caller gets back for each return type, where an exception thrown inside the method goes, and which executor runs it.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `@Async` works only through a proxy: `@EnableAsync` registers a post-processor that wraps every bean with `@Async` methods in a proxy, and a call *through that proxy* is turned into a task submitted to an executor; Boot provides the executor but not `@EnableAsync`. A call from inside the bean, or to a private method, never reaches the proxy and runs on the caller. The method must return `void`, a `Future` or a `CompletableFuture`; since Spring Framework 6.0 any other type is refused at the call. A `void` method's exception goes to the `AsyncUncaughtExceptionHandler`, which by default only logs it; a future-returning method's exception completes the caller's future exceptionally. The executor is the one named in `@Async("name")`, else the default one (an `AsyncConfigurer`'s, else the unique `TaskExecutor`, else a bean named `taskExecutor`, which in Boot is `applicationTaskExecutor`: 8 threads and an unbounded queue).
+
+**Full explanation.** Four steps decide what happens, all from [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults):
+
+1. **Turning it on.** `@EnableAsync` imports `ProxyAsyncConfiguration`, whose `AsyncAnnotationBeanPostProcessor` returns a proxy with an `AnnotationAsyncExecutionInterceptor` for each bean that has `@Async` on a method or its class [Src: spring-context 7.0.10, EnableAsync](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/EnableAsync.java). Spring Boot auto-configures an executor but does not add the annotation: in the lab, without `@EnableAsync` the bean is not a proxy and the method runs on the calling thread; with it, the method runs on a `task-` thread (ledger row architect-md-02-34) [Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java).
+2. **Only calls through the proxy are asynchronous.** The proxy is an object in front of the bean ([16](16-spring-aop-and-proxies.md), which owns proxies and self-invocation, ledger rows architect-md-02-31, security-jpa-md-04-34, architect-md-09-01). In the lab, a call from one method of the bean to its own `@Async` method runs on the caller, the same method called through the proxy runs on a `task-` thread, a package-private one called through a class-based proxy is asynchronous, and a private one runs on the caller because a generated subclass cannot override it [Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java). A bean created with `new` has no proxy at all.
+3. **What the interceptor submits, by return type.** `AsyncExecutionInterceptor.invoke` wraps the real call in a `Callable` and `doSubmit` chooses by the declared return type: `CompletableFuture` → a future the proxy completes with the method's result; any other `Future` → `submit`; `void` → submit and return `null`; anything else → `IllegalArgumentException("Invalid return type for async method (only Future and void supported): …")` before anything is submitted [Src: spring-aop 7.0.10, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java). In the lab, a `CompletableFuture<String>` method delivers its value through the proxy's future, and a method declared to return `String` fails at the call and its body never runs [Lab: AsyncReturnTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReturnTypesTest.java). The answer that such a method "returns `null`" (ledger row architect-md-02-36) was true until Spring Framework 5.3 and is wrong since 6.0 [Changed in Spring Framework 6.0: non-`void`, non-`Future` `@Async` methods are refused]; `ListenableFuture`, the old Spring-specific return type, was deprecated in 6.0 and is gone from 7.0 [Removed in Spring Framework 7.0] [Src: spring-core 6.2.10, ListenableFuture](https://github.com/spring-projects/spring-framework/blob/v6.2.10/spring-core/src/main/java/org/springframework/util/concurrent/ListenableFuture.java), so the modern answer is `CompletableFuture<T>`.
+4. **Which executor.** `determineAsyncExecutor` tries the qualifier in `@Async("name")`, then the default executor: the one an `AsyncConfigurer` returns, else the unique `TaskExecutor` bean, else an `Executor` bean named `taskExecutor`, else a new `SimpleAsyncTaskExecutor` (a thread per call) [Src: spring-aop 7.0.10, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java). Boot adds `applicationTaskExecutor` and an `AsyncConfigurer` returning it, and backs off when you declare any `Executor` bean yourself [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java). In the lab, a qualifier selects the `mail-` executor; two executor beans of your own, neither named `taskExecutor`, send a plain `@Async` to a `SimpleAsyncTaskExecutor-` thread; `spring.task.execution.mode=force` brings back Boot's `task-` threads [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). Boot's executor has 8 core threads, a maximum and a queue capacity of `Integer.MAX_VALUE`, and so never grows past 8 threads: in the lab, 50 blocked calls leave 8 threads and 42 queued tasks [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java).
+
+**Exceptions.** For a future-returning method the `Callable` rethrows, so the proxy's future fails: `join()` throws a `CompletionException` whose cause is the method's exception [Lab: AsyncReturnTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReturnTypesTest.java). For a `void` method there is nobody to tell, so the exception goes to the `AsyncUncaughtExceptionHandler`; the default `SimpleAsyncUncaughtExceptionHandler` logs it at error level and nothing else happens [Src: spring-aop 7.0.10, SimpleAsyncUncaughtExceptionHandler](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/SimpleAsyncUncaughtExceptionHandler.java). In the lab, an `AsyncConfigurer` that supplies only a handler receives the method and the exception on the `task-` thread, and Boot still supplies its executor [Lab: AsyncExceptionsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncExceptionsTest.java).
+
+**What `@Async` is not.** It moves a blocking call to another thread; that thread still blocks on the same socket and the same connection pool, so it is not non-blocking I/O (ledger row architect-md-02-37; the non-blocking model is [19](19-spring-reactive-webflux.md), cheap blocking threads are [14](14-concurrency-virtual-threads.md)). A caller that calls `.join()` right after the call is synchronous again (ledger row architect-md-02-32, [Q13.25](#q13-25)). The method runs outside the caller's transaction ([Q17.29](17-spring-transactions.md#q17-29)) and without its thread-bound context ([Q13.27](#q13-27)).
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReports.java
+    @Async
+    public CompletableFuture<String> render(String reportId) {
+        log.record();
+        return CompletableFuture.completedFuture(
+                reportId + " rendered on " + Thread.currentThread().getName());
+    }
+
+    @Async
+    public CompletableFuture<String> renderBroken(String reportId) {
+        throw new IllegalStateException("template missing for " + reportId);
+    }
+
+    @Async
+    public void purge(String reportId) {
+        throw new IllegalStateException("purge failed for " + reportId);
+    }
+
+    @Async
+    public String title(String reportId) {
+        titleCalls.incrementAndGet();
+        return "Title of " + reportId;
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Why does the method return `CompletableFuture.completedFuture(value)` if it runs asynchronously anyway?* The method's own return value is only a handle to pass the value out: it runs on the executor thread, and the caller holds the different future the proxy created, which completes with that value [Src: spring-context 7.0.10, Async](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/Async.java). Returning a future that is still running works too: the interceptor waits on it in the executor thread.
+- *How do you make a self-call asynchronous?* Move the `@Async` method to another bean and call it through the injected reference; that is the fix the reference documentation implies by intercepting only calls through the proxy [Doc: Spring Framework 7.0.10 reference, Task Execution and Scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html). Self-injection or AspectJ mode also work and are [16](16-spring-aop-and-proxies.md)'s topic.
+- *What do you check first when `@Async` "does nothing"?* The thread name in the method's log line: a request thread (`http-nio-…-exec-N`) means the proxy was bypassed (no `@EnableAsync`, a self-call, a private method, a bean built with `new`); `SimpleAsyncTaskExecutor-N` means the executor lookup fell through; `task-N` with long delays means the queue ([Q13.25](#q13-25)).
+
+**Trap to avoid.** Saying the annotation alone makes a method asynchronous, or that a value-returning `@Async` method gives the caller `null`. It needs `@EnableAsync` and a call through the proxy, and on Spring 6 and 7 a `String` return type fails every call with `IllegalArgumentException`.
+
+</details>
 
 <a id="q13-25"></a>
 ### Q13.25 · Production scenario · `@Async` was added to a slow call, yet requests still block, and under load the async work runs minutes late
+<!-- ledger: architect-md-02-30, architect-md-02-32, architect-md-02-33, architect-md-02-35 -->
+
+*As the interviewer frames it:* "Placing an order sends the invoice by email, and the mail call takes about 2 s, so a developer put `@Async` on `sendInvoice`. The order endpoint still took 2 s. A second developer moved `sendInvoice` to its own bean; now the endpoint is fast, except on one path that calls `.join()` on the returned future 'to log the result'. Then came the month-end batch: 30,000 orders in an hour. Invoices arrived up to an hour late, the heap grew by several hundred megabytes, and a redeploy in the middle lost a few thousand invoices. Nothing was logged as an error. Explain each symptom and the fix."
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Three separate faults. First, `sendInvoice` was called from another method of the same bean, so the call never went through the proxy and ran on the request thread. Second, `.join()` right after the call makes the request wait for the mail anyway; `@Async` only moved the wait to another thread. Third, Boot's executor has 8 threads and an unbounded queue, so under the batch it never grew: the queue held tens of thousands of invoices (the delay and the heap), and the default shutdown interrupts the running mails and drops the queue (the lost invoices). Prove each with thread names in the logs, a thread dump and the executor's queue-size metric; fix with a call through another bean, no `join` on the request path, and a named, bounded executor whose rejections are handled, plus a durable record for invoices that must not be lost.
+
+**Full explanation.** *What the symptoms say.* An unchanged 2 s means the method still runs on the request thread. A fast endpoint with late invoices means the work is accepted and then waits. Heap growth with the backlog, and work lost at a redeploy, point at an in-memory queue. "No error" fits all three, because none of them throws.
+
+*Hypotheses, ranked, with the evidence for each.*
+1. **The proxy was bypassed** (ledger row architect-md-02-30). `placeOrder` called `this.sendInvoice`, which is a plain Java call on the target object. In the lab the bean *is* a proxy, and the self-call still runs on the calling thread [Lab: Q13OutputsTest.q13_25_selfInvocationRunsOnTheCaller](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java); a missing `@EnableAsync` or a private method gives the same symptom [Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java). *Evidence:* the mail client's log lines carry the request thread's name (`http-nio-8080-exec-N`), not `task-N`; a request's trace has the mail span inside the request span, taking its 2 s.
+2. **Waiting on the result right after the call** (ledger row architect-md-02-32). `mailer.sendInvoice(id).join()` parks the request thread until the mail thread finishes. In the lab, while the mail is held on an `invoice-mail-` thread the request thread's `placeOrderAndWait` has not returned, and it returns only after the mail completes [Lab: Q13OutputsTest.q13_25_joinAfterTheCallBlocksTheCaller](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java). *Evidence:* a thread dump with request threads `WAITING` in `CompletableFuture.join` while `task-` threads sit in the mail client; the endpoint's latency on that path equals the mail's. To log the result, attach `whenComplete` instead of waiting.
+3. **The executor's queue absorbed the batch** (ledger rows architect-md-02-33 and architect-md-02-35). Boot's `applicationTaskExecutor` has core 8 and a queue of `Integer.MAX_VALUE`, and a `ThreadPoolExecutor` adds threads beyond the core only when the queue refuses a task ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)); in the lab, 50 blocked calls leave 8 threads and 42 queued tasks [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). The source's claim that the executor makes callers wait when it is busy is wrong on both counts: the default queue accepts everything, and a *bounded* queue that fills rejects with `TaskRejectedException` at the call, it does not wait [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). And only plain Spring without Boot and without an executor bean falls back to `SimpleAsyncTaskExecutor` [Src: spring-aop 7.0.10, AsyncExecutionInterceptor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionInterceptor.java). At 8 mails per 2 s, the pool sends about 4 invoices per second, about 14,400 an hour, so 30,000 orders in an hour leave a backlog of about 15,600, and by Little's Law the last ones wait about an hour ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)); more threads would only help if the mail server could take the load, because the async work still waits on the same downstream (architect-md-02-35). Each queued task holds its arguments, which is the heap growth. *Evidence:* the executor's queue size (`ThreadPoolTaskExecutor.getQueueSize()`, exported as a gauge) rising through the batch while the active count stays pinned at 8; a thread dump with exactly eight `task-` threads, all in the mail client; a heap histogram dominated by the queued tasks' arguments ([10](10-jvm-performance-and-troubleshooting.md)).
+4. **The redeploy dropped the queue.** `ThreadPoolTaskExecutor`'s default shutdown calls `shutdownNow()`, which interrupts running tasks and returns, not runs, the queued ones [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)). *Evidence:* orders without a sent-invoice record, all placed in the minutes before the deploy.
+
+*Fix.*
+- **Call through another bean.** `OrderService` calls an injected `Mailer` whose `sendInvoice` is `@Async`; in the lab `placeOrder` returns while the mail is still being sent on an `invoice-mail-` thread [Lab: Q13OutputsTest.q13_25_callThroughAnotherBeanReturnsAtOnce](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java).
+- **No `join` on the request path**; observe the outcome with `whenComplete` and a counter.
+- **A named, bounded executor for the mail, and a decision for rejections.** `@Async("invoiceMailExecutor")` on a `ThreadPoolTaskExecutor` with core = max threads sized from the mail server's concurrency, and a queue sized from the delay you accept. When it is full, the call throws `TaskRejectedException` and the order service records the invoice for a retry job instead of failing the order. In the lab, two threads and a queue of three hold five invoices, and the sixth order is placed with its invoice deferred [Lab: Q13OutputsTest.q13_25_boundedMailExecutorDefers](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java).
+- **Durability for work that must not be lost.** An in-memory queue cannot survive a restart; invoices belong in a table written in the order's transaction and sent by a job (the transactional outbox, [43](43-distributed-transactions-and-data-patterns.md)), with `@Async` at most as the fast path. Until then, `spring.task.execution.shutdown.await-termination=true` with a period inside the platform's grace period lets running mails finish [Src: spring-boot 4.1.2, ThreadPoolTaskExecutorBuilder](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot/src/main/java/org/springframework/boot/task/ThreadPoolTaskExecutorBuilder.java); that property configures Boot's own executor, so a hand-built bean needs `setWaitForTasksToCompleteOnShutdown` and `setAwaitTerminationSeconds` instead [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java).
+
+*Prevention and monitoring.* A test that asserts the thread name inside the `@Async` method through the real bean; review rules against self-calls and `join` after `@Async`; per-executor gauges for active threads, queue size and rejections with an alert on queue age ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure), [44](44-observability-logging-metrics-slos.md)); a load test of the batch.
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13_25MailConfig.java
+public class Q13_25MailConfig {
+
+    public static final String EXECUTOR = "invoiceMailExecutor";
+
+    @Bean(EXECUTOR)
+    ThreadPoolTaskExecutor invoiceMailExecutor() {
+        ThreadPoolTaskExecutor executor = new ThreadPoolTaskExecutor();
+        executor.setCorePoolSize(2);
+        executor.setMaxPoolSize(2);
+        executor.setQueueCapacity(3);
+        executor.setThreadNamePrefix("invoice-mail-");
+        return executor;
+    }
+}
+```
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13_25OrderService.java
+    public String placeOrder(String orderId) throws InterruptedException {
+        try {
+            mailer.sendInvoice(orderId);
+            return "placed " + orderId;
+        } catch (TaskRejectedException mailExecutorFull) {
+            deferredInvoices.add(orderId);
+            return "placed " + orderId + ", invoice deferred";
+        }
+    }
+
+    public String placeOrderAndWait(String orderId) throws InterruptedException {
+        mailer.sendInvoice(orderId).join();
+        return "placed " + orderId;
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Why not just set `spring.task.execution.pool.max-size=100`?* With the default unbounded queue the maximum is never reached, because extra threads start only when the queue refuses a task; and even with a bounded queue, 100 threads only help if the mail server accepts 100 concurrent sessions ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive), [Q13.08](#q13-08)). Size from the downstream's capacity, bound the queue, and handle the rejection.
+- *Would `CallerRunsPolicy` be a better rejection policy here?* It would run the mail on the request thread when the executor is full, so the order endpoint slows to 2 s exactly during the batch: back-pressure in the wrong place ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s Production scenario). Deferring to a durable retry keeps the endpoint fast.
+- *Would virtual threads fix it?* `spring.threads.virtual.enabled=true` gives a `SimpleAsyncTaskExecutor` on virtual threads: no queue, a new virtual thread per call [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). The backlog then becomes 15,000 concurrent sessions opened against the mail server, which it will refuse; a concurrency limit (`spring.task.execution.simple.concurrency-limit` or a semaphore) is still the bound ([14](14-concurrency-virtual-threads.md)).
+
+**Trap to avoid.** Treating `@Async` as "make it fast". It changes which thread waits; whether the request waits depends on the proxy and on `join`, and whether the work finishes on time depends on the executor's size, queue and the downstream behind it.
+
+</details>
 
 <a id="q13-26"></a>
 ### Q13.26 · Concept · `@Scheduled` in Spring Boot: the default one-thread scheduler, fixed rate vs fixed delay vs cron, overlapping runs, and what changes on several pods
+<!-- ledger: spring-pdf-02-08, architect-md-01-20 -->
+
+A Spring Boot 4.1 service has three methods annotated with `@Scheduled(fixedRate = 300_000)`, `@Scheduled(fixedDelay = 600_000)` and `@Scheduled(cron = "0 0 2 * * *")`. Explain how they are run, on which threads, what happens when a run takes longer than its period, what an exception does, and what changes when the service runs on three pods.
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** `@EnableScheduling` turns each annotated method into a task on one `TaskScheduler`; in Boot that is a `ThreadPoolTaskScheduler` with **one** `scheduling-` thread, so all jobs run one at a time and a long job delays the others. `fixedRate` plans each run from the start of the previous one, `fixedDelay` from its end, and `cron` (six fields, seconds first) computes the next matching time after each run ends. One trigger never overlaps itself: an overrunning fixed-rate job runs its late periods back to back, and a cron job skips the firings it missed. An exception is logged and the schedule continues. On three pods every pod runs every job, three times over, unless a lock (ShedLock or similar) or a dedicated worker ensures one.
+
+**Full explanation.** *How a method becomes a job.* `@EnableScheduling` registers `ScheduledAnnotationBeanPostProcessor`, which maps `fixedRate` and `fixedDelay` (milliseconds unless `timeUnit` says otherwise, with an optional `initialDelay`) to `scheduleAtFixedRate` and `scheduleWithFixedDelay`, and `cron` to a trigger [Doc: Spring Framework 7.0.10 reference, Task Execution and Scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html). Without `@EnableScheduling` the annotations do nothing, as with `@Async` ([Q13.24](#q13-24)).
+
+*On which threads.* Spring looks for a unique `TaskScheduler` bean, then one named `taskScheduler`, then a `ScheduledExecutorService` bean, and otherwise creates a single-thread executor [Src: spring-context 7.0.10, TaskSchedulerRouter](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/config/TaskSchedulerRouter.java). Boot supplies `taskScheduler` when you defined none: a `ThreadPoolTaskScheduler` with `spring.task.scheduling.pool.size` 1 and the prefix `scheduling-` [Src: spring-boot-autoconfigure 4.1.2, TaskSchedulingProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingProperties.java). In the lab, a job blocked in its first run keeps the other job's count at 0 until it is released, and with `pool.size=2` the other job runs meanwhile [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). `@Scheduled(scheduler = "name")` [Added in Spring Framework 6.1] sends one job to a specific `TaskScheduler` or `ScheduledExecutorService` bean [Src: spring-context 7.0.10, Scheduled](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/Scheduled.java). [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s Production scenario is the incident this causes.
+
+*The three kinds of trigger.*
+
+| | Next run planned from | When a run overruns | Basis |
+|---|---|---|---|
+| `fixedRate` | the planned start of the previous run | the late runs start as soon as the current one ends, back to back; never two at once | [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java) [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java) |
+| `fixedDelay` | the end of the previous run | cannot overrun: the delay starts when the run ends | [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java) |
+| `cron` | the completion of the previous run, to the next time that matches | firings missed while the run was still going are skipped | [Src: spring-context 7.0.10, CronTrigger](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/CronTrigger.java) |
+
+The fixed forms go to the JDK `ScheduledThreadPoolExecutor`, whose periodic tasks never run concurrently with themselves ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer), [Q13.14](#q13-14)); in the lab a `fixedRate = 10` job whose first run lasts far longer never had two runs in flight, even with two scheduler threads [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). A cron expression is built with `new CronTrigger(cron)` (or with the `zone` attribute's time zone), the lenient form that is "rescheduled after every task based on the completion time", whose Javadoc warns that "original trigger firings may be skipped if the previous task is still running" [Src: spring-context 7.0.10, ScheduledAnnotationBeanPostProcessor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/ScheduledAnnotationBeanPostProcessor.java) [Src: spring-context 7.0.10, CronTrigger](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/CronTrigger.java). Spring's cron format is not the Unix crontab one: it has six fields, "second, minute, hour, day of month, month, day of week", a five-field expression fails with "Cron expression must consist of 6 fields", and macros such as `@daily` and `@hourly` are accepted [Src: spring-context 7.0.10, CronExpression](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/CronExpression.java); so `"0 0 2 * * *"` is 02:00:00 every day, in the server's default time zone unless `zone` says otherwise, and `"-"` disables a cron job (useful from a property) [Src: spring-context 7.0.10, Scheduled](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/annotation/Scheduled.java). Several `@Scheduled` annotations on one method are separate triggers and may overlap [Doc: Spring Framework 7.0.10 reference, Task Execution and Scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html).
+
+*Exceptions.* Spring wraps each periodic task in an error-handling runnable that logs the exception at error level and suppresses it, so the schedule continues; in the lab a job that throws on its first run keeps running [Src: spring-context 7.0.10, TaskUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/TaskUtils.java) [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). A bare `ScheduledExecutorService` does the opposite: one exception silently ends the periodic task ([Q06.13](06-java-exceptions-strings-io.md#q06-13)).
+
+*Several pods.* Nothing in `@Scheduled` knows about other instances: each pod's scheduler fires every job, so three pods send three nightly reports and run three overlapping purges (ledger rows spring-pdf-02-08, architect-md-01-20). The options, which [21](21-spring-boot-actuator-and-operations.md) covers, are a lock in a shared store taken at the start of each run (ShedLock and similar), a single dedicated worker deployment for jobs, or the platform's job scheduler (a Kubernetes `CronJob`) calling the work; whatever the choice, the job itself should be idempotent, because locks expire and runs get retried.
+
+**Follow-ups an interviewer will ask.**
+- *How do you stop a slow job from delaying the others?* Raise `spring.task.scheduling.pool.size` to the number of jobs that may run at once, or better, keep the scheduler for triggering only and hand the long work to its own bounded executor, so a slow job cannot hold the trigger thread [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). Measure each job's lag (actual start minus planned start).
+- *What if I want a job to never run twice even across a restart?* The scheduler keeps no state across restarts: a fixed-rate job starts again after its `initialDelay`, and a cron job at its next matching time. Record the last successful run in a store and make the job check it, or use a persistent scheduler (Quartz with a job store); that is a design choice of [21](21-spring-boot-actuator-and-operations.md)'s topic, not of `@Scheduled`.
+- *`fixedRate` or `fixedDelay` for a cache refresh that usually takes 30 s of a 5-minute period?* `fixedDelay`, unless the refresh must happen on a fixed clock: after a slow run, `fixedRate` runs the missed periods back to back and hammers the source just when it is slow, while `fixedDelay` always leaves the full gap after each run [Lab: FixedRateVsFixedDelayTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s06/FixedRateVsFixedDelayTest.java) ([Q13.14](#q13-14)).
+
+**Trap to avoid.** "Each `@Scheduled` method runs on its own thread, and `fixedRate` starts a new run every period even if the last one is still going." Boot gives all jobs one thread, one trigger never overlaps itself, and a cron job skips what it missed instead of catching up.
+
+</details>
 
 <a id="q13-27"></a>
 ### Q13.27 · Bug hunt · Log lines from async work lose the request ID and `@Async` code sees no user: find where the context is lost and fix it
+<!-- ledger: security-jpa-md-04-12, architect-md-05-23 -->
+
+A payments service puts the request ID into SLF4J's MDC in a servlet filter, and the current tenant and user into a `ThreadLocal`-backed holder (in a Spring Security application, `SecurityContextHolder`, which is `ThreadLocal`-based by default). The fraud check was moved into this bean, and since then its log lines have no request ID and its audit entries have no user. Boot's auto-configured executor is used, with no other task-execution configuration. Find every place the context is lost.
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13_27FraudCheck.java
+    @Async
+    public CompletableFuture<List<Seen>> check(String paymentId) {
+        Seen inCheck = here();
+        return CompletableFuture.supplyAsync(() -> List.of(inCheck, score(paymentId)));
+    }
+
+    static Seen score(String paymentId) {
+        return here();
+    }
+
+    static Seen here() {
+        return new Seen(Thread.currentThread().getName(), MDC.get("requestId"), RequestTenant.current());
+    }
+```
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** Two hand-offs, two losses. The `@Async` call moves the method to a `task-` thread, and nothing copies the MDC or the holder onto it, because Boot's executor has no `TaskDecorator` until you declare one. Inside, `supplyAsync` without an executor moves the scoring step to the common `ForkJoinPool`, which no Spring decorator ever reaches. The fix: `TaskDecorator` beans that capture the caller's MDC and context in `decorate` and restore and then reinstate them around the task (Boot applies every such bean to its executor), and no executor-less hop: run the step in the method, or pass an executor that propagates. For the security context, a `DelegatingSecurityContextRunnable` decorator, never `MODE_INHERITABLETHREADLOCAL`.
+
+**Full explanation.** Every one of these contexts is stored per thread ([11 §11](11-concurrency-threads-and-jmm.md#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal)): the MDC is a per-thread map held by the logging backend [Src: slf4j-api 2.0.20, MDC](https://github.com/qos-ch/slf4j/blob/v_2.0.20/slf4j-api/src/main/java/org/slf4j/MDC.java), and `SecurityContextHolder`'s default strategy is `MODE_THREADLOCAL` [Src: spring-security-core 7.1.2, SecurityContextHolder](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/core/context/SecurityContextHolder.java). So the question is where the code changes thread.
+
+*Bug 1: the `@Async` hand-off copies nothing.* The proxy submits the call to `applicationTaskExecutor`, whose `task-` thread has an empty MDC and an empty holder. `@Async` copies no context by itself [Src: spring-security-core 7.1.2, DelegatingSecurityContextAsyncTaskExecutor](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/task/DelegatingSecurityContextAsyncTaskExecutor.java). In the lab, with the request ID and tenant set on the caller, the method sees `null` for both on its `task-` thread [Lab: Q13OutputsTest.q13_27_reviewedCodeLosesTheContext](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java).
+
+*Bug 2: the executor-less `supplyAsync` hops to the default pool.* `supplyAsync(supplier)` runs on the default async executor, the common `ForkJoinPool` in Java 25 ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)), so the scoring step runs on a `ForkJoinPool.commonPool-worker-` thread. A `TaskDecorator` applies only inside the `ThreadPoolTaskExecutor` it is set on [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). In the lab, after adding decorator beans for the MDC and the tenant, the `@Async` method sees `req-7` and `acme`, and the scoring step on the common pool still sees `null` for both [Lab: Q13OutputsTest.q13_27_decoratorsDoNotReachTheDefaultPool](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java). It is the single undecorated hop of [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces), after which even decorated stages capture emptiness [Lab: CompletableFutureContextTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/CompletableFutureContextTest.java). (The `inCheck` value is computed before the hop, so it is not the one affected; only what runs inside the supplier is.) The same hop also puts a blocking scoring call on the JVM-wide common pool ([Q13.17](#q13-17)).
+
+*Why "set the inheritable mode" is not the fix.* `MODE_INHERITABLETHREADLOCAL` and `InheritableThreadLocal` copy values when a thread is *created*; a pool thread keeps the context of the request that created it for every later task [Lab: InheritableThreadLocalTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m11/s11/InheritableThreadLocalTest.java). That turns "no user" into "the wrong user", [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)'s Production scenario.
+
+The fix:
+1. **Decorator beans for the executor.** A `TaskDecorator` runs `decorate` inside `execute`, on the submitting thread, which is the only place the request's context is visible; the `Runnable` it returns installs the captured values on the worker and in `finally` puts back what the worker had, not `clear()`, so a task run on the caller by `CallerRunsPolicy` keeps the caller's own context [Lab: SnapshotExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/SnapshotExecutorTest.java). Boot applies every `TaskDecorator` bean to its executor, composing several in order [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java) [Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java). For the security context, a decorator that returns `new DelegatingSecurityContextRunnable(task)` captures it at the same point, or `propagate-context` with Micrometer's context-propagation library carries every registered context at once; the property alone does nothing without that library [Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java).
+2. **No executor-less hop.** The method already runs off the request thread, so the scoring step can simply run in it. In the lab, the fixed bean with the two decorator beans sees the request ID and the tenant in both steps, on the same `task-` thread [Lab: Q13OutputsTest.q13_27_fixedCodeKeepsTheContext](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java). If a real hop is needed, pass an executor that propagates and that is *not* the one the `@Async` method occupies, or the nested wait can starve it ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)).
+3. **Better still for the audit entry, an argument.** Pass the acting user's ID into `check` explicitly: an argument cannot be lost between threads. Keep propagation for cross-cutting values (the request ID, tracing).
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13_27FraudCheckFixed.java
+    @Async
+    public CompletableFuture<List<Seen>> check(String paymentId) {
+        Seen inCheck = Q13_27FraudCheck.here();
+        return CompletableFuture.completedFuture(List.of(inCheck, Q13_27FraudCheck.score(paymentId)));
+    }
+```
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/MdcTaskDecorator.java
+    // Spring calls decorate inside execute, on the submitting thread: this copy is the caller's MDC.
+    @Override
+    public Runnable decorate(Runnable task) {
+        Map<String, String> callerMdc = MDC.getCopyOfContextMap();
+        return () -> {
+            Map<String, String> workerMdc = MDC.getCopyOfContextMap();
+            install(callerMdc);
+            try {
+                task.run();
+            } finally {
+                install(workerMdc);
+            }
+        };
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Why capture in `decorate` and not at the start of `run`?* `run` executes on the worker, whose thread-locals are empty or belong to an earlier request ([Q11.28](11-concurrency-threads-and-jmm.md#q11-28)); only `decorate` runs on the caller. Capturing in `run` is the first failure mode of [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces).
+- *Are request-scoped beans propagated by the decorator too?* No. A request-scoped bean is bound to the request's thread by Spring ([15](15-spring-ioc-and-bean-lifecycle.md), ledger row security-jpa-md-04-12), and the transaction is bound the same way ([Q17.29](17-spring-transactions.md#q17-29)); pass the values the task needs as arguments instead.
+- *And the trace that ends at the controller?* The current span is one more thread-bound context: OpenTelemetry's `Context.taskWrapping(executor)`, or Micrometer Observation's accessor through `ContextPropagatingTaskDecorator`, carries it across the same hand-off ([45](45-opentelemetry.md), ledger row architect-md-05-23).
+
+**Trap to avoid.** Fixing only the `@Async` executor and declaring victory. Every hand-off is a separate submission, and one executor-less `supplyAsync`, parallel stream or library pool in the chain loses the context again for everything after it.
+
+</details>
 
 <a id="q13-28"></a>
 ### Q13.28 · Production scenario · A partner API slows from 100 ms to 10 s and the whole service stops answering, including endpoints that never call it
+<!-- ledger: architect-md-02-11, microservices-pdf-02-01, data-storage-md-01-21 -->
+
+*As the interviewer frames it:* "Our checkout service runs on Spring MVC with the default Tomcat settings. One endpoint, `/shipping-quote`, calls a partner API synchronously through a shared `ThreadPoolExecutor` of 50 threads with an unbounded queue, and waits up to 30 s for the answer. It gets about 20 requests per second. At 14:05 the partner's latency went from 100 ms to 10 s. Within a couple of minutes every endpoint, including `/health` and `/cart`, which never call the partner, was timing out, CPU was at 5%, and there were no errors in our logs until the load balancer started returning 504s. What happened, how do you prove it, and what do you change?"
+
+<details>
+<summary>Answer</summary>
+
+**Short answer (30 seconds).** By Little's Law, 20 requests per second at 10 s keep 200 calls in flight: the 50-thread partner pool filled in seconds, its unbounded queue grew, and each `/shipping-quote` request held a Tomcat thread for up to 30 s waiting on its future. Tomcat has 200 worker threads by default, and they are shared by every endpoint, so after about ten seconds all of them were waiting on partner calls and `/cart` and `/health` queued behind them. CPU is low because everything waits. Prove it with a thread dump grouped by pool, the pools' active and queue metrics, and the partner's latency histogram; fix it with a client timeout on the call, a small bounded pool (a bulkhead) for the partner that rejects instead of queueing, a short caller deadline with a fallback, and a circuit breaker.
+
+**Full explanation.** *What the symptoms say.* Endpoints that do not call the partner slowed at the same time as the partner, so something shared sits between them. Low CPU with everything slow says the threads wait rather than work, and no errors says nothing times out before the load balancer does. [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules) gives the three faults with this face; the timing points at the third, a slow downstream on a shared pool.
+
+*Hypotheses, ranked.*
+1. **The partner's latency saturated shared threads.** Threads busy with partner calls = call rate × call duration: 20 per second at 100 ms is 2 threads, at 10 s it is 200 [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java). The 50-thread pool is full after 2.5 s, and with an unbounded queue it accepts every further call [Lab: UnboundedQueueTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s04/UnboundedQueueTest.java), so callers wait in the queue as well as on the partner. Each of those callers is a Tomcat thread parked on the future for up to 30 s, and Tomcat's worker pool defaults to 200 threads (`server.tomcat.threads.max`) [Src: spring-boot-tomcat 4.1.2, TomcatServerProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/module/spring-boot-tomcat/src/main/java/org/springframework/boot/tomcat/autoconfigure/TomcatServerProperties.java): at 20 new waiting requests per second it is exhausted in about 10 s, and from then on every request, whatever its endpoint, waits for a Tomcat thread. The lab shows the mechanism at small scale: on one shared pool, fast work queues behind slow calls until they return, while with a pool per dependency the fast pool keeps completing [Lab: PoolIsolationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s05/PoolIsolationTest.java). That is the bulkhead argument (ledger row microservices-pdf-02-01, [42](42-resilience-patterns.md)).
+2. **A thread-starvation deadlock** triggered by the extra load: tasks of one pool waiting on tasks queued to the same pool. It would show every thread of *one* pool parked on a `FutureTask` of its own pool, completions at zero, and the partner's latency would not explain it ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules), [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java)).
+3. **Plain exhaustion from a traffic spike.** The request rate would have risen at 14:05, and the threads would be `RUNNABLE` in the service's own code with CPU rising.
+
+*The evidence that decides* ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)'s table).
+- **Thread dumps grouped by pool name, state and first frame** ([10 §7](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention), [Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18)): 50 partner-pool threads `RUNNABLE` in a socket read under the partner's client, and about 200 `http-nio-…-exec-` threads `WAITING` or `TIMED_WAITING` in `FutureTask.get` under the shipping-quote controller, unchanged across three dumps taken seconds apart. §12's `ThreadsByPool` does the grouping in one line per group [Lab: ThreadStarvationTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/ThreadStarvationTest.java).
+- **Pool metrics**: the partner pool at active = max with its queue size and queue wait climbing from 14:05 [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java); Tomcat's busy threads at 200 of 200 a few seconds later.
+- **The partner's latency histogram** from the client's metrics or traces ([44](44-observability-logging-metrics-slos.md)), rising first at 14:05, with the request rate flat; this rules out hypothesis 3, and the partner frames in the dump rule out hypothesis 2.
+- **Access logs**: `/cart` and `/health` requests whose latency is all queueing (time to first byte equal to total, no work logged), which shows they waited for a thread, not for their own dependencies.
+
+*Fix*, in the order that restores service:
+- **A timeout on the partner call itself** (connect and read timeouts on the HTTP client, about the partner's normal p99 plus margin), because only the call's own timeout gives the thread back; a caller timeout (`get(30 s)`, `orTimeout`) leaves the call running. In the lab, two calls that never answer, each behind `orTimeout(100 ms)`, fail their callers and still hold both pool threads; with a 100 ms timeout on the call, the threads return and a fast task runs while the partner is still silent [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java).
+- **A bulkhead for the partner**: a small pool sized for its normal load (Little's Law at the timeout, not at the outage's latency), a bounded queue, and rejection instead of waiting ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure), [Q13.11](#q13-11)'s `partnerCallsAfter`), so when the partner slows, only shipping quotes fail fast and the Tomcat threads are not held.
+- **A short caller deadline with a fallback**: the controller waits at most, say, 500 ms and answers with a cached or default shipping estimate ([Q13.23](#q13-23), [Q13.22](#q13-22)).
+- **A circuit breaker** that stops calling the partner while it is failing and probes for recovery, so the service stops sending work that will time out ([42](42-resilience-patterns.md)).
+- **Health checks that do not share the business pool's fate in a misleading way**: restarting pods whose liveness probe queues behind partner calls hides the evidence and moves the load to the other pods ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)'s operations notes).
+
+*Prevention and monitoring.* Alert on saturation per pool (active = max for more than a few seconds, queue wait, rejections) and on the dependency's latency, not on CPU, which stays low in all three faults; a latency budget per dependency with its timeout written in configuration; a load test with each dependency slowed to ten times its latency. Two framings connect this to the system level: collapse at load is saturation of a shared resource (ledger row architect-md-02-11, [54](54-architect-production-scenarios.md)), and the slow degradation of services "after hours" often has the same shape, with queues and threads that accumulate without a bound until something gives (ledger row data-storage-md-01-21).
+
+**Code.**
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m13/outputs/Q13_11.java
+    // After: at most maxConcurrentCalls threads (the partner's concurrency quota), a queue sized from the latency
+    // budget, and every call beyond both shed by a policy that counts it and cancels its Future (M13 §4).
+    public static ThreadPoolExecutor partnerCallsAfter(int maxConcurrentCalls, int queueCapacity, SheddingPolicy shed) {
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                maxConcurrentCalls,
+                maxConcurrentCalls,
+                30,
+                TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(queueCapacity),
+                Thread.ofPlatform().name("partner-calls-", 1).factory(),
+                shed);
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
+```
+
+**Follow-ups an interviewer will ask.**
+- *Why not raise Tomcat's `threads.max` to 1,000?* It moves the cliff: at 20 requests per second waiting 30 s, 600 threads are held, and a slower partner or a retry storm needs more; meanwhile each extra thread adds memory and more concurrent calls to a partner that is already failing. The bound must follow the partner's capacity, not its latency ([Q13.11](#q13-11)'s trap).
+- *Would virtual threads have saved `/cart`?* With `spring.threads.virtual.enabled=true`, Tomcat's worker-thread limit does not apply ("doesn't have an effect if virtual threads are enabled") [Src: spring-boot-tomcat 4.1.2, TomcatServerProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/module/spring-boot-tomcat/src/main/java/org/springframework/boot/tomcat/autoconfigure/TomcatServerProperties.java), so `/cart` would not wait for a platform thread. The partner calls would still pile up without a bound, in the partner pool's queue or, with a virtual thread per call, as thousands of concurrent connections to the partner; the timeout and the bulkhead, as a semaphore, are still needed ([14](14-concurrency-virtual-threads.md)).
+- *The partner recovered at 14:20, but the service took another ten minutes to recover. Why?* The unbounded queue still held thousands of calls whose callers had long gone; the pool worked through them at the partner's recovered rate, doing work nobody would read, while new requests waited behind them. A bounded queue, a queue-age limit, or cancelling calls whose caller timed out prevents the slow recovery ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)).
+
+**Trap to avoid.** Looking for the fault in the endpoints that were slow. `/cart` and `/health` were only queueing for threads that a different endpoint's dependency held; restarting, scaling out or tuning them treats the victims, and the cause is a shared pool with no timeout and no bound between the service and its slowest dependency.
+
+</details>
 
 <!-- /TASK: QB-M13-04 -->
 
