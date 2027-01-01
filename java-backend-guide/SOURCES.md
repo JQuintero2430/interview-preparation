@@ -2054,6 +2054,7 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/binder/jvm/ExecutorServiceMetrics.java
 - https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/internal/TimedExecutorService.java
 - https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/internal/TimedRunnable.java
+- https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/java/lang/Thread.java
 - https://github.com/openjdk/jdk/blob/jdk-21-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java
 - https://github.com/openjdk/jdk/blob/jdk-24-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java
 - https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Runtime.java

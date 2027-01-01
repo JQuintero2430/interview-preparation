@@ -243,6 +243,46 @@ class Q13OutputsTest {
         assertThat(pool.getCompletedTaskCount()).isEqualTo(70);
     }
 
+    @RepeatedTest(3)
+    @DisplayName("Q13.20 · non-async stages run on the caller or the completing thread; async ones on their executor")
+    void q13_20() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(Q13_20.class);
+
+        assertThat(result.exitCode()).isZero();
+        assertThat(result.lines()).hasSize(6);
+        assertThat(result.lines().subList(0, 4))
+                .containsExactly(
+                        "1 thenApply on a completed future: main",
+                        "2 thenApply, then complete() from another thread: completer",
+                        "3 thenApply on a running supplyAsync: pricing-1",
+                        "4 thenApply on the same future after join(): main");
+        assertThat(result.lines().get(4))
+                .startsWith("5 thenApplyAsync without an executor: ForkJoinPool.commonPool-worker-");
+        assertThat(result.lines().get(5)).isEqualTo("6 thenApplyAsync with the pricing executor: pricing-1");
+    }
+
+    @RepeatedTest(3)
+    @DisplayName("Q13.21 · a failure skips thenApply and reaches whenComplete, exceptionally, handle, join and get")
+    void q13_21() throws Exception {
+        ChildJvm.Result result = ChildJvm.run(Q13_21.class);
+
+        assertThat(result.exitCode()).isZero();
+        assertThat(result.lines())
+                .containsExactly(
+                        "recovered.join() = -1, thenApply ran 0 times",
+                        "whenComplete saw value=null, failure=CompletionException caused by"
+                                + " java.lang.IllegalStateException: pricing down; its own future failed: true",
+                        "exceptionally saw CompletionException caused by java.lang.IllegalStateException: pricing down",
+                        "handle saw value=null, failure=CompletionException caused by java.lang.IllegalStateException:"
+                                + " pricing down",
+                        "join() threw CompletionException caused by java.lang.IllegalStateException: pricing down",
+                        "get() threw ExecutionException caused by java.lang.IllegalStateException: pricing down",
+                        "exceptionNow() returned java.lang.IllegalStateException: pricing down",
+                        "on the failed future itself, exceptionally saw java.lang.IllegalArgumentException: unknown sku",
+                        "one stage later, exceptionally saw CompletionException caused by"
+                                + " java.lang.IllegalArgumentException: unknown sku");
+    }
+
     // Executes `count` tasks that share one release latch, so releasing any of them releases all.
     private static List<BlockingTask> blockingTasks(ThreadPoolExecutor pool, int count) {
         CountDownLatch release = new CountDownLatch(1);
