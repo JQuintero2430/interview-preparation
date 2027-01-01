@@ -2041,7 +2041,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 ## 13 concurrency-executors-and-completablefuture
 
 - https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/ExecutorService.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.Builder.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.UncaughtExceptionHandler.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.html#inheritance
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ArrayBlockingQueue.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Executor.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ExecutorService.html
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/Future.html

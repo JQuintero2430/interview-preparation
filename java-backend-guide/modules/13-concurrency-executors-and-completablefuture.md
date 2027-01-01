@@ -4859,6 +4859,357 @@ The fix:
 <!-- TASK: EX-M13-01 -->
 <a id="ex13-1"></a>
 ### Exercise 13.1 · A bounded, observable executor factory
+
+**Problem.** A checkout service has grown a dozen `Executors.newFixedThreadPool(n)` calls, one per feature. Every one of them has an unbounded queue, so its maximum and its rejection policy never act ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)); every thread is called `pool-N-thread-M`, so a thread dump cannot say which feature is stuck; a task handed to `execute` that throws prints a stack trace on `System.err` and nothing else; and when a pool does fill up, nobody finds out. Write the one factory every team must now use: `BoundedExecutors.create(PoolSpec, PoolListener)`, where `PoolSpec` is a record of name, core size, maximum size, queue capacity, keep-alive and overflow strategy. It returns a `ManagedPool` handle with `execute`, `submit`, `snapshot()` and `shutdownGracefully(Duration)`.
+
+**Constraints.**
+- Plain `java.util.concurrent` on Java 25, no Spring. The pool is a `ThreadPoolExecutor`, and its queue is always bounded: the spec has no way to ask for an unbounded one.
+- Two overflow strategies, `REJECT` and `CALLER_RUNS`; adding a third must not change the factory.
+- The handle does not expose the `ThreadPoolExecutor`: no caller can resize it, replace its queue or swap its rejection handler.
+- No `Thread.sleep`, in the solution or the tests; every wait has a bound.
+- STYLE-GUIDE §7.1: small methods, at most 4 dependencies per class, a named pattern instead of a long class.
+
+**Acceptance criteria.**
+- [ ] (1) Every worker thread is named `<name>-<n>` and carries an uncaught-exception handler that reports to the listener, with the pool name and the worker.
+- [ ] (2) With latch-blocked tasks, 32 concurrent submitters never push the pool past its maximum threads or its queue past its capacity; every other task is rejected (`@RepeatedTest`).
+- [ ] (3) `REJECT` throws a domain `PoolSaturatedException` carrying the pool name and counts; `CALLER_RUNS` runs the task on the submitting thread (thread identity); every rejection is counted, including a submission after shutdown, which both strategies refuse without running it.
+- [ ] (4) A task that throws from `execute` is reported once to the listener, and the pool keeps its size: the worker is replaced.
+- [ ] (5) `snapshot()` returns active, queued, completed and rejected counts that add up to the submissions after all tasks finish, and also while every task is blocked; a task that failed counts as completed.
+- [ ] (6) `shutdownGracefully(Duration)` returns `true` (`finishedInTime`) when the queued work finishes in time; otherwise it calls `shutdownNow` and returns the never-started tasks, with their futures cancelled and no thread left alive (bounded check). A caller interrupted while waiting stops the pool at once and keeps its interrupt status.
+
+<details><summary>Hint 1</summary>
+
+Follow an exception from an `execute`d task: `runWorker` passes it to `afterExecute`, rethrows it, the worker ends, and the exception leaves the thread, where the thread's uncaught-exception handler receives it. A `submit`ted task's exception never gets that far: its `FutureTask` stores it ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)). If the handler reports and `afterExecute` reports too, every `execute` failure is reported twice. Pick one hook.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+The pool calls its `RejectedExecutionHandler` in two situations: the pool is full, and the pool is shut down ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). One handler can count both and ask `pool.isShutdown()` to tell them apart. The pool counts neither submissions nor rejections itself, so the handle counts submissions and the handler counts rejections.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** Each constraint becomes one small piece, and the factory only wires them together:
+
+1. **The queue.** The factory always builds an `ArrayBlockingQueue` of the spec's capacity. With a bounded queue, `execute` follows [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)'s order, core threads, then the queue, then threads up to the maximum, then rejection, so every number in the spec takes effect. `ThreadPoolExecutor` and `ArrayBlockingQueue` already refuse impossible numbers (a maximum below the core size, a capacity below 1) with `IllegalArgumentException` [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html) [Doc: Java 25 API, ArrayBlockingQueue](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ArrayBlockingQueue.html), so `PoolSpec` checks only what they cannot: a non-blank name and a strategy.
+2. **The threads.** A `Thread.ofPlatform().name(name + "-", 1)` factory names the workers ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)) and gives each one the same uncaught-exception handler, which forwards to the listener; a builder's factory "is safe for use by multiple concurrent threads" [Doc: Java 25 API, Thread.Builder](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.Builder.html). That handler is the only reporting hook, which answers Hint 1: only `execute` failures reach it, once each. A `submit` failure belongs to whoever holds the `Future`.
+3. **Overflow.** One handler, `CountingRejection`, counts every refusal first, then refuses for good when the pool is shut down, or hands the task to the strategy when the pool is full. The strategies are the constants of an enum with one abstract method: the Strategy pattern, so a third strategy is a new constant, not a new branch in the factory.
+4. **The handle.** `ManagedPool` counts submissions before the pool sees them, reads the counters into a `PoolStats` record, and stops the pool with [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)'s two-phase shutdown.
+
+The factory is the whole wiring:
+
+```java
+package dev.interview.concurrency.m13.ex1;
+
+import java.lang.Thread.UncaughtExceptionHandler;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+// The one place a service builds its pools (Ex13.1): a Factory that turns a PoolSpec into a ThreadPoolExecutor whose
+// every setting takes effect, and hides it behind a ManagedPool. Each choice here is one rule of M13 §1 to §4: a
+// bounded queue, so the maximum and the overflow strategy are reachable; named workers, so a thread dump says which
+// pool a thread belongs to; an uncaught-exception handler, so an execute()d task that throws reaches the listener
+// instead of System.err; and a counting rejection handler, so overload is visible.
+public final class BoundedExecutors {
+
+    private BoundedExecutors() {}
+
+    public static ManagedPool create(PoolSpec spec, PoolListener listener) {
+        CountingRejection rejections = new CountingRejection(spec.name(), spec.overflow());
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(
+                spec.core(),
+                spec.max(),
+                spec.keepAlive().toNanos(),
+                TimeUnit.NANOSECONDS,
+                new ArrayBlockingQueue<>(spec.queueCapacity()),
+                workers(spec.name(), listener),
+                rejections);
+        return new ManagedPool(spec.name(), pool, rejections);
+    }
+
+    // Workers <name>-1, <name>-2, ... Non-daemon, as M13 §2 recommends: the JVM does not exit while a worker lives,
+    // so the pool's owner must shut it down, and a pool nobody stops is noticed instead of losing work silently.
+    private static ThreadFactory workers(String name, PoolListener listener) {
+        UncaughtExceptionHandler report = (worker, failure) -> listener.taskFailed(name, worker, failure);
+        return Thread.ofPlatform()
+                .name(name + "-", 1)
+                .daemon(false)
+                .uncaughtExceptionHandler(report)
+                .factory();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/BoundedExecutors.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/BoundedExecutors.java)</sub>
+
+The strategies, and the handler that counts before it delegates. Counting in the handler rather than in each strategy means a new strategy cannot forget to count, and a `CALLER_RUNS` task is counted before it runs, so one that throws is still counted:
+
+```java
+package dev.interview.concurrency.m13.ex1;
+
+import java.util.concurrent.ThreadPoolExecutor;
+
+// What a saturated pool does with one more task (Ex13.1): the Strategy pattern, one constant per choice. It is called
+// only while the pool is running, with every thread busy and the queue full; a pool that is shut down refuses the
+// task before any strategy is asked (CountingRejection).
+public enum OverflowStrategy {
+
+    // Fail fast: the caller learns at once that this pool is full and can shed, degrade or answer 503 (M13 §4).
+    REJECT {
+        @Override
+        void overflow(Runnable task, ThreadPoolExecutor pool, String name, long rejection) {
+            throw new PoolSaturatedException(
+                    name,
+                    pool.getPoolSize(),
+                    pool.getMaximumPoolSize(),
+                    pool.getQueue().size(),
+                    rejection);
+        }
+    },
+
+    // Back-pressure: the submitting thread runs the task itself, so it cannot submit more until the task is done
+    // (M13 §4). Only for callers that may be slowed down: never a request thread with a latency budget.
+    CALLER_RUNS {
+        @Override
+        void overflow(Runnable task, ThreadPoolExecutor pool, String name, long rejection) {
+            task.run();
+        }
+    };
+
+    abstract void overflow(Runnable task, ThreadPoolExecutor pool, String name, long rejection);
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/OverflowStrategy.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/OverflowStrategy.java)</sub>
+
+```java
+package dev.interview.concurrency.m13.ex1;
+
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.RejectedExecutionHandler;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.LongAdder;
+
+// The pool's RejectedExecutionHandler (Ex13.1): counts every task the pool refuses, then either refuses it for good
+// (the pool is shut down) or hands it to the overflow strategy (the pool is full). Counting first means no strategy
+// can forget to count, and a CALLER_RUNS task is counted before it runs, so a task that throws is counted too.
+final class CountingRejection implements RejectedExecutionHandler {
+
+    private final String poolName;
+    private final OverflowStrategy strategy;
+    private final LongAdder rejected = new LongAdder();
+
+    CountingRejection(String poolName, OverflowStrategy strategy) {
+        this.poolName = poolName;
+        this.strategy = strategy;
+    }
+
+    @Override
+    public void rejectedExecution(Runnable task, ThreadPoolExecutor pool) {
+        rejected.increment();
+        if (pool.isShutdown()) {
+            // No strategy applies: running it on the caller would do work after the owner asked the pool to stop.
+            throw new RejectedExecutionException("pool " + poolName + " is shut down");
+        }
+        strategy.overflow(task, pool, poolName, rejected.sum());
+    }
+
+    long rejected() {
+        return rejected.sum();
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/CountingRejection.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/CountingRejection.java)</sub>
+
+`PoolSaturatedException` extends `RejectedExecutionException`, so code written against the `Executor` contract still catches it; its message, `pool reports is saturated: 1 of 1 threads, 1 queued; rejection 1`, is enough on its own in a log line ([PoolSaturatedException](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/PoolSaturatedException.java)).
+
+The handle, and the record it reads the counters into:
+
+```java
+package dev.interview.concurrency.m13.ex1;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.LongAdder;
+
+// The handle BoundedExecutors returns (Ex13.1): the two ways to hand in work, one reading of the counters, and one
+// way to stop. It keeps the ThreadPoolExecutor to itself, so no caller can resize it, swap its queue or replace its
+// rejection handler, and every submission passes through the one counter the accounting in PoolStats needs.
+public final class ManagedPool implements Executor {
+
+    private final String name;
+    private final ThreadPoolExecutor pool;
+    private final CountingRejection rejections;
+    private final LongAdder submitted = new LongAdder();
+
+    ManagedPool(String name, ThreadPoolExecutor pool, CountingRejection rejections) {
+        this.name = name;
+        this.pool = pool;
+        this.rejections = rejections;
+    }
+
+    // Counted before the pool sees the task, so a rejected task is a submission too.
+    @Override
+    public void execute(Runnable task) {
+        submitted.increment();
+        pool.execute(task);
+    }
+
+    public <T> Future<T> submit(Callable<T> task) {
+        submitted.increment();
+        return pool.submit(task);
+    }
+
+    public PoolStats snapshot() {
+        return new PoolStats(
+                name,
+                submitted.sum(),
+                pool.getPoolSize(),
+                pool.getLargestPoolSize(),
+                pool.getActiveCount(),
+                pool.getQueue().size(),
+                pool.getCompletedTaskCount(),
+                rejections.rejected());
+    }
+
+    // The two-phase shutdown of M13 §2: no new work, a grace period for the running and queued tasks; then interrupt
+    // the running ones, drain the queue, cancel the drained Futures so nobody waits on them forever, and give the
+    // workers the same grace period to end.
+    public ShutdownOutcome shutdownGracefully(Duration grace) {
+        pool.shutdown();
+        try {
+            if (awaitTermination(grace)) {
+                return ShutdownOutcome.inTime();
+            }
+            List<Runnable> neverStarted = stopNow();
+            return new ShutdownOutcome(false, awaitTermination(grace), neverStarted);
+        } catch (InterruptedException e) {
+            List<Runnable> neverStarted = stopNow(); // our caller is being stopped: stop the pool, do not wait
+            Thread.currentThread().interrupt();
+            return new ShutdownOutcome(false, pool.isTerminated(), neverStarted);
+        }
+    }
+
+    public String name() {
+        return name;
+    }
+
+    private boolean awaitTermination(Duration grace) throws InterruptedException {
+        return pool.awaitTermination(grace.toNanos(), TimeUnit.NANOSECONDS);
+    }
+
+    private List<Runnable> stopNow() {
+        List<Runnable> neverStarted = pool.shutdownNow();
+        for (Runnable task : neverStarted) {
+            if (task instanceof Future<?> future) { // a submit()ted task: complete its Future as cancelled
+                future.cancel(false);
+            }
+        }
+        return neverStarted;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/ManagedPool.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/ManagedPool.java)</sub>
+
+```java
+package dev.interview.concurrency.m13.ex1;
+
+// One reading of a ManagedPool (Ex13.1). Every submission ends in exactly one of four places: running (active),
+// waiting (queued), finished on a worker, successfully or not (completed), or refused (rejected, which includes the
+// tasks a CALLER_RUNS pool handed back to their caller). The values are read one after another, not atomically,
+// so the four add up to the submissions only while nothing in the pool moves: every task blocked, or the pool
+// terminated (M13 §3).
+public record PoolStats(
+        String name,
+        long submitted,
+        int poolSize,
+        int largestPoolSize,
+        int active,
+        int queued,
+        long completed,
+        long rejected) {
+
+    public long accountedFor() {
+        return active + queued + completed + rejected;
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/PoolStats.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex1/PoolStats.java)</sub>
+
+Two details of `ThreadPoolExecutor.runWorker` make the accounting and the replacement work, and both are in its source [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java):
+
+- *A failed task counts as completed.* The worker's `completedTasks++` sits in a `finally` around the task, so it runs when the task threw as well, and `processWorkerExit` adds the dying worker's count to the pool's total. A task that `CALLER_RUNS` handed back never reaches a worker, so it is counted only as rejected. Each submission therefore ends in exactly one of active, queued, completed or rejected. Because each getter reads separately, the four add up only while nothing moves ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)'s `PoolSnapshot` caveat): with every task blocked, or after termination.
+- *The replacement exists before the report.* When a task throws, `processWorkerExit(w, true)` removes the worker and calls `addWorker(null, false)` inside `runWorker`'s `finally`, while the exception is still on its way out of the thread's `run`. Only after `run` has ended does the thread dispatch the exception to its handler (`Thread.dispatchUncaughtException`) [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java). So when the listener hears of the failure, the pool is already back to its size. The listener runs on the dying thread, and an exception it throws "will be ignored by the Java Virtual Machine" [Doc: Java 25 API, Thread.UncaughtExceptionHandler](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Thread.UncaughtExceptionHandler.html): the report is lost, but the pool does not suffer.
+
+The test for criterion 4 shows the replacement by name: after `jobs-1` or `jobs-2` dies, the next two blocked tasks run on the survivor and on a new `jobs-3`:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java
+    @RepeatedTest(20)
+    @DisplayName("Ex13.1 · (4) a task that throws from execute is reported once and its worker is replaced: the pool"
+            + " keeps its size and the next worker is <name>-3")
+    void failingTaskIsReportedOnceAndItsWorkerReplaced() throws Exception {
+        ManagedPool pool = create("jobs", 2, 2, 4, REJECT);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            pool.submit(() -> "warm-up").get(BOUND.toNanos(), TimeUnit.NANOSECONDS); // starts jobs-1
+            pool.submit(() -> "warm-up").get(BOUND.toNanos(), TimeUnit.NANOSECONDS); // below core: starts jobs-2
+            IllegalStateException boom = new IllegalStateException("boom");
+            AtomicReference<Thread> failedOn = new AtomicReference<>();
+
+            pool.execute(() -> {
+                failedOn.set(Thread.currentThread());
+                throw boom;
+            });
+            listener.awaitReports(1, BOUND);
+            // processWorkerExit starts the replacement before the dying thread's handler runs
+            assertThat(pool.snapshot().poolSize()).isEqualTo(2);
+            Thread dead = failedOn.get();
+            Awaitility.await().atMost(BOUND).until(() -> !dead.isAlive());
+
+            BlockingTask one = new BlockingTask(release);
+            BlockingTask two = new BlockingTask(release);
+            pool.execute(one);
+            pool.execute(two);
+            one.awaitStarted();
+            two.awaitStarted();
+            String survivor = dead.getName().equals("jobs-1") ? "jobs-2" : "jobs-1";
+            assertThat(List.of(one.threadName(), two.threadName())).containsExactlyInAnyOrder(survivor, "jobs-3");
+        } finally {
+            release.countDown();
+            closeAndAssertTerminated(pool);
+        }
+        assertThat(listener.reports()).hasSize(1); // once, even after the pool has terminated
+        assertThat(listener.reports().getFirst().failure()).hasMessage("boom");
+    }
+```
+
+**How each criterion is met.**
+- (1) `workersAreNamedAndReportToTheListener` holds two tasks on a latch and finds them on `orders-1` and `orders-2`; then an `execute`d task throws, and the single report carries `orders`, the very thread the task ran on (named `orders-1` or `orders-2`, not a daemon) and the same exception instance [Lab: BoundedExecutorsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java).
+- (2) `neverExceedsMaxThreadsOrQueueCapacity` (20 repetitions) releases 32 threads through one barrier, each executing one blocked task into a pool of core 2, maximum 4 and queue 4. Each time the outcome is the same: 4 threads, a largest pool size of 4 (the high-water mark, "the largest number of threads that have ever simultaneously been in the pool" [Doc: Java 25 API, ThreadPoolExecutor](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/ThreadPoolExecutor.html)), 4 queued, 24 rejected, and 24 `PoolSaturatedException`s caught by the submitters. The numbers are exact, not only bounds, because of `execute`'s order: a task is rejected only after the queue refused it and no thread could be added below the maximum, and a blocked worker never takes from the queue, so once the queue is full it stays full [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java) [Lab: BoundedExecutorsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java).
+- (3) `rejectThrowsPoolSaturatedException` fills a pool of 1 thread and a queue of 1, then asserts the exception's type, its exact message, its pool name, pool size, queue size and rejection number, and a second rejection through `submit` numbered 2. `callerRunsOnTheSubmitter` asserts that the overflowing `execute` ran on the test thread before returning, and that the overflowing `submit` returned a `Future` that was already done, holding the test thread's name; 2 rejections counted. `shutDownPoolRefusesUnderEveryStrategy`, run for both strategies, asserts a plain `RejectedExecutionException` (`pool closed is shut down`), a task that never ran, and 1 rejection out of 1 submission [Lab: BoundedExecutorsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java).
+- (4) `failingTaskIsReportedOnceAndItsWorkerReplaced` (20 repetitions, above) asserts the pool size of 2 as soon as the report arrives, the survivor and `jobs-3` running the next two tasks, and exactly one report after the pool has terminated [Lab: BoundedExecutorsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java).
+- (5) `countsAddUpToTheSubmissions` reads a `CALLER_RUNS` pool with 1 task running, 1 queued and 2 handed back: active 1, queued 1, completed 0, rejected 2 out of 4 submissions; after a fifth task that throws and a graceful shutdown: 0, 0, 3 (the failed one included), 2 out of 5. `countsAddUpUnderConcurrentSubmitters` (20 repetitions) has 8 threads execute 50 short tasks each into a `REJECT` pool: after termination, completed equals the tasks that ran, rejected equals the exceptions the submitters caught, and the two add up to 400, however many were rejected in that run [Lab: BoundedExecutorsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java).
+- (6) `gracefulShutdownLetsQueuedWorkFinish` releases 4 tasks (2 running, 2 queued) and asserts `finishedInTime`, no never-started tasks, 4 successful futures and 4 completed. `lateShutdownInterruptsAndReturnsTheNeverStarted` gives 2 running and 3 queued tasks a grace period of 100 ms: the call takes between 100 ms and 5 s, the returned tasks are the 3 queued `FutureTask`s in queue order, all cancelled, both running tasks were interrupted (their futures `FAILED` with the `InterruptedException`), the pool terminated, and no `ex1-drain-` thread is alive within 10 s. `interruptedCallerStopsThePoolAndKeepsItsInterrupt` calls the method with the test thread already interrupted: it returns at once with the queued task cancelled, the running one interrupted, and the caller's interrupt status still set [Lab: BoundedExecutorsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java).
+
+**Alternative approach:** in a Spring application, a `ThreadPoolTaskExecutor` bean per pool does most of this through setters. `setCorePoolSize`, `setMaxPoolSize` and `setQueueCapacity` configure the pool (a capacity above 0 makes a `LinkedBlockingQueue` of that capacity, 0 a `SynchronousQueue`); `setThreadNamePrefix` names the threads; `setRejectedExecutionHandler` defaults to an `AbortPolicy`, and a rejection reaches the caller as a `TaskRejectedException`, a subclass of `RejectedExecutionException`; `setTaskDecorator` wraps every task, which is where [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)'s context propagation goes; when the application context closes, the bean stops its pool: with `shutdownNow`, cancelling every drained task with `cancel(true)`, unless `setWaitForTasksToCompleteOnShutdown(true)` asks for `shutdown`, and then waits as long as `setAwaitTerminationSeconds` allows [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java) [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) [Src: spring-core 7.0.10, TaskRejectedException](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskRejectedException.java). **Trade-offs:** Spring ties the pool to the context's lifecycle, so nobody forgets to stop it, and it is the type Boot, `@Async` and the metrics binders already know ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)). But its defaults are the ones this exercise exists to remove: the queue capacity defaults to `Integer.MAX_VALUE`, so a bean that forgets one setter is an unbounded pool again, and `getThreadPoolExecutor()` is public, so any caller can resize it. The factory makes the safe pool the only one that can be built, and counts rejections, which neither the JDK pool nor Spring's does. In a Spring service, the two combine: the factory's rules (a required capacity, a named strategy, a counted handler) applied to a `ThreadPoolTaskExecutor` built in one configuration class.
+
+**Interviewer follow-ups.**
+- *"Put these numbers on the dashboard."* Micrometer's `ExecutorServiceMetrics` already binds a `ThreadPoolExecutor`: gauges `executor.active`, `executor.queued`, `executor.pool.size` and the rest, and a function counter `executor.completed` [Src: Micrometer 1.17.2, ExecutorServiceMetrics](https://github.com/micrometer-metrics/micrometer/blob/v1.17.2/micrometer-core/src/main/java/io/micrometer/core/instrument/binder/jvm/ExecutorServiceMetrics.java) ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)). The handle hides the executor, so the factory binds it: it takes a `MeterRegistry` as a second dependency, binds the pool under its name, and registers the rejection count as one more function counter over `CountingRejection.rejected()`. The alerts that matter are a rising rejection rate and the queue staying near its capacity; both mean the pool is sized below its load ([Q13.13](#q13-13); metrics and traces in [45](45-opentelemetry.md)).
+- *"Why not report `submit()` failures as well?"* Because the `Future` already holds the failure, and whoever holds the `Future` decides what it means; a listener that also logs it produces two reports for one failure, or a report for a failure the caller handled. If the team wants a safety net for futures nobody reads, add it in one place: an `afterExecute` that reports `Future.state() == FAILED`, as [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)'s `FailureReportingExecutor` does, and then the thread's handler must stop reporting, or every `execute` failure is reported twice.
+- *"Which strategy for a pool fed by HTTP request threads, and which for a batch job?"* `REJECT` for request threads: the request has a latency budget, so the right answer to a full pool is a fast error or a degraded response, and `CALLER_RUNS` would make a request thread run somebody's slow task while its own client waits ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure), [Q13.10](#q13-10)). `CALLER_RUNS` for a producer that may be slowed down, such as a batch reader: running a task itself makes it read less, which is back-pressure. A consumer with its own deadline between polls, such as a Kafka consumer, can be slowed only within that deadline ([30](30-kafka-fundamentals.md)).
+- *"Does this factory make sense for virtual threads?"* No. Virtual threads "should never be pooled" [Doc: JEP 444](https://openjdk.org/jeps/444), so there is no core size, maximum or queue to set: `newVirtualThreadPerTaskExecutor` starts one per task. What the pool's size used to limit, the number of concurrent calls to a downstream, moves to a `Semaphore` around the call, and naming moves to `Thread.ofVirtual().name(prefix, 1)` ([14](14-concurrency-virtual-threads.md)).
+
+**Tests:** [BoundedExecutorsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java) (criteria 1 to 6), with the test-side listener [RecordingListener](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/RecordingListener.java).
+
+</details>
 <!-- /TASK: EX-M13-01 -->
 
 <!-- TASK: EX-M13-02 -->

@@ -3190,11 +3190,11 @@ Appended by PLAN-M13 (S20261228-0601-claudecode-cloud). Plan: [M13](modules/M13.
 - Done by: S20270101-0601-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
 
 ### EX-M13-01 · M · Ex13.1 · A bounded, observable executor factory
-- Status: `todo` · Deps: SEC-M13-01, SEC-M13-03, SEC-M13-04, SEC-M13-05 · needs: none
+- Status: `done` · Deps: SEC-M13-01, SEC-M13-03, SEC-M13-04, SEC-M13-05 · needs: none
 - Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (region `EX-M13-01`), lab `m13/ex1/**` (main solution and tests), `SOURCES.md`
 - Inputs: [M13](modules/M13.md) §6 row Ex13.1 (acceptance criteria), §1 (lab design; route R1); STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it drills.
 - Acceptance: Problem → Constraints → Acceptance criteria → 1–2 hints → Worked solution (approach → code → criterion-by-criterion account) → Alternative approach + Trade-offs → Interviewer follow-ups (2–4, answered) → Tests link; every criterion has at least one `Ex13.1 · (k) …` test and every such test belongs to a criterion; the solution follows STYLE-GUIDE §7.1 (low cyclomatic complexity, ≤ 4 injected dependencies, patterns over long classes); invariant tests green in 3 of 3 runs; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: 
+- Done by: S20270101-1201-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
 
 ### EX-M13-02 · M · Ex13.2 · A product-page aggregator with parallel calls, timeouts and fallbacks
 - Status: `todo` · Deps: SEC-M13-05, SEC-M13-08, SEC-M13-09 · needs: none
