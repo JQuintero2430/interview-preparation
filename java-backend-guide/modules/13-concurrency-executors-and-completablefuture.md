@@ -2315,7 +2315,7 @@ What to notice: the caller gets the proxy's future, not the one the method retur
 
 **Boot's executor and why it stays at eight threads.** On platform threads, `applicationTaskExecutor` is a `ThreadPoolTaskExecutor` built from `spring.task.execution.*`, whose defaults are: `pool.core-size` 8, `pool.max-size` `Integer.MAX_VALUE`, `pool.queue-capacity` `Integer.MAX_VALUE`, `pool.allow-core-thread-timeout` `true`, `pool.keep-alive` 60 s, `thread-name-prefix` `task-`, `shutdown.await-termination` `false`, `mode` `auto` [Src: spring-boot-autoconfigure 4.1.2, TaskExecutionProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutionProperties.java) [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). A positive queue capacity becomes a `LinkedBlockingQueue` of that capacity, zero a `SynchronousQueue` [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). The JDK pool underneath adds a thread beyond the core only when the queue refuses a task ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)), and a queue of `Integer.MAX_VALUE` never refuses, so the maximum is never reached: in the lab, 50 blocked calls leave 8 threads and 42 queued tasks. With `core-size=2`, `max-size=3` and `queue-capacity=2`, five calls fill two threads, the queue and a third thread, and the sixth call throws `TaskRejectedException` (a `RejectedExecutionException` subclass) from the proxy call itself, because the JDK pool's `AbortPolicy` rejection is translated by `ThreadPoolTaskExecutor` [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java) [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). With `spring.threads.virtual.enabled=true`, Boot builds a `SimpleAsyncTaskExecutor` on virtual threads instead: no pool and no queue, one new virtual thread per call (named `task-N` in the lab), limited only by `spring.task.execution.simple.concurrency-limit` if you set it [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java) [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java); virtual threads themselves are [14](14-concurrency-virtual-threads.md).
 
-**`ThreadPoolTaskExecutor` around `ThreadPoolExecutor`.** Spring's class is a bean-friendly wrapper: it creates the JDK `ThreadPoolExecutor` when the bean is initialized, applies a `TaskDecorator` to every task ([§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)), translates rejections into `TaskRejectedException`, exposes `getPoolSize()`, `getActiveCount()` and `getQueueSize()` (and the JDK pool itself through `getThreadPoolExecutor()`), and shuts the pool down when the context closes [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). By default that shutdown does not wait: it calls `shutdownNow()`, which interrupts running tasks and cancels queued ones; Boot's `spring.task.execution.shutdown.await-termination=true` switches it to `shutdown()` plus a wait of `shutdown.await-termination-period` [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) [Src: spring-boot 4.1.2, ThreadPoolTaskExecutorBuilder](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot/src/main/java/org/springframework/boot/task/ThreadPoolTaskExecutorBuilder.java). The JDK semantics of the two calls are [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future).
+**`ThreadPoolTaskExecutor` around `ThreadPoolExecutor`.** Spring's class is a bean-friendly wrapper: it creates the JDK `ThreadPoolExecutor` when the bean is initialized, applies a `TaskDecorator` to every task ([§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)), translates rejections into `TaskRejectedException`, exposes `getPoolSize()`, `getActiveCount()` and `getQueueSize()` (and the JDK pool itself through `getThreadPoolExecutor()`), and shuts the pool down when the context closes [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java). The bean's own shutdown does not wait by default: it calls `shutdownNow()`, which interrupts running tasks and cancels queued ones; Boot's `spring.task.execution.shutdown.await-termination=true` switches it to `shutdown()` plus a wait of `shutdown.await-termination-period` [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) [Src: spring-boot 4.1.2, ThreadPoolTaskExecutorBuilder](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot/src/main/java/org/springframework/boot/task/ThreadPoolTaskExecutorBuilder.java). In an application context, close reaches that shutdown only after the lifecycle stop phase: since Spring 6.1 the executor is a `SmartLifecycle`, so by default close first pauses it and waits for the tasks that are executing, up to the phase timeout (10 s in plain Spring, 30 s with Boot's `spring.lifecycle.timeout-per-shutdown-phase`), and only then calls `shutdownNow()` [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) [Src: spring-context 7.0.10, ExecutorLifecycleDelegate](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorLifecycleDelegate.java) [Src: spring-context 7.0.10, DefaultLifecycleProcessor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/context/support/DefaultLifecycleProcessor.java) [Src: spring-boot-autoconfigure 4.1.2, LifecycleProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/context/LifecycleProperties.java). The await period bounds how long close waits, not how long the work runs, and a queued `@Async` call that returns `CompletableFuture` and is cancelled at shutdown leaves its caller's future incomplete: [Exercise 13.4](#ex13-4) shows both and fixes them. The JDK semantics of the two calls are [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future).
 
 **`@Scheduled`.** `@EnableScheduling` registers a `ScheduledAnnotationBeanPostProcessor`, which turns each `@Scheduled` method of a bean into a task for a `TaskScheduler`: `fixedRate` and `fixedDelay` (milliseconds unless `timeUnit` says otherwise, with an optional `initialDelay`) map to `scheduleAtFixedRate` and `scheduleWithFixedDelay`, a `cron` expression (resolved in the time zone of the `zone` attribute) to a trigger that computes the next run after each run; scheduled methods take no arguments and return `void` (reactive return types aside) [Doc: Spring Framework 7.0.10 reference, Task Execution and Scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html). On a `ThreadPoolTaskScheduler`, the fixed forms go straight to the JDK `ScheduledThreadPoolExecutor`, and a cron trigger to Spring's `ReschedulingRunnable`, which schedules the next run only when the current one has ended [Src: spring-context 7.0.10, ThreadPoolTaskScheduler](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskScheduler.java). The JDK rule of [§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer) therefore holds: one trigger never runs its method twice at once. In the lab, a `fixedRate = 10` job whose first run lasts far longer than 10 ms never had two runs in flight, even with two scheduler threads [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). Several `@Scheduled` annotations on one method are separate triggers and may overlap [Doc: Spring Framework 7.0.10 reference, Task Execution and Scheduling](https://docs.spring.io/spring-framework/reference/integration/scheduling.html). The scheduler is found like the executor: a unique `TaskScheduler` bean, else one named `taskScheduler`, else a `ScheduledExecutorService` bean, else a local `Executors.newSingleThreadScheduledExecutor()` [Src: spring-context 7.0.10, TaskSchedulerRouter](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/config/TaskSchedulerRouter.java). When scheduling is enabled and you defined no `TaskScheduler` or `ScheduledExecutorService`, Boot supplies `taskScheduler`, a `ThreadPoolTaskScheduler` with `spring.task.scheduling.pool.size` 1 and prefix `scheduling-` (a `SimpleAsyncTaskScheduler` on virtual threads when they are enabled) [Src: spring-boot-autoconfigure 4.1.2, TaskSchedulingProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskSchedulingProperties.java) [Src: spring-boot-autoconfigure 4.1.2, DefaultTaskSchedulerConfiguration](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/DefaultTaskSchedulerConfiguration.java). So with or without Boot, every `@Scheduled` method in the application shares one thread unless you configure more.
 
@@ -2504,13 +2504,13 @@ With `spring.task.scheduling.pool.size=2` the same pair behaves differently: the
 
 - **`@Async` that is not asynchronous.** Missing `@EnableAsync`, a call from inside the same bean, a private method, or a bean created with `new` instead of being injected: the method runs on the caller and nothing logs it ([Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java)). Observability: the thread name in the method's log lines (`http-nio-…-exec-…` instead of `task-…`) and request latency that did not change. Fix: call through an injected reference (move the method to another bean), and keep proxy rules in mind ([16](16-spring-aop-and-proxies.md)).
 - **A refused return type.** Since Spring Framework 6.0 an `@Async` method that returns neither `void` nor a `Future` throws `IllegalArgumentException` at every call ([Lab: AsyncReturnTypesTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncReturnTypesTest.java)); before 6.0 the call ran and the caller got `null` (Version notes below). Code migrated from Spring Boot 2 can fail at runtime, only on the call path.
-- **The unbounded queue hides overload.** Boot's default pool keeps 8 threads and queues everything else ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java)). Under a slow downstream, latency of async work grows with the queue, memory grows with queued arguments, and a restart loses every queued task, because the default shutdown is `shutdownNow` [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). Observability: the executor's `getQueueSize()` and `getActiveCount()` exported as metrics, with the active count pinned at 8 while the queue grows; the meters to export are those of [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure), and Actuator's side is [21](21-spring-boot-actuator-and-operations.md). Configuration: `spring.task.execution.pool.queue-capacity` and `max-size`, plus a rejection decision at the caller. [Q13.25](#q13-25) drills this incident.
+- **The unbounded queue hides overload.** Boot's default pool keeps 8 threads and queues everything else ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java)). Under a slow downstream, latency of async work grows with the queue, memory grows with queued arguments, and a restart loses every task still queued when close stops waiting, because the default shutdown ends in `shutdownNow` after the lifecycle phase timeout [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) ([Exercise 13.4](#ex13-4)). Observability: the executor's `getQueueSize()` and `getActiveCount()` exported as metrics, with the active count pinned at 8 while the queue grows; the meters to export are those of [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure), and Actuator's side is [21](21-spring-boot-actuator-and-operations.md). Configuration: `spring.task.execution.pool.queue-capacity` and `max-size`, plus a rejection decision at the caller. [Q13.25](#q13-25) drills this incident.
 - **The silent thread-per-call fallback.** Declaring two executor beans for other purposes, none named `taskExecutor` and no `AsyncConfigurer`, makes every plain `@Async` run on a new `SimpleAsyncTaskExecutor` thread ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java)); under load that is one platform thread per call with no limit, the failure of [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) and Q13.11. Observability: threads named `SimpleAsyncTaskExecutor-N` with growing N; the info line "More than one TaskExecutor bean found within the context, and none is named 'taskExecutor'" at the first call [Src: spring-aop 7.0.10, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java). Fix: an `AsyncConfigurer`, a qualifier on every `@Async`, or `spring.task.execution.mode=force`.
 - **One executor for unrelated work.** Every unqualified `@Async` in the application, plus Spring MVC's asynchronous request handling and other integrations, share `applicationTaskExecutor` [Doc: Spring Boot 4.1.2 reference, Task Execution and Scheduling](https://docs.spring.io/spring-boot/reference/features/task-execution-and-scheduling.html). A slow dependency on one path fills the queue for all of them ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)). Fix: a named, bounded executor per dependency or workload, selected with `@Async("name")`.
 - **Async work that still blocks.** `@Async` moves a blocking call to another thread; the thread still blocks, the downstream's connection pool is still the limit ([22](22-jdbc-and-connection-pooling.md)), and a caller that calls `.join()` or `.get()` right after the call is synchronous again with an extra hand-off (ledger rows architect-md-02-32, architect-md-02-35, architect-md-02-37). Non-blocking I/O is [19](19-spring-reactive-webflux.md); cheap blocking threads are [14](14-concurrency-virtual-threads.md).
 - **`@Async` inside a transaction.** The async method runs on another thread, outside the caller's transaction, and may read before the caller commits ([17 §3](17-spring-transactions.md#3-transactional-through-the-proxy), [Q17.29](17-spring-transactions.md#q17-29)). Request-scoped beans and thread-bound context do not follow either ([15](15-spring-ioc-and-bean-lifecycle.md), [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)).
 - **`@Scheduled` jobs queue behind each other.** One `scheduling-1` thread runs every job, so a long job delays all the others ([Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java)). Configuration: `spring.task.scheduling.pool.size`, or a job that hands long work to its own executor. Deployment: with several replicas every pod runs every job; coordination (ShedLock and similar) is [21](21-spring-boot-actuator-and-operations.md).
-- **Shutdown cuts work in half.** On redeploy, the default executor and scheduler interrupt what is running and drop what is queued (above). Configuration: `spring.task.execution.shutdown.await-termination=true` with a period shorter than the platform's termination grace period, and jobs that can be resumed.
+- **Shutdown cuts work in half.** On redeploy, the default executor and scheduler wait only up to the lifecycle phase timeout, then interrupt what is running and drop what is queued (above); a dropped `@Async` call that returns `CompletableFuture` leaves its caller waiting forever ([Exercise 13.4](#ex13-4)). Configuration: `spring.task.execution.shutdown.await-termination=true` with a period shorter than the platform's termination grace period, a second phase for work that outlives the period (Exercise 13.4's `GracefulTaskExecutor`), and jobs that can be resumed.
 
 > [!IMPORTANT]
 > **Production scenario: the nightly jobs ran late because one report took 40 minutes.** *As the interviewer frames it:* "A Boot service has three `@Scheduled` jobs: a cache refresh every 5 minutes, a session purge every 10 minutes, and a nightly report. After a data migration, the report takes 40 minutes instead of 2. For the next 40 minutes every night, customers see stale prices and sessions pile up in the store. Nothing errors. Why, and what do you change?"
@@ -2532,7 +2532,7 @@ With `spring.task.scheduling.pool.size=2` the same pair behaves differently: the
 - **Name an executor per workload and select it with `@Async("name")`**, because one shared executor lets a slow dependency delay unrelated work, and the thread prefix in logs and dumps then tells you which workload is stuck.
 - **When you declare executor beans of your own, also declare which one `@Async` uses** (an `AsyncConfigurer`, a `taskExecutor` name, or `mode=force`), because otherwise an ambiguous lookup falls back to a new thread per call ([Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java)).
 - **Size the scheduler for the jobs that may overlap, and hand long work to an executor**, because Boot's scheduler has one thread and a long job delays every other job.
-- **Turn on `shutdown.await-termination` with a period inside the deployment's grace period**, because the default shutdown interrupts running tasks and drops queued ones.
+- **Turn on `shutdown.await-termination` with a period inside the deployment's grace period**, because by default close waits only up to the lifecycle phase timeout and then interrupts running tasks and drops queued ones; the period bounds the wait, not the work, so pair it with a second phase ([Exercise 13.4](#ex13-4)).
 - **Anti-pattern: `@Async` followed by `.join()` in the same request**, because the request thread waits anyway and the hand-off only adds a queue in the middle.
 - **Security:** never put secrets or personal data in the arguments of `@Async` methods whose failures reach the uncaught-exception handler, because the handler receives the arguments (`params`) and a custom handler that logs them writes them to the logs [Src: spring-aop 7.0.10, AsyncUncaughtExceptionHandler](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncUncaughtExceptionHandler.java); log identifiers, not payloads ([44](44-observability-logging-metrics-slos.md)). Also bound the executor that serves user-triggered work, because an unbounded queue fed by an unauthenticated endpoint is a memory-exhaustion vector.
 
@@ -3434,7 +3434,7 @@ For the application's own stop, `close()` is the wrong tool because it has no bo
 
 **Follow-ups an interviewer will ask.**
 - *`isShutdown()`, `isTerminated()`, `isTerminating()`: what does each mean?* `isShutdown()` is true from the moment `shutdown` or `shutdownNow` is called; `isTerminated()` only once every task has finished and every worker has gone; `ThreadPoolExecutor.isTerminating()` is the stretch in between, and the Javadoc warns that a long stretch "may indicate that submitted tasks have ignored or suppressed interruption" [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). In the lab a task that swallows the interrupt keeps `isTerminating()` true after `shutdownNow()` [Lab: ShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/ShutdownTest.java).
-- *What does a Spring executor bean do when the context closes?* By default its `shutdown()` calls `shutdownNow()` on the JDK pool and cancels the tasks it returns, without waiting, unless `waitForTasksToCompleteOnShutdown` or an await-termination period is set [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). So a Spring application's queued `@Async` work is dropped at shutdown unless that is configured; Boot's `spring.task.execution.shutdown.*` properties are [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s.
+- *What does a Spring executor bean do when the context closes?* By default its `shutdown()` calls `shutdownNow()` on the JDK pool and cancels the tasks it returns, without waiting, unless `waitForTasksToCompleteOnShutdown` or an await-termination period is set [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). Before that, in an application context, close pauses the executor (a `SmartLifecycle` since Spring 6.1) and waits for the tasks that are executing, up to the lifecycle phase timeout: 10 s in plain Spring, 30 s in Boot [Src: spring-context 7.0.10, ExecutorLifecycleDelegate](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorLifecycleDelegate.java) [Src: spring-context 7.0.10, DefaultLifecycleProcessor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/context/support/DefaultLifecycleProcessor.java) [Src: spring-boot-autoconfigure 4.1.2, LifecycleProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/context/LifecycleProperties.java). So a Spring application's queued `@Async` work is dropped at shutdown unless that is configured, and a dropped call that returns `CompletableFuture` never completes ([Exercise 13.4](#ex13-4)); Boot's `spring.task.execution.shutdown.*` properties are [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s.
 - *What do you do with the list `shutdownNow()` returns?* Treat it as accepted work that was never done: cancel each element that is a `Future`, so that waiters get a `CancellationException` instead of hanging, and re-queue or record the tasks (put the message back on the broker, mark the job "not started") [Lab: PoolShutdownTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s02/PoolShutdownTest.java). [Ex13.3](#ex13-3) builds that.
 
 **Trap to avoid.** Saying that `shutdown()` stops the running tasks or waits for them. It does neither: it closes the door and returns at once. Code that calls `shutdown()` at the end of `main` seems to wait only because the JVM itself waits for the pool's non-daemon workers to drain the queue ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)).
@@ -4616,7 +4616,7 @@ A Spring Boot 4.1 service annotates `ReportService.render(String id)` with `@Asy
 1. **The proxy was bypassed** (ledger row architect-md-02-30). `placeOrder` called `this.sendInvoice`, which is a plain Java call on the target object. In the lab the bean *is* a proxy, and the self-call still runs on the calling thread [Lab: Q13OutputsTest.q13_25_selfInvocationRunsOnTheCaller](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java); a missing `@EnableAsync` or a private method gives the same symptom [Lab: AsyncProxyTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/AsyncProxyTest.java). *Evidence:* the mail client's log lines carry the request thread's name (`http-nio-8080-exec-N`), not `task-N`; a request's trace has the mail span inside the request span, taking its 2 s.
 2. **Waiting on the result right after the call** (ledger row architect-md-02-32). `mailer.sendInvoice(id).join()` parks the request thread until the mail thread finishes. In the lab, while the mail is held on an `invoice-mail-` thread the request thread's `placeOrderAndWait` has not returned, and it returns only after the mail completes [Lab: Q13OutputsTest.q13_25_joinAfterTheCallBlocksTheCaller](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java). *Evidence:* a thread dump with request threads `WAITING` in `CompletableFuture.join` while `task-` threads sit in the mail client; the endpoint's latency on that path equals the mail's. To log the result, attach `whenComplete` instead of waiting.
 3. **The executor's queue absorbed the batch** (ledger rows architect-md-02-33 and architect-md-02-35). Boot's `applicationTaskExecutor` has core 8 and a queue of `Integer.MAX_VALUE`, and a `ThreadPoolExecutor` adds threads beyond the core only when the queue refuses a task ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)); in the lab, 50 blocked calls leave 8 threads and 42 queued tasks [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). The source's claim that the executor makes callers wait when it is busy is wrong on both counts: the default queue accepts everything, and a *bounded* queue that fills rejects with `TaskRejectedException` at the call, it does not wait [Lab: BootTaskExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootTaskExecutorTest.java). And only plain Spring without Boot and without an executor bean falls back to `SimpleAsyncTaskExecutor` [Src: spring-aop 7.0.10, AsyncExecutionInterceptor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionInterceptor.java). At 8 mails per 2 s, the pool sends about 4 invoices per second, about 14,400 an hour, so 30,000 orders in an hour leave a backlog of about 15,600, and by Little's Law the last ones wait about an hour ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)); more threads would only help if the mail server could take the load, because the async work still waits on the same downstream (architect-md-02-35). Each queued task holds its arguments, which is the heap growth. *Evidence:* the executor's queue size (`ThreadPoolTaskExecutor.getQueueSize()`, exported as a gauge) rising through the batch while the active count stays pinned at 8; a thread dump with exactly eight `task-` threads, all in the mail client; a heap histogram dominated by the queued tasks' arguments ([10](10-jvm-performance-and-troubleshooting.md)).
-4. **The redeploy dropped the queue.** `ThreadPoolTaskExecutor`'s default shutdown calls `shutdownNow()`, which interrupts running tasks and returns, not runs, the queued ones [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)). *Evidence:* orders without a sent-invoice record, all placed in the minutes before the deploy.
+4. **The redeploy dropped the queue.** `ThreadPoolTaskExecutor`'s default shutdown calls `shutdownNow()`, which interrupts running tasks and returns, not runs, the queued ones [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java) ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)); context close reaches it after waiting for the running tasks only up to the lifecycle phase timeout, 30 s in Boot [Src: spring-boot-autoconfigure 4.1.2, LifecycleProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/context/LifecycleProperties.java) ([Exercise 13.4](#ex13-4)). *Evidence:* orders without a sent-invoice record, all placed in the minutes before the deploy.
 
 *Fix.*
 - **Call through another bean.** `OrderService` calls an injected `Mailer` whose `sendInvoice` is `@Async`; in the lab `placeOrder` returns while the mail is still being sent on an `invoice-mail-` thread [Lab: Q13OutputsTest.q13_25_callThroughAnotherBeanReturnsAtOnce](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/outputs/Q13OutputsTest.java).
@@ -5920,6 +5920,375 @@ The first test of criterion 2 shows the back-pressure from outside:
 <!-- TASK: EX-M13-04 -->
 <a id="ex13-4"></a>
 ### Exercise 13.4 · `@Async` with a bounded executor, context propagation and error handling
+
+**Problem.** A reporting service renders PDF reports on request. Rendering takes seconds, so the team made `ReportService.render` an `@Async` method and let the controller return at once. Four problems followed. Reports under load came hours late, because every `@Async` call in the application queued on Boot's eight `task-` threads behind an unbounded queue ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults), [Q13.25](#q13-25)). Log lines of the rendering had no request ID, and the report footer named no user, because both live in thread-locals that the pool thread never had ([§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)). And the nightly `refresh` job, a `void` `@Async` method, failed for a week with nothing but a log line nobody read. Then a deployment cut reports off in the middle: the pods were stopped while work was running. Build the Spring side again: a dedicated, bounded `reports-` executor for report work, the request context carried onto it, a home for failures of `void` methods, a clear answer for the client when the executor is full, and a shutdown that waits for work, but not forever.
+
+**Constraints.**
+- Spring Framework 7.0.10 and Spring Boot 4.1.2 from the lab's test class path, in an `ApplicationContextRunner` that includes Boot's `TaskExecutionAutoConfiguration`, so the configuration is checked the way a Boot application would load it. Classes that need Spring live in the lab's test tree (the lab has Spring only at test scope); plain Java parts live in `main`.
+- The request's context is two things: the MDC entry `requestId`, and a `RequestContext` record (request ID, user ID) in a `ThreadLocal` holder, built the way [11 §11](11-concurrency-threads-and-jmm.md#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal) recommends. The test stands in for the request filter that sets both.
+- The executor's bounds come from properties (`reports.executor.*`); an unbounded queue is refused at startup.
+- The caller of `render` decides what a full executor means for the client; it knows nothing of Spring.
+- No `Thread.sleep`, in the solution or the tests; every wait has a bound.
+- STYLE-GUIDE §7.1: small methods, at most 4 dependencies per class, a named pattern instead of a long class.
+
+**Acceptance criteria.**
+- [ ] (1) `render` runs on a `reports-` thread, and the caller receives a `CompletableFuture` while the work is still running. The executor's core size, maximum and queue capacity come from `reports.executor.*`; a queue capacity of 0 fails the context at startup; Boot adds no `applicationTaskExecutor` next to it.
+- [ ] (2) A `TaskDecorator` copies the MDC request ID and the `RequestContext` into the task and clears both afterwards: the next task on the same single thread sees neither. With four requests submitting at once onto two threads, every report carries its own request's ID and user, never another's (`@RepeatedTest`).
+- [ ] (3) A `void` `@Async` method that throws reaches a custom `AsyncUncaughtExceptionHandler`, which records the method name and the request ID, on the reports thread; the caller's call returns normally.
+- [ ] (4) When the thread and the queue are full, the call fails at once with `TaskRejectedException`, a rejection counter increments, and the refused work never runs. The caller maps the refusal to a "try later" result with a configured `Retry-After`, and accepts again once there is room.
+- [ ] (5) A contrast test shows the same `@Async` method called from inside the bean running on the caller's thread.
+- [ ] (6) Context close shuts the executor down: it waits for the running and queued calls up to a configured period, and past the period it interrupts what still runs and fails the calls still queued, so no caller waits forever. Contrast tests show what Spring's own settings do instead.
+
+<details><summary>Hint 1</summary>
+
+Three parts of [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults) and [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces) decide the design. `ThreadPoolTaskExecutor` calls its decorator inside `execute`, on the submitting thread, so that is the only place to capture the context. Boot puts `TaskDecorator` beans on *its* executor only: once you declare an executor of your own, Boot backs off, and the decorator is yours to set. And `@Async("name")` picks the executor by bean name, so report work does not depend on Spring's default lookup. For the failure handler, ask which thread calls it, and whether the decorator's context is still installed at that moment.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Read `ExecutorConfigurationSupport.shutdown()` in Spring 7.0.10: with `waitForTasksToCompleteOnShutdown`, it calls the pool's `shutdown()` and waits up to the await-termination period. Then check what it does when the period runs out. For the queued calls, follow what `@Async` submits for a method that returns `CompletableFuture`, and ask whether cancelling that task object reaches the future the caller holds ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future), [§8](#8-completablefuture-building-and-composing-asynchronous-results)).
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** One configuration class holds the Spring side; every rule lives in one small class:
+
+1. **A named, bounded executor.** `ReportsAsyncConfiguration` declares `reportsExecutor`, built from a `ReportsExecutorSettings` record bound to `reports.executor.*` (core 4, max 8, queue 100, await 10 s and retry-after 30 s by default; the record refuses a queue capacity below 1). Both `@Async` methods of `ReportService` name it, so nothing depends on which executor Spring or Boot would choose.
+2. **Context.** `RequestContextTaskDecorator` is [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)'s `CapturedContext` over two slots: `MdcSlot` (the whole MDC, copied) and `CurrentRequest.SLOT` (the `RequestContext` holder). It captures on the caller, installs on the worker, and reinstates the worker's own values in `finally`.
+3. **Failures with no caller.** `ReportFailureHandler` is the `AsyncConfigurer` that supplies the `AsyncUncaughtExceptionHandler`. It records a `ReportFailure` with the method name, the request ID read from the MDC, and the thread, and never the arguments.
+4. **A full executor.** `CountingRejectionHandler` is a Decorator over `AbortPolicy`: it counts, then the policy throws. Spring turns the JDK exception into `TaskRejectedException` at the call. `ReportDesk`, the caller, catches `RejectedExecutionException` (the JDK supertype) and answers `TryLater(reportId, retryAfter)`.
+5. **Shutdown in two phases.** `GracefulTaskExecutor` extends `ThreadPoolTaskExecutor`. Phase one is Spring's: stop accepting work, and let running and queued work finish within the period. Phase two is added: past the period, `shutdownNow`, which interrupts the running tasks, and a cancel for every call that never started. It also overrides `submitCompletable`, the path `@Async` takes for `CompletableFuture` methods, so that cancelling a dropped call completes the caller's future.
+
+The configuration wires it together:
+
+```java
+package dev.interview.concurrency.m13.ex4;
+
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.scheduling.annotation.AsyncConfigurer;
+import org.springframework.scheduling.annotation.EnableAsync;
+
+// The Spring side of Ex13.4: @Async turned on, one bounded and named executor for report work, the context
+// decorator, the rejection counter, the uncaught-exception handler, and a two-phase shutdown bounded in time.
+@Configuration(proxyBeanMethods = false)
+@EnableAsync
+@EnableConfigurationProperties(ReportsExecutorSettings.class)
+public class ReportsAsyncConfiguration {
+
+    public static final String REPORTS_EXECUTOR = "reportsExecutor";
+
+    @Bean(REPORTS_EXECUTOR)
+    GracefulTaskExecutor reportsExecutor(ReportsExecutorSettings settings, CountingRejectionHandler rejections) {
+        GracefulTaskExecutor executor = new GracefulTaskExecutor();
+        executor.setThreadNamePrefix("reports-");
+        executor.setCorePoolSize(settings.coreSize());
+        executor.setMaxPoolSize(settings.maxSize());
+        executor.setQueueCapacity(settings.queueCapacity());
+        executor.setRejectedExecutionHandler(rejections);
+        executor.setTaskDecorator(new RequestContextTaskDecorator());
+        executor.setWaitForTasksToCompleteOnShutdown(true);
+        executor.setAwaitTerminationMillis(settings.awaitTermination().toMillis());
+        return executor;
+    }
+
+    @Bean
+    CountingRejectionHandler reportRejections() {
+        return new CountingRejectionHandler();
+    }
+
+    @Bean
+    ReportFailures reportFailures() {
+        return new ReportFailures();
+    }
+
+    @Bean
+    AsyncConfigurer reportFailureHandler(ReportFailures failures) {
+        return new ReportFailureHandler(failures);
+    }
+
+    @Bean
+    ReportService reportService(ReportSource source) {
+        return new ReportService(source);
+    }
+
+    // reports is the @Async proxy, so reports::render goes through it.
+    @Bean
+    ReportDesk reportDesk(ReportService reports, ReportsExecutorSettings settings) {
+        return new ReportDesk(reports::render, settings.retryAfter());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncConfiguration.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncConfiguration.java)</sub>
+
+The service, with the self-invocation that criterion 5 contrasts:
+
+```java
+package dev.interview.concurrency.m13.ex4;
+
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
+import org.slf4j.MDC;
+import org.springframework.scheduling.annotation.Async;
+
+// The slow report work, run on the reports pool (Ex13.4). Both @Async methods name their executor, so they never
+// depend on which executor Spring or Boot would pick by default (M13 §10).
+public class ReportService {
+
+    private final ReportSource source;
+
+    public ReportService(ReportSource source) {
+        this.source = Objects.requireNonNull(source, "source");
+    }
+
+    @Async(ReportsAsyncConfiguration.REPORTS_EXECUTOR)
+    public CompletableFuture<Report> render(String reportId) {
+        String body = source.load(reportId);
+        return CompletableFuture.completedFuture(stamped(reportId, body));
+    }
+
+    // void: no caller receives a failure, so it goes to the AsyncUncaughtExceptionHandler.
+    @Async(ReportsAsyncConfiguration.REPORTS_EXECUTOR)
+    public void refresh(String reportId) {
+        source.refresh(reportId);
+    }
+
+    // Self-invocation: this call reaches render on "this", not on the proxy, so it runs on the caller's thread.
+    // It is here as the contrast of criterion 5; the fix is to call render through the injected bean.
+    public CompletableFuture<Report> renderDaily() {
+        return render("daily");
+    }
+
+    private static Report stamped(String reportId, String body) {
+        RequestContext request = CurrentRequest.get();
+        return new Report(
+                reportId,
+                body,
+                Thread.currentThread().getName(),
+                MDC.get(RequestContext.MDC_KEY),
+                request == null ? null : request.userId());
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportService.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportService.java)</sub>
+
+The decorator is one line, because [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces) already wrote the mechanism:
+
+```java
+package dev.interview.concurrency.m13.ex4;
+
+import dev.interview.concurrency.m13.s11.CapturedContext;
+import dev.interview.concurrency.m13.s11.ContextSlot;
+import java.util.List;
+import org.springframework.core.task.TaskDecorator;
+
+// Carries the MDC and the RequestContext from the submitting thread to the reports thread (Ex13.4). decorate runs
+// inside ThreadPoolTaskExecutor's execute, on the caller, so the capture sees the request's context; the wrapper
+// installs it on the worker and, in finally, puts back what the worker had (on a pool thread: nothing).
+public final class RequestContextTaskDecorator implements TaskDecorator {
+
+    private static final List<ContextSlot<?>> SLOTS = List.of(MdcSlot.INSTANCE, CurrentRequest.SLOT);
+
+    @Override
+    public Runnable decorate(Runnable task) {
+        return CapturedContext.capture(SLOTS).wrap(task);
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/RequestContextTaskDecorator.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/RequestContextTaskDecorator.java)</sub>
+
+The executor's two additions, and the task that links a dropped call to its caller:
+
+```java
+package dev.interview.concurrency.m13.ex4;
+
+import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadPoolExecutor;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
+
+// A ThreadPoolTaskExecutor with a two-phase shutdown that leaves no caller waiting (Ex13.4).
+// - With waitForTasksToCompleteOnShutdown and an await-termination period, Spring's shutdown() calls the pool's
+//   shutdown(), waits up to the period, and then only logs a warning: work that outlives the period keeps running
+//   after the context has closed. The second phase (M13 §2) interrupts it and cancels what never started.
+// - Spring's default submitCompletable hands the pool a task object that is not the caller's future, so cancelling
+//   a dropped task leaves the caller's CompletableFuture incomplete forever. CallerCompletingTask links the two.
+public class GracefulTaskExecutor extends ThreadPoolTaskExecutor {
+
+    // The path @Async takes for methods that return CompletableFuture (AsyncExecutionAspectSupport.doSubmit).
+    @Override
+    public <T> CompletableFuture<T> submitCompletable(Callable<T> task) {
+        CallerCompletingTask<T> completing = new CallerCompletingTask<>(task);
+        execute(completing); // a full pool throws TaskRejectedException here, on the caller
+        return completing.caller();
+    }
+
+    @Override
+    public void shutdown() {
+        super.shutdown(); // phase 1: stop accepting, let running and queued work finish within the period
+        stopWhatOutlivedThePeriod();
+    }
+
+    private void stopWhatOutlivedThePeriod() {
+        ThreadPoolExecutor pool = getThreadPoolExecutor(); // shutdown runs only on an initialized executor
+        if (pool.isTerminated()) {
+            return;
+        }
+        List<Runnable> neverStarted = pool.shutdownNow(); // phase 2: interrupt the running tasks
+        neverStarted.forEach(this::cancelRemainingTask); // reaches the CallerCompletingTask behind each decorator
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/GracefulTaskExecutor.java](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/GracefulTaskExecutor.java)</sub>
+
+```java
+package dev.interview.concurrency.m13.ex4;
+
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
+
+// A FutureTask that settles the caller's CompletableFuture however the task ends (Ex13.4). Because it is a
+// Future, cancelling the task object also reaches the caller: a call dropped from the queue at shutdown completes
+// the caller's future with a CancellationException instead of leaving it incomplete forever.
+public final class CallerCompletingTask<T> extends FutureTask<T> {
+
+    private final CompletableFuture<T> caller = new CompletableFuture<>();
+
+    public CallerCompletingTask(Callable<T> work) {
+        super(work);
+    }
+
+    public CompletableFuture<T> caller() {
+        return caller;
+    }
+
+    // FutureTask calls done() once, after its state is final: ran, threw, or was cancelled (M13 §2).
+    @Override
+    protected void done() {
+        switch (state()) {
+            case SUCCESS -> caller.complete(resultNow());
+            case FAILED -> caller.completeExceptionally(exceptionNow());
+            case CANCELLED -> caller.cancel(false);
+            case RUNNING -> throw new IllegalStateException("done() called before the task ended");
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex4/CallerCompletingTask.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex4/CallerCompletingTask.java)</sub>
+
+The caller, which needs no Spring type to handle a full executor:
+
+```java
+package dev.interview.concurrency.m13.ex4;
+
+import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.RejectedExecutionException;
+
+// The caller of the asynchronous renderer (Ex13.4): it decides what a full executor means for the client. Spring's
+// TaskRejectedException is a RejectedExecutionException, so plain Java code can catch it without knowing Spring.
+public final class ReportDesk {
+
+    private final ReportRenderer renderer;
+    private final Duration retryAfter;
+
+    public ReportDesk(ReportRenderer renderer, Duration retryAfter) {
+        this.renderer = Objects.requireNonNull(renderer, "renderer");
+        this.retryAfter = Objects.requireNonNull(retryAfter, "retryAfter");
+    }
+
+    public ReportOutcome request(String reportId) {
+        try {
+            return new ReportOutcome.Accepted(reportId, renderer.render(reportId));
+        } catch (RejectedExecutionException full) {
+            return new ReportOutcome.TryLater(reportId, retryAfter);
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex4/ReportDesk.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex4/ReportDesk.java)</sub>
+
+The handler records identifiers, read on the reports thread:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportFailureHandler.java
+    @Override
+    public void handleUncaughtException(Throwable failure, Method method, Object... params) {
+        failures.record(new ReportFailure(
+                method.getName(),
+                MDC.get(RequestContext.MDC_KEY),
+                Thread.currentThread().getName(),
+                failure));
+    }
+```
+
+The other types are small: the records `RequestContext` (with `MDC_KEY`), `Report` (stamped with the thread, request ID and user it was rendered with), `ReportFailure`, `ReportsExecutorSettings`, the sealed `ReportOutcome` (`Accepted`, `TryLater`), the holder `CurrentRequest`, the enum `MdcSlot`, the `ReportFailures` sink and `CountingRejectionHandler` ([main](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex4/), [test tree](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/)).
+
+Four details decide whether the design works, and each is in the Spring 7.0.10 or JDK 25 source:
+
+- *Why the handler can read the request ID.* For every `@Async` call, `AsyncExecutionInterceptor.invoke` builds one `Callable` that runs the method and, in its own `catch`, calls `handleError`; for a `void` method `handleError` calls the handler [Src: spring-aop 7.0.10, AsyncExecutionInterceptor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionInterceptor.java) [Src: spring-aop 7.0.10, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java). That `Callable` runs inside the `Runnable` the decorator returned, so the handler runs while the captured MDC is still installed, and the `finally` clears it only afterwards. In a manual run (2027-01-02) without `setTaskDecorator`, the handler recorded a `null` request ID, and both criterion-2 tests failed with it.
+- *Why the refusal reaches the caller.* For a method declared to return `CompletableFuture`, `doSubmit` calls `submitCompletable` [Src: spring-aop 7.0.10, AsyncExecutionAspectSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-aop/src/main/java/org/springframework/aop/interceptor/AsyncExecutionAspectSupport.java). Its default is `FutureUtils.callAsync(task, this)`, which calls `completeAsync`, which calls the executor's `execute` on the calling thread [Src: spring-core 7.0.10, AsyncTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/AsyncTaskExecutor.java) [Src: spring-core 7.0.10, FutureUtils](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/util/concurrent/FutureUtils.java). `ThreadPoolTaskExecutor.execute` catches the pool's `RejectedExecutionException` and throws `TaskRejectedException`, which extends it [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java) [Src: spring-core 7.0.10, TaskRejectedException](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/TaskRejectedException.java). `GracefulTaskExecutor.submitCompletable` calls the same `execute`, so the refusal still comes out of the proxy call. That is what lets plain Java catch it.
+- *Why a period alone is not a bound.* On context close, an executor with `waitForTasksToCompleteOnShutdown` skips the lifecycle pause ("late shutdown"). Its destruction calls `shutdown()`, which calls the pool's `shutdown()` and `awaitTermination(period)`. If the period runs out, it logs "Timed out while waiting for executor … to terminate" and returns [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). Nothing interrupts the work, which goes on after the context is closed, on threads that are not daemons by default [Src: spring-core 7.0.10, CustomizableThreadCreator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/util/CustomizableThreadCreator.java). The period bounds how long close *waits*, not how long the work *runs*. Spring's defaults behave differently again. Without the flag, the executor is a `SmartLifecycle`: close pauses it, and the stop waits for the tasks that are running, up to the lifecycle processor's phase timeout. Then destruction calls `shutdownNow` and cancels what was queued [Src: spring-context 7.0.10, ExecutorLifecycleDelegate](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorLifecycleDelegate.java) [Src: spring-context 7.0.10, ExecutorConfigurationSupport](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ExecutorConfigurationSupport.java). The phase timeout is 10 s in a plain `DefaultLifecycleProcessor` [Src: spring-context 7.0.10, DefaultLifecycleProcessor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/context/support/DefaultLifecycleProcessor.java) and 30 s in Boot (`spring.lifecycle.timeout-per-shutdown-phase`) [Src: spring-boot-autoconfigure 4.1.2, LifecycleProperties](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/context/LifecycleProperties.java). In a manual run (2027-01-02) with the defaults and one blocked task, `close()` returned after 10,010 ms, and the task was interrupted only then.
+- *Why a dropped call would hang.* `completeAsync` hands the pool an `AsyncSupply`, a `ForkJoinTask` that holds the caller's future in a field. Only its `run` completes that future [Src: JDK 25, java.util.concurrent.CompletableFuture](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/CompletableFuture.java). At shutdown, Spring's `cancelRemainingTask` cancels each never-started task that is a `Future`, and `AsyncSupply` is one. But cancelling a `ForkJoinTask` does not run it, so the caller's `CompletableFuture` is never completed. The caller waits forever, or until its own timeout. `CallerCompletingTask` is a `FutureTask` whose `done()`, "invoked when this task transitions to state `isDone` (whether normally or via cancellation)" [Doc: Java 25 API, FutureTask](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/FutureTask.html), settles the caller's future by the task's `state()`. A cancel then reaches the caller as a `CancellationException`. `ThreadPoolTaskExecutor.cancelRemainingTask` finds the task behind the decorator through its decorated-task map [Src: spring-context 7.0.10, ThreadPoolTaskExecutor](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/concurrent/ThreadPoolTaskExecutor.java).
+
+**How each criterion is met.**
+- (1) `runsOnTheReportsPool` holds the source: the caller already has its future while the work runs, and the report then names a `reports-` thread. `executorIsBoundedAndNamed` binds `core-size=2`, `max-size=3` and `queue-capacity=5`, reads them back (the queue's remaining capacity is 5), and asserts that the context has no `applicationTaskExecutor`. `unboundedQueueIsRefused` starts a context with `queue-capacity=0`, which fails with the record's message [Lab: ReportsAsyncTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java).
+- (2) `contextIsCopiedThenCleared` uses one thread. The first report, requested as `req-1`/`alice`, carries both on `reports-1`, and the next report on `reports-1`, requested with no context, carries neither. `concurrentRequestsSeeOnlyTheirOwnContext` (20 repetitions) has four request threads, each with its own context, submit ten renders each onto two reports threads. All 40 reports carry their own request's ID and user [Lab: ReportsAsyncTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java).
+- (3) `voidFailureReachesTheHandler` calls `refresh` as `req-7`/`bob` against a source that throws. The call returns, and exactly one `ReportFailure` arrives: method `refresh`, request ID `req-7`, a `reports-` thread, and the source's `IllegalStateException` [Lab: ReportsAsyncTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java).
+- (4) `fullExecutorRejectsAtTheCall` uses one thread and a queue of one. With `a` running and `b` queued, `render("c")` throws `TaskRejectedException` and the counter reads 1. After the release the source has loaded `a` and `b` only. `deskMapsRejectionToTryLater` repeats this through the desk: `c` gets `TryLater("c", PT15S)` from `retry-after=15s`, and once `a` and `b` have finished, `d` is accepted and rendered [Lab: ReportsAsyncTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java).
+- (5) `selfInvocationBypassesTheProxy`: `renderDaily()` returns a future that is already complete, rendered on the test's own thread, while `render("daily")` through the same bean, a proxy, runs on `reports-` [Lab: ReportsAsyncTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java).
+- (6) `closeWaitsForTheWork` closes the context on a `closer` thread while `a` runs and `b` waits. The closer is seen inside `ThreadPoolExecutor.awaitTermination` (its stack trace) with neither call done. After the release it finishes, and both reports arrive, uninterrupted. `closeStopsWorkPastThePeriod` (excerpt below) never releases the source, under a 200 ms period: close returns after at least 200 ms and within 5 s, `a` was interrupted and its future failed, and `b`'s future is cancelled. Two contrasts show what the subclass adds. `plainExecutorLeavesWorkRunningPastThePeriod`: a plain `ThreadPoolTaskExecutor` with the same two settings returns from `destroy()` (what close calls) after the period, with the work still running and the pool not terminated. `springDefaultsStrandTheQueuedCall`: Spring's defaults with a 200 ms lifecycle phase timeout. Close waits about that long, interrupts `a`, and the pool terminates with `b`'s future still not done. No thread is left that could ever complete it. In manual runs (2027-01-02), `closeStopsWorkPastThePeriod` failed in each of two mutations: without the second phase, and without the `submitCompletable` override [Lab: ReportsAsyncTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java).
+
+The test that pins the whole shutdown contract:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java
+    @Test
+    @DisplayName("Ex13.4 · (6) work that outlives reports.executor.await-termination is interrupted when the period"
+            + " ends, and the call still queued fails with a CancellationException instead of hanging")
+    void closeStopsWorkPastThePeriod() {
+        GatedSource source = GatedSource.held(); // never released: the work outlives the period
+        reports.withBean(ReportSource.class, () -> source)
+                .withPropertyValues(CORE_1, MAX_1, "reports.executor.await-termination=" + PERIOD.toMillis() + "ms")
+                .run(context -> {
+                    ReportService service = context.getBean(ReportService.class);
+                    GracefulTaskExecutor executor = context.getBean(GracefulTaskExecutor.class);
+                    CompletableFuture<Report> running = service.render("a");
+                    CompletableFuture<Report> queued = service.render("b");
+                    assertThat(source.awaitStarted(1, BOUND)).isTrue();
+
+                    Duration took = timed(context::close);
+
+                    assertThat(took).isGreaterThanOrEqualTo(PERIOD).isLessThan(BOUND);
+                    assertThat(executor.getThreadPoolExecutor().awaitTermination(BOUND.toNanos(), NANOSECONDS))
+                            .isTrue();
+                    assertThat(source.interrupted()).containsExactly("a");
+                    assertThatThrownBy(() -> running.get(BOUND.toNanos(), NANOSECONDS))
+                            .isInstanceOf(ExecutionException.class)
+                            .cause()
+                            .hasMessage("interrupted while loading a");
+                    assertThat(queued).isCancelled();
+                    assertThat(source.loaded()).isEmpty();
+                });
+    }
+```
+
+**Alternative approach:** Boot's own executor, configured by properties. Set `spring.task.execution.pool.core-size`, `max-size`, `queue-capacity`, `thread-name-prefix=reports-` and `shutdown.await-termination=true` with `shutdown.await-termination-period` ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)). Declare the decorator as a `TaskDecorator` bean, which Boot sets on its executor ([§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)), and add a `ThreadPoolTaskExecutorCustomizer` bean for the rejection handler, which Boot's builder applies to the executor it builds [Src: spring-boot 4.1.2, ThreadPoolTaskExecutorCustomizer](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot/src/main/java/org/springframework/boot/task/ThreadPoolTaskExecutorCustomizer.java) [Src: spring-boot-autoconfigure 4.1.2, TaskExecutorConfigurations](https://github.com/spring-projects/spring-boot/blob/v4.1.2/core/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/task/TaskExecutorConfigurations.java). **Trade-offs:** there is less code, everything is in `application.properties`, and several decorator beans are composed for you. In return, it is one executor for every unqualified `@Async` in the application and for the framework's own async work, so a slow report delays unrelated tasks, and a thread dump no longer says which workload is stuck. It also keeps both shutdown gaps: the period bounds only the wait, and dropped `CompletableFuture` calls hang. A dedicated executor costs one configuration class and keeps the report workload's bounds, metrics and shutdown to itself. With `spring.threads.virtual.enabled=true`, Boot's executor becomes a `SimpleAsyncTaskExecutor` with no queue to bound ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)), so its limit is `spring.task.execution.simple.concurrency-limit`, and the downstream's own limit matters more ([14](14-concurrency-virtual-threads.md)).
+
+**Interviewer follow-ups.**
+- *"The user comes from Spring Security, not from your own holder. What changes?"* Nothing in the executor. On its own executor Boot applies no decorator beans, so compose them yourself: `new CompositeTaskDecorator(List.<TaskDecorator>of(new RequestContextTaskDecorator(), DelegatingSecurityContextRunnable::new))`, applied in list order [Src: spring-core 7.0.10, CompositeTaskDecorator](https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-core/src/main/java/org/springframework/core/task/support/CompositeTaskDecorator.java). `DelegatingSecurityContextRunnable`'s one-argument constructor reads the caller's context inside `decorate` [Src: spring-security-core 7.1.2, DelegatingSecurityContextRunnable](https://github.com/spring-projects/spring-security/blob/7.1.2/core/src/main/java/org/springframework/security/concurrent/DelegatingSecurityContextRunnable.java). For anything that is a record of who did what, such as the report's footer or an audit row, pass the user ID as an argument instead, so it never depends on thread state ([§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces), [37](37-spring-security-architecture.md)).
+- *"Why not `CallerRunsPolicy` instead of rejecting?"* It would run the report on the request thread, and a Tomcat thread would then be busy for seconds per refused report, which is back-pressure on the whole web tier, not only on reports ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)). The context would survive it, because `CapturedContext` puts back the caller's values instead of clearing them ([Lab: SnapshotExecutorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/SnapshotExecutorTest.java)). For work a user triggers and can retry, a fast `503` with `Retry-After` is kinder to the rest of the service. Choose caller-runs for internal producers that should slow down, such as a batch job feeding the pool.
+- *"The pod gets SIGTERM. Is the report lost?"* What runs gets the period and then an interrupt; what is queued gets a `CancellationException`. So choose the period below the platform's termination grace period ([49](49-containers-kubernetes-and-aws.md)), minus the web server's own graceful shutdown ([21](21-spring-boot-actuator-and-operations.md)). A report that must never be lost cannot live only in a pool's queue: write the request to a table or a broker first, and let a worker render it, as the outbox pattern does for events ([43](43-distributed-transactions-and-data-patterns.md)). The client then gets a job ID rather than a future.
+- *"What do you monitor?"* The rejection counter as a rate, the queue size against its capacity, and the active count against the maximum ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)); the time a report waits in the queue (submit to start) apart from the time it renders; and the count of `ReportFailure`s by method. Rejections that rise while the active count sits at the maximum mean the downstream is slow or the pool is too small, and Little's Law says which ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure), [44](44-observability-logging-metrics-slos.md)).
+
+**Tests:** [ReportsAsyncTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java) (criteria 1 to 6), with the test-side fake [GatedSource](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/GatedSource.java) and the request-filter stand-in [Requests](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/Requests.java).
+
+</details>
 <!-- /TASK: EX-M13-04 -->
 
 ## Check your understanding

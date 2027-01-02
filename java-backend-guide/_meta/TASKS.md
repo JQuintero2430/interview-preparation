@@ -3211,14 +3211,22 @@ Appended by PLAN-M13 (S20261228-0601-claudecode-cloud). Plan: [M13](modules/M13.
 - Done by: S20270102-0001-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
 
 ### EX-M13-04 · M · Ex13.4 · `@Async` with a bounded executor, context propagation and error handling
-- Status: `todo` · Deps: SEC-M13-10, SEC-M13-11 · needs: none
+- Status: `done` · Deps: SEC-M13-10, SEC-M13-11 · needs: none
 - Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (region `EX-M13-04`), lab `m13/ex4/**` (main solution and tests; the Spring configuration and beans in the test tree), `SOURCES.md`
 - Inputs: [M13](modules/M13.md) §6 row Ex13.4 (acceptance criteria), §1 (lab design; route R3 Spring context in the test tree); STYLE-GUIDE §7.1, §8.1; [QUALITY-BAR](QUALITY-BAR.md) E; the sections it drills.
 - Acceptance: Problem → Constraints → Acceptance criteria → 1–2 hints → Worked solution (approach → code → criterion-by-criterion account) → Alternative approach + Trade-offs → Interviewer follow-ups (2–4, answered) → Tests link; every criterion has at least one `Ex13.4 · (k) …` test and every such test belongs to a criterion; the solution follows STYLE-GUIDE §7.1 (low cyclomatic complexity, ≤ 4 injected dependencies, patterns over long classes); invariant tests green in 3 of 3 runs; Standard checks rows 3, 4, 5, 6 for `concurrency`.
-- Done by: 
+- Done by: S20270102-0601-claudecode-cloud (cloud default model; writing and lab by the main session, no subagent)
+
+### HOUSE-46 · S · §10, Q13.04 and Q13.25: Spring's default executor shutdown waits in the lifecycle stop phase (found by EX-M13-04)
+- Status: `done` · Deps: EX-M13-04 · needs: none
+- Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (the sentences listed below only), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: Ex13.4's third source-backed detail ("Why a period alone is not a bound") and its fourth ("Why a dropped call would hang"); `ReportsAsyncTest.springDefaultsStrandTheQueuedCall`; spring-context 7.0.10 `ExecutorConfigurationSupport`, `ExecutorLifecycleDelegate`, `DefaultLifecycleProcessor`.
+- Finding: §10 ("`ThreadPoolTaskExecutor` around `ThreadPoolExecutor`": "By default that shutdown does not wait: it calls `shutdownNow()`"), its Failure-mode bullets "The unbounded queue hides overload" (default shutdown is `shutdownNow`) and "Shutdown cuts work in half", the best practice on `shutdown.await-termination`, Q13.04's follow-up on a Spring executor bean ("without waiting") and Q13.25 step 4 describe the bean's `shutdown()` correctly but omit that, in an application context, Spring 6.1+ first pauses the executor as a `SmartLifecycle` and waits for running tasks up to the lifecycle phase timeout (10 s plain Spring, 30 s Boot `spring.lifecycle.timeout-per-shutdown-phase`; observed 10,010 ms on 2027-01-02), then calls `shutdownNow`; and that a queued `@Async` `CompletableFuture` call cancelled this way leaves the caller's future incomplete. Reword those sentences (link to [Exercise 13.4](../modules/13-concurrency-executors-and-completablefuture.md#ex13-4) for the mechanism); add no new claim beyond Ex13.4's verified ones.
+- Acceptance: each listed sentence states the lifecycle wait and links Ex13.4 or cites the sources above; Standard checks rows 5 and 6 pass; no other text changes.
+- Done by: S20270102-0601-claudecode-cloud (cloud default model; main session)
 
 ### CLOSE-M13 · M
-- Status: `todo` · Deps: every SEC, QB and EX task of M13 · needs: none
+- Status: `todo` · Deps: every SEC, QB and EX task of M13, HOUSE-46 · needs: none
 - Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (the three `CLOSE-M13` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 13), `_meta/sources/*.md` (status `written` for the primary rows listed in M13 §3), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the whole module; [M13](modules/M13.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
 - Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/13-concurrency-executors-and-completablefuture.md` prints 0; every ledger row of M13 §3 whose primary target is 13 is `written` with its question, section or exercise (secondary rows untouched); every incoming promise listed in M13 §2 lands on a section or question of 13 that answers it, and HOUSE tasks are queued to narrow those links to their sections (they all target the whole module file today, as the links into 12 did before HOUSE-40..43); the SOURCES.md 13 block holds every URL of the module; Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 13 has no flag.
