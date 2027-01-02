@@ -5,7 +5,7 @@
 > **Leads to:** [14. Virtual threads](14-concurrency-virtual-threads.md), [19. Spring reactive and WebFlux](19-spring-reactive-webflux.md), [30. Kafka fundamentals](30-kafka-fundamentals.md), [40. Distributed systems fundamentals](40-distributed-systems-fundamentals.md), [42. Resilience patterns](42-resilience-patterns.md), [45. OpenTelemetry](45-opentelemetry.md)
 > **Applies to:** Java 25 (`java.util.concurrent`: `Executor`, `ExecutorService`, `ThreadPoolExecutor`, `ScheduledThreadPoolExecutor`, `ForkJoinPool`, `Future`, `CompletableFuture`), Spring Framework 7.0.10 and Spring Boot 4.1.2 for §10 and §11; HotSpot where a statement says so
 > **Study time:** ~7 hours reading + ~4 hours exercises
-> **Short on time:** [1. The `Executor` framework: submitting tasks instead of starting threads](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads), [3. `ThreadPoolExecutor` inside: core threads, the work queue, the maximum and keep-alive](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive), [8. `CompletableFuture`: building and composing asynchronous results](#8-completablefuture-building-and-composing-asynchronous-results), [9. `CompletableFuture`: exceptions, threads, timeouts and cancellation](#9-completablefuture-exceptions-threads-timeouts-and-cancellation), [10. Spring `@Async` and `@Scheduled`: proxies, Boot's pools and their defaults](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults), [12. Pool exhaustion, thread-starvation deadlock and slow downstreams: diagnosis and design rules](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)
+> **Short on time:** [3. `ThreadPoolExecutor` inside: core threads, the work queue, the maximum and keep-alive](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive), [8. `CompletableFuture`: building and composing asynchronous results](#8-completablefuture-building-and-composing-asynchronous-results), [10. Spring `@Async` and `@Scheduled`: proxies, Boot's pools and their defaults](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults), [12. Pool exhaustion, thread-starvation deadlock and slow downstreams: diagnosis and design rules](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules), then [Q13.04](#q13-04), [Q13.06](#q13-06), [Q13.12](#q13-12), [Q13.20](#q13-20), [Q13.25](#q13-25), [Q13.28](#q13-28) and the [Summary](#summary).
 > **Labs:** [`labs/concurrency/`](../labs/concurrency/), package `dev.interview.concurrency.m13`. Run: `JAVA_HOME=$(/usr/libexec/java_home -v 25) mvn -q -f java-backend-guide/labs/pom.xml -pl concurrency -am verify`. Needs Docker: no.
 
 ## Contents
@@ -1493,7 +1493,6 @@ Code from before Java 5, and some code written since, refreshes data with a `jav
 Drilled in [Q13.14](#q13-14) and [Q13.15](#q13-15); Spring's `@Scheduled` on top of this executor is [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults).
 
 ## 7. `ForkJoinPool`: work stealing and the common pool
-<!-- TASK: SEC-M13-07 -->
 ### The problem it solves
 
 Some work splits into many small, independent pieces that produce more pieces as they run: sum a 100-million-element array by summing its halves, sort by sorting halves and merging, walk a tree by walking its subtrees. Run that on the `ThreadPoolExecutor` of [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive) and two problems appear. Every subtask goes through one shared work queue, so with eight threads producing and consuming thousands of tiny tasks, that queue's lock becomes the place where all of them wait. Worse, a parent task that submits its two halves and calls `get()` on them blocks its thread while it waits; with deep recursion every thread ends up waiting for children that sit in the queue with no thread free to run them, which is the thread-starvation deadlock of [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules).
@@ -1745,10 +1744,8 @@ The unmanaged twin (`plainBlockingIsInvisibleToThePool`) blocks both workers in 
 - **"The common pool has as many threads as CPUs."** Correction: its parallelism is one less, and never below 1, so a one- or two-CPU container gets 1 [Lab: CommonPoolSettingsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s07/CommonPoolSettingsTest.java). Why it exists: `new ForkJoinPool()` and `newWorkStealingPool()` do default to the full processor count [Src: JDK 25, java.util.concurrent.ForkJoinPool](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ForkJoinPool.java).
 
 Drilled in [Q13.16](#q13-16) and [Q13.17](#q13-17); parallel streams on this pool are [Q05.23](05-java-lambdas-streams-optional.md#q05-23) and [Q05.25](05-java-lambdas-streams-optional.md#q05-25).
-<!-- /TASK: SEC-M13-07 -->
 
 ## 8. `CompletableFuture`: building and composing asynchronous results
-<!-- TASK: SEC-M13-08 -->
 ### The problem it solves
 
 A product page endpoint needs three answers: the product from the catalog service, its price from the pricing service, and its rating from the review service. Each call takes about a second, and the first version of the code makes them one after another, so every page takes three seconds and holds a request thread the whole time. The calls do not depend on each other much: only the price needs the catalog's answer (it is looked up by SKU); the rating could be fetched while the catalog call is still running.
@@ -2019,10 +2016,8 @@ In the lab, the stage completes with 12,050 when the API calls `onQuote(12_050)`
 - **"Passing a pool makes the calls parallel."** Correction: only starting them before waiting does; `supplyAsync(a, pool).join()` then `supplyAsync(b, pool).join()` runs them one at a time on a pool of three [Lab: FanOutTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s08/FanOutTest.java). Why it exists: "async" in the method name suggests that the concurrency comes from the call itself.
 
 Drilled in [Q13.18](#q13-18), [Q13.19](#q13-19) and [Q13.23](#q13-23); [Exercise 13.2](#ex13-2) builds the bounded fan-out with deadlines, and [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation) continues with failures, threads, timeouts and cancellation.
-<!-- /TASK: SEC-M13-08 -->
 
 ## 9. `CompletableFuture`: exceptions, threads, timeouts and cancellation
-<!-- TASK: SEC-M13-09 -->
 ### The problem it solves
 
 The product page of [§8](#8-completablefuture-building-and-composing-asynchronous-results) is in production, its three calls running concurrently, and the first bad week brings three different outages. On Monday the review service returns errors: every page fails with a `500`, the log shows a `CompletionException` with the real error two levels down, and nobody wrote a fallback because the chain "looked like it handled errors". On Wednesday the pricing service stops answering without closing connections: each page waits on `join()` with no limit, request threads pile up behind it, and the service stops answering too. On Friday someone adds `orTimeout(2, SECONDS)` to the chain; pages now fail fast, but the pricing client's pool fills with calls that are still waiting on their sockets, and the next spike finds no thread to run anything (ledger row honeywell-optum-md-01-77 asks for exactly these per-call and total timeouts). A fourth surprise waits for the upgrade: the same code moved to Java 25 on a 2-CPU pod, where every `supplyAsync` without an executor now queues behind one shared worker.
@@ -2268,10 +2263,8 @@ In the lab, `cancel(true)` on the returned future, and an `orTimeout(100 ms)` ap
 - **"Without an executor, `supplyAsync` gets a fresh thread when the pool is small."** Once true: until Java 24, at common-pool parallelism below 2. Now: it always uses the common pool, one worker on 2 CPUs [Changed in Java 25: JDK-8319447] [Lab: SmallCommonPoolTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s09/SmallCommonPoolTest.java). Why it exists: it was the documented behavior for ten years, and the 25 Javadoc of `defaultExecutor()` still says so.
 
 Drilled in [Q13.20](#q13-20), [Q13.21](#q13-21), [Q13.22](#q13-22) and [Q13.23](#q13-23); [Exercise 13.2](#ex13-2) adds per-call timeouts and a total deadline to the fan-out, and [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules) diagnoses the pool exhaustion that timeouts alone cause.
-<!-- /TASK: SEC-M13-09 -->
 
 ## 10. Spring `@Async` and `@Scheduled`: proxies, Boot's pools and their defaults
-<!-- TASK: SEC-M13-10 -->
 ### The problem it solves
 
 An invoicing service sends a PDF by email after each order, and the email call takes two seconds. A developer adds `@Async` to `sendInvoice` and expects the order endpoint to return at once. In the first test nothing changes: the endpoint still takes two seconds. Two reasons stack up. The application has no `@EnableAsync`, and the call is made from another method of the same class. After both are fixed the endpoint is fast, and the month-end batch brings the next surprise: invoices arrive forty minutes late. The thread dump shows eight `task-` threads, all inside the mail client, and a queue of thirty thousand waiting calls, because Spring Boot's executor never grows past eight threads (ledger rows architect-md-02-30 and architect-md-02-33 describe this pair of failures). The same week, the nightly cache refresh runs two hours late: a 40-minute report job holds the only thread Boot gives to `@Scheduled` methods.
@@ -2547,10 +2540,8 @@ With `spring.task.scheduling.pool.size=2` the same pair behaves differently: the
 - **"An exception in a `@Scheduled` method stops the job, as with `scheduleAtFixedRate`."** Correction: Spring logs it and keeps the schedule [Lab: BootSchedulerTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s10/BootSchedulerTest.java). Why it exists: the JDK's periodic tasks do stop silently ([Q06.13](06-java-exceptions-strings-io.md#q06-13)), and `@Scheduled` uses them underneath.
 
 Drilled in [Q13.24](#q13-24), [Q13.25](#q13-25) and [Q13.26](#q13-26); [Exercise 13.4](#ex13-4) builds a bounded, named executor with a decorator, and [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces) follows the request context onto these threads.
-<!-- /TASK: SEC-M13-10 -->
 
 ## 11. Context propagation across thread pools: MDC, security context and traces
-<!-- TASK: SEC-M13-11 -->
 ### The problem it solves
 
 A payments service puts a request ID into the logging context of every request, and its log pattern prints it, so one `grep` finds every line of one payment. After the fraud check moves into an `@Async` method ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)), the fraud check's log lines have an empty request ID. The audit row it writes has no user, because the security context is empty on that thread. In the tracing UI the payment's trace ends at the controller, and the fraud check appears as a separate trace with no parent. Nothing failed, but the support team can no longer follow one payment from end to end, and the auditors ask why some actions have no user.
@@ -2853,10 +2844,8 @@ spring.task.execution.propagate-context=true
 - **"Setting `spring.task.execution.propagate-context=true` is enough."** Correction: the bean is conditional on Micrometer's context-propagation library, so without it nothing is registered and nothing is logged [Lab: TaskDecoratorTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s11/TaskDecoratorTest.java). Why it exists: most Boot properties work on their own, and this one's dependency is visible only in the auto-configuration source.
 
 Drilled in [Q13.27](#q13-27); [Exercise 13.4](#ex13-4) puts an MDC and request-context decorator on a bounded `@Async` executor.
-<!-- /TASK: SEC-M13-11 -->
 
 ## 12. Pool exhaustion, thread-starvation deadlock and slow downstreams: diagnosis and design rules
-<!-- TASK: SEC-M13-12 -->
 ### The problem it solves
 
 A service stops answering. Requests time out at the load balancer, the error rate climbs, and the dashboards make no sense: CPU sits at 5%, the heap is flat, the garbage collector is quiet, and nothing is logged. Every thread of the request pool is busy, yet none of them is doing anything. Restarting the service fixes it for an hour.
@@ -3250,15 +3239,16 @@ Operations around these faults:
 - **"The caller timed out, so the thread is free."** Correction: the timeout completes the caller's future; the call keeps the pool thread until it returns or its own timeout fires [Lab: SlowDownstreamTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/s12/SlowDownstreamTest.java). Why it exists: the caller sees the `TimeoutException` on its own thread at the expected moment, so the work looks finished.
 
 Drilled in [Q13.11](#q13-11) (unbounded threads), [Q13.13](#q13-13) (one pool or several), [Q13.25](#q13-25) (`@Async` under load) and [Q13.28](#q13-28) (a slow partner API stops the whole service).
-<!-- /TASK: SEC-M13-12 -->
 
 ## Summary
-<!-- TASK: CLOSE-M13 -->
-<!-- /TASK: CLOSE-M13 -->
+An executor separates *what* to run from *how, where and when* it runs: the caller hands over a task and gets a `Future` back at once, a queue sits between submission and the workers, and the number of tasks in flight and the number of threads become separate numbers. `Executor` only runs tasks, `ExecutorService` adds `submit`, the bulk methods and a lifecycle, and `ScheduledExecutorService` adds delays and periods. A `Future` is a handle that is polled or blocked on, not a callback. `submit` wraps the task in a `FutureTask` that keeps any exception for `get()`, so no handler hears of it; `execute` lets the exception end the worker and reach its `UncaughtExceptionHandler`. The `Executors` factories each leave something unbounded: `newFixedThreadPool` has an unbounded queue, and `newCachedThreadPool` has no queue and no limit on threads ([§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads)). A pool's run state only moves forward. `shutdown` stops new submissions and lets the queue drain, `shutdownNow` also removes the queued tasks and interrupts the workers, and neither waits: `awaitTermination` waits with a bound, `close()` without one. `cancel(true)` interrupts the task and marks the `Future` `CANCELLED` at once, but a task that ignores the interrupt keeps its thread to the end. `isDone()` is true after success, failure and cancellation, and `state()` tells them apart ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future)). A `ThreadPoolExecutor` decides in three steps: below core it starts a thread, otherwise it offers the task to the queue, and only when the queue refuses does it add a thread up to the maximum. So with an unbounded queue the maximum is never used, and a `SynchronousQueue` adds a thread for every task no idle worker can take. Keep-alive retires threads above core, and core threads too with `allowCoreThreadTimeOut`. A task that throws through `execute` kills only its worker, and the pool replaces it ([§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive)). When the queue is full and the pool is at its maximum, or the pool is shut down, the rejection handler runs on the submitting thread. `AbortPolicy` throws, `CallerRunsPolicy` makes the caller run the task and so slows the producer, and the two discard policies drop work silently, which leaves a `submit` caller a `Future` that never completes. A bigger queue only delays rejection and adds waiting to every task behind it. Back-pressure makes the producer wait at the consumer's pace, rate limiting caps the rate, and shedding refuses work ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)).
+
+CPU-bound work needs about one thread per available processor, and `availableProcessors()` counts what the container gives this JVM, not the machine. For I/O-bound work, Little's Law gives cores × target utilization × (1 + wait ÷ compute) threads, but the downstream limit usually wins: a partner that takes 50 concurrent calls of 200 ms completes at most 250 calls per second however many threads call it, so the useful size is the smaller of the two. One shared pool lets the slowest dependency take every thread; a pool per workload, named, bounded and measured for active threads, queue size and rejections, keeps the rest working. Virtual threads remove the thread limit, not the downstream one ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)). A `ScheduledThreadPoolExecutor` keeps its tasks in a delay queue and is fixed at its core size. A periodic task goes back in the queue only after its run ends, so one task never runs twice at once: fixed rate keeps its grid and runs the missed periods late, back to back, and fixed delay moves the whole grid. A run that throws ends the schedule silently, a cancelled task stays queued unless remove-on-cancel is set, and `Timer`, with one thread that an uncaught exception kills, is legacy ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)). A `ForkJoinPool` is an `ExecutorService` whose workers each own a deque: the owner takes its newest task, thieves take the oldest, and a worker that joins runs or helps the missing task before it waits. It compensates for joins and managed blocks, but never for socket, JDBC or sleep waits, and even then it keeps only one worker runnable by default. The common pool has parallelism `max(1, processors − 1)` and is shared by parallel streams, executor-less async stages and `Arrays.parallelSort`, so blocking work goes to a pool of its own ([§7](#7-forkjoinpool-work-stealing-and-the-common-pool)).
+
+A `CompletableFuture` is a result holder, not a task. Stages are instructions that run when the box is filled, so a chain is a graph of dependencies: `thenApply` is `map`, `thenCompose` is `flatMap` for a step that is itself asynchronous, and `thenCombine` joins two independent futures. `allOf` returns `CompletableFuture<Void>` and waits for every input even when one fails, and `anyOf` takes the first completion, success or failure. Calls run in parallel only if they all start before anything waits ([§8](#8-completablefuture-building-and-composing-asynchronous-results)). A failure travels down the chain, wrapped in `CompletionException`, past every value stage until `exceptionally`, `handle` or `whenComplete` sees it. A non-async stage runs on the thread that completes its source, or on the caller when the source is already complete, and only `…Async` stages hand the action to an executor, the common pool's when none is given (since Java 25 always, even on one or two CPUs). `orTimeout` and `completeOnTimeout` complete the future, and `cancel(true)` has no effect on the supplier: none of them frees the thread doing the work ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)). Spring's `@Async` is a proxy feature: it needs `@EnableAsync`, which Boot never adds, works only for calls through the proxy, and accepts only `void` and future return types since Spring Framework 6.0. The executor is the qualified one, else the default, which in Boot is `applicationTaskExecutor` with 8 core threads and an unbounded queue, so under load it queues instead of growing. `@Scheduled` runs every job on one `scheduling-` thread by default, never overlaps a trigger with itself, and logs an exception and keeps the schedule, unlike the JDK's periodic tasks. When the context closes, the executor bean's own shutdown is `shutdownNow()`, but since Spring 6.1 the lifecycle stop phase first waits for the executing tasks, up to the phase timeout (10 s in plain Spring, 30 s in Boot), which bounds the wait, not the work ([§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)). Thread-bound context (the MDC, the security context, a request holder) follows the thread, not the request, and `InheritableThreadLocal` copies it only when a pool thread is created. Propagation is a wrapper that captures at submission on the caller's thread, restores on the worker and reinstates what was there afterwards: a `TaskDecorator`, which Boot applies to its executor and scheduler; Micrometer's snapshot decorator; Spring Security's delegating executors. Each executor-less hop in a `CompletableFuture` chain drops the context ([§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces)). A pool stops a service in three ways that all look like busy threads and a quiet CPU: exhaustion (work arrives faster than the pool serves it), thread-starvation deadlock (tasks wait for tasks queued to their own pool, which a bigger pool only postpones and the deadlock detector never reports), and a slow downstream that holds every thread of a shared pool. What the busy threads wait on tells them apart. The design rules are to bound threads, queues and every wait, to put a timeout on every remote call, to give each dependency its own pool or permit budget, and to shed before queueing ([§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)).
 
 ## Question bank
 
-<!-- TASK: QB-M13-01 -->
 <a id="q13-01"></a>
 ### Q13.01 · Concept · Why executors: separating task submission from execution, and `Executor` vs `ExecutorService` vs `ScheduledExecutorService`
 <!-- ledger: honeywell-optum-md-01-27, core-java-240-04-08, core-java-240-04-10 -->
@@ -3683,9 +3673,6 @@ Tasks 1 and 2 start the core threads; 3 and 4 fill the queue; 5 and 6 find it fu
 
 </details>
 
-<!-- /TASK: QB-M13-01 -->
-
-<!-- TASK: QB-M13-02 -->
 <a id="q13-08"></a>
 ### Q13.08 · Bug hunt · A pool configured with core 1, max 50 and a `new LinkedBlockingQueue<>()` never runs more than one task at a time
 <!-- ledger: data-storage-md-01-08 -->
@@ -4040,9 +4027,6 @@ What it does not change is the worker machinery: workers, keep-alive and the hoo
 
 </details>
 
-<!-- /TASK: QB-M13-02 -->
-
-<!-- TASK: QB-M13-03 -->
 <a id="q13-16"></a>
 ### Q13.16 · Difference · `ForkJoinPool` vs `ThreadPoolExecutor`: per-worker deques, work stealing, `fork`/`join`, and which work suits each
 <!-- ledger: honeywell-optum-md-01-29 -->
@@ -4437,9 +4421,6 @@ What does stop the work, in order of preference:
 
 </details>
 
-<!-- /TASK: QB-M13-03 -->
-
-<!-- TASK: QB-M13-04 -->
 <a id="q13-23"></a>
 ### Q13.23 · Production scenario · A REST endpoint takes 30 s because it calls three services one after another: making the calls parallel, bounded and with deadlines
 <!-- ledger: honeywell-optum-md-01-77 -->
@@ -4852,11 +4833,8 @@ The fix:
 
 </details>
 
-<!-- /TASK: QB-M13-04 -->
-
 ## Hands-on exercises
 
-<!-- TASK: EX-M13-01 -->
 <a id="ex13-1"></a>
 ### Exercise 13.1 · A bounded, observable executor factory
 
@@ -5210,9 +5188,7 @@ The test for criterion 4 shows the replacement by name: after `jobs-1` or `jobs-
 **Tests:** [BoundedExecutorsTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/BoundedExecutorsTest.java) (criteria 1 to 6), with the test-side listener [RecordingListener](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex1/RecordingListener.java).
 
 </details>
-<!-- /TASK: EX-M13-01 -->
 
-<!-- TASK: EX-M13-02 -->
 <a id="ex13-2"></a>
 ### Exercise 13.2 · A product-page aggregator with parallel calls, timeouts and fallbacks
 
@@ -5538,9 +5514,7 @@ The first test of criterion 7 shows the gap that only the client can close:
 **Tests:** [ProductPageServiceTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/ProductPageServiceTest.java) (criteria 1 to 7), with the test-side fakes [Downstream](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/Downstream.java) and [Hold](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/Hold.java), and the observer [RecordingObserver](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex2/RecordingObserver.java).
 
 </details>
-<!-- /TASK: EX-M13-02 -->
 
-<!-- TASK: EX-M13-03 -->
 <a id="ex13-3"></a>
 ### Exercise 13.3 · A bounded upload pipeline with retries and durable progress
 
@@ -5915,9 +5889,7 @@ The first test of criterion 2 shows the back-pressure from outside:
 **Tests:** [UploadPipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java) (criteria 1 to 6), with the fakes [FakeFile](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/FakeFile.java), [FakeStorage](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/FakeStorage.java), [MemoryProgressStore](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/MemoryProgressStore.java), [Gate](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/Gate.java) and [Gauge](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/Gauge.java).
 
 </details>
-<!-- /TASK: EX-M13-03 -->
 
-<!-- TASK: EX-M13-04 -->
 <a id="ex13-4"></a>
 ### Exercise 13.4 · `@Async` with a bounded executor, context propagation and error handling
 
@@ -6289,12 +6261,87 @@ The test that pins the whole shutdown contract:
 **Tests:** [ReportsAsyncTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/ReportsAsyncTest.java) (criteria 1 to 6), with the test-side fake [GatedSource](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/GatedSource.java) and the request-filter stand-in [Requests](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex4/Requests.java).
 
 </details>
-<!-- /TASK: EX-M13-04 -->
 
 ## Check your understanding
-<!-- TASK: CLOSE-M13 -->
-<!-- /TASK: CLOSE-M13 -->
+**Explain it back.**
+1. To a teammate who starts a `new Thread` for every incoming order: what an executor separates and what that buys (a bound, reuse, results and exceptions through a `Future`, one place to stop everything), why a task's exception vanishes with `submit` and reaches the handler with `execute`, why `newFixedThreadPool` is not bounded, and which call stops a pool and waits for it: `shutdown`, `shutdownNow`, `awaitTermination` or `close()`.
+2. To a reviewer looking at a pool built with core 1, maximum 50 and `new LinkedBlockingQueue<>()`: the three steps of `execute`, why the maximum never takes effect here, what a `SynchronousQueue` changes, who runs the rejection handler, and what each of the four policies does to the caller and to a `submit` caller's `Future`.
+3. To an integration engineer sizing the pool that calls a partner API with a quota of 50 concurrent calls: the formula and the Little's Law it comes from, why the partner's limit decides the size, why this pool must not be shared with fast work, which per-pool metrics prove the size right, and what virtual threads would and would not change.
+4. To a developer whose nightly job runs every 10 minutes with `scheduleAtFixedRate` and whose web service does its I/O in `supplyAsync` without an executor: how fixed rate and fixed delay behave after an overrun, why a run that throws ends the schedule, how the common pool is sized and who else shares it, and why it does not add threads for socket or JDBC waits.
+5. To a colleague who turns three sequential service calls into a `CompletableFuture` chain: `thenApply` vs `thenCompose` vs `thenCombine`, what `allOf` returns and when it fails, which thread runs each stage, how a failure reaches `exceptionally`, and why neither `orTimeout` nor `cancel(true)` gives back the thread doing the call.
+6. To an on-call engineer whose `@Async` report endpoint runs minutes late, whose async log lines have no request ID, and whose whole service stopped when a partner slowed down: why `@Async` needs the proxy and `@EnableAsync`, why Boot's executor stays at 8 threads, how a `TaskDecorator` carries the MDC and what it must put back, and how to tell exhaustion, a thread-starvation deadlock and a slow downstream apart and prevent each.
+
+**Flashcards.**
+
+<details><summary>A task given to <code>submit</code> throws. Does the pool's <code>UncaughtExceptionHandler</code> run, and does the worker survive?</summary>
+
+No, and yes: the `FutureTask` that `submit` returns catches the exception and keeps it, so the handler never runs, the worker takes the next task, and `get()` throws `ExecutionException` with the task's exception as its cause. With `execute`, the exception ends the worker, reaches its handler, and the pool replaces the worker ([Q13.02](#q13-02)).
+
+</details>
+
+<details><summary><code>cancel(true)</code> is called on a running task that ignores interruption. What do <code>isCancelled()</code> and <code>get()</code> report, and does the task stop?</summary>
+
+`isCancelled()` and `isDone()` are `true` at once, `state()` is `CANCELLED` and `get()` throws `CancellationException`, but the task keeps running on its thread until it decides to return, and its result is thrown away ([Q13.05](#q13-05)).
+
+</details>
+
+<details><summary>A pool has core 2, maximum 4 and an <code>ArrayBlockingQueue</code> of 2. Seven tasks that block are submitted. Which one is rejected?</summary>
+
+The seventh. Tasks 1 and 2 start the core threads, 3 and 4 fill the queue, 5 and 6 find the queue full and start threads 3 and 4, and task 7 finds the queue full and the pool at its maximum, so the default `AbortPolicy` throws `RejectedExecutionException` ([Q13.07](#q13-07)).
+
+</details>
+
+<details><summary>A pool has core 1, maximum 50 and a <code>new LinkedBlockingQueue&lt;&gt;()</code>. How many threads does it run under load?</summary>
+
+One. Threads beyond core start only when the queue refuses a task, and a queue without a capacity holds `Integer.MAX_VALUE` tasks, so the maximum never takes effect and every other task waits in the queue ([Q13.08](#q13-08)).
+
+</details>
+
+<details><summary>A pool with <code>DiscardPolicy</code> is saturated, and a caller uses <code>submit</code>. What happens to the caller's <code>Future</code>?</summary>
+
+It never completes: the task was dropped without running, so `state()` stays `RUNNING` and a `get()` without a timeout waits forever ([Q13.09](#q13-09)).
+
+</details>
+
+<details><summary>A task scheduled with <code>scheduleAtFixedRate</code> every 10 seconds takes 35 seconds once. Do two runs overlap?</summary>
+
+No: one periodic task never runs twice at once, even with idle threads. The planned times stay on the original grid, so the missed runs start late, one after another, until the schedule is back on it ([Q13.14](#q13-14)).
+
+</details>
+
+<details><summary>On a pod with 2 CPUs, how many threads run <code>supplyAsync</code> calls made without an executor, on Java 25?</summary>
+
+One: the common pool's parallelism is `max(1, availableProcessors() - 1)`, and since Java 25 `CompletableFuture` uses that one worker instead of a new thread per task, so a blocking supplier holds it for every other async stage in the JVM ([Q13.17](#q13-17)).
+
+</details>
+
+<details><summary>Which thread runs <code>thenApply</code> attached to a future that is already complete?</summary>
+
+The thread that attaches it, the caller. On a pending future it is the thread that completes the future; only the `…Async` variants hand the action to an executor ([Q13.20](#q13-20)).
+
+</details>
+
+<details><summary><code>orTimeout</code> fires on a <code>supplyAsync</code> whose supplier is still waiting on a partner. Does the supplier stop?</summary>
+
+No: the future completes with a `TimeoutException`, and the supplier keeps its pool thread until it returns; its late value is discarded. Only the call's own timeout frees the thread ([Q13.22](#q13-22)).
+
+</details>
+
+<details><summary>A method declared to return <code>String</code> carries <code>@Async</code>. What does a caller get on Spring Framework 7?</summary>
+
+An `IllegalArgumentException` at the call, and the method body never runs: since Spring Framework 6.0, only `void`, `Future` and `CompletableFuture` return types are accepted. Before that, the caller received `null` ([Q13.24](#q13-24)).
+
+</details>
 
 ## Connections
-<!-- TASK: CLOSE-M13 -->
-<!-- /TASK: CLOSE-M13 -->
+- **Builds on:**
+  - [11. Threads and the JMM § 2. Creating and starting threads](11-concurrency-threads-and-jmm.md#2-creating-and-starting-threads-thread-runnable-callable-daemons-and-priorities), the `Runnable`, `Callable` and daemon threads that [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) hands to an executor instead of starting, and [§ 4. Interruption](11-concurrency-threads-and-jmm.md#4-interruption-cooperative-cancellation-and-interruptedexception), the cooperative cancellation that `shutdownNow` and `cancel(true)` in [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future) rely on and that a `CompletableFuture` never delivers ([§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation)).
+  - [11. Threads and the JMM § 11. `ThreadLocal`](11-concurrency-threads-and-jmm.md#11-threadlocal-per-thread-state-leaks-in-pools-and-inheritablethreadlocal), the per-thread state and the pool leaks that [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces) turns into capture, restore and reinstate around each task.
+  - [12. Locks, atomics and concurrent collections § 10. Blocking queues](12-concurrency-locks-atomics-collections.md#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer), the `LinkedBlockingQueue`, `SynchronousQueue` and delay queue that [§3](#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive) and [§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer) put inside the pools, and [§ 11. Synchronizers](12-concurrency-locks-atomics-collections.md#11-synchronizers-countdownlatch-cyclicbarrier-semaphore-phaser-and-exchanger), the `Semaphore` that [§4](#4-rejection-policies-unbounded-queues-and-back-pressure) puts in front of a pool for back-pressure.
+  - [05. Lambdas, streams and `Optional` § 8. Parallel streams and the common `ForkJoinPool`](05-java-lambdas-streams-optional.md#8-parallel-streams-and-the-common-forkjoinpool), the streams that share [§7](#7-forkjoinpool-work-stealing-and-the-common-pool)'s common pool with every executor-less async stage.
+  - [06. Exceptions, strings and I/O, Q06.13](06-java-exceptions-strings-io.md#q06-13), the periodic task that stops silently after one exception, whose mechanism [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) and [§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer) explain.
+  - [10. JVM performance and troubleshooting § 7. Thread dumps](10-jvm-performance-and-troubleshooting.md#7-thread-dumps-states-deadlocks-and-contention) and [Q10.18](10-jvm-performance-and-troubleshooting.md#q10-18), where the starved pools and the threads waiting on a slow downstream of [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules) are read.
+  - [17. Spring transactions § 3. `@Transactional` through the proxy](17-spring-transactions.md#3-transactional-through-the-proxy), the same proxy mechanism that decides which calls [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s `@Async` intercepts, and [Q17.29](17-spring-transactions.md#q17-29), why the transaction does not follow the work onto the executor's thread.
+- **Read next:** [14. Virtual threads](14-concurrency-virtual-threads.md), because a virtual thread per task removes the thread limit that [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure) sizes and the starvation deadlock of [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules), but keeps the downstream limit, which then needs a semaphore instead of a pool as its bound.
+- **Uses these ideas later:** [15. Spring IoC and bean lifecycle](15-spring-ioc-and-bean-lifecycle.md) (the lifecycle stop phase that [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s executors wait in, and request-scoped beans on pool threads); [16. Spring AOP and proxies](16-spring-aop-and-proxies.md) (the proxies and self-invocation behind [§10](#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults)'s `@Async`); [19. Spring reactive and WebFlux](19-spring-reactive-webflux.md) (non-blocking I/O, which `@Async` is not, and reactive back-pressure in place of [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s bounded queues); [21. Spring Boot Actuator and operations](21-spring-boot-actuator-and-operations.md) (`@Scheduled` jobs on several pods and the locks that keep them to one run); [22. JDBC and connection pooling](22-jdbc-and-connection-pooling.md) (the connection pool that caps a pool sized by [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)'s formula); [30. Kafka fundamentals](30-kafka-fundamentals.md) (listener concurrency); [40. Distributed systems fundamentals](40-distributed-systems-fundamentals.md) (back-pressure across services); [42. Resilience patterns](42-resilience-patterns.md) (the bulkheads, timeouts and circuit breakers that [§12](#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules)'s rules and [Q13.28](#q13-28)'s fix become); [44. Observability](44-observability-logging-metrics-slos.md) (the MDC that [§11](#11-context-propagation-across-thread-pools-mdc-security-context-and-traces) propagates and the per-pool metrics of [§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)); [45. OpenTelemetry](45-opentelemetry.md) (trace context across thread pools and `CompletableFuture` chains); [54. Architect production scenarios](54-architect-production-scenarios.md) (Little's Law and saturation across a whole system).
+- **Comparisons:** [React guide, 1.14 Promises](../../react-full-stack-interview-guide/01-javascript.md#114-promises), the JavaScript counterpart of [§8](#8-completablefuture-building-and-composing-asynchronous-results) and [§9](#9-completablefuture-exceptions-threads-timeouts-and-cancellation): `then` flattens a returned promise as `thenCompose` does, but its callbacks always run later as microtasks on the one thread, where a non-async `thenApply` can run at once on the caller or on whichever thread completed the source; `Promise.all` rejects as soon as one input rejects, where `allOf` waits for every input; and a promise cannot be cancelled, much as `cancel(true)` never stops a `CompletableFuture`'s supplier.

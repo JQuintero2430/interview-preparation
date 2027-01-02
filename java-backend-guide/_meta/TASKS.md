@@ -3226,14 +3226,60 @@ Appended by PLAN-M13 (S20261228-0601-claudecode-cloud). Plan: [M13](modules/M13.
 - Done by: S20270102-0601-claudecode-cloud (cloud default model; main session)
 
 ### CLOSE-M13 · M
-- Status: `todo` · Deps: every SEC, QB and EX task of M13, HOUSE-46 · needs: none
+- Status: `done` · Deps: every SEC, QB and EX task of M13, HOUSE-46 · needs: none
 - Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (the three `CLOSE-M13` regions: Summary, Check your understanding, Connections), `PROGRESS.md` (row 13), `_meta/sources/*.md` (status `written` for the primary rows listed in M13 §3), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: the whole module; [M13](modules/M13.md) §2, §3; STYLE-GUIDE §2.3, §9; [QUALITY-BAR](QUALITY-BAR.md) (all items).
 - Acceptance: QUALITY-BAR F1–F4 and every other item checked with its command, one line per item in the LOG; `grep -c 'TASK:' modules/13-concurrency-executors-and-completablefuture.md` prints 0; every ledger row of M13 §3 whose primary target is 13 is `written` with its question, section or exercise (secondary rows untouched); every incoming promise listed in M13 §2 lands on a section or question of 13 that answers it, and HOUSE tasks are queued to narrow those links to their sections (they all target the whole module file today, as the links into 12 did before HOUSE-40..43); the SOURCES.md 13 block holds every URL of the module; Standard checks row 8 (full build, `-DexcludedGroups=docker` if Docker is absent) plus rows 4, 5, 6; module-stats row 13 has no flag.
-- Done by: 
+- Done by: S20270102-1201-claudecode-cloud (main session; incoming-link mapping by one fresh read-only general-purpose subagent, spot-checked by the main session on 5 lines)
+
+### HOUSE-47 · S · Incoming links to 13 from 04, 05, 07, 08, 10 narrowed to their sections (found by CLOSE-M13)
+- Status: `done` · Deps: CLOSE-M13 · needs: none
+- Files touched: `modules/04-java-collections-internals.md`, `modules/05-java-lambdas-streams-optional.md`, `modules/07-java-modern-language-features.md`, `modules/08-jvm-memory-and-class-loading.md`, `modules/10-jvm-performance-and-troubleshooting.md` (link targets and link text only, at the lines listed below), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: [M13](modules/M13.md) §2 "Incoming promises"; the 13 section headings; the lines below (line numbers as of 2027-01-02; find each by its words if they moved). Re-read each target section before changing a link: the mapping was made by a read-only subagent of CLOSE-M13 and spot-checked (5 lines), not proven line by line.
+- Finding: every in-text link into 13 targets the module file without an anchor (100 links on 99 lines in 04, 05, 06, 07, 08, 10, 11, 12; 90 of the form `[13](13-concurrency-executors-and-completablefuture.md)`, 10 header/Read next/Connections links with the module title). Section anchors (module `13-concurrency-executors-and-completablefuture.md`): §1 `#1-the-executor-framework-submitting-tasks-instead-of-starting-threads`, §2 `#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future`, §3 `#3-threadpoolexecutor-inside-core-threads-the-work-queue-the-maximum-and-keep-alive`, §4 `#4-rejection-policies-unbounded-queues-and-back-pressure`, §5 `#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure`, §6 `#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer`, §7 `#7-forkjoinpool-work-stealing-and-the-common-pool`, §8 `#8-completablefuture-building-and-composing-asynchronous-results`, §9 `#9-completablefuture-exceptions-threads-timeouts-and-cancellation`, §10 `#10-spring-async-and-scheduled-proxies-boots-pools-and-their-defaults`, §11 `#11-context-propagation-across-thread-pools-mdc-security-context-and-traces`, §12 `#12-pool-exhaustion-thread-starvation-deadlock-and-slow-downstreams-diagnosis-and-design-rules`; questions `#q13-NN`. Link text: `13 § N` (with a space) in 04, 05, 08, 10; `13 §N` in 07 (the file's own style); `Q13.NN` for questions.
+  - 04: l.1201 → §7 (`Arrays.parallelSort` on the common pool).
+  - 05: l.1040, l.1048, l.2207 → §7; l.2262 → §5.
+  - 07: l.1278, l.3092 → §8; l.1476 → §9.
+  - 08: l.149 → §5 (the memory side of more threads); l.2546 → §1 (thread factories; 13 has no context-class-loader text, so the link must not promise one).
+  - 10: l.1782, l.1789, l.1799 → §1; l.2150, l.2296, l.2610, l.3915, l.4214, l.4259 → Q13.11; l.2388 → §7; l.2534, l.2542 → §5; l.2616, l.3700 → §12.
+  - Unchanged (module-level by design): 05 l.3280 (Read next); 06 l.618 (spans §1–§5 and §9), l.3180 (Connections); 07 l.4371 (Connections); 08 l.4010 (Connections); 10 l.5 (header), l.5241 (Connections).
+- Acceptance: each listed link targets its anchor; the remaining bare `13-concurrency-executors-and-completablefuture.md)` links in these files are only the unchanged lines; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0.
+- Done by: S20270102-1201-claudecode-cloud (main session, by script from the listed lines; each line checked to hold exactly the expected bare link before editing)
+
+### HOUSE-48 · S · Incoming links to 13 from 11 narrowed to their sections (found by CLOSE-M13)
+- Status: `done` · Deps: CLOSE-M13 · needs: none
+- Files touched: `modules/11-concurrency-threads-and-jmm.md` (link targets and link text only, at the lines listed below), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: as HOUSE-47 (anchors and finding there). Link text `13 § N`, `Q13.NN`.
+  - → §1: l.207, l.240, l.333, l.458, l.774, l.2086 (the happens-before of submission, §1 "Memory consistency"), l.3599, l.3693 (the **first** of the two links on that line: "executors for bounded pools and lifecycle"; replace by position).
+  - → §2: l.264, l.447, l.887, l.1108, l.2554, l.3945, l.4112, l.6307.
+  - → §3: l.2968, l.3004, l.3660. → §4: l.3504. → §5: l.111, l.787, l.3808, l.5231. → §6: l.779.
+  - → §8: l.3693 (the **second** link: "`CompletableFuture` for composing results without blocking"). → §9: l.6596. → §10: l.6595. → §11: l.3014, l.3211, l.3220.
+  - → Q13.11: l.199, l.442. → §2: l.3987 (the subagent proposed Q13.05; the sentence says "pools are 13's subject", so the section fits the wording).
+  - Unchanged (module-level): l.5 (header), l.252 (spans §2, §8, §9), l.5585 (spans §1–§3), l.6689 (Connections).
+- Acceptance: as HOUSE-47, for 11 (only the four unchanged lines keep a bare link).
+- Done by: S20270102-1201-claudecode-cloud (main session, by script from the listed lines; each line checked to hold exactly the expected bare link before editing)
+
+### HOUSE-49 · S · Incoming links to 13 from 12 narrowed to their sections, two partial promises reworded (found by CLOSE-M13)
+- Status: `done` · Deps: CLOSE-M13 · needs: none
+- Files touched: `modules/12-concurrency-locks-atomics-collections.md` (link targets and link text only, at the lines listed below, plus the two rewordings named here), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: as HOUSE-47 (anchors and finding there). Link text `13 §N` (the file's own style), `Q13.NN`.
+  - → §2: l.5327. → §3: l.2557, l.2890. → §4: l.2617, l.2900, l.5337, l.6998. → §5: l.1024, l.4519, l.5251. → §6: l.2870, l.2895.
+  - → §7: l.2092. → §8: l.2986, l.3224, l.3231, l.3244, l.3256, l.5418. → §12: l.1016, l.1195, l.4413, l.6530. → Q13.15: l.5253.
+  - Partial promises (13 covers back-pressure in pools only): l.2620 ("Back-pressure across services and in pools is 13's") → say that back-pressure in a pool is 13 §4's and across services [40](40-distributed-systems-fundamentals.md)'s; l.5311 (back-pressure vs rate limiting, in pools and across services) → the in-pool half to Q13.10, the across-services half to 40. No new fact.
+  - Unchanged (module-level): l.5 (header), l.1205 (futures in general), l.6291 (spans §8, §9), l.6578 (generic), l.7091 (Read next).
+- Acceptance: as HOUSE-47, for 12 (only the five unchanged lines keep a bare link).
+- Done by: S20270102-1201-claudecode-cloud (main session, by script from the listed lines; each line checked to hold exactly the expected bare link before editing)
+
+### HOUSE-50 · S · Header "Short on time" of 13 brought to QUALITY-BAR A3 (found by CLOSE-M13)
+- Status: `done` · Deps: CLOSE-M13 · needs: none
+- Files touched: `modules/13-concurrency-executors-and-completablefuture.md` (the header's "Short on time" line only), `_meta/TASKS.md`, `_meta/STATE.md`, `_meta/LOG.md`
+- Inputs: QUALITY-BAR A3; the 13 Contents and question headings; 12's header line as the format model.
+- Finding: the line lists six section links (§1, §3, §8, §9, §10, §12), no question IDs and no Summary link; A3 asks for 2–4 section links, 3–6 question IDs covering the most-asked material, ending with the Summary link.
+- Acceptance: 2–4 section links, 3–6 `Q13.NN` links, ending with `the [Summary](#summary)` in 12's format; no other text changed; `node java-backend-guide/labs/tools/check-links.mjs --planned java-backend-guide` exits 0.
+- Done by: S20270102-1201-claudecode-cloud (main session)
 
 ### REVIEW-M13 · L
-- Status: `todo` · Deps: CLOSE-M13 · needs: none
+- Status: `todo` · Deps: CLOSE-M13, HOUSE-47, HOUSE-48, HOUSE-49, HOUSE-50 · needs: none
 - Files touched: `_meta/reviews/REVIEW-M13.md` (new), `_meta/TASKS.md` (FIX-M13-nn tasks appended), `_meta/STATE.md`, `_meta/LOG.md`
 - Inputs: `modules/13-concurrency-executors-and-completablefuture.md`, [M13](modules/M13.md), [QUALITY-BAR](QUALITY-BAR.md), STYLE-GUIDE; nothing else (RUN.md §4 independent review).
 - Acceptance: run in a session different from every `Done by` session of M13's tasks, or delegated to fresh read-only subagents that receive only those four inputs and run no `mvn`; every QUALITY-BAR item judged with evidence; findings numbered with severity (BLOCKER, MAJOR, MINOR, NIT), each turned into a FIX task or rejected with a reason; `Done by` records the route.
