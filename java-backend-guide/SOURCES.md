@@ -2151,6 +2151,10 @@ Official and primary sources cited by the guide so far, grouped by technology. E
 - https://github.com/spring-projects/spring-framework/blob/v7.0.10/spring-context/src/main/java/org/springframework/scheduling/support/CronTrigger.java
 - https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/concurrent/CompletableFuture.html
 - https://openjdk.org/jeps/505
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/FileChannel.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/InterruptibleChannel.html
+- https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/file/Files.html
+
 
 ## 17 spring-transactions
 

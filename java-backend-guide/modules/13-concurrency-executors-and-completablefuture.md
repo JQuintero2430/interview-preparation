@@ -5543,6 +5543,378 @@ The first test of criterion 7 shows the gap that only the client can close:
 <!-- TASK: EX-M13-03 -->
 <a id="ex13-3"></a>
 ### Exercise 13.3 · A bounded upload pipeline with retries and durable progress
+
+**Problem.** A backup agent uploads large files to object storage in chunks. Its first version reads the whole file into a list and submits one task per chunk to `Executors.newFixedThreadPool(8)`. A 20 GB file then means 20 GB of chunks waiting in an unbounded queue ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)), and the agent dies with `OutOfMemoryError`. A failed upload is retried with `Thread.sleep(backoff)` inside the upload task, so during an outage all 8 threads sleep and nothing else moves. When the agent restarts after a crash, it starts the file from the beginning, because nothing recorded what had already arrived. Write `UploadPipeline`: one reader thread reads chunks from a `ChunkSource`, N upload threads send them with a `ChunkUploader`, at most a fixed number of chunks are in memory at any time, failed uploads are retried after a delay without holding an upload thread, progress survives a restart, and `stop()` ends every thread within a deadline.
+
+**Constraints.**
+- Plain `java.util.concurrent` and `java.nio` on Java 25, no Spring. The source reads a chunk by index (`Optional<Chunk> read(long index)`, empty at the end of the file), and the uploader makes one blocking call per chunk that may throw `IOException`.
+- The pipeline gets its source, uploader, `ProgressStore` and a `PipelineConfig` (a name for its threads, N uploaders, how many more chunks may be buffered, a `RetryPolicy`) in its constructor, and creates its own threads.
+- The progress is one number, the highest index below which every chunk has been uploaded. A chunk that is read must never be skipped by a restart.
+- No `Thread.sleep`, in the solution or the tests; every wait has a bound.
+- STYLE-GUIDE §7.1: small methods, at most 4 dependencies per class, a named pattern instead of a long class.
+
+**Acceptance criteria.**
+- [ ] (1) On success paths every chunk is uploaded exactly once: the multiset of uploaded indexes equals the indexes of the file, with the bytes of each chunk, also when some chunks needed a retry (repeated tests).
+- [ ] (2) Back-pressure: with the uploads stalled, the reader reads N + buffered chunks and then waits for a permit (its state and stack show it), and it goes on when the uploads resume. At most N + buffered chunks are in memory during a whole run, and a chunk waiting for a retry counts.
+- [ ] (3) A failed upload is retried after a delay on a `ScheduledExecutorService`, up to `maxAttempts`, with the delay doubling, and then recorded as failed. No upload thread is held during the delay: with one upload thread, other chunks go up while a retry waits.
+- [ ] (4) Progress is durable: the store records the highest contiguous uploaded chunk, even when uploads finish out of order, so it never passes a chunk that is still uploading or that failed for good. A new pipeline on the same store resumes after it, and uploads the unfinished chunk again.
+- [ ] (5) `stop(grace, afterCancel)` stops reading, lets in-flight uploads and scheduled retries finish within the grace period, then cancels what is left (interrupts uploads, drops queued attempts and pending retries), and leaves no pipeline thread alive. A read cut short by the stop is not a failure, and an interrupted `stop()` cancels at once.
+- [ ] (6) After shutdown the counts add up: every chunk read was uploaded, failed or cancelled; the attempts the storage saw equal uploaded + retried + failed; a read failure ends the run and is reported.
+
+<details><summary>Hint 1</summary>
+
+Bound the chunks, not the tasks. A bounded pool queue limits the attempts waiting for a thread, but a chunk also sits in memory while it waits for a retry. Give the reader a `Semaphore` ([§4](#4-rejection-policies-unbounded-queues-and-back-pressure)): it takes a permit before it reads a chunk, and the permit comes back only when that chunk is settled for good, uploaded or failed, however many attempts that took. Then the pool's queue only needs room for as many tasks as there are permits, and it never has to reject.
+
+</details>
+
+<details><summary>Hint 2</summary>
+
+Uploads finish in any order, so "the highest index uploaded" is not a safe resume point: with 0, 2 and 3 done and 1 still uploading, a restart from 4 loses chunk 1. Remember the chunks done ahead of the first gap, and move the recorded progress only when the gap closes. For the retry, let a scheduler wait out the delay and hand the next attempt back to the upload pool ([§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer)). For `stop()`, follow the two phases of [§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future), but wait for the chunks to settle, not only for the pools.
+
+</details>
+
+<details><summary>Worked solution</summary>
+
+**Approach.** The pipeline is a Facade over five small parts, each with one job:
+
+1. **The bound.** `ChunkLedger` owns a `Semaphore` of N + buffered permits. The reader takes one before each read; the permit comes back when the chunk is settled, uploaded or failed for good. A chunk waiting for its retry keeps its permit, so memory stays bounded during an outage too. The ledger also keeps every live chunk in a map, and whoever removes a chunk from the map settles it, so each chunk is settled at most once.
+2. **The reader.** `ChunkReader` runs on its own thread from the resume point: take a permit, read, admit the chunk to the ledger, start its first attempt. It stops at the end of the file, at a read failure, or when `stop()` sets its flag and interrupts it.
+3. **Attempts and retries.** `ChunkUploads` runs one attempt on the upload pool. Success settles the chunk. A failure either schedules the next attempt on the scheduler after the policy's delay, or, when the attempts have run out, settles the chunk as failed. The scheduler thread does nothing but wait and hand the attempt back, so no upload thread waits.
+4. **Progress.** `ProgressTracker` remembers the chunks done ahead of the first gap, one bit each, and saves the new contiguous value only when the gap closes. `FileProgressStore` writes that value to a temporary file, forces it to the device and renames it over the old one.
+5. **Stopping.** `stop()` stops the reader, waits up to the grace period for every live chunk to settle (retries included, because the scheduler is still running), then, if some are left, calls `shutdownNow` on both pools. It waits for the threads themselves to end and reports every chunk still live as cancelled.
+
+`UploadExecutors` puts the two pools behind one Facade that returns `false` instead of throwing when `stop()` has shut them down, and `PipelineThreads` names and remembers every thread. The pipeline wires the pieces together:
+
+```java
+package dev.interview.concurrency.m13.ex3;
+
+import java.time.Duration;
+
+// Uploads a file in chunks (Ex13.3): one reader thread, N upload threads, and a bound of N + buffered chunks in
+// memory that makes the reader wait when the uploads are slow. Failed uploads are retried on a scheduler, progress is
+// made durable as the highest contiguous uploaded chunk, and a new pipeline on the same store resumes after it.
+// stop() is a two-phase shutdown (M13 §2): stop reading, give the work in flight a grace period, then cancel what is
+// left and wait for every thread to end. The class is a Facade; the parts are named for what they do.
+public final class UploadPipeline {
+
+    private final PipelineThreads threads;
+    private final UploadExecutors executors;
+    private final ChunkLedger ledger;
+    private final ChunkReader reader;
+    private final Thread readerThread;
+
+    public UploadPipeline(ChunkSource source, ChunkUploader uploader, ProgressStore store, PipelineConfig config) {
+        ProgressTracker progress = new ProgressTracker(store);
+        this.threads = new PipelineThreads(config.name());
+        this.executors = new UploadExecutors(config, threads);
+        this.ledger = new ChunkLedger(config.maxInFlight(), progress);
+        ChunkUploads uploads = new ChunkUploads(uploader, executors, config.retry(), ledger);
+        this.reader = new ChunkReader(source, ledger, uploads, progress.resumeFrom());
+        this.readerThread = threads.factory("reader").newThread(reader);
+    }
+
+    public void start() {
+        readerThread.start();
+    }
+
+    // True once the whole file has been read and every chunk is settled (uploaded or failed for good).
+    public boolean awaitCompletion(Duration bound) throws InterruptedException {
+        return ledger.awaitQuiet(bound.toNanos());
+    }
+
+    // Phase 1 lets in-flight uploads and scheduled retries finish within `grace`; phase 2 cancels the rest and waits
+    // up to `afterCancel` for the threads. Always call it, also after awaitCompletion: it is what ends the threads.
+    // An interrupted caller cancels at once and gets the InterruptedException.
+    public UploadReport stop(Duration grace, Duration afterCancel) throws InterruptedException {
+        reader.stop();
+        readerThread.interrupt();
+        try {
+            boolean quiet = ledger.awaitQuiet(grace.toNanos());
+            if (!quiet) {
+                executors.cancelAll();
+            }
+            executors.shutdown();
+            boolean terminated = threads.joinAll(afterCancel);
+            return ledger.report(!quiet, terminated);
+        } catch (InterruptedException e) {
+            executors.cancelAll();
+            throw e;
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/UploadPipeline.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/UploadPipeline.java)</sub>
+
+The reader, where the back-pressure happens:
+
+```java
+package dev.interview.concurrency.m13.ex3;
+
+import java.io.IOException;
+import java.util.Optional;
+
+// The single reader (Ex13.3): from the resume point onwards, take a permit, read a chunk, hand it to the uploads.
+// When maxInFlight chunks are in memory it waits for a permit, which is the back-pressure. It stops at the end of the
+// file, at a read failure, or when stop() sets the flag and interrupts it. A read cut short by that interrupt is not
+// reported as a failure: an interrupt closes an interruptible channel and the read throws, which is expected here.
+final class ChunkReader implements Runnable {
+
+    private final ChunkSource source;
+    private final ChunkLedger ledger;
+    private final ChunkUploads uploads;
+    private final long firstIndex;
+    private volatile boolean stopped;
+
+    ChunkReader(ChunkSource source, ChunkLedger ledger, ChunkUploads uploads, long firstIndex) {
+        this.source = source;
+        this.ledger = ledger;
+        this.uploads = uploads;
+        this.firstIndex = firstIndex;
+    }
+
+    @Override
+    public void run() {
+        try {
+            for (long index = firstIndex; !stopped && readOne(index); index++) {
+                // readOne admitted the chunk and started its first attempt
+            }
+        } catch (InterruptedException e) {
+            // stop() interrupted the wait for a permit: leave quietly
+        } catch (IOException e) {
+            if (!stopped) {
+                ledger.readFailed(e);
+            }
+        } finally {
+            ledger.readingDone();
+        }
+    }
+
+    void stop() {
+        stopped = true;
+    }
+
+    private boolean readOne(long index) throws InterruptedException, IOException {
+        ledger.awaitPermit();
+        Optional<Chunk> chunk = readOrReturnPermit(index);
+        chunk.ifPresent(read -> {
+            ledger.admit(read);
+            uploads.firstAttempt(read);
+        });
+        return chunk.isPresent();
+    }
+
+    private Optional<Chunk> readOrReturnPermit(long index) throws IOException {
+        boolean admitted = false;
+        try {
+            Optional<Chunk> chunk = source.read(index);
+            admitted = chunk.isPresent();
+            return chunk;
+        } finally {
+            if (!admitted) {
+                ledger.returnPermit();
+            }
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/ChunkReader.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/ChunkReader.java)</sub>
+
+One attempt and what follows it:
+
+```java
+package dev.interview.concurrency.m13.ex3;
+
+import java.util.Objects;
+
+// One upload attempt, and what follows it (Ex13.3): success settles the chunk; a failure either schedules the next
+// attempt after the policy's delay or, when the attempts have run out, records the chunk as failed. The delay is a
+// task on the scheduler, so the upload thread is free for other chunks while a retry waits. If stop() has shut the
+// pools down, an attempt or a retry that can no longer be handed over leaves the chunk live, and stop() cancels it.
+final class ChunkUploads {
+
+    private final ChunkUploader uploader;
+    private final UploadExecutors executors;
+    private final RetryPolicy retry;
+    private final ChunkLedger ledger;
+
+    ChunkUploads(ChunkUploader uploader, UploadExecutors executors, RetryPolicy retry, ChunkLedger ledger) {
+        this.uploader = Objects.requireNonNull(uploader);
+        this.executors = executors;
+        this.retry = retry;
+        this.ledger = ledger;
+    }
+
+    void firstAttempt(Chunk chunk) {
+        submit(chunk, 1);
+    }
+
+    private void submit(Chunk chunk, int attempt) {
+        executors.execute(() -> attempt(chunk, attempt));
+    }
+
+    private void attempt(Chunk chunk, int attempt) {
+        try {
+            uploader.upload(chunk);
+        } catch (InterruptedException stopping) {
+            Thread.currentThread().interrupt(); // stop() cancelled the run: no retry, the chunk stays live
+            return;
+        } catch (Exception failure) {
+            afterFailure(chunk, attempt);
+            return;
+        }
+        ledger.uploaded(chunk);
+    }
+
+    private void afterFailure(Chunk chunk, int attempt) {
+        if (!retry.allowsAnotherAfter(attempt)) {
+            ledger.failed(chunk);
+            return;
+        }
+        if (executors.schedule(() -> submit(chunk, attempt + 1), retry.delayAfter(attempt))) {
+            ledger.retrying();
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/ChunkUploads.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/ChunkUploads.java)</sub>
+
+The ledger, shown with its settlement and the end of a run (admission, the permit methods and the counts are one-liners):
+
+```java
+// Excerpt of labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/ChunkLedger.java
+    // Called by stop() after the threads have ended: whatever is still live was never settled.
+    UploadReport report(boolean forced, boolean terminated) {
+        long cancelled = live.keySet().stream()
+                .filter(index -> live.remove(index) != null)
+                .count();
+        return new UploadReport(
+                tally.snapshot(cancelled),
+                List.copyOf(failedChunks),
+                progress.lastContiguous(),
+                forced,
+                terminated,
+                Optional.ofNullable(readFailure));
+    }
+
+    private void settle(Chunk chunk, Runnable record) {
+        if (live.remove(chunk.index()) == null) {
+            return; // already counted as cancelled by report(): a late answer after a forced stop
+        }
+        try {
+            record.run();
+        } finally {
+            permits.release();
+            unsettled.decrementAndGet();
+            signalIfQuiet();
+        }
+    }
+
+    private void signalIfQuiet() {
+        if (readingDone && unsettled.get() == 0) {
+            quiet.countDown();
+        }
+    }
+```
+
+And the tracker that turns out-of-order completions into a safe resume point:
+
+```java
+package dev.interview.concurrency.m13.ex3;
+
+import java.util.BitSet;
+
+// Turns uploads that finish in any order into a safe resume point (Ex13.3). Chunks that finish ahead of a gap are
+// remembered, one bit each, and the recorded progress moves only when the gap closes: with chunks 0, 2 and 3 done
+// and 1 still uploading, the store says 0, so a restart uploads 1 again instead of skipping it. A chunk that fails
+// for good keeps the gap open for the rest of the run.
+final class ProgressTracker {
+
+    private final ProgressStore store;
+    private final BitSet doneAhead = new BitSet(); // bit i: chunk lastContiguous + 1 + i has been uploaded
+    private long lastContiguous;
+
+    ProgressTracker(ProgressStore store) {
+        this.store = store;
+        this.lastContiguous = store.lastContiguous();
+    }
+
+    synchronized long resumeFrom() {
+        return lastContiguous + 1;
+    }
+
+    synchronized long lastContiguous() {
+        return lastContiguous;
+    }
+
+    synchronized void uploaded(long index) {
+        doneAhead.set(Math.toIntExact(index - (lastContiguous + 1)));
+        int closed = doneAhead.nextClearBit(0); // how many chunks in a row, from the gap, are now done
+        if (closed > 0) {
+            lastContiguous += closed;
+            BitSet rest = doneAhead.get(closed, doneAhead.length());
+            doneAhead.clear();
+            doneAhead.or(rest);
+            store.save(lastContiguous); // under the lock: saves happen in order, one at a time
+        }
+    }
+}
+```
+<sub>Source: [labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/ProgressTracker.java](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/ProgressTracker.java)</sub>
+
+The data types are records: `Chunk` (an index and a read-only `ByteBuffer`), `RetryPolicy` (`delayAfter(attempt)` doubles from `firstDelay`), `PipelineConfig` (`maxInFlight()` is uploaders + buffered), `UploadCounts` (with `addsUp()`) and `UploadReport` ([UploadReport](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/UploadReport.java), [FileProgressStore](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/FileProgressStore.java), [UploadExecutors](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/UploadExecutors.java), [PipelineThreads](../labs/concurrency/src/main/java/dev/interview/concurrency/m13/ex3/PipelineThreads.java)).
+
+Five details decide whether the design holds:
+
+- *Why the pool never rejects.* The upload pool is a `ThreadPoolExecutor` with N threads and an `ArrayBlockingQueue` of N + buffered slots. Every task in the queue or on a thread is an attempt of a live chunk, and every live chunk holds a permit, so the pool never holds more tasks than there are permits. [§4](#4-rejection-policies-unbounded-queues-and-back-pressure)'s `BoundedSubmitter` showed why the queue needs room for all of them, not for "permits minus threads": a worker gives its permit back before it takes the next task, so for a moment every permitted task may be waiting in the queue. A refusal can then only mean that `stop()` has shut the pool down, which is why `UploadExecutors` turns it into `false`.
+- *Why "quiet" is counted, not read off the map.* The first version of the ledger signalled the end of the run when the map of live chunks was empty. The lab's two restart tests then read progress 1 where 5 was due, and 2 where 9 was due. The reason: the map removal is the first step of a settlement. One thread could remove the last chunk, find the map empty and signal, while another thread that had removed its chunk a moment earlier was still saving progress. `unsettled` now counts down only after a settlement has been recorded, and the test has been green since.
+- *Why `stop()` waits for the threads, not only the pools.* A `ThreadPoolExecutor` signals termination from inside its last worker: `runWorker` ends in `processWorkerExit`, which removes the worker from the set and then calls `tryTerminate`, all on that worker's thread [Src: JDK 25, java.util.concurrent.ThreadPoolExecutor](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/util/concurrent/ThreadPoolExecutor.java). So `awaitTermination` can return while that thread is still alive. `PipelineThreads` records every thread its factories create and joins each one with `Thread.join(Duration)`, which returns "`true` if the thread has terminated, `false` if the thread has not terminated", and throws `IllegalThreadStateException` for a thread that was never started, which is why threads still `NEW` are skipped [Src: JDK 25, java.lang.Thread](https://github.com/openjdk/jdk/blob/jdk-25-ga/src/java.base/share/classes/java/lang/Thread.java).
+- *Why a read cut short by `stop()` is not a failure.* `stop()` interrupts the reader, because it may be waiting for a permit. If it is inside a read instead, and the source reads with a `FileChannel`, the interrupt "will cause the channel to be closed, the blocked thread to receive a `ClosedByInterruptException`" [Doc: Java 25 API, InterruptibleChannel](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/InterruptibleChannel.html). The reader therefore reports an `IOException` only when the run was not being stopped. The chunk whose read failed was never admitted, so nothing is lost, and progress never counted it.
+- *How a save survives a crash.* `FileProgressStore.save` writes the number to `upload.progress.tmp`, calls `force(true)`, then renames the file over `upload.progress` with `ATOMIC_MOVE`. For a file on a local device, `force` guarantees that the changes "will have been written to that device" when it returns [Doc: Java 25 API, FileChannel](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/channels/FileChannel.html). The rename means a reader finds the old number or the new one, never half of one. One caveat is in the `Files.move` Javadoc: with `ATOMIC_MOVE`, "if the target file exists then it is implementation specific if the existing file is replaced or this method fails by throwing an `IOException`" [Doc: Java 25 API, Files](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/nio/file/Files.html). On Linux the lab's store test shows it replaced. Saves happen under the tracker's lock, so they are written in order and one at a time.
+
+**Why the progress is a watermark, and what it costs.** The store keeps one number, so every chunk after the first gap is uploaded again after a restart, including chunks that had already arrived. That is at-least-once delivery, and it is safe only because an upload is keyed by its index and repeating it overwrites the same piece. The uploader's contract says so. A chunk that fails for good keeps the gap open until the end of the run. The report lists it, and the next run starts there. The bits for chunks done ahead of the gap are the only state that grows with the file: one bit per chunk, about 122 KiB for a million chunks, and cleared whenever the gap closes.
+
+**How each criterion is met.**
+- (1) `everyChunkIsUploadedExactlyOnce` (20 repetitions) uploads 200 chunks with 4 uploaders. The sorted list of uploaded indexes equals 0 to 199, so a duplicate or a gap would break the equality, and each chunk's bytes are the ones the file produced. `retriedChunksAreStillUploadedOnce` (10 repetitions) fails every fifth chunk once: still exactly 100 successful uploads, 120 attempts, and the counts `(100, 100, 20, 0, 0)` [Lab: UploadPipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java).
+- (2) `readerWaitsWhenTheHandOffIsFull` stalls every upload with 2 uploaders and 3 buffered. The reader reads exactly 5 chunks, and [11](11-concurrency-threads-and-jmm.md)'s `ThreadStates` shows it waiting, with `Semaphore` on its stack. Opened, the gate lets all 50 chunks through, and the gauge, which the fakes move from outside the pipeline, never passed 5. `memoryStaysBoundedOverAWholeRun` (10 repetitions) checks the same bound over 300 chunks without stalls. `chunksWaitingForARetryKeepTheirPermits` fails chunks 0 and 1 with a one-minute retry delay, with 1 uploader and 1 buffered: the reader waits after 2 reads while the upload thread is idle, because both chunks wait on the scheduler with their permits [Lab: UploadPipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java).
+- (3) `failedUploadIsRetriedOnTheScheduler` has one upload thread and a 1 s delay. Chunk 0's second attempt starts at least 1 s after its first one failed, chunks 1 to 4 have all been uploaded before it starts, and every attempt ran on an `-upload-` thread, none on the scheduler. `retriesRunOutAndTheChunkIsRecordedAsFailed` fails chunk 3 every time: exactly 3 attempts, gaps of at least 20 ms and then 40 ms, `failedChunks` `[3]`, and the counts `(10, 9, 2, 1, 0)`. In a manual run (2027-01-02), replacing the scheduler by a sleep on the upload thread made this criterion's first test fail, together with the tests of criteria 2 and 5 that need a pending retry [Lab: UploadPipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java).
+- (4) `progressNeverPassesAChunkStillUploading` stalls chunk 1 while 0, 2, 3, 4 and 5 arrive: the store says 0. Released, chunk 1 closes the gap and the saves are exactly `[0, 5]`. `everySaveIsCoveredByUploadedChunks` (20 repetitions, with retries for more disorder) checks every save at the moment it happens: the storage already holds every chunk up to the saved value, and the saves only grow. `restartResumesAfterTheRecordedProgress` stops a run whose chunk 1 never answers (cancelled, progress 0), then starts a new pipeline on the same file store: it reads from index 1, uploads 1 to 5 again, and ends at 5. `aChunkThatFailedForGoodHoldsTheProgressBack` leaves the progress at 1 behind a failed chunk 2, and the next run starts there. `fileStoreKeepsTheLastSavedValue` covers the store: no file means `NOTHING`, the last save wins, and no temporary file is left. In a manual run (2027-01-02), a tracker that saved the highest index uploaded made all of these pipeline tests fail [Lab: UploadPipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java).
+- (5) `stopLetsInFlightWorkFinish` calls `stop()` while chunk 0 waits for a 1 s retry and chunk 1 uploads slowly. The reader ends after 2 reads, the retry runs during `stop()` and succeeds, chunk 1 finishes when released, and the report is neither forced nor short of anything: progress equals the last chunk read. `stopCancelsWhatIsLeftPastTheDeadline` leaves one retry pending for a minute, two uploads that never answer and one queued attempt. After a 100 ms grace period, both uploads are interrupted, the retry and the queued attempt never run, all 4 chunks are cancelled, and no thread named after the pipeline is alive. `aReadCutShortByStopIsNotAFailure` interrupts a read that throws `ClosedByInterruptException`: no read failure is reported. `anInterruptedStopCancelsAtOnce` interrupts a caller waiting in a one-minute grace period: it gets the `InterruptedException`, and the stalled upload has already been interrupted [Lab: UploadPipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java).
+- (6) `countsAddUpAfterAMixedRun` fails every tenth chunk once and chunk 55 always. The counts are `(100, 99, 12, 1, 0)`, `addsUp()` holds, the storage saw exactly 99 + 12 + 1 = 112 attempts, and the progress stops at 54. `aReadFailureEndsTheRunAndIsReported` fails the read of chunk 7: the report carries that exception, and the 7 chunks read before it are all uploaded and recorded [Lab: UploadPipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java).
+
+The first test of criterion 2 shows the back-pressure from outside:
+
+```java
+// Excerpt of labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java
+    void readerWaitsWhenTheHandOffIsFull() throws Exception {
+        Gate stalled = gate();
+        LongStream.range(0, 50).forEach(i -> storage.stallAt(i, stalled));
+        FakeFile file = new FakeFile(50, gauge);
+        UploadPipeline pipeline = started(file, new MemoryProgressStore(storage), config(2, 3, QUICK_RETRY));
+
+        Awaitility.await().atMost(BOUND).until(() -> stalled.entered() == 2 && file.reader() != null);
+        Thread reader = file.reader();
+        ThreadStates.awaitWaiting(reader);
+        assertThat(waitsIn(reader, Semaphore.class)).isTrue();
+        assertThat(file.reads()).isEqualTo(range(0, 5)); // 2 uploading + 3 buffered, and no sixth read
+
+        stalled.open();
+        assertThat(pipeline.awaitCompletion(BOUND)).isTrue();
+        assertThat(sorted(storage.uploaded())).isEqualTo(range(0, 50));
+        assertThat(gauge.max()).isLessThanOrEqualTo(5);
+    }
+```
+
+**Alternative approach:** a bounded `BlockingQueue` between the reader and N hand-written uploader threads, the producer–consumer of [12 §10](12-concurrency-locks-atomics-collections.md#10-blocking-queues-arrayblockingqueue-linkedblockingqueue-synchronousqueue-delayqueue-and-producerconsumer). The reader `put`s chunks into an `ArrayBlockingQueue` of capacity k and waits when it is full, and each uploader loops on `take`. Retries go back into the same queue after their delay, for example through a `DelayQueue` that one more thread drains, and the end of the file is a poison pill per uploader. **Trade-offs:** there is one mechanism fewer (the queue is the bound, no semaphore), and the threads are plainly visible. But a chunk that waits for a retry is in neither queue's count unless you add one, the poison pills and the stop logic are yours to write, and there is no `shutdownNow` that interrupts every uploader and returns the work left. The version above keeps the pools of [§1](#1-the-executor-framework-submitting-tasks-instead-of-starting-threads) to [§6](#6-scheduled-executors-delays-fixed-rate-vs-fixed-delay-and-timer), and their shutdown, and makes the bound count what actually uses memory: chunks, not tasks. Across services the hand-off becomes a broker, which is [40](40-distributed-systems-fundamentals.md)'s; the system-design version with object storage and multipart uploads is [53](53-system-design-method-and-cases.md)'s.
+
+**Interviewer follow-ups.**
+- *"A failed chunk makes every later chunk upload again after a restart. Can you avoid that?"* Store more than one number: the watermark plus the set of chunks done after it, the bits `ProgressTracker` already holds. Saved with each change, that is 122 KiB per save for a million chunks behind a gap, so save it in batches, or append each finished index to a log and compact it at the watermark. A restart then uploads only the chunks missing from the set. [53](53-system-design-method-and-cases.md) takes the same question to object storage.
+- *"How do you choose N and the buffer?"* N comes from the throughput you need and the time one upload takes, by Little's Law ([§5](#5-sizing-pools-cpu-bound-vs-io-bound-work-separate-pools-and-what-to-measure)). At 40 chunks per second and 0.2 s per upload, 40 × 0.2 = 8 uploads are in flight on average, so 8 threads, if the link and the remote side can take it. The buffer only has to hide the reader's jitter, so a few chunks per uploader is enough, and memory is then (N + buffered) × chunk size: (8 + 8) × 8 MiB = 128 MiB. Measure both, because the remote side often limits you before the threads do.
+- *"The storage is down for ten minutes, and a thousand agents retry at the same moment."* Doubling delays alone keep them in step, so they hit the storage together every time it recovers. Add jitter (a random part of each delay), cap the delay, and give each agent a retry budget so that retries cannot multiply an outage. [42](42-resilience-patterns.md) covers these, with circuit breakers. Here the bound already protects the agent itself: during the outage every chunk waits with its permit, the reader stops, and memory stays flat.
+- *"The pod gets SIGTERM. What do you do?"* Call `stop(grace, afterCancel)` from the shutdown path, with the two durations adding up to less than the platform's termination period ([§2](#2-executorservice-lifecycle-shutdown-cancellation-and-the-states-of-a-future), 30 s by default in Kubernetes, [49](49-containers-kubernetes-and-aws.md)). Whatever is cancelled is not lost: it is after the watermark, so the next pod uploads it again.
+
+**Tests:** [UploadPipelineTest](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/UploadPipelineTest.java) (criteria 1 to 6), with the fakes [FakeFile](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/FakeFile.java), [FakeStorage](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/FakeStorage.java), [MemoryProgressStore](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/MemoryProgressStore.java), [Gate](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/Gate.java) and [Gauge](../labs/concurrency/src/test/java/dev/interview/concurrency/m13/ex3/Gauge.java).
+
+</details>
 <!-- /TASK: EX-M13-03 -->
 
 <!-- TASK: EX-M13-04 -->
